@@ -110,6 +110,9 @@ pub struct WorkspaceLayout {
     pub inspector_width: f32,
     pub filmstrip_height: f32,
     pub multi: bool,
+    /// Set once the Quick tab has been hidden for this layout, so a user who shows it again keeps it.
+    #[serde(default)]
+    pub quick_hidden_once: bool,
 }
 
 impl Default for WorkspaceLayout {
@@ -120,7 +123,8 @@ impl Default for WorkspaceLayout {
             show_inspector: true,
             browser: "filmstrip".into(),
             // The Portrait tab is partly rendered; the Portrait Retouch workspace shows it.
-            hidden_tabs: vec![tab_id(ToolTab::Portrait)],
+            // The Quick tab is hidden by default; Preferences can show it again.
+            hidden_tabs: vec![tab_id(ToolTab::Portrait), tab_id(ToolTab::Quick)],
             tab_order: Vec::new(),
             quick_tools: ["wb", "exposure", "hdr", "clarity"].map(String::from).to_vec(),
             panel_order: Default::default(),
@@ -131,8 +135,26 @@ impl Default for WorkspaceLayout {
             inspector_width: 320.0,
             filmstrip_height: 132.0,
             multi: true,
+            quick_hidden_once: true,
         }
     }
+}
+
+/// Hides the Quick tab in a layout saved before the tab was hidden by default.
+/// Runs once per layout: a layout that already carries the flag keeps whatever
+/// the user chose since, including showing Quick again.
+pub fn hide_quick_once(layout: &mut WorkspaceLayout) {
+    if layout.quick_hidden_once {
+        return;
+    }
+    let quick = tab_id(ToolTab::Quick);
+    if !layout.hidden_tabs.contains(&quick) {
+        layout.hidden_tabs.push(quick.clone());
+    }
+    if layout.tab == quick {
+        layout.tab = "Exposure".into();
+    }
+    layout.quick_hidden_once = true;
 }
 
 pub fn browser_name(b: BrowserMode) -> &'static str {
@@ -746,6 +768,8 @@ pub struct Settings {
     pub shortcuts: BTreeMap<String, Vec<String>>,
     pub workspace: WorkspaceLayout,
     pub workspaces: Vec<WorkspaceLayout>,
+    /// The view each workflow stage (Cull, Develop, Export) was left in, by stage id.
+    pub stage_views: BTreeMap<String, super::stage::StageView>,
     /// Folders and catalogs opened most recently, newest first.
     pub recent: Vec<PathBuf>,
     /// Open the most recent folder or catalog when started without one.
@@ -827,6 +851,7 @@ impl Default for Settings {
             shortcuts: BTreeMap::new(),
             workspace: WorkspaceLayout::default(),
             workspaces: Vec::new(),
+            stage_views: BTreeMap::new(),
             recent: Vec::new(),
             reopen_last: false,
             user_styles: Vec::new(),
@@ -902,7 +927,7 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        path()
+        let mut s: Self = path()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .or_else(|| {
                 if std::env::var_os("AURORA_SETTINGS").is_some_and(|p| !p.is_empty()) {
@@ -917,7 +942,12 @@ impl Settings {
                     None
                 }
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        hide_quick_once(&mut s.workspace);
+        for layout in &mut s.workspaces {
+            hide_quick_once(layout);
+        }
+        s
     }
 
     pub fn save(&self) {
@@ -956,6 +986,42 @@ mod tab_tests {
         assert_eq!(order.len(), ToolTab::ALL.len());
         assert_eq!(order[2], ToolTab::Quick);
         assert!(ToolTab::ALL.iter().all(|t| order.contains(t)));
+    }
+
+    #[test]
+    fn quick_is_hidden_once_for_layouts_saved_before_the_default_change() {
+        let quick = tab_id(ToolTab::Quick);
+        let mut old: WorkspaceLayout = serde_json::from_str(r#"{"name":"Old"}"#).unwrap();
+        assert!(!old.quick_hidden_once);
+        old.tab = quick.clone();
+        hide_quick_once(&mut old);
+        assert!(old.hidden_tabs.contains(&quick));
+        assert_eq!(old.tab, "Exposure");
+        assert!(old.quick_hidden_once);
+        // Running again changes nothing further.
+        let before = old.clone();
+        hide_quick_once(&mut old);
+        assert_eq!(old, before);
+    }
+
+    #[test]
+    fn a_layout_that_already_has_the_flag_keeps_quick_visible() {
+        let quick = tab_id(ToolTab::Quick);
+        let mut w = WorkspaceLayout { quick_hidden_once: true, hidden_tabs: Vec::new(), ..Default::default() };
+        hide_quick_once(&mut w);
+        assert!(!w.hidden_tabs.contains(&quick));
+        assert!(w.quick_hidden_once);
+    }
+
+    #[test]
+    fn the_default_and_builtin_layouts_hide_quick() {
+        let quick = tab_id(ToolTab::Quick);
+        assert!(WorkspaceLayout::default().hidden_tabs.contains(&quick));
+        assert!(WorkspaceLayout::default().quick_hidden_once);
+        for w in builtin_workspaces() {
+            assert!(w.hidden_tabs.contains(&quick), "{} shows Quick", w.name);
+            assert!(w.quick_hidden_once, "{} lacks the flag", w.name);
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ use gpui_kit::{
 };
 
 use crate::i18n::t;
+use crate::state::import_link::{self, ImportContext};
 use crate::state::{AppState, ImportAfter};
 use crate::theme::{Palette, metrics, pal};
 use crate::widgets::{IconBtn, Segmented, row, select, switch_row, text_field};
@@ -109,6 +110,9 @@ pub struct ImportView {
     scan_gen: u64,
     copy: bool,
     dest: Option<PathBuf>,
+    /// The user picked the mode or the destination; the library defaults no longer apply.
+    mode_touched: bool,
+    dest_touched: bool,
     by_date: bool,
     backup: bool,
     backup_dir: Option<PathBuf>,
@@ -270,6 +274,8 @@ impl ImportView {
             scan_gen: 0,
             copy: false,
             dest: None,
+            mode_touched: false,
+            dest_touched: false,
             by_date: true,
             backup: false,
             backup_dir: None,
@@ -320,8 +326,22 @@ impl ImportView {
         }
     }
 
+    /// Applies the library's defaults to whatever the user has not chosen yet:
+    /// copy into the library for outside sources, in place for inside ones,
+    /// and the library root (or a session's Capture folder) as destination.
+    fn sync_defaults(&mut self, cx: &App) {
+        let ctx = self.state.read(cx).import_context();
+        if !self.mode_touched {
+            self.copy = import_link::default_copy(ctx.root.as_deref(), self.source.as_deref());
+        }
+        if !self.dest_touched {
+            self.dest = ctx.default_dest;
+        }
+    }
+
     fn set_source(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.source = Some(dir.clone());
+        self.sync_defaults(cx);
         self.files.clear();
         self.anchor = None;
         self.scanning = true;
@@ -448,12 +468,15 @@ impl ImportView {
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
-        let chosen: Vec<PathBuf> = self.visible().into_iter().filter(|&i| self.files[i].checked).map(|i| self.files[i].path.clone()).collect();
+        let chosen: Vec<(PathBuf, Option<SystemTime>)> =
+            self.visible().into_iter().filter(|&i| self.files[i].checked).map(|i| (self.files[i].path.clone(), self.files[i].modified)).collect();
         if chosen.is_empty() || self.progress.is_some() {
             return;
         }
         let date = today();
-        let dest = if self.copy { self.dest.clone().map(|d| if self.by_date { d.join(&date) } else { d }) } else { None };
+        // Per-date subfolders are chosen per file, from its capture date.
+        let dest = if self.copy { self.dest.clone() } else { None };
+        let by_date = self.by_date;
         let backup = self.backup.then(|| self.backup_dir.clone()).flatten();
         let rename = (self.copy && self.rename).then(|| self.naming.clone());
         let state = self.state.clone();
@@ -470,13 +493,13 @@ impl ImportView {
         cx.spawn(async move |this, cx| {
             let mut paths = Vec::new();
             let mut errors = Vec::new();
-            for (i, src) in chosen.into_iter().enumerate() {
+            for (i, (src, modified)) in chosen.into_iter().enumerate() {
                 let ext = src.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
                 let name = match &rename {
                     Some(fmt) => format!("{}.{ext}", apply_naming(fmt, &src, i + 1, &date)),
                     None => src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 };
-                let (backup, dest) = (backup.clone(), dest.clone());
+                let (backup, dest, today) = (backup.clone(), dest.clone(), date.clone());
                 let (done, mut errs) = cx
                     .background_spawn(async move {
                         let mut errs = Vec::new();
@@ -487,7 +510,13 @@ impl ImportView {
                             }
                         }
                         let done = match &dest {
-                            Some(d) => {
+                            Some(base) => {
+                                let d = &if by_date {
+                                    let exif = aurora_engine::read_exif(&src);
+                                    base.join(import_link::date_folder(exif.captured_at.as_deref(), modified, &today))
+                                } else {
+                                    base.clone()
+                                };
                                 let target = d.join(&name);
                                 match std::fs::create_dir_all(d).and_then(|_| copy_new(&src, &target)) {
                                     Ok(()) => Some(target),
@@ -616,6 +645,127 @@ impl ImportView {
         div().px_3().py_0p5().text_xs().text_color(p.text_subtle).child(text.into()).into_any_element()
     }
 
+    /// Short text for the folded "Import To" header.
+    fn to_summary(&self, ctx: &ImportContext) -> String {
+        if !self.copy {
+            return t("In place", "就地").into();
+        }
+        match (&self.dest, &ctx.root) {
+            (Some(d), Some(root)) => match import_link::relative_label(root, d) {
+                Some(rel) if rel.is_empty() => t("Library", "图库").into(),
+                Some(rel) => rel,
+                None => d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            },
+            (Some(d), None) => d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t("Copy", "复制").into()),
+            (None, _) => t("Copy", "复制").into(),
+        }
+    }
+
+    fn warning(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
+        div().px_3().py_0p5().text_xs().text_color(p.warning).child(text.into()).into_any_element()
+    }
+
+    /// The destination dropdown: the library's folders plus "Choose another folder…".
+    fn dest_select(&self, ctx: &ImportContext, cx: &mut Context<Self>) -> AnyElement {
+        const OTHER: usize = usize::MAX;
+        let root = ctx.root.clone().unwrap_or_default();
+        let mut dirs = ctx.folders.clone();
+        if let Some(d) = &self.dest
+            && !dirs.contains(d)
+        {
+            dirs.push(d.clone());
+        }
+        let label = |d: &PathBuf| -> SharedString {
+            match import_link::relative_label(&root, d) {
+                Some(rel) if rel.is_empty() => t("(library root)", "（图库根目录）").into(),
+                Some(rel) => rel.into(),
+                None => d.display().to_string().into(),
+            }
+        };
+        let mut options: Vec<(usize, SharedString)> = dirs.iter().enumerate().map(|(i, d)| (i, label(d))).collect();
+        options.push((OTHER, t("Choose another folder…", "选择其他文件夹…").into()));
+        let current = self.dest.as_ref().and_then(|d| dirs.iter().position(|x| x == d)).unwrap_or(OTHER);
+        let this = cx.entity();
+        select("imp-dest-lib", options, current, move |i, _, cx| {
+            this.update(cx, |d, cx| {
+                if i == OTHER {
+                    pick_dir(cx, |d, dir, _| {
+                        d.dest = Some(dir);
+                        d.dest_touched = true;
+                    });
+                } else if let Some(dir) = dirs.get(i) {
+                    d.dest = Some(dir.clone());
+                    d.dest_touched = true;
+                }
+                cx.notify();
+            })
+        })
+    }
+
+    /// Body of the "Import To" section.
+    fn to_section(&self, ctx: &ImportContext, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let this = cx.entity();
+        let has_lib = ctx.root.is_some();
+        let mut to = vec![div()
+            .px_3()
+            .child(
+                Segmented::new("imp-mode", if self.copy { 0 } else { 1 })
+                    .text(if has_lib { t("Copy into library", "复制到图库") } else { t("Copy to folder", "复制到文件夹") })
+                    .text(t("Add in place (reference)", "就地添加（引用）"))
+                    .on_select(move |i, _, cx| {
+                        this.update(cx, |d, cx| {
+                            d.copy = i == 0;
+                            d.mode_touched = true;
+                            cx.notify();
+                        })
+                    }),
+            )
+            .into_any_element()];
+        let outside = |path: &Path| ctx.root.as_deref().is_some_and(|root| !import_link::is_inside(root, path));
+        if self.copy {
+            if has_lib {
+                to.push(row(t("Into library", "导入到图库"), self.dest_select(ctx, cx), cx));
+            } else {
+                to.push(self.path_row("imp-dest", &self.dest, t("Choose a destination", "选择目标文件夹"), p, cx, |d, dir, _| {
+                    d.dest = Some(dir);
+                    d.dest_touched = true;
+                }));
+            }
+            let this = cx.entity();
+            to.push(switch_row("imp-bydate", t("Subfolder by capture date", "按拍摄日期建子文件夹"), self.by_date, move |v, _, cx| {
+                this.update(cx, |d, cx| {
+                    d.by_date = v;
+                    cx.notify();
+                })
+            }, cx));
+            if let Some(dest) = &self.dest {
+                let full = if self.by_date { dest.join("YYYY-MM-DD") } else { dest.clone() };
+                to.push(Self::note(format!("{} {}", t("Files go to", "文件将复制到"), full.display()), p));
+                if outside(dest) {
+                    to.push(Self::warning(
+                        t(
+                            "This folder is outside the library: the files will be referenced from there and will not appear under the library's folders.",
+                            "该文件夹在图库之外：文件将从原位置被引用，不会出现在图库的文件夹下。",
+                        ),
+                        p,
+                    ));
+                }
+            }
+        } else {
+            to.push(Self::note(t("Your files stay where they are.", "您的文件将保留在原处。"), p));
+            if self.source.as_deref().is_some_and(outside) {
+                to.push(Self::warning(
+                    t(
+                        "The source is outside the library: these files will not appear under the library's folders.",
+                        "来源在图库之外：这些文件不会出现在图库的文件夹下。",
+                    ),
+                    p,
+                ));
+            }
+        }
+        to
+    }
+
     fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx).clone();
         let this = cx.entity();
@@ -672,33 +822,9 @@ impl ImportView {
         ];
 
         // Import to.
-        let mut to = vec![div()
-            .px_3()
-            .child(Segmented::new("imp-mode", if self.copy { 1 } else { 0 }).text(t("Add in place", "就地添加")).text(t("Copy to folder", "复制到文件夹")).on_select({
-                let this = this.clone();
-                move |i, _, cx| {
-                    this.update(cx, |d, cx| {
-                        d.copy = i == 1;
-                        cx.notify();
-                    })
-                }
-            }))
-            .into_any_element()];
-        if self.copy {
-            to.push(self.path_row("imp-dest", &self.dest, t("Choose a destination", "选择目标文件夹"), &p, cx, |d, dir, _| d.dest = Some(dir)));
-            to.push(switch_row("imp-bydate", t("Subfolder by date", "按日期建子文件夹"), self.by_date, upd(|d, v| d.by_date = v), cx));
-            if let Some(dest) = &self.dest {
-                let full = if self.by_date { dest.join(today()) } else { dest.clone() };
-                to.push(Self::note(format!("{} {}", t("Files go to", "文件将复制到"), full.display()), &p));
-            }
-        } else {
-            to.push(Self::note(t("Your files stay where they are.", "您的文件将保留在原处。"), &p));
-        }
-        let to_summary = if self.copy {
-            self.dest.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| t("Copy", "复制").into())
-        } else {
-            t("In place", "就地").into()
-        };
+        let ctx = self.state.read(cx).import_context();
+        let to_summary = self.to_summary(&ctx);
+        let to = self.to_section(&ctx, &p, cx);
 
         // Naming.
         let sample = self.files.first().map(|f| {
@@ -1046,7 +1172,7 @@ impl ImportView {
         let can_import = checked > 0 && !working && dest_ok && backup_ok;
         let target = if self.copy {
             match &self.dest {
-                Some(d) => format!("{} {}", t("copy to", "复制到"), if self.by_date { d.join(today()) } else { d.clone() }.display()),
+                Some(d) => format!("{} {}", t("copy to", "复制到"), if self.by_date { d.join("YYYY-MM-DD") } else { d.clone() }.display()),
                 None => t("choose a destination first", "请先选择目标文件夹").to_string(),
             }
         } else {

@@ -8,12 +8,13 @@ pub mod paint;
 pub mod panel;
 pub mod param_c1;
 pub mod param_portrait;
+pub mod profile_groups;
 pub mod slider;
 pub mod surface;
 pub mod text;
 pub mod wheel;
 
-pub use controls::{IconBtn, Segmented, select, switch_row};
+pub use controls::{IconBtn, Segmented, grouped_select, select, switch_row};
 pub use curve::CurveEditor;
 pub use histogram::{HistogramMode, HistogramView};
 pub use levels::LevelsView;

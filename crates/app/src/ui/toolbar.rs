@@ -3,17 +3,17 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
 };
-use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_kit::{App, Entity, IntoElement, ParentElement, Styled, Window, div, prelude::FluentBuilder as _, px};
 use aurora_engine::AutoTarget;
 
 use crate::actions;
 use crate::i18n::t;
-use crate::state::{AppState, BrowserMode, CompareMode, CursorTool};
+use crate::state::{AppState, BrowserMode, CompareMode, CursorTool, Stage};
 use crate::theme::{metrics, pal};
 use crate::widgets::IconBtn;
 
@@ -23,6 +23,41 @@ fn sep(cx: &App) -> impl IntoElement + use<> {
 
 fn group(cx: &App) -> gpui_kit::Div {
     h_flex().gap_0p5().p(px(2.0)).rounded(px(6.0)).bg(pal(cx).well.opacity(0.6))
+}
+
+/// Import · Cull · Develop · Export as one segmented control of icons (Ctrl+Alt+1…4);
+/// the tooltip names the stage.
+fn stage_switcher(current: Stage, cx: &App) -> impl IntoElement + use<> {
+    let shortcut = if cfg!(target_os = "macos") { "⌘⌥" } else { "Ctrl+Alt+" };
+    group(cx).children(Stage::ALL.iter().enumerate().map(|(i, &stage)| {
+        // Full-size targets: the stage is the first thing the eye and hand look for.
+        Button::new(format!("stage-{}", stage.id()))
+            .large()
+            .ghost()
+            .icon(stage.icon())
+            .selected(stage == current)
+            .tooltip(format!("{} ({shortcut}{})", stage.label(), i + 1))
+            .on_click(move |_, window, cx| window.dispatch_action(Box::new(actions::SetStage(i as u8)), cx))
+    }))
+}
+
+/// The command each stage leads with: full-screen culling, or the export dialog.
+fn stage_action(stage: Stage, has_image: bool) -> Option<gpui_kit::AnyElement> {
+    let button = |id: &'static str, icon: IconName, label: &'static str, action: Box<dyn gpui_kit::Action>| {
+        Button::new(id)
+            .xsmall()
+            .primary()
+            .icon(icon)
+            .label(label)
+            .disabled(!has_image)
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+            .into_any_element()
+    };
+    match stage {
+        Stage::Cull => Some(button("stage-cull-full", IconName::Maximize, t("Full-screen cull", "全屏选片"), Box::new(actions::CullMode))),
+        Stage::Export => Some(button("stage-export-run", IconName::Upload, t("Export…", "导出…"), Box::new(actions::OpenExportDialog))),
+        Stage::Import | Stage::Develop => None,
+    }
 }
 
 pub const CURSOR_TOOLS: [CursorTool; 15] = [
@@ -47,6 +82,9 @@ pub fn toolbar(state: &Entity<AppState>, _window: &mut Window, cx: &App) -> impl
     let p = pal(cx).clone();
     let s = state.read(cx);
     let has_image = s.library.current.is_some();
+    let stage = s.stage();
+    let develop = stage == Stage::Develop;
+    let import = stage == Stage::Import;
     let cursor = s.cursor;
     let view = s.prefs.view.clone();
     let zoom_pct = (s.effective_scale() / s.device.scale_factor.max(0.5) * 100.0).round();
@@ -133,6 +171,56 @@ pub fn toolbar(state: &Entity<AppState>, _window: &mut Window, cx: &App) -> impl
         })
     };
 
+    let undo_group = group(cx)
+        .child(
+            IconBtn::new("tb-undo", IconName::Undo2, undo_tip)
+                .shortcut("Ctrl+Z")
+                .disabled(!can_undo)
+                .on_click(|window, cx| window.dispatch_action(Box::new(actions::Undo), cx)),
+        )
+        .child(
+            IconBtn::new("tb-redo", IconName::Redo2, redo_tip)
+                .shortcut("Ctrl+Y")
+                .disabled(!can_redo)
+                .on_click(|window, cx| window.dispatch_action(Box::new(actions::Redo), cx)),
+        );
+
+    // Develop's own commands: the tethered shutter, the adjustment clipboard and the cursor tools.
+    let develop_tools = develop.then(|| {
+        h_flex()
+            .gap_1()
+            .child(group(cx).child(if camera_ready {
+                dispatch("tb-capture", IconName::Camera, t("Capture", "拍摄"), "Ctrl+K", Box::new(actions::Capture))
+            } else {
+                IconBtn::new("tb-capture", IconName::CameraOff, tether_note).disabled(true)
+            }))
+            .child(sep(cx))
+            .child(undo_group)
+            .child(
+                group(cx)
+                    .child(dispatch("tb-reset", IconName::RotateCcw, t("Reset adjustments", "复位调整"), "Ctrl+R", Box::new(actions::ResetAdjustments)))
+                    .child(
+                        IconBtn::new("tb-auto", IconName::WandSparkles, t("Auto adjust", "自动调整"))
+                            .shortcut("Ctrl+L")
+                            .disabled(!has_image)
+                            .on_click(move |_, cx| st_auto.update(cx, |s, cx| s.auto_adjust(AutoTarget::All, cx))),
+                    )
+                    .child(dispatch("tb-copy", IconName::Copy, t("Copy adjustments", "拷贝调整"), "Ctrl+Shift+C", Box::new(actions::CopyAdjustments)))
+                    .child(
+                        IconBtn::new("tb-apply", IconName::ClipboardPaste, t("Apply adjustments", "应用调整"))
+                            .shortcut("Ctrl+Shift+V")
+                            .disabled(!has_clip)
+                            .on_click(|window, cx| window.dispatch_action(Box::new(actions::ApplyAdjustments), cx)),
+                    ),
+            )
+            .child(sep(cx))
+            .child(group(cx).children(CURSOR_TOOLS[..3].iter().map(|t| tool(*t))))
+            .child(group(cx).children(CURSOR_TOOLS[3..6].iter().map(|t| tool(*t))))
+            .child(group(cx).children(CURSOR_TOOLS[6..11].iter().map(|t| tool(*t))))
+            .child(group(cx).children(CURSOR_TOOLS[11..].iter().map(|t| tool(*t))))
+    });
+    let cull = stage == Stage::Cull;
+
     h_flex()
         .h(px(metrics::TOOLBAR))
         .px_2()
@@ -140,78 +228,69 @@ pub fn toolbar(state: &Entity<AppState>, _window: &mut Window, cx: &App) -> impl
         .bg(p.chrome)
         .border_b_1()
         .border_color(p.divider)
-        // Catalog.
-        .child(
-            group(cx)
-                .child(dispatch("tb-import", IconName::ImageDown, t("Import", "导入"), "Ctrl+Shift+I", Box::new(actions::Import)).active(state.read(cx).importing))
-                .child(if camera_ready {
-                    dispatch("tb-capture", IconName::Camera, t("Capture", "拍摄"), "Ctrl+K", Box::new(actions::Capture))
-                } else {
-                    IconBtn::new("tb-capture", IconName::CameraOff, tether_note).disabled(true)
-                })
-                .child(dispatch("tb-export", IconName::Upload, t("Process / Export", "处理 / 导出"), "Ctrl+D", Box::new(actions::OpenExportDialog))),
-        )
-        .child(sep(cx))
-        .child(
-            group(cx)
-                .child(
-                    IconBtn::new("tb-undo", IconName::Undo2, undo_tip)
-                        .shortcut("Ctrl+Z")
-                        .disabled(!can_undo)
-                        .on_click(|window, cx| window.dispatch_action(Box::new(actions::Undo), cx)),
-                )
-                .child(
-                    IconBtn::new("tb-redo", IconName::Redo2, redo_tip)
-                        .shortcut("Ctrl+Y")
-                        .disabled(!can_redo)
-                        .on_click(|window, cx| window.dispatch_action(Box::new(actions::Redo), cx)),
-                ),
-        )
-        .child(
-            group(cx)
-                .child(dispatch("tb-reset", IconName::RotateCcw, t("Reset adjustments", "复位调整"), "Ctrl+R", Box::new(actions::ResetAdjustments)))
-                .child(
-                    IconBtn::new("tb-auto", IconName::WandSparkles, t("Auto adjust", "自动调整"))
-                        .shortcut("Ctrl+L")
-                        .disabled(!has_image)
-                        .on_click(move |_, cx| st_auto.update(cx, |s, cx| s.auto_adjust(AutoTarget::All, cx))),
-                )
-                .child(dispatch("tb-copy", IconName::Copy, t("Copy adjustments", "拷贝调整"), "Ctrl+Shift+C", Box::new(actions::CopyAdjustments)))
-                .child(
-                    IconBtn::new("tb-apply", IconName::ClipboardPaste, t("Apply adjustments", "应用调整"))
-                        .shortcut("Ctrl+Shift+V")
-                        .disabled(!has_clip)
-                        .on_click(|window, cx| window.dispatch_action(Box::new(actions::ApplyAdjustments), cx)),
-                ),
-        )
-        .child(sep(cx))
-        .child(group(cx).children(CURSOR_TOOLS[..3].iter().map(|t| tool(*t))))
-        .child(group(cx).children(CURSOR_TOOLS[3..6].iter().map(|t| tool(*t))))
-        .child(group(cx).children(CURSOR_TOOLS[6..11].iter().map(|t| tool(*t))))
-        .child(group(cx).children(CURSOR_TOOLS[11..].iter().map(|t| tool(*t))))
+        // Workflow stage, then the stage's own full-screen or main command.
+        .child(stage_switcher(stage, cx))
+        .children(stage_action(stage, has_image))
+        .children(develop_tools)
+        // Cull and Export: undo still takes back a rating or a recipe change.
+        .when(!develop && !import, |d| d.child(sep(cx)).child(undo_group_plain(state, cx)))
         .child(div().flex_1())
+        .when(develop || cull, |d| {
+            d.child(
+                group(cx)
+                    .when(develop, |g| {
+                        g.child(view_toggle("tb-compare", IconName::Columns2, t("Before / after", "前后对比"), "Y", view.compare != CompareMode::Off, |s| {
+                            s.prefs.view.compare = if s.prefs.view.compare == CompareMode::Off { CompareMode::Split } else { CompareMode::Off }
+                        }))
+                    })
+                    .child(view_toggle("tb-exposure", IconName::TriangleAlert, t("Exposure warning", "曝光警告"), "Alt+E", view.exposure_warning, |s| {
+                        s.prefs.view.exposure_warning = !s.prefs.view.exposure_warning
+                    }))
+                    .when(cull, |g| {
+                        g.child(view_toggle("tb-survey", IconName::Columns2, t("Compare selected side by side", "并排比较所选图像"), "N", view.multi, |s| {
+                            s.prefs.view.multi = !s.prefs.view.multi
+                        }))
+                    })
+                    .child(view_toggle("tb-focus", IconName::Focus, t("Focus mask", "焦点蒙版"), "", view.focus_mask, |s| s.prefs.view.focus_mask = !s.prefs.view.focus_mask))
+                    .when(develop, |g| {
+                        g.child(view_toggle("tb-grid", IconName::Grid3x3, t("Grid overlay", "网格叠加"), "Alt+G", view.grid, |s| s.prefs.view.grid = !s.prefs.view.grid))
+                            .child(view_toggle("tb-proof", IconName::Frame, t("Proof margin", "校样边距"), "Alt+P", view.proof, |s| s.prefs.view.proof = !s.prefs.view.proof))
+                    }),
+            )
+            .child(sep(cx))
+        })
+        .when(!import, |d| {
+            d.child(
+                group(cx)
+                    .child(browser_btn(BrowserMode::Filmstrip, IconName::PanelBottom, t("Filmstrip", "胶片条")))
+                    .child(browser_btn(BrowserMode::Grid, IconName::LayoutGrid, t("Grid browser", "网格浏览")))
+                    .child(browser_btn(BrowserMode::List, IconName::List, t("List browser", "列表浏览")))
+                    .when(develop, |g| {
+                        g.child(view_toggle("tb-inspector", IconName::PanelLeft, t("Show tools", "显示工具"), "Ctrl+T", view.show_inspector, |s| {
+                            s.prefs.view.show_inspector = !s.prefs.view.show_inspector
+                        }))
+                    }),
+            )
+            .child(sep(cx))
+            .child(zoom_menu)
+        })
+}
+
+/// Undo and redo on their own, for the stages without the adjustment tools.
+fn undo_group_plain(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
+    let s = state.read(cx);
+    let (can_undo, can_redo) = (s.can_undo(), s.can_redo());
+    group(cx)
         .child(
-            group(cx)
-                .child(view_toggle("tb-compare", IconName::Columns2, t("Before / after", "前后对比"), "Y", view.compare != CompareMode::Off, |s| {
-                    s.prefs.view.compare = if s.prefs.view.compare == CompareMode::Off { CompareMode::Split } else { CompareMode::Off }
-                }))
-                .child(view_toggle("tb-exposure", IconName::TriangleAlert, t("Exposure warning", "曝光警告"), "Alt+E", view.exposure_warning, |s| {
-                    s.prefs.view.exposure_warning = !s.prefs.view.exposure_warning
-                }))
-                .child(view_toggle("tb-focus", IconName::Focus, t("Focus mask", "焦点蒙版"), "", view.focus_mask, |s| s.prefs.view.focus_mask = !s.prefs.view.focus_mask))
-                .child(view_toggle("tb-grid", IconName::Grid3x3, t("Grid overlay", "网格叠加"), "Alt+G", view.grid, |s| s.prefs.view.grid = !s.prefs.view.grid))
-                .child(view_toggle("tb-proof", IconName::Frame, t("Proof margin", "校样边距"), "Alt+P", view.proof, |s| s.prefs.view.proof = !s.prefs.view.proof)),
+            IconBtn::new("tb-undo", IconName::Undo2, t("Undo", "撤销"))
+                .shortcut("Ctrl+Z")
+                .disabled(!can_undo)
+                .on_click(|window, cx| window.dispatch_action(Box::new(actions::Undo), cx)),
         )
-        .child(sep(cx))
         .child(
-            group(cx)
-                .child(browser_btn(BrowserMode::Filmstrip, IconName::PanelBottom, t("Filmstrip", "胶片条")))
-                .child(browser_btn(BrowserMode::Grid, IconName::LayoutGrid, t("Grid browser", "网格浏览")))
-                .child(browser_btn(BrowserMode::List, IconName::List, t("List browser", "列表浏览")))
-                .child(view_toggle("tb-inspector", IconName::PanelLeft, t("Show tools", "显示工具"), "Ctrl+T", view.show_inspector, |s| {
-                    s.prefs.view.show_inspector = !s.prefs.view.show_inspector
-                })),
+            IconBtn::new("tb-redo", IconName::Redo2, t("Redo", "重做"))
+                .shortcut("Ctrl+Y")
+                .disabled(!can_redo)
+                .on_click(|window, cx| window.dispatch_action(Box::new(actions::Redo), cx)),
         )
-        .child(sep(cx))
-        .child(zoom_menu)
 }

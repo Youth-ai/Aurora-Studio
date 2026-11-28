@@ -80,6 +80,10 @@ fn node(state: &Entity<AppState>, c: &CollNode, depth: usize, window: &mut Windo
             state.read(cx).library.images.iter().find(|i| members.contains(&i.id)).map(|i| i.path.clone())
         })
         .flatten();
+    // The folder on disk and whether it is gone, for the file actions below.
+    let folder_dir: Option<std::path::PathBuf> = state.read(cx).folder_path(c);
+    let folder_missing = folder_dir.as_deref().is_some_and(crate::state::files::is_offline);
+    let files_ok = state.read(cx).supports_file_actions();
     let row = h_flex()
         .id(SharedString::from(format!("coll-{}", c.id)))
         .h(px(26.0))
@@ -184,6 +188,29 @@ fn node(state: &Entity<AppState>, c: &CollNode, depth: usize, window: &mut Windo
                             }
                         }),
                 );
+                let (a, b, d) = (st.clone(), st.clone(), st.clone());
+                let (dir_sync, dir_new, dir_loc) = (folder_dir.clone(), folder_dir.clone(), folder_dir.clone());
+                menu = menu
+                    .separator()
+                    .item(PopupMenuItem::new(t("Synchronize Folder", "同步文件夹")).disabled(!files_ok || dir_sync.is_none() || folder_missing).on_click(move |_, _, cx| {
+                        if let Some(dir) = dir_sync.clone() {
+                            a.update(cx, |s, cx| s.synchronize_folder(dir, true, cx));
+                        }
+                    }))
+                    .item(PopupMenuItem::new(t("New Subfolder…", "新建子文件夹…")).disabled(!files_ok || dir_new.is_none() || folder_missing).on_click(move |_, window, cx| {
+                        if let Some(dir) = dir_new.clone() {
+                            crate::ui::file_dialogs::new_folder(&b, dir, window, cx);
+                        }
+                    }))
+                    .item(
+                        PopupMenuItem::new(if folder_missing { t("Locate Folder…", "重新定位文件夹…") } else { t("Locate Folder… (folder is present)", "重新定位文件夹…（文件夹存在）") })
+                            .disabled(!files_ok || !folder_missing)
+                            .on_click(move |_, _, cx| {
+                                if let Some(dir) = dir_loc.clone() {
+                                    d.update(cx, |s, cx| s.pick_and_locate_folder(dir, cx));
+                                }
+                            }),
+                    );
             }
             menu
         });
@@ -231,10 +258,12 @@ fn collections_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App
             }
             menu
         });
+    let switcher = library_switcher(state, cx);
     ToolPanel::new(state, "collections", t("Library", "图库"))
         .action(HeaderAction::new("import", IconName::ImageDown, t("Import images", "导入图像"), |window, cx| {
             window.dispatch_action(Box::new(crate::actions::Import), cx)
         }))
+        .child(div().px_2().pb_1().child(switcher))
         .child(section(t("Catalog Collections", "目录集合")))
         .children(catalog)
         .child(h_flex().pr_2().child(div().flex_1().child(section(t("User Collections", "用户集合")))).child(new_menu))
@@ -242,6 +271,59 @@ fn collections_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App
         .child(div().px_3().py_1().text_xs().text_color(p.text_disabled).child(t("Drag thumbnails onto an album to add them · right-click for more", "将缩略图拖到相册即可加入 · 右键查看更多")))
         .child(section(t("Folders", "文件夹")))
         .children(folders)
+}
+
+/// Row at the top of the Library panel: current library plus a menu to open another.
+fn library_switcher(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
+    let p = pal(cx).clone();
+    let s = state.read(cx);
+    let current = s.source.path().map(|p| p.to_path_buf());
+    let (name, parent): (String, String) = match &current {
+        Some(path) => (
+            crate::state::open::display_name(path),
+            path.parent().map(|d| d.display().to_string()).unwrap_or_default(),
+        ),
+        None => (t("Demo", "演示").to_string(), String::new()),
+    };
+    let icon = if matches!(s.source, crate::state::Source::Catalog(_)) { IconName::Library } else { IconName::FolderOpen };
+    let recent: Vec<(usize, std::path::PathBuf)> =
+        s.prefs.settings.recent.iter().cloned().enumerate().filter(|(_, r)| Some(r) != current.as_ref()).take(10).collect();
+    Button::new("library-switch")
+        .ghost()
+        .w_full()
+        .h(px(28.0))
+        .tooltip(t("Switch library — opens in a new window", "切换图库（在新窗口中打开）"))
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(Icon::new(icon).small().text_color(p.text_subtle))
+                .child(div().text_sm().text_color(p.text).child(name))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(p.text_subtle).child(parent))
+                .child(Icon::new(IconName::ChevronDown).xsmall().text_color(p.text_subtle)),
+        )
+        .dropdown_menu(move |mut menu, _, _| {
+            if !recent.is_empty() {
+                menu = menu.label(t("Recent", "最近打开"));
+                for (i, path) in &recent {
+                    let i = *i;
+                    let label = crate::state::open::display_name(path);
+                    let exists = path.exists();
+                    menu = menu.item(PopupMenuItem::new(label).disabled(!exists).on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(crate::actions::OpenRecent(i)), cx)
+                    }));
+                }
+                menu = menu.separator();
+            }
+            menu.item(PopupMenuItem::new(t("Open Folder…", "打开文件夹…")).on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::OpenFolder), cx)
+            }))
+            .item(PopupMenuItem::new(t("Open Capture One Catalog…", "打开 Capture One 目录…")).on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::OpenCatalog), cx)
+            }))
+        })
+        .into_any_element()
 }
 
 fn filters_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
@@ -407,7 +489,7 @@ fn file_size(bytes: u64) -> String {
     if unit == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[unit]) }
 }
 
-fn reveal_label() -> &'static str {
+pub(crate) fn reveal_label() -> &'static str {
     if cfg!(windows) {
         t("Show in Explorer", "在资源管理器中显示")
     } else if cfg!(target_os = "macos") {
@@ -418,7 +500,7 @@ fn reveal_label() -> &'static str {
 }
 
 /// Opens the system file manager at `file`, selected where the platform can.
-fn reveal(file: &std::path::Path) {
+pub(crate) fn reveal(file: &std::path::Path) {
     use std::process::Command;
     #[cfg(windows)]
     let spawned = {

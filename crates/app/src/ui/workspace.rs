@@ -301,6 +301,11 @@ impl Workspace {
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|_, _: &ZoomWindow, window, _| window.zoom_window()))
             .on_action(cx.listener(|this, _: &Import, _, cx| this.toggle_import(cx)))
+            .on_action(cx.listener(|this, a: &SetStage, _, cx| {
+                if let Some(stage) = crate::state::Stage::from_index(a.0) {
+                    this.set_stage(stage, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_in_new_window(true, window, cx)))
             .on_action(cx.listener(|this, _: &OpenCatalog, window, cx| this.open_in_new_window(false, window, cx)))
             .on_action(cx.listener(|this, a: &OpenRecent, window, cx| {
@@ -645,6 +650,18 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &CommandPalette, window, cx| dialogs::command_palette(&this.state, window, cx)))
     }
 
+    /// Shows a workflow stage. Import opens the Import workspace (refreshing
+    /// its source); the others close it and restore that stage's view.
+    pub fn set_stage(&mut self, stage: crate::state::Stage, cx: &mut Context<Self>) {
+        if stage == crate::state::Stage::Import {
+            if !self.state.read(cx).importing {
+                self.toggle_import(cx);
+            }
+            return;
+        }
+        self.state.update(cx, |s, cx| s.enter_stage(stage, cx));
+    }
+
     /// Opens the Import workspace, or closes it when it is already open.
     fn toggle_import(&mut self, cx: &mut Context<Self>) {
         if self.state.read(cx).importing {
@@ -745,6 +762,7 @@ impl Render for Workspace {
         let notice = s.notice.clone();
         let welcome = s.welcome;
         let importing = s.importing;
+        let stage = s.stage();
         let culling = s.cull.is_some();
         let showing = s.slideshow.is_some() || culling;
 
@@ -894,6 +912,13 @@ impl Render for Workspace {
                     d.child(toolbar::toolbar(&self.state, window, cx)).child(motion::enter("workspace-import", div().flex_1().min_h_0().child(import), 6.0))
                 } else if welcome {
                     d.child(div().flex_1().min_h_0().child(super::welcome::render(&self.state, window, cx)))
+                } else if let Some((left, right)) = super::stages::sidebars(stage, &self.state, window, cx) {
+                    // Cull and Export: the same viewer and browser between the stage's own sidebars.
+                    d.child(toolbar::toolbar(&self.state, window, cx)).child(motion::enter(
+                        gpui_kit::SharedString::from(format!("workspace-{}", stage.id())),
+                        h_flex().flex_1().min_h_0().child(left).child(center).child(right),
+                        6.0,
+                    ))
                 } else {
                     d.child(toolbar::toolbar(&self.state, window, cx)).child(
                         motion::enter(

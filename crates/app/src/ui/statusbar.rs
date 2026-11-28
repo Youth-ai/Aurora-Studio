@@ -1,8 +1,9 @@
-//! Status bar: selection, the latest message, render time, zoom and the engine.
+//! Status bar: selection, the latest message, export progress, render time,
+//! zoom and the engine.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
-use gpui_kit::{App, Entity, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px};
+use gpui_kit::{App, Entity, InteractiveElement as _, IntoElement, ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Window, div, prelude::FluentBuilder as _, px};
 
 use crate::i18n::t;
 use crate::motion;
@@ -21,6 +22,7 @@ pub fn status_bar(state: &Entity<AppState>, notice: Option<SharedString>, serial
     let dims = s.current_info().map(|i| format!("{} × {}", i.width, i.height));
     // Behind the welcome screen nothing is open yet: only messages show.
     let welcome = s.welcome;
+    let exports = s.tasks.export_summary();
 
     h_flex()
         .h(px(metrics::STATUS_BAR))
@@ -44,6 +46,27 @@ pub fn status_bar(state: &Entity<AppState>, notice: Option<SharedString>, serial
                 d.child(motion::enter(SharedString::from(format!("notice-{serial}")), div().text_color(p.text_muted).child(n), 4.0))
             }),
         )
+        // Exports run in the background: their progress stays in sight, and a
+        // click opens the Export stage where the queue lives.
+        .when_some(exports, |d, e| {
+            let (icon, color, text) = if e.active > 0 {
+                (IconName::LoaderCircle, p.accent, format!("{} {}/{} · {:.0}%", t("Exporting", "导出中"), e.done + e.failed, e.total, e.progress * 100.0))
+            } else if e.failed > 0 {
+                (IconName::TriangleAlert, p.warning, format!("{} {} · {} {}", t("Exported", "已导出"), e.done, e.failed, t("failed", "个失败")))
+            } else {
+                (IconName::CircleCheck, p.success, format!("{} {}", t("Exported", "已导出"), e.done))
+            };
+            d.child(
+                h_flex()
+                    .id("status-exports")
+                    .gap_1()
+                    .cursor_pointer()
+                    .text_color(color)
+                    .child(Icon::new(icon).xsmall())
+                    .child(text)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::SetStage(crate::state::Stage::Export as u8)), cx)),
+            )
+        })
         .when(!welcome, |d| d.child(format!("{zoom:.0}%")).child(format!("{ms:.0} ms")))
         .when(!welcome, |d| d.child(match &s.source {
             // The demo is procedural: say so instead of naming an engine.

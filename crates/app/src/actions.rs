@@ -107,6 +107,12 @@ pub struct SetColorTag(pub u8);
 #[action(namespace = portrait, no_json)]
 pub struct SelectToolTab(pub usize);
 
+/// Ctrl+Alt+1…4 (Cmd+Option on macOS): the workflow stage, in toolbar order
+/// (Import, Cull, Develop, Export).
+#[derive(Action, Clone, PartialEq, Deserialize)]
+#[action(namespace = portrait, no_json)]
+pub struct SetStage(pub u8);
+
 /// Ctrl+1…9: the n-th tab as the tab bar shows it (order and hidden tabs applied).
 #[derive(Action, Clone, PartialEq, Deserialize)]
 #[action(namespace = portrait, no_json)]
@@ -226,6 +232,10 @@ pub fn shortcuts() -> Vec<Shortcut> {
     add("language", "Switch language", "切换语言", view, &["secondary-shift-u"], Box::new(ToggleLanguage));
     for (i, k) in ["secondary-1", "secondary-2", "secondary-3", "secondary-4", "secondary-5", "secondary-6", "secondary-7", "secondary-8", "secondary-9"].iter().enumerate() {
         out.push(Shortcut { id: format!("tab-{i}"), label: format!("{} {}", t("Tool tab", "工具页签"), i + 1), group: tools, defaults: vec![k], action: Box::new(SelectNthTab(i)), global: false });
+    }
+    for (i, k) in ["secondary-alt-1", "secondary-alt-2", "secondary-alt-3", "secondary-alt-4"].iter().enumerate() {
+        let label = crate::state::Stage::ALL[i].label();
+        out.push(Shortcut { id: format!("stage-{i}"), label: format!("{} · {label}", t("Stage", "工作阶段")), group: view, defaults: vec![k], action: Box::new(SetStage(i as u8)), global: false });
     }
     let cursor_keys = ["v", "h", "z", "c", "r", "k", "q", "b", "e", "l", "t", "i", "w", "a", "o"];
     for (i, k) in cursor_keys.iter().enumerate() {

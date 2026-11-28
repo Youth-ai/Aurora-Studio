@@ -55,12 +55,31 @@ pub fn hue_stops() -> Vec<gpui_kit::Hsla> {
 pub(crate) fn base_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
     let s = state.read(cx);
     let base = s.adj().base.clone();
-    let profiles = s.icc_picker(base.icc_profile.as_deref(), "");
-    let (st, st2, st3) = (state.clone(), state.clone(), state.clone());
-    let mut icc: Vec<(Option<usize>, SharedString)> = vec![(None, t("Default for camera", "相机默认").into())];
-    icc.extend(profiles.iter().enumerate().map(|(i, p)| (Some(i), p.clone().into())));
-    let current_icc = base.icc_profile.as_ref().and_then(|n| profiles.iter().position(|p| p == n));
     let group = s.icc_group;
+    // Unlimited (the grouped menu keeps it navigable), same grouping as `icc_picker`.
+    let mut profiles = aurora_engine::icc::profile_menu(
+        match group {
+            1 => Some(aurora_engine::icc::ProfileGroup::Camera),
+            2 => Some(aurora_engine::icc::ProfileGroup::Standard),
+            3 => Some(aurora_engine::icc::ProfileGroup::Output),
+            _ => None,
+        },
+        None,
+        0,
+    );
+    if let Some(current) = base.icc_profile.as_ref().filter(|c| !profiles.contains(c)) {
+        profiles.insert(0, current.clone());
+    }
+    // The photo's camera, as the profile-name prefix Capture One uses
+    // (`NikonZ6III`): its looks lead both menus.
+    let exif_model = s.current_info().and_then(|i| i.exif.camera_model.clone());
+    let prefix = |name: String| name.split_once('-').map(|(p, _)| p.to_string());
+    let icc_camera = exif_model.as_deref().and_then(aurora_engine::camera_profile::for_camera).and_then(prefix);
+    let curve_camera = exif_model.as_deref().and_then(aurora_engine::camera_curve::default_curve).and_then(prefix).or_else(|| icc_camera.clone());
+    let (st, st2, st3) = (state.clone(), state.clone(), state.clone());
+    let special: Vec<(Option<usize>, SharedString)> = vec![(None, t("Default for camera", "相机默认").into())];
+    let icc: Vec<(Option<usize>, String)> = profiles.iter().enumerate().map(|(i, p)| (Some(i), p.clone())).collect();
+    let current_icc = base.icc_profile.as_ref().and_then(|n| profiles.iter().position(|p| p == n));
     let curves = crate::planned::film_curves(s.engine.as_ref());
     let curve_names = [
         t("Auto", "自动"),
@@ -95,7 +114,7 @@ pub(crate) fn base_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement
         ))
         .child(row(
             t("ICC Profile", "ICC 配置"),
-            select("icc", icc, current_icc, move |i, _, cx| {
+            grouped_select("icc", special, icc, current_icc, icc_camera, move |i, _, cx| {
                 let profiles = profiles.clone();
                 st2.update(cx, |s, cx| {
                     let name = i.and_then(|i| profiles.get(i).cloned());
@@ -114,22 +133,22 @@ pub(crate) fn base_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement
             ),
             cx,
         ))
-        .child(row(t("Film Curve", "胶片曲线"), film_curve_select(state, &base, curves), cx))
+        .child(row(t("Film Curve", "胶片曲线"), film_curve_select(state, &base, curves, curve_camera), cx))
         .child(row(t("Engine", "引擎"), div().text_xs().text_color(p.text_muted).child(base.engine_version.replacen("Portrait", "Aurora", 1)), cx))
 }
 
 /// The film curve the engine applies before gamma: none, the one it set for the
 /// camera, or any the engine lists (`planned::film_curves`, empty until the
 /// engine offers the list).
-fn film_curve_select(state: &Entity<AppState>, base: &BaseCharacteristics, mut names: Vec<String>) -> AnyElement {
+fn film_curve_select(state: &Entity<AppState>, base: &BaseCharacteristics, mut names: Vec<String>, camera: Option<String>) -> AnyElement {
     if let Some(name) = base.film_curve.as_ref().filter(|n| !names.contains(n)) {
         names.insert(0, name.clone());
     }
     let current = base.film_curve.as_ref().and_then(|n| names.iter().position(|x| x == n)).map_or(0, |i| i + 1);
-    let mut options: Vec<(usize, SharedString)> = vec![(0, t("None (standard gamma)", "无（标准伽马）").into())];
-    options.extend(names.iter().enumerate().map(|(i, n)| (i + 1, n.clone().into())));
+    let special: Vec<(usize, SharedString)> = vec![(0, t("None (standard gamma)", "无（标准伽马）").into())];
+    let options: Vec<(usize, String)> = names.iter().enumerate().map(|(i, n)| (i + 1, n.clone())).collect();
     let st = state.clone();
-    select("base-film-curve", options, current, move |i, _, cx| {
+    grouped_select("base-film-curve", special, options, current, camera, move |i, _, cx| {
         let name = i.checked_sub(1).and_then(|i| names.get(i).cloned());
         st.update(cx, |s, cx| s.edit(t("Film curve", "胶片曲线"), |a| a.base.film_curve = name, cx))
     })

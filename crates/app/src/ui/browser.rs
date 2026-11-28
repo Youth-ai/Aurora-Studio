@@ -39,6 +39,7 @@ struct BrowserSnapshot {
     thumbs_len: usize,
     stacks_len: usize,
     folded_len: usize,
+    files_rev: u64,
 }
 
 impl BrowserSnapshot {
@@ -57,6 +58,7 @@ impl BrowserSnapshot {
             thumbs_len: s.preview_state.thumbs.len(),
             stacks_len: s.library.stacks.len(),
             folded_len: s.library.open_stacks.len(),
+            files_rev: s.library.files_rev,
         }
     }
 }
@@ -229,6 +231,7 @@ fn cell(
     let thumb_failed = thumb.is_none() && s.thumb_failed.contains(&id);
     let eyes_closed = s.eyes.get(&id).map(|r| r.closed).filter(|n| *n > 0);
     let edited = info.has_adjustments;
+    let offline = crate::state::files::is_offline(&info.path);
     let st = state.clone();
     let rating = info.rating;
     let tag = info.color_tag;
@@ -352,6 +355,21 @@ fn cell(
                             .child(Icon::new(IconName::SlidersHorizontal).xsmall()),
                     )
                 })
+                .when(offline, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("offline-{}", id.0)))
+                            .absolute()
+                            .top(px(20.0))
+                            .left(px(4.0))
+                            .px_1()
+                            .rounded(px(3.0))
+                            .bg(p.warning)
+                            .text_color(hexa(0x000000, 0.85))
+                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                            .tooltip(|window, cx| Tooltip::new(offline_tip()).build(window, cx)),
+                    )
+                })
                 .when_some(stack.filter(|(pick, ..)| *pick), |d, (_, count, open, pick)| {
                     d.child(
                         h_flex()
@@ -430,7 +448,7 @@ fn cell(
             let in_stack = s.stack_of(id).is_some();
             let is_pick = s.stack_of(id).is_some_and(|st| st.pick() == id);
             let st = st_menu.clone();
-            menu.item(PopupMenuItem::new(t("Stack Selected", "堆叠所选")).on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::StackSelected), cx)))
+            let menu = menu.item(PopupMenuItem::new(t("Stack Selected", "堆叠所选")).on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::StackSelected), cx)))
                 .when(in_stack, |m| {
                     m.item(PopupMenuItem::new(t("Unstack", "取消堆叠")).on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::UnstackSelected), cx)))
                 })
@@ -438,7 +456,73 @@ fn cell(
                     m.item(PopupMenuItem::new(t("Make Stack Pick", "设为堆叠首选")).on_click(move |_, _, cx| st.update(cx, |s, cx| s.set_stack_pick(id, cx))))
                 })
                 .item(PopupMenuItem::new(t("Auto Stack by Capture Time", "按拍摄时间自动堆叠")).on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::AutoStack), cx)))
+                .separator();
+            file_menu_items(menu, &st_menu, id, cx)
         })
+}
+
+/// File actions in the image context menu. Every handler first makes `id` part
+/// of the selection, so right-clicking an unselected thumbnail acts on it.
+fn file_menu_items(
+    menu: gpui_kit::component::menu::PopupMenu,
+    state: &Entity<AppState>,
+    id: ImageId,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::component::menu::PopupMenu {
+    let s = state.read(cx);
+    let enabled = s.supports_file_actions();
+    let path = s.library.info(id).map(|i| i.path.clone());
+    let missing = path.as_deref().is_some_and(crate::state::files::is_offline);
+    let trash_ok = enabled && crate::state::files::system_trash_supported();
+    let (a, b, c, d, e, f) = (state.clone(), state.clone(), state.clone(), state.clone(), state.clone(), state.clone());
+    menu.item(PopupMenuItem::new(t("Rename…", "重命名…")).disabled(!enabled).on_click(move |_, window, cx| {
+        a.update(cx, |s, cx| s.ensure_selected(id, cx));
+        crate::ui::file_dialogs::rename(&a, id, window, cx);
+    }))
+    .item(PopupMenuItem::new(t("Move to Folder…", "移动到文件夹…")).disabled(!enabled).on_click(move |_, _, cx| {
+        b.update(cx, |s, cx| {
+            s.ensure_selected(id, cx);
+            s.pick_and_move_selection(cx);
+        })
+    }))
+    .item(PopupMenuItem::new(t("Copy to Folder…", "复制到文件夹…")).disabled(!enabled).on_click(move |_, _, cx| {
+        c.update(cx, |s, cx| {
+            s.ensure_selected(id, cx);
+            s.pick_and_copy_selection(cx);
+        })
+    }))
+    .item(PopupMenuItem::new(crate::tools::library::reveal_label()).disabled(path.is_none()).on_click({
+        let path = path.clone();
+        move |_, _, _| {
+            if let Some(p) = &path {
+                crate::tools::library::reveal(p);
+            }
+        }
+    }))
+    .item(
+        PopupMenuItem::new(if missing { t("Locate…", "重新定位…") } else { t("Locate… (file is present)", "重新定位…（文件存在）") })
+            .disabled(!enabled || !missing)
+            .on_click(move |_, _, cx| d.update(cx, |s, cx| s.pick_and_locate_image(id, cx))),
+    )
+    .separator()
+    .item(PopupMenuItem::new(t("Remove from Library", "从图库移除（保留文件）")).disabled(!enabled).on_click(move |_, _, cx| {
+        e.update(cx, |s, cx| {
+            s.ensure_selected(id, cx);
+            s.forget_selection(cx);
+        })
+    }))
+    .item(
+        PopupMenuItem::new(if trash_ok || !enabled {
+            t("Delete to System Trash…", "移入系统回收站…")
+        } else {
+            t("Delete to System Trash… (not supported on this platform)", "移入系统回收站…（此平台暂不支持）")
+        })
+        .disabled(!trash_ok)
+        .on_click(move |_, window, cx| {
+            f.update(cx, |s, cx| s.ensure_selected(id, cx));
+            crate::ui::file_dialogs::confirm_trash(&f, window, cx);
+        }),
+    )
 }
 
 fn list_row(state: &Entity<AppState>, info: &ImageInfo, cx: &gpui_kit::App) -> impl IntoElement + use<> {
@@ -469,7 +553,24 @@ fn list_row(state: &Entity<AppState>, info: &ImageInfo, cx: &gpui_kit::App) -> i
             st.update(cx, |s, cx| s.select(id, m.control || m.platform, m.shift, cx))
         })
         .child(div().w(px(44.0)).h(px(30.0)).flex().items_center().justify_center().when_some(thumb, |d, t| d.child(img(t).max_w_full().max_h_full().object_fit(ObjectFit::Contain))))
-        .child(col(240.0, info.file_name.clone()).text_color(p.text))
+        .child(
+            h_flex()
+                .w(px(240.0))
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .child(col(222.0, info.file_name.clone()).text_color(p.text))
+                .when(crate::state::files::is_offline(&info.path), |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("row-offline-{}", id.0)))
+                            .flex_shrink_0()
+                            .text_color(p.warning)
+                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                            .tooltip(|window, cx| Tooltip::new(offline_tip()).build(window, cx)),
+                    )
+                }),
+        )
         .child(col(150.0, e.captured_at.clone().unwrap_or_default().replace('T', " ").chars().take(16).collect()))
         .child(col(160.0, format!("{} {}", e.camera_make.clone().unwrap_or_default(), e.camera_model.clone().unwrap_or_default())))
         .child(col(70.0, e.iso.map(|i| format!("ISO {i}")).unwrap_or_default()))
@@ -488,6 +589,10 @@ fn list_row(state: &Entity<AppState>, info: &ImageInfo, cx: &gpui_kit::App) -> i
                 d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             }),
         )
+}
+
+fn offline_tip() -> &'static str {
+    t("File is offline / missing — right-click › Locate…", "文件已离线 / 丢失 — 右键 › 重新定位…")
 }
 
 fn heif_tip(heif: &aurora_engine::HeifInfo) -> String {

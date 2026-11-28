@@ -69,4 +69,63 @@ impl TaskCenter {
             None => false,
         }
     }
+
+    /// Export progress for the status bar, or `None` when nothing is listed.
+    pub fn export_summary(&self) -> Option<ExportSummary> {
+        if self.jobs.is_empty() {
+            return None;
+        }
+        let mut sum = ExportSummary { total: self.jobs.len(), ..ExportSummary::default() };
+        let mut progress = 0.0;
+        for job in &self.jobs {
+            match &job.status {
+                JobStatus::Queued => sum.active += 1,
+                JobStatus::Running { progress: p } => {
+                    sum.active += 1;
+                    progress += p.clamp(0.0, 1.0);
+                }
+                JobStatus::Done { .. } => {
+                    sum.done += 1;
+                    progress += 1.0;
+                }
+                JobStatus::Failed { .. } => {
+                    sum.failed += 1;
+                    progress += 1.0;
+                }
+            }
+        }
+        sum.progress = progress / sum.total as f32;
+        Some(sum)
+    }
+}
+
+/// Counts over the listed export jobs; `progress` is 0 ..= 1 over all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExportSummary {
+    pub total: usize,
+    pub active: usize,
+    pub done: usize,
+    pub failed: usize,
+    pub progress: f32,
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn summary_counts_each_state_and_averages_progress() {
+        let mut tc = TaskCenter::default();
+        assert_eq!(tc.export_summary(), None);
+        let a = tc.start_job("a".into(), "JPEG".into());
+        let b = tc.start_job("b".into(), "JPEG".into());
+        let c = tc.start_job("c".into(), "JPEG".into());
+        let _d = tc.start_job("d".into(), "JPEG".into());
+        tc.finish_job(a, JobStatus::Done { output: "a.jpg".into() });
+        tc.finish_job(b, JobStatus::Failed { message: "disk full".into() });
+        tc.finish_job(c, JobStatus::Running { progress: 0.5 });
+        let s = tc.export_summary().unwrap();
+        assert_eq!((s.total, s.active, s.done, s.failed), (4, 2, 1, 1));
+        assert!((s.progress - 2.5 / 4.0).abs() < 1e-6);
+    }
 }

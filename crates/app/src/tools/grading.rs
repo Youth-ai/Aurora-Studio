@@ -25,10 +25,10 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
             .panel("mask-color", layers::color_range_panel(state, l, cx))
             .panel("brush", layers::brush_panel(state, cx));
     }
-    // Capture One's Adjust order: color balance of the shot first (base
-    // characteristics, white balance), then tone, then color, then local contrast.
+    // Capture One's Adjust order: color balance of the shot first (white
+    // balance), then tone, then color, then local contrast. Base
+    // characteristics live on the Styles tab with the other looks.
     stack
-        .panel_when(global, "base", || color::base_panel(state, cx).into_any_element())
         .panel("wb", color::white_balance_panel(state, scope, cx))
         .panel("exposure", exposure::exposure_panel(state, scope, cx))
         .panel("hdr", exposure::hdr_panel(state, scope, cx))

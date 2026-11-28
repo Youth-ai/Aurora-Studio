@@ -44,6 +44,9 @@ pub struct LibraryState {
     pub stacks: Vec<Stack>,
     /// Picks of the stacks shown expanded.
     pub open_stacks: HashSet<ImageId>,
+    /// Bumped whenever a file action rewrote the image list, so views that
+    /// only compare counts still redraw (a rename keeps the count).
+    pub files_rev: u64,
 }
 
 impl Default for LibraryState {
@@ -62,6 +65,7 @@ impl Default for LibraryState {
             custom_order: Vec::new(),
             stacks: Vec::new(),
             open_stacks: HashSet::new(),
+            files_rev: 0,
         }
     }
 }

@@ -8,17 +8,19 @@ use gpui_kit::component::{
     Icon, Sizable as _,
     button::Button,
     h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     switch::Switch,
     tooltip::Tooltip,
 };
 use gpui_kit::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder as _, px, relative,
+    Context, Styled, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 
+use crate::i18n::t;
 use crate::motion;
 use crate::theme::{metrics, pal};
+use crate::widgets::profile_groups;
 
 type OnIndex = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
@@ -145,6 +147,117 @@ pub fn select<T: Copy + PartialEq + 'static>(
                 );
             }
             menu.max_h(px(420.0)).scrollable(true)
+        })
+        .into_any_element()
+}
+
+/// Number of "Other" items above which they go into a submenu.
+const OTHER_INLINE_MAX: usize = 12;
+
+/// A dropdown for long profile lists, laid out like Capture One's: the looks
+/// made for the photo's camera (`camera`, a name prefix such as `NikonZ6III`),
+/// the `special` items, then everything else under "Show All" as brand > model
+/// > look submenus. Without a matching camera the full list shows directly.
+pub fn grouped_select<T: Copy + PartialEq + 'static>(
+    id: impl Into<SharedString>,
+    special: Vec<(T, SharedString)>,
+    names: Vec<(T, String)>,
+    current: T,
+    camera: Option<String>,
+    on_select: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = special
+        .iter()
+        .find(|(v, _)| *v == current)
+        .map(|(_, l)| l.clone())
+        .or_else(|| names.iter().find(|(v, _)| *v == current).map(|(_, n)| SharedString::from(n.clone())))
+        .unwrap_or_default();
+    // Grouping thousands of names is left until the menu opens.
+    let values: Rc<Vec<T>> = Rc::new(names.iter().map(|(v, _)| *v).collect());
+    let names: Rc<Vec<String>> = Rc::new(names.into_iter().map(|(_, n)| n).collect());
+    let current_at = values.iter().position(|v| *v == current);
+    let on_select: Rc<dyn Fn(T, &mut Window, &mut App)> = Rc::new(on_select);
+    let id: SharedString = id.into();
+    Button::new(id)
+        .label(label)
+        .xsmall()
+        .outline()
+        .w_full()
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, window, cx| {
+            let groups = Rc::new(profile_groups::group_names(names.as_slice()));
+            let leaves = {
+                let (values, on_select) = (values.clone(), on_select.clone());
+                Rc::new(move |mut m: PopupMenu, looks: &[profile_groups::Entry]| {
+                    for e in looks {
+                        let (value, f) = (values[e.index], on_select.clone());
+                        let label: SharedString = if e.label == "Generic" { t("Generic", "通用").into() } else { e.label.clone().into() };
+                        m = m.item(PopupMenuItem::new(label).checked(value == current).on_click(move |_, window, cx| f(value, window, cx)));
+                    }
+                    m
+                })
+            };
+            // Every brand, then the names that are not camera profiles.
+            let tree = {
+                let (groups, leaves) = (groups.clone(), leaves.clone());
+                Rc::new(move |mut menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+                    for (bi, brand) in groups.brands.iter().enumerate() {
+                        let (groups, leaves) = (groups.clone(), leaves.clone());
+                        menu = menu.submenu(brand.name.clone(), window, cx, move |mut sub, window, cx| {
+                            let brand = &groups.brands[bi];
+                            if let [only] = brand.models.as_slice() {
+                                sub = leaves(sub, &only.looks);
+                            } else {
+                                for (mi, model) in brand.models.iter().enumerate() {
+                                    let (groups, leaves) = (groups.clone(), leaves.clone());
+                                    sub = sub.submenu(model.name.clone(), window, cx, move |m, _, _| {
+                                        leaves(m, &groups.brands[bi].models[mi].looks).max_h(px(420.0)).scrollable(true)
+                                    });
+                                }
+                            }
+                            sub.max_h(px(420.0)).scrollable(true)
+                        });
+                    }
+                    if groups.other.len() > OTHER_INLINE_MAX {
+                        let (groups, leaves) = (groups.clone(), leaves.clone());
+                        menu = menu.submenu(t("Other", "其他"), window, cx, move |m, _, _| leaves(m, &groups.other).max_h(px(420.0)).scrollable(true));
+                    } else {
+                        if !groups.brands.is_empty() && !groups.other.is_empty() {
+                            menu = menu.separator();
+                        }
+                        menu = leaves(menu, &groups.other);
+                    }
+                    menu
+                })
+            };
+            let mine = camera.as_deref().and_then(|prefix| groups.model_for_prefix(prefix));
+            let chosen = current_at.and_then(|i| groups.model_of(i));
+            if let Some((brand, model)) = mine {
+                menu = leaves(menu.label(format!("{} {}", brand.name, model.name)), &model.looks);
+                // A look picked from another camera stays one click away.
+                if let Some((b, m)) = chosen.filter(|(_, m)| !std::ptr::eq(*m, model)) {
+                    menu = leaves(menu.separator().label(format!("{} {}", b.name, m.name)), &m.looks);
+                }
+                menu = menu.separator();
+                for (value, label) in &special {
+                    let (value, f) = (*value, on_select.clone());
+                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(value == current).on_click(move |_, window, cx| f(value, window, cx)));
+                }
+                let tree = tree.clone();
+                menu = menu.separator().submenu(t("Show All", "显示全部"), window, cx, move |sub, window, cx| tree(sub, window, cx).max_h(px(420.0)).scrollable(true));
+                return menu;
+            }
+            for (value, label) in &special {
+                let (value, f) = (*value, on_select.clone());
+                menu = menu.item(PopupMenuItem::new(label.clone()).checked(value == current).on_click(move |_, window, cx| f(value, window, cx)));
+            }
+            if let Some((brand, model)) = chosen {
+                menu = leaves(menu.separator().label(format!("{} {}", brand.name, model.name)), &model.looks);
+            }
+            if !groups.brands.is_empty() || !groups.other.is_empty() {
+                menu = menu.separator();
+            }
+            tree(menu, window, cx).max_h(px(420.0)).scrollable(true)
         })
         .into_any_element()
 }

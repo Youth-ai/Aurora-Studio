@@ -8,6 +8,7 @@ mod binding;
 mod clipboard;
 mod collections;
 mod editor;
+pub mod files;
 pub(crate) mod render;
 mod settings;
 mod settings_state;
@@ -19,11 +20,14 @@ mod show;
 mod nodes;
 mod analysis;
 mod cull;
+mod cull_ops;
+mod stage;
 mod ahead;
 mod tasks;
 mod device;
 mod preview;
 mod library;
+pub mod import_link;
 pub(crate) mod portrait_capability;
 pub(crate) mod scopes;
 
@@ -40,6 +44,7 @@ pub use collections::CollNode;
 pub use editor::{Edit, EditorState};
 pub use settings::*;
 pub use settings_state::SettingsState;
+pub use stage::Stage;
 pub use source::Source;
 pub use arrange::{Arrangement, Stack};
 pub use speed::{SpeedEdit, SpeedParam};
@@ -61,6 +66,8 @@ use crate::i18n::t;
 pub enum ToolTab {
     Library,
     Capture,
+    /// Crop, rotation, keystone and lens correction: the shape of the image.
+    /// Shown as "Shape"; the id stays `Lens` so saved layouts keep it.
     Lens,
     Grading,
     Details,
@@ -95,7 +102,7 @@ impl ToolTab {
         match self {
             ToolTab::Library => t("Library", "图库"),
             ToolTab::Capture => t("Capture", "拍摄"),
-            ToolTab::Lens => t("Lens", "镜头"),
+            ToolTab::Lens => t("Shape", "形状"),
             ToolTab::Grading => t("Adjust", "调整"),
             ToolTab::Details => t("Details", "细节"),
             ToolTab::Portrait => t("Portrait", "人像"),
@@ -113,7 +120,7 @@ impl ToolTab {
         match self {
             ToolTab::Library => I::LibraryBig,
             ToolTab::Capture => I::Camera,
-            ToolTab::Lens => I::Aperture,
+            ToolTab::Lens => I::Crop,
             ToolTab::Grading => I::SlidersHorizontal,
             ToolTab::Details => I::Focus,
             ToolTab::Portrait => I::ScanFace,
@@ -564,6 +571,8 @@ pub struct AppState {
     pub welcome: bool,
     /// The Import workspace replaces the inspector and viewer until it is closed.
     pub importing: bool,
+    /// The workflow stage other than Import (see [`Stage`]); `stage()` gives the one shown.
+    pub stage: Stage,
     /// Where a dragged tool panel would land, for the drop indicator.
     pub panel_drag: panel_order::PanelDrag,
     /// A folder or catalog being opened from the welcome screen.
@@ -690,6 +699,7 @@ impl AppState {
             c1_save_busy: false,
             welcome: source == Source::Demo,
             importing: false,
+            stage: Stage::default(),
             panel_drag: Default::default(),
             source,
             opening: None,
@@ -961,6 +971,8 @@ impl AppState {
     /// Imports files, then applies metadata, a style and an album to what arrived.
     pub fn import_with(&mut self, paths: Vec<std::path::PathBuf>, after: ImportAfter, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
+        // Moving on to Cull afterwards only if the user has not gone elsewhere meanwhile.
+        let stage_at_start = self.stage();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { import_with_edits(engine.as_ref(), &paths) })
@@ -1002,10 +1014,12 @@ impl AppState {
                         this.apply_style(style, false, cx);
                     }
                     this.queue_thumbs(ids.clone(), cx);
-                    if let Some(first) = ids.first() {
-                        this.select(*first, false, false, cx);
+                    if ids.is_empty() {
+                        this.notify(t("Nothing new to import", "没有可导入的新图像").to_string(), cx);
+                    } else {
+                        this.finish_import(&ids, stage_at_start, cx);
+                        this.notify(format!("{} {n} {}", t("Imported", "已导入"), t("images", "张图像")), cx);
                     }
-                    this.notify(format!("{} {n} {}", t("Imported", "已导入"), t("images", "张图像")), cx);
                 }
                 Err(err) => {
                     log::warn!("import: {err:#}");
@@ -2069,6 +2083,7 @@ impl AppState {
             inspector_width: self.prefs.view.inspector_width,
             filmstrip_height: self.prefs.view.filmstrip_height,
             multi: self.prefs.view.multi,
+            quick_hidden_once: true,
         }
     }
 

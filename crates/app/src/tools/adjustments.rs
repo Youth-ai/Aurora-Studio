@@ -1,4 +1,4 @@
-//! Adjustments tab: styles and presets, the selective adjustments clipboard, and history.
+//! Adjustments (Styles) tab: base characteristics, styles and presets, the selective adjustments clipboard, and history.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -29,7 +29,11 @@ pub fn panel(id: &str, state: &Entity<AppState>, _window: &mut Window, cx: &mut 
 }
 
 pub fn render(state: &Entity<AppState>, _window: &mut Window, cx: &mut App) -> AnyElement {
+    // Base characteristics (ICC profile, curve, film curve) set the look the
+    // styles build on, so they come first. They apply to the whole image only.
+    let global = state.read(cx).scope() == crate::state::Scope::Global;
     PanelStack::new(state)
+        .panel_when(global, "base", || super::color::base_panel(state, cx).into_any_element())
         .panel("user-styles", user_styles_panel(state, cx))
         .panel("styles", styles_panel(state, cx))
         .panel("clipboard", clipboard_panel(state, cx))
