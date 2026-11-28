@@ -12,6 +12,7 @@
 | [../ASSET-LICENSES.md](../ASSET-LICENSES.md) | 运行时资产来源与许可状态（草案） |
 | [architecture/README.md](architecture/README.md) | 模块边界、ADR、迁移映射、架构规则测试 |
 | [architecture/REMAINING-GAPS.md](architecture/REMAINING-GAPS.md) | 未完成重构的接手清单 |
+| [导入到导出工作流缺口](architecture/WORKFLOW-GAPS.zh-CN.md) | 对照 C1/LR 的导入、图库、调色、导出缺口与建议顺序 |
 | [Windows 桌面性能候选 C4](architecture/DESKTOP-C4-REVIEW.zh-CN.md) | 历史性能分支的代码入口、复现命令与未通过的门槛 |
 | [人像 147 交接](architecture/PORTRAIT147-HANDOFF.zh-CN.md) | 哪些可以复用，哪些是草稿，需要哪个上游提交才能继续 |
 
