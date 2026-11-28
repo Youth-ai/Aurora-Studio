@@ -901,20 +901,6 @@ fn extract_bundle_facts(
 // Snapshot assembly
 // ---------------------------------------------------------------------------
 
-/// Whether the unified dispatcher has a route for `pf` at all. A row with no
-/// route can only ever be stored, whatever is installed.
-///
-/// PF109/PF110 are the teeth family's second and third controls and are served by
-/// the PF108 stage, so they are judged by that route instead of by a lookup of
-/// their own number.
-fn staged(pf: u32) -> bool {
-    let routed = match pf {
-        109 | 110 => 108,
-        other => other,
-    };
-    crate::portrait_stage::is_bridged_effect(routed)
-}
-
 fn makeup_asset(pf: u32, host: &HostFacts) -> MakeupAsset {
     // No row is refused here on principle. PF8/PF9 included: whether their owner
     // mask and UV can be assembled is decided by the row's own producer in
@@ -1015,9 +1001,7 @@ pub(crate) fn assemble_for(
         let Some(descriptor) = descriptor_by_pf(entry.pf) else {
             continue;
         };
-        if !staged(entry.pf) {
-            // No dispatcher route: the parameter is persisted and nothing else.
-            entry.availability = RuntimeAvailability::StoredOnly;
+        if entry.static_support.is_stored_only() {
             continue;
         }
         if let Some(reason) = plan.refusal {
@@ -1179,19 +1163,6 @@ pub(crate) fn assemble_for(
         {
             // Same-frame producers feed PixCake's oil_shine_mask_blend / lip_line kernels.
             row_ctx.available_inputs.insert(InputDependency::SkinMask);
-            refined = true;
-        }
-        if matches!(entry.pf, 30188 | 30189 | 30209 | 90001 | 100005) {
-            // Pure-Rust consumers wired into portrait_stage use FaceParsingV2 + Skin/Face/Eye
-            // without requiring external vendor ONNX sub-models.
-            row_ctx.available_models.insert(InputDependency::DoubleChinModel);
-            row_ctx.available_models.insert(InputDependency::SkinRepairGenericModel);
-            row_ctx.available_models.insert(InputDependency::EyeWhiteModel);
-            if row_ctx.available_inputs.contains(&InputDependency::FaceParsingV2)
-                || row_ctx.available_inputs.contains(&InputDependency::SkinMask)
-            {
-                row_ctx.available_inputs.insert(InputDependency::EyeMask);
-            }
             refined = true;
         }
         if matches!(entry.pf, 90002 | 90010) {
@@ -2333,16 +2304,6 @@ mod tests {
 
     #[test]
     fn the_teeth_family_second_and_third_controls_use_the_pf108_route() {
-        assert_eq!(
-            staged(109),
-            staged(108),
-            "PF109 is served by the PF108 stage"
-        );
-        assert_eq!(
-            staged(110),
-            staged(108),
-            "PF110 is served by the PF108 stage"
-        );
         let snapshot = assemble(&host(true, true, true), Some(&provable_frame()));
         let rows: Vec<_> = [108u32, 109, 110]
             .iter()

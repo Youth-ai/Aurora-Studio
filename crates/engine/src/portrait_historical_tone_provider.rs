@@ -1143,7 +1143,7 @@ mod tests {
             channels: crate::face_parsing::FACE_PARSING_V2_CLASSES as u8,
             model_sha256: crate::face_parsing::FACE_PARSING_V2_MODEL_SHA256,
             source_to_crop: face_roi.source_to_crop().unwrap(),
-            masks,
+            masks: masks.into(),
             mask_provider: "cpu",
         };
         let row = build_pf30013_face_parsing_row(

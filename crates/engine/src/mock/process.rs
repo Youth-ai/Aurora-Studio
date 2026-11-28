@@ -1830,7 +1830,7 @@ fn project_face_bundle_to_stage(
             teeth.mask_width = stage_size[0];
             teeth.mask_height = stage_size[1];
             teeth.mask_sha256 = aurora_portrait::model_sha256::sha256(&resampled);
-            teeth.mask_g = resampled;
+            teeth.mask_g = Arc::new(resampled);
         }
         if source_size != stage_size {
             // Source-sized PF90004 buffers would fail stage shape checks.
@@ -3686,7 +3686,12 @@ fn render_sized(
         portrait_stage_store(src, adj, region, out_w, out_h, scale, level, mask_overlay, &rgba);
     }
     let mut portrait_report = if portrait_active {
-        let masks = portrait_src.portrait_masks();
+        let source_masks = portrait_src.portrait_masks();
+        let portrait_map = super::geometry::FrameMap::new(src.size(), &adj.geometry);
+        let projected_masks = source_masks.projected_to_frame(&portrait_map);
+        let masks = projected_masks.as_ref().unwrap_or(source_masks);
+        let mask_fingerprint = projected_masks.is_none()
+            .then(|| portrait_src.portrait_masks_receipt_fingerprint());
         let portrait_size = [portrait_src.size().0, portrait_src.size().1];
         let receipt =
             crate::portrait_stage::PortraitJobReceipt::from_renderer_receipt_with_fingerprints(
@@ -3697,7 +3702,7 @@ fn render_sized(
                 &adj.extra,
                 masks,
                 cached_frame_fingerprint,
-                Some(portrait_src.portrait_masks_receipt_fingerprint()),
+                mask_fingerprint,
             );
         // Face landmarks come from the full decoded source and are mapped
         // through the renderer's FrameMap into the current out_w/out_h stage.

@@ -171,8 +171,19 @@ fn unit(value: f32, name: &'static str) -> Result<f32, Refusal> {
     }
 }
 
-/// Round half away from zero, then clamp to a byte. Matches the vendor
-/// `MathF.Round(value, MidpointRounding.AwayFromZero)` on 0..255 values.
+/// Round half away from zero, then clamp to a byte.
+///
+/// This is the vendor law read off the fixed PE, not a guess from a .NET API:
+/// `0x46E3F40 +0x46E43D3..0x46E4400` builds `copysign(0.5, v)` with
+/// `cmpless/andps(+0.5)/andnps(-0.5)/orps`, adds it to `v`, then `cvttss2si`
+/// truncates and `cmovle/cmovge` clamp to 0..255. That is exactly
+/// `trunc(v + copysign(0.5, v))`, which equals `f32::round()` on every finite
+/// `v`. Constants: `0x08E2A3AC = +0.5`, `0x08E6EA60 = -0.5`.
+///
+/// The GPU SMOOTH kernel must agree with this for final pixels. It does so by
+/// reproducing the same arithmetic in `native/cuda/hair_detail.ptx`: add +0.5
+/// to the already-clamped value, then `cvt.rzi` (truncate). `cvt.rna` is not
+/// used — it is rejected as invalid PTX by the driver on sm_89.
 fn to_byte(value: f32) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }
@@ -1306,6 +1317,26 @@ mod tests {
             stray_hair(&bad, 0.0, 1.0, 1.0, 1.0, None, None, None, None),
             Err(Refusal::ShapeMismatch("image"))
         );
+    }
+
+    /// The vendor pixel consumer rounds half away from zero, so the three
+    /// midpoints below must all step *up*. Ties-to-even would return 10 and 12
+    /// for the first and third, which is why this test can tell them apart.
+    ///
+    /// Vendor anchor: `0x46E3F40 +0x46E43D3..0x46E4400` (`copysign(0.5, v)`
+    /// then `cvttss2si`). The `round_ties_even` lines are the negative control
+    /// proving the assertion is really about the tie and not about clamping.
+    #[test]
+    fn to_byte_is_vendor_half_away_not_ties_even() {
+        assert_eq!(to_byte(10.5), 11);
+        assert_eq!(to_byte(11.5), 12);
+        assert_eq!(to_byte(12.5), 13);
+        assert_eq!(10.5f32.round_ties_even(), 10.0);
+        assert_eq!(11.5f32.round_ties_even(), 12.0);
+        assert_eq!(12.5f32.round_ties_even(), 12.0);
+        // Rounding happens before the clamp, so out-of-range midpoints saturate.
+        assert_eq!(to_byte(-0.5), 0);
+        assert_eq!(to_byte(255.5), 255);
     }
 
     #[test]

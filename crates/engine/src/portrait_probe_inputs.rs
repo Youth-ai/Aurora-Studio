@@ -1202,6 +1202,8 @@ pub fn classify_refusal(code: &'static str) -> PfInputVerdict {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use aurora_portrait::kernels::pf101_silkworm::{self, SilkwormParams};
 
@@ -1231,11 +1233,11 @@ mod tests {
             mask_sha256: model_sha256::sha256(&mask),
             whiten_lut_identity: synthetic_identity(&lut),
             bright_lut_identity: synthetic_identity(&lut),
-            mask_g: mask,
+            mask_g: Arc::new(mask),
             bright_ui: 70.0,
             deyellow_ui: 30.0,
-            whiten_lut: lut.clone(),
-            bright_lut: lut,
+            whiten_lut: Arc::new(lut.clone()),
+            bright_lut: Arc::new(lut),
         }
     }
 
@@ -1271,7 +1273,7 @@ mod tests {
         let (frame, mask, lut) = good_frame();
         let identity = synthetic_identity(&lut);
         let mut teeth = teeth_fixture(mask, frame, lut);
-        teeth.whiten_lut[5] = 0xAA;
+        Arc::make_mut(&mut teeth.whiten_lut)[5] = 0xAA;
         assert_eq!(
             validate_teeth(&teeth, frame, &identity, &identity),
             Err("PORTRAIT_PROBE_TEETH_LUT_DIGEST")
@@ -1283,7 +1285,7 @@ mod tests {
         let (frame, mask, lut) = good_frame();
         let identity = synthetic_identity(&lut);
         let mut teeth = teeth_fixture(mask, frame, lut);
-        teeth.bright_lut.push(0);
+        Arc::make_mut(&mut teeth.bright_lut).push(0);
         assert_eq!(
             validate_teeth(&teeth, frame, &identity, &identity),
             Err("PORTRAIT_PROBE_TEETH_LUT_BYTES")
@@ -1301,7 +1303,7 @@ mod tests {
             Err("PORTRAIT_PROBE_TEETH_MASK_DIGEST")
         );
         let mut short = teeth_fixture(mask, frame, lut);
-        short.mask_g.pop();
+        Arc::make_mut(&mut short.mask_g).pop();
         assert_eq!(
             validate_teeth(&short, frame, &identity, &identity),
             Err("PORTRAIT_PROBE_TEETH_MASK_SHAPE")

@@ -285,7 +285,9 @@ pub fn control_curve(pf: u32) -> Option<ControlCurve> {
         407 => two([1.0, 1.255], 0.0),
         408 => two([0.0, 1.0], 0.0),
         410 => three([0.0, 0.5, 1.0], [-0.5, 0.0, 1.0], 0.5),
-        411 | 412 | 413 | 414 => two([0.0, 0.55], 0.0),
+        // PoseRefine RightShoulder uses 0.4. SwanNeck uses 0.55.
+        411 | 412 => two([0.0, 0.4], 0.0),
+        413 | 414 => two([0.0, 0.55], 0.0),
         415 | 416 => two([-1.0, 1.0], 0.5),
         417 | 418 => SHOULDER_WIDTH_NARROW.narrow,
         30074 | 30075 => two([-1.0, 1.0], 0.5),
@@ -330,7 +332,10 @@ mod tests {
         assert_eq!(control_curve(30094).unwrap().default_degree(), Ok(1.25));
         assert_eq!(control_curve(30095).unwrap().default_degree(), Ok(1.0));
         assert_eq!(control_curve(410).unwrap().remap(1.0), Ok(1.0));
-        assert_eq!(control_curve(411).unwrap().remap(1.0), Ok(0.55));
+        assert_eq!(control_curve(411).unwrap().remap(1.0), Ok(0.4));
+        assert_eq!(control_curve(412).unwrap().remap(1.0), Ok(0.4));
+        assert_eq!(control_curve(413).unwrap().remap(1.0), Ok(0.55));
+        assert_eq!(control_curve(414).unwrap().remap(1.0), Ok(0.55));
         assert_eq!(control_curve(413).unwrap().default_degree(), Ok(0.0));
         assert_eq!(control_curve(416).unwrap().remap(0.0), Ok(-1.0));
         assert_eq!(control_curve(38556).unwrap().remap(0.0), Ok(0.0));

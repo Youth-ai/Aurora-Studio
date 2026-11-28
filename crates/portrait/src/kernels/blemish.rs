@@ -29,7 +29,8 @@
 //!
 //! Vendor-final status: the blemish TSAI output key `0x88BD92AA` still has no
 //! unique pixcook numeric-net binding. That part stays Refused and is NOT
-//! counted as complete; only the recovered producer/blend is callable.
+//! counted as complete. The recovered mask producer is callable. The generic
+//! helper in [`super::blemish_blend`] is a stub for the unresolved final blend.
 
 use crate::kernels::mask_compose::{self, MaskComposeMode};
 use crate::{Access, EffectMeta, Image, Refusal};

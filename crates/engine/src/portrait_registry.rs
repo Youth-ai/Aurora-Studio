@@ -24,11 +24,12 @@
 //! the engine resolves them into the `PF108` whitening pipeline through
 //! `portrait_stage::pf108_family` (a child-only document runs PF108 at full
 //! common weight). Being listed here is never a live/`Available` claim: a descriptor is only
-//! `Available` when [`StaticSupport::wired_to_stage`] is true *and* every
+//! `Available` when its effective [`StaticSupport::wired_to_stage`] is true and every
 //! declared model, asset and same-job input is present in
 //! [`RuntimeProbeContext`].
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use aurora_portrait::capability_registry::{self, CapabilityRow, UNVERIFIED};
 use serde::{Deserialize, Serialize};
@@ -666,6 +667,8 @@ pub struct EffectDescriptor {
     pub label_zh: &'static str,
     pub range: ParamRange,
     pub dependencies: &'static [InputDependency],
+    /// Declared kernel and ROI metadata. Use `effective_static_support` for
+    /// product route information.
     pub static_support: StaticSupport,
 }
 
@@ -687,10 +690,18 @@ impl EffectDescriptor {
         self.evidence_profile().highest_level()
     }
 
-    /// The implemented routes define support. Historical evidence can name an
-    /// isolated kernel or a required ROI; neither makes it a product backend.
+    /// Kernel metadata plus the dispatcher-derived product route.
     pub fn effective_static_support(&self) -> StaticSupport {
-        self.static_support
+        static BRIDGED_EFFECTS: OnceLock<Vec<u32>> = OnceLock::new();
+        let route_pf = match self.id.pf {
+            109 | 110 => 108,
+            pf => pf,
+        };
+        let wired_to_stage = BRIDGED_EFFECTS
+            .get_or_init(crate::portrait_stage::bridged_effects)
+            .binary_search(&route_pf)
+            .is_ok();
+        StaticSupport { wired_to_stage, ..self.static_support }
     }
 
     /// True when `adjustments.extra` contains a non-neutral value for this effect.
@@ -985,9 +996,8 @@ macro_rules! desc {
 /// Canonical registry of every portrait effect in the capability table.
 ///
 /// 147 unique primary PFs from `capability-registry-20261124.tsv` plus the
-/// `PF109`/`PF110` teeth sub-controls (149 descriptors). `wired_to_stage` is
-/// only set where the engine really routes the PF; a stored-only descriptor
-/// always reports [`RuntimeAvailability::StoredOnly`].
+/// `PF109`/`PF110` teeth sub-controls (149 descriptors).
+/// Use [`EffectDescriptor::effective_static_support`] to check product dispatch.
 pub const WIRED_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     // ── Skin (40) ────────────────────────────────────────────────────
     desc!(0, Skin, "Blemish", "Spotless acne removal", "祛斑祛痘", ParamRange::normalized_01(0.0), DEPS_SKIN, StaticSupport::cpu_wired(true)),
@@ -1054,8 +1064,8 @@ pub const WIRED_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     desc!(8018, FaceGeometry, "Face pairs", "Eye tilt (R)", "眼角倾斜（右）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(8019, FaceGeometry, "Face pairs", "Eye width (L)", "眼宽（左）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(8020, FaceGeometry, "Face pairs", "Eye width (R)", "眼宽（右）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
-    desc!(8021, FaceGeometry, "Face pairs", "Brow position (L)", "眉位（左）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
-    desc!(8022, FaceGeometry, "Face pairs", "Brow position (R)", "眉位（右）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
+    desc!(8021, FaceGeometry, "Face pairs", "Eye position (L)", "眼位（左）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
+    desc!(8022, FaceGeometry, "Face pairs", "Eye position (R)", "眼位（右）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(8023, FaceGeometry, "Face pairs", "Jawline (L)", "下颌角（左）", ParamRange::signed_percent(0.0), DEPS_FACE_PART, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(8024, FaceGeometry, "Face pairs", "Jawline (R)", "下颌角（右）", ParamRange::signed_percent(0.0), DEPS_FACE_PART, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(8025, FaceGeometry, "Face pairs", "Slim face (L)", "瘦脸（左）", ParamRange::normalized_01(0.0), DEPS_LANDMARKS, StaticSupport::cpu_wired(true)),
@@ -1098,7 +1108,7 @@ pub const WIRED_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     desc!(108, Teeth, "Teeth", "Teeth whitening", "美牙/牙齿美白", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(true)),
     desc!(109, Teeth, "Teeth", "Teeth brightness", "牙齿亮白", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(true)),
     desc!(110, Teeth, "Teeth", "Teeth de-yellow", "牙齿去黄", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(true)),
-    desc!(30025, Teeth, "Teeth", "Tooth repair", "牙齿修复", ParamRange::normalized_01(0.0), DEPS_TEETH_REPAIR, StaticSupport::cpu_and_cuda_wired(true)),
+    desc!(30025, Teeth, "Teeth", "Teeth blemish removal", "牙面瑕疵去除", ParamRange::normalized_01(0.0), DEPS_TEETH_REPAIR, StaticSupport::cpu_and_cuda_wired(true)),
     desc!(30026, Teeth, "Teeth", "Teeth alignment", "牙齿矫正", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(false)),
 
     // ── Eyes (7) ────────────────────────────────────────────────────
@@ -1813,15 +1823,6 @@ mod tests {
             );
         }
 
-        // All 147 primary effects are now wired to portrait_stage.
-        for desc in descriptors() {
-            assert!(
-                !desc.static_support.is_stored_only(),
-                "PF{} should be wired to portrait_stage",
-                desc.id.pf
-            );
-        }
-
         let unwired = StaticSupport::cpu_reference_only(true);
         assert!(unwired.cpu_reference);
         assert!(!unwired.cuda_kernel);
@@ -1829,25 +1830,33 @@ mod tests {
         assert!(unwired.is_stored_only());
     }
 
-    #[cfg(windows)]
     #[test]
     fn wired_to_stage_matches_the_real_dispatcher() {
-        // `portrait_stage::supports_effect` is the single dispatcher truth:
-        // SUPPORTED_EFFECTS, makeup rows, slim, face pairs/mesh, body, plump,
-        // repair, historical tone and historical skin. A descriptor may only
-        // claim `wired_to_stage` where that route actually reads `pc:<pf>`.
+        let bridged = crate::portrait_stage::bridged_effects();
         for desc in descriptors() {
-            let expected = match desc.id.pf {
-                // Sub-controls run through PF108 (`portrait_stage::pf108_family`),
-                // so they own no `pc:<pf>` dispatcher row of their own.
-                109 | 110 => crate::portrait_stage::is_bridged_effect(108),
-                pf => crate::portrait_stage::is_bridged_effect(pf),
+            let routed_pf = match desc.id.pf {
+                109 | 110 => 108,
+                pf => pf,
             };
             assert_eq!(
-                desc.static_support.wired_to_stage, expected,
-                "PF{} wiring claim does not match portrait_stage::supports_effect",
+                desc.effective_static_support().wired_to_stage,
+                bridged.contains(&routed_pf),
+                "PF{} wiring claim does not match the dispatcher",
                 desc.id.pf
             );
+        }
+        // Catalogue refusals must stay stored-only even when the environment
+        // has every input. The engine's approximate eye resize is callable.
+        let snapshot = capability_snapshot(&RuntimeProbeContext::fully_ready());
+        for pf in [5, 30188, 30189, 30209, 90001, 90003, 100005] {
+            let entry = snapshot.by_pf(pf).unwrap();
+            assert!(!entry.static_support.wired_to_stage, "PF{pf}");
+            assert_eq!(entry.availability, RuntimeAvailability::StoredOnly, "PF{pf}");
+        }
+        for pf in [8050, 8051] {
+            let entry = snapshot.by_pf(pf).unwrap();
+            assert!(entry.static_support.wired_to_stage, "PF{pf}");
+            assert_eq!(entry.availability, RuntimeAvailability::Available, "PF{pf}");
         }
     }
 

@@ -912,11 +912,11 @@ impl<'a> BoundModelOutputs<'a> {
             mask_sha256: mask.mask_sha256,
             whiten_lut_identity: PF108_WHITEN_LUT_IDENTITY,
             bright_lut_identity: PF108_BRIGHT_LUT_IDENTITY,
-            mask_g: mask.mask_g.to_vec(),
+            mask_g: mask.mask_g.to_vec().into(),
             bright_ui: mask.bright_ui,
             deyellow_ui: mask.deyellow_ui,
-            whiten_lut: whiten.bytes().to_vec(),
-            bright_lut: bright.bytes().to_vec(),
+            whiten_lut: whiten.bytes().to_vec().into(),
+            bright_lut: bright.bytes().to_vec().into(),
         })
     }
 

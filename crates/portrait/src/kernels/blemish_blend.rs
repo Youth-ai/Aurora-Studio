@@ -1,13 +1,17 @@
-//! `0x3B12E50` final mask blend used by the blemish family after the shared
-//! post-mask composition. Static disassembly only; the net that produces the
-//! repaired image and the live mask is still an explicit caller input.
+//! Aurora's generic mask-weighted RGB blend for repaired images.
+//!
+//! Vendor status: STUB. The vendor final blend law is still unrecovered.
+//! Binary locations below are evidence anchors for further analysis.
 
 use crate::{Image, Refusal};
 
+/// Location of the unresolved vendor routine.
 pub const BLEND_RVA: u32 = 0x3B12_E50;
+/// Call site of the unresolved vendor routine.
 pub const BLEND_CALL_SITE_RVA: u32 = 0x3B15_174;
 
-/// `out = trunc(repaired*alpha + base*(1-alpha))`, `alpha = float(mask/255)`,
+/// Aurora's reference formula is `trunc(repaired*alpha + base*(1-alpha))`,
+/// with `alpha = float(mask/255)`.
 /// computed in f64 after the float mask conversion. RGB only; alpha follows
 /// `base`. This is a mask-weighted lerp, not `source-over`.
 pub fn blend(repaired: &Image, base: &Image, mask: &[u8]) -> Result<Image, Refusal> {

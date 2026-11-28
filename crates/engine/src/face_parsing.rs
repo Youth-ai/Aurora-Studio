@@ -215,7 +215,7 @@ pub struct FaceParsingProducerInputs {
     pub model_sha256: [u8; 32],
     pub source_to_crop: [[f32; 3]; 2],
     /// Class-major `17 x 384 x 384`, quantized with `trunc(probability * 255)`.
-    pub masks: Vec<u8>,
+    pub masks: Arc<Vec<u8>>,
     /// Backend that actually quantized `masks`: `cuda` or `cpu`.
     pub mask_provider: &'static str,
 }
@@ -384,7 +384,7 @@ pub struct FaceParsingProducer {
     session: Session,
     model_sha256: [u8; 32],
     teeth_lut: [u8; 256],
-    teeth_luts: Result<(Vec<u8>, Vec<u8>)>,
+    teeth_luts: Result<(Arc<Vec<u8>>, Arc<Vec<u8>>)>,
     #[cfg(windows)]
     mask_gpu: Option<ModelPreprocess>,
 }
@@ -409,7 +409,8 @@ impl FaceParsingProducer {
         );
         // Parsing is also used by skin effects, which need neither teeth LUT.
         let teeth_luts = decode_lut(WHITEN_PNG, &WHITEN_LUT_IDENTITY).and_then(|whiten| {
-            decode_lut(BRIGHT_PNG, &BRIGHT_LUT_IDENTITY).map(|bright| (whiten, bright))
+            decode_lut(BRIGHT_PNG, &BRIGHT_LUT_IDENTITY)
+                .map(|bright| (Arc::new(whiten), Arc::new(bright)))
         });
 
         let runtime = Runtime::get().context("ONNX Runtime is not available")?;
@@ -581,7 +582,7 @@ impl FaceParsingProducer {
                 channels: FACE_PARSING_V2_CLASSES as u8,
                 model_sha256: self.model_sha256,
                 source_to_crop,
-                masks,
+                masks: Arc::new(masks),
                 mask_provider,
             },
             teeth_crop,
@@ -733,11 +734,11 @@ impl FaceParsingProducer {
                     mask_sha256: sha256_32(&mask_g),
                     whiten_lut_identity: PF108_WHITEN_LUT_IDENTITY,
                     bright_lut_identity: PF108_BRIGHT_LUT_IDENTITY,
-                    mask_g,
+                    mask_g: Arc::new(mask_g),
                     bright_ui,
                     deyellow_ui,
-                    whiten_lut: whiten_lut.clone(),
-                    bright_lut: bright_lut.clone(),
+                    whiten_lut: Arc::clone(whiten_lut),
+                    bright_lut: Arc::clone(bright_lut),
                 })
             }
             Err(error) if bright_ui > 0.0 || deyellow_ui > 0.0 => bail!("{error:#}"),
@@ -1238,7 +1239,7 @@ mod tests {
             }
             .source_to_crop()
             .unwrap(),
-            masks,
+            masks: Arc::new(masks),
             mask_provider: "cpu",
         };
         let skin = project_face_parsing_skin_mask(&parsing, 2, 1).unwrap();

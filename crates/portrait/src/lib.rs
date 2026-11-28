@@ -23,6 +23,7 @@ pub mod sycl_openvino_backend;
 pub mod wgpu_compute_backend;
 pub mod private_assets;
 pub mod effect_descriptor;
+pub mod vendor_slots;
 pub mod kernels;
 pub mod native_infer_graph;
 pub mod model_sha256;
@@ -181,6 +182,23 @@ pub struct EffectMeta {
     pub inputs: &'static [&'static str],
 }
 
+impl EffectMeta {
+    /// Vendor UI identifiers verified for the ambiguous rows in the portrait
+    /// UI key map. `key` stays stable for clients that consume the legacy catalogue.
+    pub fn verified_vendor_ui_key(&self) -> Option<&'static str> {
+        match self.pf {
+            8021 => Some("eyePosition_left"),
+            8022 => Some("eyePosition_right"),
+            8050 => Some("eyeSize_left"),
+            8051 => Some("eyeSize_right"),
+            21105 => Some("skinUnifyColorPicker"),
+            30017 => Some("poreEnhance"),
+            30025 => Some("teethBlemishRemoval"),
+            _ => None,
+        }
+    }
+}
+
 /// All registry rows, in `ParamFlag` order.
 pub fn catalog() -> Vec<EffectMeta> {
     let mut all = kernels::registry();
@@ -190,6 +208,15 @@ pub fn catalog() -> Vec<EffectMeta> {
 
 pub fn lookup(pf: u32) -> Option<EffectMeta> {
     catalog().into_iter().find(|meta| meta.pf == pf)
+}
+
+pub use vendor_slots::{VendorCurve, VendorSlots};
+
+impl EffectMeta {
+    /// Vendor slots when this registry PF uniquely identifies a corpus row.
+    pub fn vendor_slots(&self) -> Option<&'static VendorSlots> {
+        vendor_slots::vendor_slots(self.pf)
+    }
 }
 
 /// Machine-readable view of the registry for a host that configures effects

@@ -97,7 +97,7 @@ const FACE_PAIRS: [(&str, &str); 20] = [
     ("Brow thickness", "眉粗细"),
     ("Brow distance", "眉距"),
     ("Brow shape", "眉形"),
-    ("Brow position", "眉位"),
+    ("Eye position", "眼位"),
     ("Brow head length", "眉头长短"),
     ("Brow tail length", "眉尾长短"),
 ];
@@ -210,8 +210,8 @@ const WIRED_FACE_GEOMETRY_EFFECTS: &[(&str, &str, &str)] = &[
     ("pc:8006", "Brow distance (R)", "眉距（右）"),
     ("pc:8009", "Brow shape (L)", "眉形（左）"),
     ("pc:8010", "Brow shape (R)", "眉形（右）"),
-    ("pc:8021", "Brow position (L)", "眉位（左）"),
-    ("pc:8022", "Brow position (R)", "眉位（右）"),
+    ("pc:8021", "Eye position (L)", "眼位（左）"),
+    ("pc:8022", "Eye position (R)", "眼位（右）"),
     ("pc:44124", "Brow head length (L)", "眉头长短（左）"),
     ("pc:48019", "Brow head length (R)", "眉头长短（右）"),
     ("pc:49221", "Brow tail length (L)", "眉尾长短（左）"),
@@ -1019,8 +1019,8 @@ struct FaceRegion {
 
 const FACE_REGIONS: [FaceRegion; 4] = [
     FaceRegion { id: "fg-shape", en: "Face shape", zh: "脸型", names: &["Slim face", "Face width", "V-face", "Sharp chin", "Jawline", "Cheekbone", "Temple"] },
-    FaceRegion { id: "fg-eyes", en: "Eyes", zh: "眼睛", names: &["Eye size", "Eye width", "Eye height", "Eye distance", "Eye tilt", "Pupil size", "Lower eyelid"] },
-    FaceRegion { id: "fg-brows", en: "Brows", zh: "眉毛", names: &["Brow thickness", "Brow shape", "Brow position", "Brow distance", "Brow head length", "Brow tail length"] },
+    FaceRegion { id: "fg-eyes", en: "Eyes", zh: "眼睛", names: &["Eye size", "Eye width", "Eye height", "Eye distance", "Eye tilt", "Pupil size", "Lower eyelid", "Eye position"] },
+    FaceRegion { id: "fg-brows", en: "Brows", zh: "眉毛", names: &["Brow thickness", "Brow shape", "Brow distance", "Brow head length", "Brow tail length"] },
     FaceRegion { id: "fg-head", en: "Forehead & head", zh: "额头与头顶", names: &["Forehead width", "Forehead height", "Hairline", "Skull top enhance"] },
 ];
 const FACE_OTHER_REGION: &str = "fg-other";

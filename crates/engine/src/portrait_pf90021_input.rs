@@ -450,7 +450,7 @@ mod tests {
             model_sha256: FACE_PARSING_V2_MODEL_SHA256,
             source_to_crop: FaceParsingRoi { x: 0.0, y: 0.0, width: 2.0, height: 1.0, roll_radians: 0.0 }
                 .source_to_crop().unwrap(),
-            masks,
+            masks: masks.into(),
             mask_provider: "cpu",
         };
         assert_eq!(pf90021_lip_mask(false, Some(&parsing), 17, 2, 1), Err(Refusal::MissingInput(PF90021_LIP_MASK)));

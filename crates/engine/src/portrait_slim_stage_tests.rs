@@ -45,7 +45,7 @@ pub(crate) fn fixture() -> (Image, SlimProducerInputs) {
 fn slim_passes_paired_degrees_to_existing_v2_and_produces_pixels() {
     let (source, input) = fixture();
     let run = |ui| {
-        apply(&source, NormRect::FULL, Some(28), Some(&input), ui)
+        apply(&source, NormRect::FULL, Some(28), Some(&input), ui, None)
             .unwrap()
             .unwrap()
     };
@@ -74,7 +74,7 @@ fn slim_passes_paired_degrees_to_existing_v2_and_produces_pixels() {
 fn slim_rejects_missing_stale_and_malformed_inputs() {
     let (source, mut input) = fixture();
     let run = |image: &Image, job, bundle: Option<&SlimProducerInputs>| {
-        apply(image, NormRect::FULL, job, bundle, [0.8, 0.3])
+        apply(image, NormRect::FULL, job, bundle, [0.8, 0.3], None)
     };
     assert!(matches!(
         run(&source, Some(28), None),
@@ -91,7 +91,8 @@ fn slim_rejects_missing_stale_and_malformed_inputs() {
             NormRect::FULL,
             Some(28),
             Some(&input),
-            [0.8, f32::NAN]
+            [0.8, f32::NAN],
+            None,
         )
         .is_err()
     );
@@ -118,7 +119,7 @@ fn slim_rejects_missing_stale_and_malformed_inputs() {
     input.framebuffer_positions_w1.fill([0.0, 0.0]);
     assert!(run(&source, Some(28), Some(&input)).is_err());
     assert!(
-        apply(&source, NormRect::FULL, None, None, [0.0, 0.0])
+        apply(&source, NormRect::FULL, None, None, [0.0, 0.0], None)
             .unwrap()
             .is_none()
     );

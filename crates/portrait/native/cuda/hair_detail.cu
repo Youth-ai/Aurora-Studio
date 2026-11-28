@@ -35,8 +35,13 @@ __device__ __forceinline__ float ClampByte(const float value) {
   return value >= 255.0f ? 255.0f : value;
 }
 
-__device__ __forceinline__ uint8_t RoundNearestEvenByte(const float value) {
-  return static_cast<uint8_t>(__float2int_rn(ClampByte(value)));
+// Final pixel byte, vendor law 0x46E3F40: trunc(v + copysign(0.5, v)).
+// ClampByte() already guarantees v >= 0, so copysign(0.5, v) is simply +0.5.
+// Keep this in sync with the checked-in hair_detail.ptx: the PTX is JITted
+// from this source by the driver, and regenerating it from an older .cu would
+// silently restore ties-to-even.
+__device__ __forceinline__ uint8_t RoundHalfAwayByte(const float value) {
+  return static_cast<uint8_t>(__float2int_rz(AddRn(ClampByte(value), 0.5f)));
 }
 
 __device__ __forceinline__ uint8_t TruncByte(const float value) {
@@ -97,7 +102,7 @@ extern "C" __global__ void pf90139_hair_smooth_kernel(
                    MulRn(blend, mix_weight));
     }
     output[source_offset + channel] =
-        RoundNearestEvenByte(AddRn(base, detail_add));
+        RoundHalfAwayByte(AddRn(base, detail_add));
   }
 }
 

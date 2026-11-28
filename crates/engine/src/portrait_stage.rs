@@ -319,10 +319,8 @@ impl PortraitMasks {
         out_h: u32,
         region: NormRect,
     ) -> Option<Vec<u8>> {
-        self.mask_f32(kind, out_w, out_h, region).map(|out| {
-            out.into_iter()
-                .map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
-                .collect()
+        self.sample_mask(kind, out_w, out_h, region, |value| {
+            (value * 255.0 + 0.5) as u8
         })
     }
 
@@ -335,13 +333,19 @@ impl PortraitMasks {
         out_h: u32,
         region: NormRect,
     ) -> Option<Vec<f32>> {
-        let plane = self.plane(kind)?;
-        if self.width == 0
-            || self.height == 0
-            || plane.len() != self.width * self.height
-            || out_w == 0
-            || out_h == 0
-        {
+        self.sample_mask(kind, out_w, out_h, region, |value| value)
+    }
+
+    fn sample_mask<T>(
+        &self,
+        kind: MaskKind,
+        out_w: u32,
+        out_h: u32,
+        region: NormRect,
+        convert: impl Fn(f32) -> T,
+    ) -> Option<Vec<T>> {
+        let plane = self.valid_plane(kind)?;
+        if out_w == 0 || out_h == 0 {
             return None;
         }
         let mut out = Vec::with_capacity((out_w as usize) * (out_h as usize));
@@ -349,10 +353,54 @@ impl PortraitMasks {
             let ny = region.y + (y as f32 + 0.5) / out_h as f32 * region.height;
             for x in 0..out_w {
                 let nx = region.x + (x as f32 + 0.5) / out_w as f32 * region.width;
-                out.push(sample_plane(plane, self.width, self.height, nx, ny).clamp(0.0, 1.0));
+                let value = sample_plane(plane, self.width, self.height, nx, ny).clamp(0.0, 1.0);
+                out.push(convert(value));
             }
         }
         Some(out)
+    }
+
+    fn valid_plane(&self, kind: MaskKind) -> Option<&[f32]> {
+        let plane = self.plane(kind)?;
+        (self.width != 0 && self.height != 0 && self.width.checked_mul(self.height) == Some(plane.len()))
+            .then_some(plane)
+    }
+
+    /// Project source parser masks through the same inverse geometry used in
+    /// develop. Keeping the grid in full-frame coordinates allows the portrait
+    /// stage to sample the requested viewport and measure an unclipped face.
+    pub(crate) fn projected_to_frame(&self, map: &crate::processing::frame_map::FrameMap) -> Option<Self> {
+        if map.is_identity() {
+            return None;
+        }
+        let skin = self.valid_plane(MaskKind::Skin);
+        let hair = self.valid_plane(MaskKind::Hair);
+        let face = self.valid_plane(MaskKind::Face);
+        let body = self.valid_plane(MaskKind::Body);
+        if skin.is_none() && hair.is_none() && face.is_none() && body.is_none() {
+            return None;
+        }
+        let mut project = [skin, hair, face, body].map(|plane| {
+            plane.map(|source| (source, Vec::with_capacity(source.len())))
+        });
+        for y in 0..self.height {
+            let fy = (y as f32 + 0.5) / self.height as f32;
+            for x in 0..self.width {
+                let fx = (x as f32 + 0.5) / self.width as f32;
+                let (_, [sx, sy]) = map.map([fx, fy]);
+                let in_source = (0.0..=1.0).contains(&sx) && (0.0..=1.0).contains(&sy);
+                for (source, projected) in project.iter_mut().flatten() {
+                    let value = if in_source {
+                        sample_plane(source, self.width, self.height, sx, sy).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    projected.push(value);
+                }
+            }
+        }
+        let [skin, hair, face, body] = project.map(|plane| plane.map(|(_, result)| result));
+        Some(Self { skin, hair, face, body, width: self.width, height: self.height })
     }
 
     /// Normalized full-image width (`0..=1`) of the face (or skin fallback)
@@ -1139,11 +1187,12 @@ pub struct TeethProducerInputs {
     pub mask_sha256: [u8; 32],
     pub whiten_lut_identity: TeethLutIdentity,
     pub bright_lut_identity: TeethLutIdentity,
-    pub mask_g: Vec<u8>,
+    /// Shared frame-sized mask; reticketing changes only the job metadata.
+    pub mask_g: std::sync::Arc<Vec<u8>>,
     pub bright_ui: f32,
     pub deyellow_ui: f32,
-    pub whiten_lut: Vec<u8>,
-    pub bright_lut: Vec<u8>,
+    pub whiten_lut: std::sync::Arc<Vec<u8>>,
+    pub bright_lut: std::sync::Arc<Vec<u8>>,
 }
 
 /// One renderer job's raw PF100007 outputs plus an optional, explicit host
@@ -5737,9 +5786,22 @@ fn apply_portrait_effects_impl(
     let Some(source) = Image::new(width, height, std::mem::take(portrait)) else {
         return report;
     };
-    let landmark_frame_digest = (inputs.slim.is_some()
-        && effects.iter().any(|(pf, degree)| *degree != 0.0 && face_mesh_group(*pf).is_some()))
-        .then(|| inputs.stage_sha256.unwrap_or_else(|| sha256_32(&source.pixels)));
+    // Producer payloads refer to the stage entry frame. Resolve its digest
+    // before any effect changes pixels, including for callers without a cached SHA.
+    let needs_stage_digest = effects.iter().any(|&(pf, degree)| {
+        degree != 0.0
+            && ((inputs.slim.is_some()
+                && (matches!(pf, 8025 | 8026) || face_mesh_group(pf).is_some()))
+                || (inputs.face_geometry.is_some() && portrait_face_stage::pair(pf).is_some())
+                || (inputs.historical_tone.is_some() && portrait_historical_tone::supports(pf))
+                || (inputs.historical_skin.is_some() && portrait_historical_skin::PFS.contains(&pf)))
+    });
+    let stage_sha256 = needs_stage_digest.then(|| {
+        inputs
+            .stage_sha256
+            .filter(|_| inputs.receipt.is_some())
+            .unwrap_or_else(|| sha256_32(&source.pixels))
+    });
 
     let neutral_grey_original = effects
         .iter()
@@ -5883,6 +5945,7 @@ fn apply_portrait_effects_impl(
                         inputs.job_id(),
                         inputs.slim,
                         [control(8025), control(8026)],
+                        stage_sha256,
                     ) {
                         Ok(Some(next)) => {
                             current = next;
@@ -5926,7 +5989,7 @@ fn apply_portrait_effects_impl(
                 .entry(group.left)
                 .or_insert_with(|| {
                     let result =
-                        apply_face_mesh_group(&current, landmark_frame_digest, region, inputs.job_id(), inputs.slim, group, controls);
+                        apply_face_mesh_group(&current, stage_sha256, region, inputs.job_id(), inputs.slim, group, controls);
                     if let Some(next) = result.image.as_ref() {
                         current = next.clone();
                     }
@@ -5954,7 +6017,6 @@ fn apply_portrait_effects_impl(
                     let control =
                         |id| extra.get(&format!("pc:{id}")).copied().unwrap_or(0.0);
                     let controls = [control(left), if left == right { 0.0 } else { control(right) }];
-                    let stage_sha = inputs.stage_sha256.filter(|_| inputs.receipt.is_some());
                     let mut result = match portrait_face_stage::apply_with_stage_sha(
                         &current,
                         region,
@@ -5963,7 +6025,7 @@ fn apply_portrait_effects_impl(
                         inputs.slim,
                         left,
                         controls,
-                        stage_sha,
+                        stage_sha256,
                     ) {
                         Ok(run) => Ok(run),
                         Err(refusal) => Err(refusal),
@@ -6186,13 +6248,14 @@ fn apply_portrait_effects_impl(
                 extra.get("pc:30015").copied().unwrap_or_default(),
                 extra.get("pc:30016").copied().unwrap_or_default(),
             ];
-            match portrait_historical_tone::apply(
+            match portrait_historical_tone::apply_with_stage_sha(
                 &current,
                 inputs.job_id(),
                 pf,
                 degree,
                 inputs.historical_tone,
                 gray_3d_controls,
+                stage_sha256,
             ) {
                 Ok(Some(next)) => {
                     current = next;
@@ -6227,7 +6290,7 @@ fn apply_portrait_effects_impl(
                 pf,
                 degree,
                 inputs.historical_skin,
-                inputs.stage_sha256.filter(|_| inputs.receipt.is_some()),
+                stage_sha256,
             ) {
                 Ok(Some(next)) => {
                     current = next;
@@ -12177,6 +12240,64 @@ fn apply_skin_radiance(
 mod tests {
     use super::*;
 
+    #[test]
+    fn fused_mask_u8_matches_float_quantization() {
+        let masks = PortraitMasks {
+            skin: Some(vec![0.0, 0.5, 1.0, 1.2, -0.1, 0.37]),
+            width: 3,
+            height: 2,
+            ..Default::default()
+        };
+        let cropped = NormRect { x: 0.25, y: 0.1, width: 0.5, height: 0.8 };
+        for region in [NormRect::FULL, cropped] {
+            let expected: Vec<u8> = masks.mask_f32(MaskKind::Skin, 7, 5, region)
+                .unwrap().into_iter()
+                .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+                .collect();
+            assert_eq!(masks.mask_u8(MaskKind::Skin, 7, 5, region), Some(expected));
+        }
+        assert_eq!(masks.mask_u8(MaskKind::Face, 7, 5, cropped), None);
+        assert_eq!(masks.mask_u8(MaskKind::Skin, 0, 5, cropped), None);
+    }
+
+    #[test]
+    fn projected_portrait_masks_follow_develop_geometry() {
+        use crate::processing::frame_map::FrameMap;
+
+        let width = 32;
+        let height = 16;
+        let masks = PortraitMasks {
+            face: Some((0..width * height).map(|p| (p % width < width / 2) as u8 as f32).collect()),
+            width,
+            height,
+            ..Default::default()
+        };
+        let size = (256, 128);
+        let identity = FrameMap::new(size, &crate::Geometry::default());
+        assert!(masks.projected_to_frame(&identity).is_none());
+
+        let flip = FrameMap::new(size, &crate::Geometry {
+            flip_horizontal: true,
+            ..Default::default()
+        });
+        let projected = masks.projected_to_frame(&flip).unwrap();
+        let zoom = NormRect { x: 0.625, y: 0.25, width: 0.25, height: 0.5 };
+        assert_eq!(projected.mask_u8(MaskKind::Face, 4, 4, zoom), Some(vec![255; 16]));
+        let opposite = NormRect { x: 0.125, ..zoom };
+        assert_eq!(projected.mask_u8(MaskKind::Face, 4, 4, opposite), Some(vec![0; 16]));
+        assert!(projected.mask_u8(MaskKind::Hair, 4, 4, zoom).is_none());
+
+        let rotation = FrameMap::new(size, &crate::Geometry {
+            rotation: 30.0,
+            ..Default::default()
+        });
+        let (_, [sx, sy]) = rotation.map([0.5 / width as f32, 0.5 / height as f32]);
+        assert!(!(0.0..=1.0).contains(&sx) || !(0.0..=1.0).contains(&sy));
+        assert_eq!(masks.projected_to_frame(&rotation).unwrap().face.unwrap()[0], 0.0);
+    }
+
+
+
     fn effect_run(
         pf: u32,
         backend: PortraitBackend,
@@ -12302,6 +12423,50 @@ mod tests {
         assert_eq!(report.status(123), None);
         assert!(report.status(8068).is_some_and(PortraitRuntimeStatus::is_ready));
         assert_eq!(report.statuses().count(), 2);
+    }
+
+    #[test]
+    fn same_job_stage_digest_survives_previous_portrait_effects() {
+        let (source, mut tone) = portrait_historical_tone::tests::fixture();
+        let masks = PortraitMasks::default();
+        let first_only = BTreeMap::from([("pc:30009".to_owned(), 0.8)]);
+        let stacked = BTreeMap::from([
+            ("pc:30009".to_owned(), 0.8),
+            ("pc:100004".to_owned(), 0.8),
+        ]);
+        let mut render = |params, stale: bool| {
+            let mut pixels = source.pixels.clone();
+            let receipt = PortraitJobReceipt::from_renderer_receipt(
+                &pixels, source.width, source.height, NormRect::FULL, params, &masks,
+            );
+            let mut inputs = PortraitJobInputs::from_renderer_receipt(receipt, &masks);
+            for input in tone.values_mut() {
+                input.ticket = receipt.job_id();
+            }
+            if stale {
+                tone.get_mut(&100004).unwrap().source_sha256[0] ^= 1;
+            }
+            inputs.historical_tone = Some(&tone);
+            let report = apply_portrait_effects_with_report_and_inputs(
+                &mut pixels, source.width, source.height, NormRect::FULL, params, &inputs,
+            );
+            (pixels, report)
+        };
+
+        let (first_pixels, first_report) = render(&first_only, false);
+        assert!(first_report.effects[0].executed);
+        assert_ne!(first_pixels, source.pixels);
+
+        let (stacked_pixels, stacked_report) = render(&stacked, false);
+        assert!(stacked_report.effects.iter().all(|effect| effect.executed));
+        assert_ne!(stacked_pixels, first_pixels);
+
+        let (stale_pixels, stale_report) = render(&stacked, true);
+        assert_eq!(stale_pixels, first_pixels);
+        assert_eq!(
+            stale_report.effects[1].refusal,
+            Some(Refusal::ValueOutOfRange("historical tone frame digest"))
+        );
     }
 
     #[test]

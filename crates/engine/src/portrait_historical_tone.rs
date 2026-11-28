@@ -6,7 +6,8 @@ use aurora_portrait::{Image, Refusal};
 
 use super::sha256_32;
 
-/// One payload per PF, prepared against that effect's immediate input frame.
+/// One payload per PF, prepared against the stage entry frame or the
+/// immediate frame when running a standalone row.
 pub type HistoricalToneInputs = BTreeMap<u32, HistoricalToneInput>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +109,18 @@ pub(super) fn apply(
     inputs: Option<&HistoricalToneInputs>,
     gray_3d_controls: [f32; 2],
 ) -> Result<Option<Image>, Refusal> {
+    apply_with_stage_sha(source, ticket, pf, control, inputs, gray_3d_controls, None)
+}
+
+pub(super) fn apply_with_stage_sha(
+    source: &Image,
+    ticket: Option<u64>,
+    pf: u32,
+    control: f32,
+    inputs: Option<&HistoricalToneInputs>,
+    gray_3d_controls: [f32; 2],
+    stage_sha256: Option<[u8; 32]>,
+) -> Result<Option<Image>, Refusal> {
     let min = if matches!(pf, 30009 | 30059) { -1.0 } else { 0.0 };
     if !(min..=1.0).contains(&control) {
         return Err(Refusal::ValueOutOfRange("historical tone control"));
@@ -129,7 +142,7 @@ pub(super) fn apply(
     if input.control != control || (pf == 30014 && input.gray_3d_controls != gray_3d_controls) {
         return Err(Refusal::ValueOutOfRange("historical tone payload control"));
     }
-    if input.source_sha256 != sha256_32(&source.pixels) {
+    if input.source_sha256 != stage_sha256.unwrap_or_else(|| sha256_32(&source.pixels)) {
         return Err(Refusal::ValueOutOfRange("historical tone frame digest"));
     }
 

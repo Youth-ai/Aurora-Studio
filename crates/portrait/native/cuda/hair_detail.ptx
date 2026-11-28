@@ -24,7 +24,7 @@
 {
 	.reg .pred 	%p<14>;
 	.reg .b16 	%rs<10>;
-	.reg .f32 	%f<57>;
+	.reg .f32 	%f<60>;
 	.reg .b32 	%r<29>;
 	.reg .b64 	%rd<36>;
 
@@ -130,7 +130,8 @@ $L__BB0_4:
 	setp.ge.f32 	%p7, %f35, 0f437F0000;
 	selp.f32 	%f36, 0f437F0000, %f35, %p7;
 	selp.f32 	%f37, 0f00000000, %f36, %p6;
-	cvt.rni.s32.f32 	%r26, %f37;
+	add.rn.f32 	%f57, %f37, 0f3F000000;
+	cvt.rzi.s32.f32 	%r26, %f57;
 	cvta.to.global.u64 	%rd35, %rd12;
 	add.s64 	%rd6, %rd35, %rd1;
 	st.global.u8 	[%rd6], %r26;
@@ -152,7 +153,8 @@ $L__BB0_6:
 	setp.ge.f32 	%p10, %f43, 0f437F0000;
 	selp.f32 	%f44, 0f437F0000, %f43, %p10;
 	selp.f32 	%f45, 0f00000000, %f44, %p9;
-	cvt.rni.s32.f32 	%r27, %f45;
+	add.rn.f32 	%f58, %f45, 0f3F000000;
+	cvt.rzi.s32.f32 	%r27, %f58;
 	st.global.u8 	[%rd6+1], %r27;
 	ld.global.u8 	%rs8, [%rd4+2];
 	cvt.rn.f32.u16 	%f56, %rs8;
@@ -172,7 +174,8 @@ $L__BB0_8:
 	setp.ge.f32 	%p13, %f51, 0f437F0000;
 	selp.f32 	%f52, 0f437F0000, %f51, %p13;
 	selp.f32 	%f53, 0f00000000, %f52, %p12;
-	cvt.rni.s32.f32 	%r28, %f53;
+	add.rn.f32 	%f59, %f53, 0f3F000000;
+	cvt.rzi.s32.f32 	%r28, %f59;
 	st.global.u8 	[%rd6+2], %r28;
 
 $L__BB0_9:

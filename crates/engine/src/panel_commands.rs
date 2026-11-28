@@ -23,6 +23,9 @@ pub struct PortraitCapability {
     pub label: String,
     pub stage: &'static str,
     pub required_inputs: Vec<String>,
+    /// A verified vendor UI identifier for a PF with ambiguous legacy metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor_ui_key: Option<&'static str>,
     pub engine_bridge: bool,
     pub automatic: bool,
 }
@@ -154,12 +157,11 @@ fn rgb_to_rgba(rgb: image::RgbImage) -> RgbaImage {
 
 /// The complete portrait catalogue with the engine's own bridge state.
 ///
-/// `engine_bridge` is derived from the dispatcher: it is true exactly when
-/// `portrait_stage` reads `pc:<pf>` and hands the frame to a recovered kernel
-/// (or a typed refusal naming the missing same-job input). It is not a parity or
-/// acceptance claim, and `automatic` stays false because no row has real-photo
-/// acceptance for the desktop default packaging.
+/// `engine_bridge` follows the product dispatch gate. A bridged row may run
+/// a CPU approximation or require same-job inputs. `automatic` stays false
+/// pending real-photo acceptance for the desktop default packaging.
 pub(crate) fn portrait_capabilities() -> Vec<PortraitCapability> {
+    let bridged = crate::portrait_stage::bridged_effects();
     aurora_portrait::catalog()
         .into_iter()
         .map(|meta| {
@@ -176,10 +178,10 @@ pub(crate) fn portrait_capabilities() -> Vec<PortraitCapability> {
                     meta.key.to_string()
                 },
                 label: meta.label.to_string(),
+                vendor_ui_key: meta.verified_vendor_ui_key(),
                 stage,
                 required_inputs: meta.inputs.iter().map(|input| (*input).to_string()).collect(),
-                engine_bridge: stage == "cpu_stage"
-                    && crate::portrait_stage::is_bridged_effect(meta.pf),
+                engine_bridge: bridged.binary_search(&meta.pf).is_ok(),
                 automatic: false,
             }
         })
@@ -398,6 +400,24 @@ mod tests {
         // Rows that only declare parameters must never claim a bridge.
         for capability in capabilities.iter().filter(|row| row.stage != "cpu_stage") {
             assert!(!capability.engine_bridge, "PF{}", capability.pf);
+        }
+    }
+
+    #[test]
+    fn portrait_capability_preserves_the_existing_key_alongside_the_vendor_identity() {
+        let caps = portrait_capabilities();
+        for (pf, vendor_key, legacy_key) in [
+            (8021, "eyePosition_left", "pf8021"),
+            (8022, "eyePosition_right", "pf8022"),
+            (8050, "eyeSize_left", "face_overall_size"),
+            (8051, "eyeSize_right", "face_overall_size"),
+            (21105, "skinUnifyColorPicker", "bodySkinToneUnify"),
+            (30017, "poreEnhance", "poreEnhance"),
+            (30025, "teethBlemishRemoval", "teethBlemishRemoval"),
+        ] {
+            let row = caps.iter().find(|row| row.pf == pf).unwrap();
+            assert_eq!(row.key, legacy_key, "PF{pf}");
+            assert_eq!(row.vendor_ui_key, Some(vendor_key), "PF{pf}");
         }
     }
 

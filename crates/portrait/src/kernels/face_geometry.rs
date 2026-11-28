@@ -408,14 +408,14 @@ pub const META: &[EffectMeta] = &[
     EffectMeta {
         pf: 8050,
         key: "face_overall_size",
-        label: "Overall size",
+        label: "Eye size (L)",
         access: Access::Cpu,
         inputs: OVERALL_INPUTS,
     },
     EffectMeta {
         pf: 8051,
         key: "face_overall_size",
-        label: "Overall size",
+        label: "Eye size (R)",
         access: Access::Cpu,
         inputs: OVERALL_INPUTS,
     },

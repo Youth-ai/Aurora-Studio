@@ -30,7 +30,7 @@ pub const META: &[EffectMeta] = &[
     EffectMeta { pf: 21015, key: "skinColorHue", label: "Skin color hue", access: Access::Cpu, inputs: &["skin mask", "TintGreen LUT", "TintMagenta LUT"] },
     EffectMeta { pf: 21105, key: "bodySkinToneUnify", label: "AI body skin unify", access: Access::Cpu, inputs: &["body/face masks", "effect passes"] },
     EffectMeta { pf: 30007, key: "eyelinerDegree_lower", label: "Lower eyeliner color makeup", access: Access::Cpu, inputs: &["EyeMaskType=4 mask (RG)", "UV", "MixColor RGBA", "Opacity percent", "degree01", "FilterType 11"] },
-    EffectMeta { pf: 30025, key: "teethBlemishRemoval", label: "Tooth repair", access: Access::Cpu, inputs: &["teeth mask", "repair layer", "ROI"] },
+    EffectMeta { pf: 30025, key: "teethBlemishRemoval", label: "Teeth blemish removal", access: Access::Cpu, inputs: &["teeth mask", "repair layer", "ROI"] },
     EffectMeta { pf: 30096, key: "sediao", label: "Skin temperature", access: Access::Cpu, inputs: &["skin mask", "cold LUT", "warm LUT"] },
     EffectMeta { pf: 90003, key: "skinColorUniform", label: "Body skin color uniform", access: Access::Refused, inputs: &["native 0x15F93 value", "body mask", "ROI mask", "TradBodySkinTone curve/LUT/writeback (open)"] },
     EffectMeta { pf: 90021, key: "lipMakeupEnhance", label: "Lip makeup enhance", access: Access::Cpu, inputs: &["mouth mask", "LipsLUT", "LipDodgeLUT"] },

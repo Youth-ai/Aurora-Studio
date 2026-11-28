@@ -153,6 +153,7 @@ pub(super) fn apply(
     job_id: Option<u64>,
     input: Option<&SlimProducerInputs>,
     controls: [f32; 2],
+    stage_sha256: Option<[u8; 32]>,
 ) -> Result<Option<Image>, Refusal> {
     if controls.iter().any(|value| !(0.0..=1.0).contains(value)) {
         return Err(Refusal::ValueOutOfRange("PF8025/PF8026 UI"));
@@ -167,7 +168,7 @@ pub(super) fn apply(
     if (input.width, input.height) != (source.width, source.height) {
         return Err(Refusal::ShapeMismatch("PF8025/PF8026 frame/region"));
     }
-    if input.source_sha256 != sha256_32(&source.pixels) {
+    if input.source_sha256 != stage_sha256.unwrap_or_else(|| sha256_32(&source.pixels)) {
         return Err(Refusal::ValueOutOfRange("PF8025/PF8026 frame digest"));
     }
 

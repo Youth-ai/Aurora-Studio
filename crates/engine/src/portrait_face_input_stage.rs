@@ -658,6 +658,13 @@ impl FaceInputBundle {
         }
     }
 
+    fn for_render(&self, job_id: u64, source: &Image, digest: [u8; 32]) -> Self {
+        let mut bundle = self.clone();
+        bundle.reticket(job_id);
+        bundle.bound_digest = Some((digest, source.pixels.as_ptr() as usize, source.pixels.len()));
+        bundle
+    }
+
     fn digest_for(&self, source: &Image) -> [u8; 32] {
         if let Some((sha256, ptr, len)) = self.bound_digest {
             if ptr == source.pixels.as_ptr() as usize && len == source.pixels.len() {
@@ -5056,11 +5063,7 @@ impl FaceInputSession {
             .lookup(&alias);
         if let Some(cached) = cached {
             if cached_bundle_matches(&cached, identity) {
-                let mut bundle = (*cached).clone();
-                bundle.reticket(job_id);
-                bundle.bound_digest =
-                    Some((digest, source.pixels.as_ptr() as usize, source.pixels.len()));
-                return Ok(bundle);
+                return Ok(cached.for_render(job_id, source, digest));
             }
             let mut cache = result_cache()
                 .lock()
@@ -5082,13 +5085,7 @@ impl FaceInputSession {
             .get_or_init(|| self.produce_uncached(job_id, source, digest, &alias));
         release_result_flight(&alias, &flight);
         match outcome {
-            Ok(bundle) => {
-                let mut bundle = (**bundle).clone();
-                bundle.reticket(job_id);
-                bundle.bound_digest =
-                    Some((digest, source.pixels.as_ptr() as usize, source.pixels.len()));
-                Ok(bundle)
-            }
+            Ok(bundle) => Ok(bundle.for_render(job_id, source, digest)),
             Err(refusal) => {
                 remember_refusal(&alias, refusal);
                 Err(refusal.clone())
@@ -6505,6 +6502,70 @@ mod frame_digest_scope_tests {
     }
 
     #[test]
+    fn cache_reticket_shares_planes_and_preserves_original_job() {
+        use crate::face_parsing::FaceParsingProducerInputs;
+        use crate::portrait_stage::{
+            PF108_BRIGHT_LUT_IDENTITY, PF108_WHITEN_LUT_IDENTITY, TeethMaskFormat, TeethMaskSource,
+            TeethProducerInputs,
+        };
+
+        let source = source(10);
+        let mut cached = bundle(JOB, &source);
+        let teeth_mask = Arc::new(vec![5; source.pixel_count()]);
+        let parsing_masks = Arc::new(vec![11]);
+        let whiten_lut = Arc::new(vec![17]);
+        let bright_lut = Arc::new(vec![23]);
+        let source_to_crop = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        cached.model_inputs = Some(ProducerInputs {
+            parsing: Some(FaceParsingProducerInputs {
+                job_id: JOB,
+                width: 1,
+                height: 1,
+                channels: 1,
+                model_sha256: [0; 32],
+                source_to_crop,
+                masks: Arc::clone(&parsing_masks),
+                mask_provider: "cpu",
+            }),
+            teeth: Some(TeethProducerInputs {
+                job_id: JOB,
+                mask_width: source.width,
+                mask_height: source.height,
+                mask_source: TeethMaskSource::FaceParsingV2Id2G,
+                mask_format: TeethMaskFormat::U8,
+                mask_sha256: sha256_32(&teeth_mask),
+                whiten_lut_identity: PF108_WHITEN_LUT_IDENTITY,
+                bright_lut_identity: PF108_BRIGHT_LUT_IDENTITY,
+                mask_g: Arc::clone(&teeth_mask),
+                bright_ui: 0.0,
+                deyellow_ui: 0.0,
+                whiten_lut: Arc::clone(&whiten_lut),
+                bright_lut: Arc::clone(&bright_lut),
+            }),
+            ..ProducerInputs::default()
+        });
+
+        let render = cached.for_render(JOB + 1, &source, cached.source_sha256);
+        assert_eq!(cached.job_id, JOB);
+        assert!(cached.bound_digest.is_none());
+        let original = cached.model_inputs.unwrap();
+        assert_eq!(original.parsing.unwrap().job_id, JOB);
+        assert_eq!(original.teeth.unwrap().job_id, JOB);
+
+        assert_eq!(render.validate_ticket(&source, Some(JOB + 1)), Ok(()));
+        let reticketed = render.model_inputs.unwrap();
+        let parsing = reticketed.parsing.unwrap();
+        let teeth = reticketed.teeth.unwrap();
+        assert_eq!(parsing.job_id, JOB + 1);
+        assert_eq!(teeth.job_id, JOB + 1);
+        assert_eq!(parsing.source_to_crop, source_to_crop);
+        assert!(Arc::ptr_eq(&parsing.masks, &parsing_masks));
+        assert!(Arc::ptr_eq(&teeth.mask_g, &teeth_mask));
+        assert!(Arc::ptr_eq(&teeth.whiten_lut, &whiten_lut));
+        assert!(Arc::ptr_eq(&teeth.bright_lut, &bright_lut));
+    }
+
+    #[test]
     fn one_scope_digest_covers_repeated_frame_checks() {
         let source = source(10);
         let bundle = bundle(JOB, &source);
@@ -6838,7 +6899,7 @@ mod frame_digest_scope_tests {
             }
             .source_to_crop()
             .unwrap(),
-            masks: parsing_masks,
+            masks: Arc::new(parsing_masks),
             mask_provider: "cpu",
         };
 

@@ -45,6 +45,12 @@ fn image(width: u32, height: u32, bytes: Vec<u8>) -> Image {
     Image::new(width, height, bytes).unwrap()
 }
 
+/// Scalar reference for PF90139/PF90140 SMOOTH.
+///
+/// The final byte goes through `f32::round()` — half away from zero — because
+/// the vendor pixel consumer `0x46E3F40` is `trunc(v + copysign(0.5, v))`.
+/// It used to be `round_ties_even()` here, which contradicted the kernel it is
+/// supposed to model; the GPU side now matches with `cvt.rna`.
 fn reference_smooth(
     source: &Image,
     roi: Roi,
@@ -77,7 +83,7 @@ fn reference_smooth(
                     src
                 };
                 output.pixels[source_offset + channel] =
-                    (base + detail_add).round_ties_even().clamp(0.0, 255.0) as u8;
+                    (base + detail_add).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -109,12 +115,12 @@ fn reference_gloss(source: &Image, roi: Roi, scale: f32, producer: GlossProducer
 
 #[test]
 #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
-fn pf90139_tie_uses_nearest_even_not_scalar_or_trunc() {
+fn pf90139_tie_matches_vendor_pixel_consumer_half_away() {
     let Some(gpu) = gpu() else { return };
     let source_bytes = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_tie_source.rgba8.hex").unwrap());
     let blend = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_tie_blend.rgb8.hex").unwrap());
-    let nearest_even = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_tie_nearest_even.rgba8.hex").unwrap());
-    let scalar = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_tie_scalar_half_away.rgba8.hex").unwrap());
+    let ties_even_baseline = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_tie_nearest_even.rgba8.hex").unwrap());
+    let half_away = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_tie_scalar_half_away.rgba8.hex").unwrap());
     let truncated = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_tie_trunc.rgba8.hex").unwrap());
     let mask = [255u8; 32];
     let detail = [128u8; 32];
@@ -141,8 +147,13 @@ fn pf90139_tie_uses_nearest_even_not_scalar_or_trunc() {
             Some(producer),
         )
         .unwrap();
-    assert_eq!(actual.pixels, nearest_even);
-    assert_ne!(actual.pixels, scalar);
+    // Vendor pixel consumer `0x46E3F40` = trunc(v + copysign(0.5, v)) =
+    // half away from zero. The SMOOTH kernel reproduces that as +0.5 then
+    // `cvt.rzi` (it used to be `cvt.rni`, ties-to-even).
+    // The ties-even and truncating fixtures stay as negative controls: they are
+    // the proof that this assertion is actually about the tie.
+    assert_eq!(actual.pixels, half_away);
+    assert_ne!(actual.pixels, ties_even_baseline);
     assert_ne!(actual.pixels, truncated);
     let dispatch = dispatch.unwrap();
     eprintln!(
@@ -172,6 +183,11 @@ fn pf90139_roi_and_independent_strides_match_the_fixture() {
     let mix = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_roi_mix.hex").unwrap());
     let detail = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_roi_detail.hex").unwrap());
     let blend = hex(aurora_portrait::private_asset_str!("fixtures/portrait/hair_detail/pf90139_roi_blend.rgb8.hex").unwrap());
+    // NOTE: this fixture was captured while the kernel used `cvt.rni`
+    // (ties-to-even), hence its `_nearest_even` name. It is kept as-is because
+    // this ROI case carries no exact midpoints, so both laws land on the same
+    // bytes. If it ever starts failing, regenerate it under the half-away law
+    // rather than reverting the kernel.
     let fixture_expected = image(
         5,
         3,
@@ -202,6 +218,53 @@ fn pf90139_roi_and_independent_strides_match_the_fixture() {
     assert_eq!(reference, fixture_expected);
     let (actual, _) = gpu.smooth(&source, roi, params, Some(producer)).unwrap();
     assert_eq!(actual, fixture_expected);
+}
+
+/// A tie the GPU can actually be pointed at, built from the producer formula
+/// alone — no private-assets fixture required, so this runs on CI hardware too.
+///
+/// `gate = 255 * (1/255)` rounds to exactly `1.0f32`, so
+/// `detail_add = (detail - 127.5) * 4.0 * (gate * detail_strength * 0.8)`
+/// is `(0.5 * 4.0) * 0.25 == 0.5` exactly for `detail = 128` and
+/// `detail_strength = 0.3125`. With `mix_strength = 0` the base is the source
+/// byte, so every channel lands on an exact `.5`.
+///
+/// Half away from zero steps the even source bytes up; ties-to-even would leave
+/// them alone, which is what the negative assertion checks.
+#[test]
+fn pf90139_synthetic_midpoint_rounds_away_from_zero() {
+    let Some(gpu) = gpu() else { return };
+    let source = Image::solid(4, 1, [20, 40, 60, 255]);
+    let mask = [255u8; 4];
+    let blend = [0u8; 12];
+    let detail = [128u8; 4];
+    let producer = SmoothProducer {
+        ticket: 9,
+        hair_mask: &mask,
+        mix_mask: &mask,
+        blend_rgb: &blend,
+        detail: &detail,
+        hair_stride: 4,
+        mix_stride: 4,
+        blend_stride: 12,
+        detail_stride: 4,
+    };
+    let roi = Roi::full(4, 1);
+    let params = SmoothParams {
+        mix_strength: 0.0,
+        detail_strength: 0.3125,
+    };
+    // Prove the configuration really produces midpoints before asserting on the GPU.
+    assert_eq!(
+        reference_smooth(&source, roi, params, producer).pixel(0, 0),
+        [21, 41, 61, 255],
+        "scalar reference is not on the midpoint; the tie test would be vacuous"
+    );
+    let (actual, _) = gpu.smooth(&source, roi, params, Some(producer)).unwrap();
+    assert_eq!(actual.pixel(0, 0)[3], 255);
+    assert_eq!(actual.pixel(0, 0)[..3], [21, 41, 61]);
+    // Ties-to-even would have returned the untouched source bytes.
+    assert_ne!(actual.pixel(0, 0)[..3], source.pixel(0, 0)[..3]);
 }
 
 #[test]

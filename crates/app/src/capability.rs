@@ -775,6 +775,7 @@ mod tests {
             label: format!("PF{pf}"),
             stage: "cpu_stage",
             required_inputs: vec!["frame".into(), "mask".into()],
+            vendor_ui_key: None,
             engine_bridge: true,
             automatic: false,
         }
