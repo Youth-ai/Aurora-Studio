@@ -57,6 +57,7 @@ pub use preview::PreviewState;
 pub use library::LibraryState;
 pub use scopes::ScopeKind;
 pub use nodes::{GraphExt, NewNode, add_shape, flattened, flattened_checked, is_full};
+pub use settings::{bundled_presets_dir, open_presets_dir, presets_dir};
 /// Where up/down lands in a grid of `len` images, `row` to a row: the same
 /// column a row away; from the row above a short last row, the last image
 /// (as Finder and Lightroom do); `None` past the first or last row.
@@ -760,6 +761,23 @@ impl AppState {
         this.prefs.view.viewer_gray = this.prefs.settings.viewer_gray;
         this.prefs.view.thumb_size = this.prefs.settings.thumb_size;
         this.prefs.view.show_info_overlay = this.prefs.settings.info_overlay;
+        let mut startup_presets = Vec::new();
+        if let Some(dir) = settings::bundled_presets_dir() {
+            ahead::collect_style_files(&dir, &mut startup_presets);
+        }
+        if let Some(dir) = settings::presets_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let mut user_presets = Vec::new();
+            ahead::collect_style_files(&dir, &mut user_presets);
+            user_presets.sort();
+            startup_presets.extend(user_presets);
+        }
+        for path in startup_presets.iter().chain(this.prefs.settings.imported_styles.iter()) {
+            if let Ok(style) = this.engine.import_style(path) {
+                this.styles.retain(|s| !(s.group == style.group && s.name == style.name));
+                this.styles.push(style);
+            }
+        }
         this
     }
 

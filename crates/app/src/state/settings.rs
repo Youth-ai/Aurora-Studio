@@ -800,6 +800,9 @@ pub struct Settings {
     pub reopen_last: bool,
     /// Styles saved from the user's own adjustments.
     pub user_styles: Vec<UserStyle>,
+    /// External style/preset files (`.xmp`, `.costyle`, `.copreset`) imported by the user.
+    #[serde(default)]
+    pub imported_styles: Vec<PathBuf>,
     pub metadata_presets: Vec<MetadataPreset>,
     /// The composition overlay: a transparent PNG laid over the viewer.
     pub overlay_image: Option<PathBuf>,
@@ -879,6 +882,7 @@ impl Default for Settings {
             recent: Vec::new(),
             reopen_last: false,
             user_styles: Vec::new(),
+            imported_styles: Vec::new(),
             metadata_presets: Vec::new(),
             arrangements: BTreeMap::new(),
             overlay_image: None,
@@ -901,6 +905,37 @@ fn path() -> Option<PathBuf> {
         return Some(p.into());
     }
     config_dir("Aurora Studio", "aurora-studio").map(|d| d.join("settings.json"))
+}
+
+/// Dedicated directory for user-managed `.xmp` / `.costyle` / `.copreset` presets
+/// (`%APPDATA%\Aurora Studio\presets` on Windows; overridable via `AURORA_PRESETS_DIR`).
+pub fn presets_dir() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("AURORA_PRESETS_DIR").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    config_dir("Aurora Studio", "aurora-studio").map(|d| d.join("presets"))
+}
+
+/// Standard install-adjacent presets folder (`<exe_dir>/presets`), populated by
+/// installers or portable bundles without touching user data in `%APPDATA%`.
+pub fn bundled_presets_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("presets")))
+        .filter(|d| d.is_dir())
+}
+
+/// Ensures [`presets_dir`] exists and opens it in the system file manager.
+pub fn open_presets_dir() -> Option<PathBuf> {
+    let dir = presets_dir()?;
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(&dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    Some(dir)
 }
 
 fn config_dir(windows: &str, unix: &str) -> Option<PathBuf> {

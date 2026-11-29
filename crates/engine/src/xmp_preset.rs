@@ -134,6 +134,46 @@ pub struct XmpPreset {
     // Color & curves
     pub hsl: XmpHsl,
     pub tone_curves: XmpToneCurves,
+
+    // Split toning / Color grading
+    pub split_toning_shadow_hue: Option<f32>,
+    pub split_toning_shadow_saturation: Option<f32>,
+    pub split_toning_highlight_hue: Option<f32>,
+    pub split_toning_highlight_saturation: Option<f32>,
+    pub color_grade_shadow_hue: Option<f32>,
+    pub color_grade_shadow_sat: Option<f32>,
+    pub color_grade_shadow_lum: Option<f32>,
+    pub color_grade_midtone_hue: Option<f32>,
+    pub color_grade_midtone_sat: Option<f32>,
+    pub color_grade_midtone_lum: Option<f32>,
+    pub color_grade_highlight_hue: Option<f32>,
+    pub color_grade_highlight_sat: Option<f32>,
+    pub color_grade_highlight_lum: Option<f32>,
+    pub color_grade_global_hue: Option<f32>,
+    pub color_grade_global_sat: Option<f32>,
+    pub color_grade_global_lum: Option<f32>,
+
+    // B&W mixer
+    pub gray_mixer_red: Option<f32>,
+    pub gray_mixer_yellow: Option<f32>,
+    pub gray_mixer_green: Option<f32>,
+    pub gray_mixer_aqua: Option<f32>,
+    pub gray_mixer_blue: Option<f32>,
+    pub gray_mixer_magenta: Option<f32>,
+
+    // Vignette & grain
+    pub vignette_amount: Option<f32>,
+    pub grain_amount: Option<f32>,
+    pub grain_size: Option<f32>,
+    pub grain_frequency: Option<f32>,
+
+    // Detail (sharpening & noise reduction)
+    pub sharpness: Option<f32>,
+    pub sharpen_radius: Option<f32>,
+    pub sharpen_detail: Option<f32>,
+    pub sharpen_edge_masking: Option<f32>,
+    pub luminance_smoothing: Option<f32>,
+    pub color_noise_reduction: Option<f32>,
 }
 
 impl XmpPreset {
@@ -147,6 +187,7 @@ impl XmpPreset {
     /// Parses a Lightroom `crs:` XMP preset from an XML string.
     /// Empty input returns default preset; malformed XML returns an error.
     pub fn parse(xml: &str) -> Result<Self> {
+        let xml = xml.trim_start_matches('\u{feff}');
         if xml.trim().is_empty() {
             return Ok(Self::default());
         }
@@ -243,6 +284,39 @@ impl XmpPreset {
             convert_to_grayscale: get_crs_bool(desc, "ConvertToGrayscale"),
             hsl,
             tone_curves,
+            split_toning_shadow_hue: get_crs_f32(desc, "SplitToningShadowHue"),
+            split_toning_shadow_saturation: get_crs_f32(desc, "SplitToningShadowSaturation"),
+            split_toning_highlight_hue: get_crs_f32(desc, "SplitToningHighlightHue"),
+            split_toning_highlight_saturation: get_crs_f32(desc, "SplitToningHighlightSaturation"),
+            color_grade_shadow_hue: get_crs_f32(desc, "ColorGradeShadowHue"),
+            color_grade_shadow_sat: get_crs_f32(desc, "ColorGradeShadowSat"),
+            color_grade_shadow_lum: get_crs_f32(desc, "ColorGradeShadowLum"),
+            color_grade_midtone_hue: get_crs_f32(desc, "ColorGradeMidtoneHue"),
+            color_grade_midtone_sat: get_crs_f32(desc, "ColorGradeMidtoneSat"),
+            color_grade_midtone_lum: get_crs_f32(desc, "ColorGradeMidtoneLum"),
+            color_grade_highlight_hue: get_crs_f32(desc, "ColorGradeHighlightHue"),
+            color_grade_highlight_sat: get_crs_f32(desc, "ColorGradeHighlightSat"),
+            color_grade_highlight_lum: get_crs_f32(desc, "ColorGradeHighlightLum"),
+            color_grade_global_hue: get_crs_f32(desc, "ColorGradeGlobalHue"),
+            color_grade_global_sat: get_crs_f32(desc, "ColorGradeGlobalSat"),
+            color_grade_global_lum: get_crs_f32(desc, "ColorGradeGlobalLum"),
+            gray_mixer_red: get_crs_f32(desc, "GrayMixerRed"),
+            gray_mixer_yellow: get_crs_f32(desc, "GrayMixerYellow"),
+            gray_mixer_green: get_crs_f32(desc, "GrayMixerGreen"),
+            gray_mixer_aqua: get_crs_f32(desc, "GrayMixerAqua"),
+            gray_mixer_blue: get_crs_f32(desc, "GrayMixerBlue"),
+            gray_mixer_magenta: get_crs_f32(desc, "GrayMixerMagenta"),
+            vignette_amount: get_crs_f32(desc, "PostCropVignetteAmount")
+                .or_else(|| get_crs_f32(desc, "VignetteAmount")),
+            grain_amount: get_crs_f32(desc, "GrainAmount"),
+            grain_size: get_crs_f32(desc, "GrainSize"),
+            grain_frequency: get_crs_f32(desc, "GrainFrequency"),
+            sharpness: get_crs_f32(desc, "Sharpness"),
+            sharpen_radius: get_crs_f32(desc, "SharpenRadius"),
+            sharpen_detail: get_crs_f32(desc, "SharpenDetail"),
+            sharpen_edge_masking: get_crs_f32(desc, "SharpenEdgeMasking"),
+            luminance_smoothing: get_crs_f32(desc, "LuminanceSmoothing"),
+            color_noise_reduction: get_crs_f32(desc, "ColorNoiseReduction"),
         })
     }
 
@@ -370,6 +444,96 @@ impl XmpPreset {
         }
         if let Some(ref pts) = self.tone_curves.blue {
             adj.curves.blue = scale_curve(pts, scale);
+        }
+
+        // Split toning / Color grading -> ColorBalance wheels
+        let map_wheel = |hue: Option<f32>, sat: Option<f32>, lum: Option<f32>| -> Option<crate::adjust::ColorWheel> {
+            if hue.is_none() && sat.is_none() && lum.is_none() {
+                return None;
+            }
+            Some(crate::adjust::ColorWheel {
+                hue: hue.unwrap_or(0.0).rem_euclid(360.0),
+                saturation: (sat.unwrap_or(0.0) / 100.0 * scale).clamp(0.0, 1.0),
+                lightness: (lum.unwrap_or(0.0) / 100.0 * scale).clamp(-1.0, 1.0),
+            })
+        };
+        if let Some(w) = map_wheel(
+            self.color_grade_shadow_hue.or(self.split_toning_shadow_hue),
+            self.color_grade_shadow_sat.or(self.split_toning_shadow_saturation),
+            self.color_grade_shadow_lum,
+        ) {
+            adj.color_balance.shadow = w;
+        }
+        if let Some(w) = map_wheel(
+            self.color_grade_midtone_hue,
+            self.color_grade_midtone_sat,
+            self.color_grade_midtone_lum,
+        ) {
+            adj.color_balance.midtone = w;
+        }
+        if let Some(w) = map_wheel(
+            self.color_grade_highlight_hue.or(self.split_toning_highlight_hue),
+            self.color_grade_highlight_sat.or(self.split_toning_highlight_saturation),
+            self.color_grade_highlight_lum,
+        ) {
+            adj.color_balance.highlight = w;
+        }
+        if let Some(w) = map_wheel(
+            self.color_grade_global_hue,
+            self.color_grade_global_sat,
+            self.color_grade_global_lum,
+        ) {
+            adj.color_balance.master = w;
+        }
+
+        // B&W mixer: [red, yellow, green, cyan, blue, magenta]
+        let gray = [
+            self.gray_mixer_red,
+            self.gray_mixer_yellow,
+            self.gray_mixer_green,
+            self.gray_mixer_aqua,
+            self.gray_mixer_blue,
+            self.gray_mixer_magenta,
+        ];
+        for (i, ch) in gray.iter().enumerate() {
+            if let Some(v) = ch {
+                adj.black_white.sensitivity[i] = (v * scale).clamp(-100.0, 100.0);
+            }
+        }
+
+        // Vignetting: LR -100..=100 -> Aurora -4..=4 EV
+        if let Some(v) = self.vignette_amount {
+            adj.vignetting.amount = (v / 25.0 * scale).clamp(-4.0, 4.0);
+        }
+
+        // Film grain
+        if let Some(v) = self.grain_amount {
+            adj.film_grain.impact = (v * scale).clamp(0.0, 100.0);
+        }
+        if let Some(v) = self.grain_size {
+            adj.film_grain.granularity = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = self.grain_frequency {
+            adj.film_grain.density = v.clamp(0.0, 100.0);
+        }
+
+        // Sharpening (LR Sharpness 0..=150, default 40 -> Aurora 0..=1000, default 160)
+        if let Some(v) = self.sharpness {
+            adj.sharpening.amount = (v * 4.0).clamp(0.0, 1000.0);
+        }
+        if let Some(v) = self.sharpen_radius {
+            adj.sharpening.radius = v.clamp(0.2, 2.5);
+        }
+        if let Some(v) = self.sharpen_edge_masking {
+            adj.sharpening.threshold = (v * 0.12).clamp(0.0, 12.0);
+        }
+
+        // Noise reduction
+        if let Some(v) = self.luminance_smoothing {
+            adj.noise_reduction.luminance = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = self.color_noise_reduction {
+            adj.noise_reduction.color = v.clamp(0.0, 100.0);
         }
 
         adj
@@ -586,5 +750,46 @@ mod tests {
         assert_eq!(adj.hdr.highlights, 0.0);
 
         assert!(XmpPreset::parse("<not-valid-xml").is_err());
+    }
+
+    #[test]
+    fn maps_split_toning_grain_vignette_bw_and_details() {
+        let xml = "\u{feff}<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">
+          <rdf:Description rdf:about=\"\" xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"
+            crs:ColorGradeShadowHue=\"220\"
+            crs:ColorGradeShadowSat=\"35\"
+            crs:ColorGradeShadowLum=\"-10\"
+            crs:SplitToningHighlightHue=\"45\"
+            crs:SplitToningHighlightSaturation=\"25\"
+            crs:PostCropVignetteAmount=\"-50\"
+            crs:GrainAmount=\"40\"
+            crs:GrainSize=\"30\"
+            crs:GrainFrequency=\"60\"
+            crs:Sharpness=\"60\"
+            crs:SharpenRadius=\"1.2\"
+            crs:LuminanceSmoothing=\"20\"
+            crs:ColorNoiseReduction=\"30\"
+            crs:ConvertToGrayscale=\"True\"
+            crs:GrayMixerRed=\"15\"
+            crs:GrayMixerBlue=\"-25\"/>
+        </rdf:RDF>";
+        let preset = XmpPreset::parse(xml).expect("parse extended xmp");
+        let adj = preset.to_adjustment_set();
+        assert!((adj.color_balance.shadow.hue - 220.0).abs() < 1e-4);
+        assert!((adj.color_balance.shadow.saturation - 0.35).abs() < 1e-4);
+        assert!((adj.color_balance.shadow.lightness - (-0.10)).abs() < 1e-4);
+        assert!((adj.color_balance.highlight.hue - 45.0).abs() < 1e-4);
+        assert!((adj.color_balance.highlight.saturation - 0.25).abs() < 1e-4);
+        assert!((adj.vignetting.amount - (-2.0)).abs() < 1e-4);
+        assert!((adj.film_grain.impact - 40.0).abs() < 1e-4);
+        assert!((adj.film_grain.granularity - 30.0).abs() < 1e-4);
+        assert!((adj.film_grain.density - 60.0).abs() < 1e-4);
+        assert!((adj.sharpening.amount - 240.0).abs() < 1e-4);
+        assert!((adj.sharpening.radius - 1.2).abs() < 1e-4);
+        assert!((adj.noise_reduction.luminance - 20.0).abs() < 1e-4);
+        assert!((adj.noise_reduction.color - 30.0).abs() < 1e-4);
+        assert!(adj.black_white.enabled);
+        assert!((adj.black_white.sensitivity[0] - 15.0).abs() < 1e-4);
+        assert!((adj.black_white.sensitivity[4] - (-25.0)).abs() < 1e-4);
     }
 }

@@ -136,13 +136,18 @@ fn styles_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> 
     let st = state.clone();
     let st_clear = state.clone();
     let st_import = state.clone();
+    let st_folder = state.clone();
+    let st_reload = state.clone();
+    let presets_tip = crate::state::presets_dir()
+        .map(|d| format!("{}: {}", t("Presets folder", "专用预设目录"), d.display()))
+        .unwrap_or_else(|| t("Open presets folder", "打开专用预设目录").to_string());
     let import_status = crate::contract::STYLE_IMPORT;
     let mut panel = ToolPanel::new(state, "styles", t("Styles and Presets", "风格与预设"))
         .modified(applied.is_some())
         .on_reset(move |_, cx| st_clear.update(cx, |s, cx| s.edit(t("Remove style", "移除风格"), |a| a.style = None, cx)))
-        // Capture One `.costyle` / `.copreset` files; built ahead of the engine (`planned::import_style`).
+        // Capture One `.costyle` / `.copreset` and Lightroom `.xmp` files; built ahead of the engine (`planned::import_style`).
         .child(
-            h_flex().px_3().pb_1().gap_2().items_center().child(
+            h_flex().px_3().pb_1().gap_2().items_center().flex_wrap().child(
                 Button::new("style-import")
                     .xsmall()
                     .outline()
@@ -157,6 +162,46 @@ fn styles_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> 
                             }
                         })
                         .detach();
+                    }),
+            )
+            .child(
+                Button::new("style-import-folder")
+                    .xsmall()
+                    .outline()
+                    .icon(Icon::new(IconName::FolderOpen))
+                    .label(t("Import Folder…", "导入文件夹…"))
+                    .on_click(move |_, _, cx| {
+                        let st = st_folder.clone();
+                        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
+                        cx.spawn(async move |cx| {
+                            if let Ok(Ok(Some(mut dirs))) = rx.await {
+                                if let Some(dir) = dirs.pop() {
+                                    st.update(cx, |s, cx| s.import_style_folder(dir, cx));
+                                }
+                            }
+                        })
+                        .detach();
+                    }),
+            )
+            .child(
+                Button::new("style-open-dir")
+                    .xsmall()
+                    .outline()
+                    .icon(Icon::new(IconName::Folder))
+                    .label(t("Presets Folder", "打开预设目录"))
+                    .tooltip(presets_tip)
+                    .on_click(move |_, _, _| {
+                        crate::state::open_presets_dir();
+                    }),
+            )
+            .child(
+                Button::new("style-reload-dir")
+                    .xsmall()
+                    .outline()
+                    .icon(Icon::new(IconName::Redo))
+                    .label(t("Reload", "刷新"))
+                    .on_click(move |_, _, cx| {
+                        st_reload.update(cx, |s, cx| s.reload_presets_dir(cx));
                     }),
             )
             .when(!crate::planned::STYLE_IMPORT_READY, |d| d.child(div().text_xs().text_color(p.warning).child(import_status.chip().unwrap_or_default()))),

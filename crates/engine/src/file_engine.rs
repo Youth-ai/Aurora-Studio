@@ -4982,9 +4982,15 @@ impl ImageEngine for FileEngine {
                 .filter(|n| !n.trim().is_empty())
                 .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
                 .unwrap_or_else(|| "Lightroom preset".into());
+            let group = preset
+                .group
+                .clone()
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .unwrap_or_else(|| "Imported".into());
             StyleInfo {
                 name,
-                group: "Imported".into(),
+                group,
                 adjustments: preset.to_adjustment_set(),
                 source: Some(path.to_path_buf()),
                 has_look: false,
