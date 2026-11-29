@@ -10,6 +10,10 @@
 //   nvcc -std=c++17 -O3 -fmad=false -gencode arch=compute_89,code=sm_89 -ptx ^
 //        pixel_fusion.cu -o pixel_fusion.ptx
 //
+// Multi-architecture builds (Turing sm_75, Ampere sm_80/sm_86, Ada sm_89, plus
+// forward-compatible compute_89 PTX for Blackwell and later) go through
+// `scripts/build_cuda_ptx.ps1`, which also enforces `-fmad=false`.
+//
 // Do NOT add --use_fast_math and do not lower `-fmad`. `sqrt` must stay
 // correctly rounded (`__fsqrt_rn`) and `roundf` (ties away from zero) is the
 // rounding `quantize_u8` uses.
@@ -224,6 +228,15 @@ __device__ __forceinline__ uchar4 pf_apply_chain(uchar4 px,
   return px;
 }
 
+// Two pixels per thread: one 8-byte `uint2` load/store, used only when the
+// window fits and `(row + x0)` is even, i.e. the address is 8-byte aligned.
+union PfPacked2 {
+  uint2 vector;
+  unsigned char bytes[8];
+};
+
+// Four pixels per thread: one 16-byte `uint4` load/store, used only when the
+// window fits and `(row + x0)` is a multiple of four (16-byte aligned).
 union PfPacked4 {
   uint4 vector;
   unsigned char bytes[16];
@@ -260,10 +273,11 @@ extern "C" __global__ void pixel_fusion_kernel(
   const int row = y * uniforms.width;
 
   // 16-byte path: four pixels per thread, only when the 4-pixel window stays
-  // inside the row and the `uint4` load/store is 16-byte aligned.
-  const bool vectorised =
+  // inside the row and the `uint4` load/store is 16-byte aligned. Alpha rides
+  // along in the packed word and each `pf_apply_chain` preserves it.
+  const bool vectorised4 =
       vec == 4 && (x0 + 4) <= uniforms.width && (((row + x0) & 3) == 0);
-  if (vectorised) {
+  if (vectorised4) {
     PfPacked4 packed;
     packed.vector = *reinterpret_cast<const uint4*>(src + row + x0);
     pf_apply_chain_bytes(packed.bytes + 0, uniforms, lut_blob);
@@ -274,6 +288,20 @@ extern "C" __global__ void pixel_fusion_kernel(
     return;
   }
 
+  // 8-byte path: two pixels per thread, same guards at 8-byte alignment.
+  const bool vectorised2 =
+      vec == 2 && (x0 + 2) <= uniforms.width && (((row + x0) & 1) == 0);
+  if (vectorised2) {
+    PfPacked2 packed;
+    packed.vector = *reinterpret_cast<const uint2*>(src + row + x0);
+    pf_apply_chain_bytes(packed.bytes + 0, uniforms, lut_blob);
+    pf_apply_chain_bytes(packed.bytes + 4, uniforms, lut_blob);
+    *reinterpret_cast<uint2*>(dst + row + x0) = packed.vector;
+    return;
+  }
+
+  // Scalar fallback: covers vec == 1, any misaligned window, and the tail of a
+  // row narrower than the vector width. Every pixel is written exactly once.
   for (int k = 0; k < vec; ++k) {
     const int x = x0 + k;
     if (x >= uniforms.width) return;

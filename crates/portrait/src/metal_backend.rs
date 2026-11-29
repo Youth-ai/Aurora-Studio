@@ -34,10 +34,28 @@ pub const PIXEL_FUSION_ENTRY: &str = "pixel_fusion";
 /// Exact refusal string used on every non-Apple host.
 pub const METAL_UNAVAILABLE: &str = "Metal requires macOS/iOS";
 
-/// Byte layout of the `PixelFusionParams` struct in `pixel_fusion.metal`.
+/// Byte layout of the legacy 52-byte `PixelFusionParams` struct.
+///
+/// This symbol is kept for `sycl_openvino_backend.rs`, which still consumes the
+/// fixed `stage_mask` block until its own migration. The Metal kernel itself
+/// now uses [`PIXEL_FUSION_UNIFORMS_BYTES`].
 pub const PIXEL_FUSION_PARAMS_BYTES: usize = 52;
 
-/// Stage bits shared with the HIP adapter; must stay in sync with both shaders.
+/// Deepest ordered chain the descriptor array can hold (`PixelFusionOp[16]`).
+pub const PIXEL_FUSION_MAX_OPS: usize = 16;
+
+/// Size of one `PixelFusionOp` descriptor: `kind`, `arg0`, `arg1`, `p0`, `p1`.
+pub const PIXEL_FUSION_OP_BYTES: usize = 20;
+
+/// Size of the ordered `PixelFusionUniforms` argument block:
+/// `width`, `height`, `op_count`, `vec_load` and `PIXEL_FUSION_MAX_OPS` ops.
+pub const PIXEL_FUSION_UNIFORMS_BYTES: usize =
+    16 + PIXEL_FUSION_MAX_OPS * PIXEL_FUSION_OP_BYTES;
+
+const _: () = assert!(PIXEL_FUSION_UNIFORMS_BYTES == 336);
+
+/// Legacy stage bits shared with the pre-P0-02 HIP/SYCL adapters; the Metal
+/// and HIP shaders no longer read a stage mask.
 pub mod stage_bits {
     pub const BRIGHTNESS: u32 = 1 << 0;
     pub const WHITEN: u32 = 1 << 1;
@@ -374,7 +392,9 @@ impl MetalComputeBackend {
     /// or pipeline is missing.
     ///
     /// The kernel is compiled with fast-math contraction disabled and binds a
-    /// 52-byte `PixelFusionParams` plus the four buffers declared in the MSL.
+    /// 336-byte `PixelFusionUniforms` plus source, destination and the real LUT
+    /// blob (`[[buffer(3)]]`). The device, queue and pipeline come from the
+    /// process-level Metal context so repeated opens share one context.
     pub fn open() -> Result<Self, ComputeError> {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -578,35 +598,41 @@ impl ComputeBackend for MetalComputeBackend {
         }
         input.validate().map_err(ComputeError::InvalidImage)?;
         let pipeline = self.get_or_compile_pipeline(fusion)?;
-        let mut params = fusion_params(fusion);
-        params[0..4].copy_from_slice(&input.width.to_le_bytes());
-        params[4..8].copy_from_slice(&input.height.to_le_bytes());
+        let (params, lut_blob) = encode_fusion_ops(input.width, input.height, fusion)?;
         let byte_len = input.pixels.len();
 
-        let src = self.allocate_buffer(byte_len, BufferUsage::StorageRead)?;
-        let dst = self.allocate_buffer(byte_len, BufferUsage::StorageWrite)?;
-        self.upload_buffer(src, &input.pixels)?;
-        let source = self
-            .active
-            .get(&src)
-            .ok_or(ComputeError::BufferNotFound(src))?
-            .data
-            .clone();
-        let mut output = vec![0u8; byte_len];
-
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        {
+        let out_pixels = {
+            let mut output = vec![0u8; byte_len];
             let device = self.ready()?;
-            device.dispatch(&params, &source, &mut output)?;
-        }
+            let reused = device.dispatch_reused(&params, &lut_blob, &input.pixels, &mut output)?;
+            if reused {
+                self.reuses = self.reuses.saturating_add(1);
+            } else {
+                self.allocations = self.allocations.saturating_add(1);
+            }
+            output
+        };
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-        let _ = (&params, &source);
-
-        self.upload_buffer(dst, &output)?;
-        let out_pixels = self.download_buffer(dst)?;
-        self.release_buffer(src)?;
-        self.release_buffer(dst)?;
-        self.synchronize()?;
+        let out_pixels = {
+            let src = self.allocate_buffer(byte_len, BufferUsage::StorageRead)?;
+            let dst = self.allocate_buffer(byte_len, BufferUsage::StorageWrite)?;
+            self.upload_buffer(src, &input.pixels)?;
+            let source = self
+                .active
+                .get(&src)
+                .ok_or(ComputeError::BufferNotFound(src))?
+                .data
+                .clone();
+            let output = vec![0u8; byte_len];
+            let _ = (&params, &lut_blob, &source);
+            self.upload_buffer(dst, &output)?;
+            let out_pixels = self.download_buffer(dst)?;
+            self.release_buffer(src)?;
+            self.release_buffer(dst)?;
+            self.synchronize()?;
+            out_pixels
+        };
 
         let receipt = ExecutionReceipt {
             backend: Backend::Metal,
@@ -646,9 +672,63 @@ impl ComputeBackend for MetalComputeBackend {
     }
 }
 
-/// Deterministic encoding of the fused stage list into the 52-byte MSL/HIP
-/// uniform block. LUT payloads are not encoded here; a real dispatch supplies
-/// them as separate buffers.
+/// Encodes an ordered fusion into the 336-byte `PixelFusionUniforms` block and
+/// the packed `lut_blob` that the Metal/HIP/CUDA kernels share.
+///
+/// The descriptor array and the blob are produced by
+/// [`crate::cuda_backend::encode_stages`], so the op order, the per-parameter
+/// clamping and every LUT offset (byte offset for `Lut1D`, float offset plus
+/// cube size for `Lut3D`) are identical to the verified CUDA ABI. Every stage is
+/// kept, including repeated kinds, and a chain without LUTs still uploads a
+/// 4-byte readable blob.
+///
+/// Layout of the returned block (little-endian, align 4):
+///
+/// ```text
+///   0  width      i32
+///   4  height     i32
+///   8  op_count   i32
+///  12  vec_load   i32   (1: one pixel per thread for this adapter)
+///  16  ops[0]     kind i32, arg0 i32, arg1 i32, p0 f32, p1 f32   (20 bytes)
+///  ...  ops[1 .. 16]
+/// 336  end
+/// ```
+pub fn encode_fusion_ops(
+    width: u32,
+    height: u32,
+    fusion: &PixelStageFusion,
+) -> Result<([u8; PIXEL_FUSION_UNIFORMS_BYTES], Vec<u8>), ComputeError> {
+    let width = i32::try_from(width)
+        .map_err(|_| ComputeError::InvalidParameter("image width exceeds i32"))?;
+    let height = i32::try_from(height)
+        .map_err(|_| ComputeError::InvalidParameter("image height exceeds i32"))?;
+
+    // Shares the clamped descriptors and absolute LUT offsets with CUDA.
+    let (ops, lut_blob) = crate::cuda_backend::encode_stages(fusion)?;
+    debug_assert!(ops.len() <= PIXEL_FUSION_MAX_OPS);
+
+    let mut bytes = [0u8; PIXEL_FUSION_UNIFORMS_BYTES];
+    bytes[0..4].copy_from_slice(&width.to_le_bytes());
+    bytes[4..8].copy_from_slice(&height.to_le_bytes());
+    bytes[8..12].copy_from_slice(&(ops.len() as i32).to_le_bytes());
+    // One pixel per thread: `MetalDevice::dispatch` launches one thread per
+    // pixel, while the shader still accepts 1..=4 like the CUDA twin.
+    bytes[12..16].copy_from_slice(&1i32.to_le_bytes());
+    for (index, op) in ops.iter().enumerate() {
+        let base = 16 + index * PIXEL_FUSION_OP_BYTES;
+        bytes[base..base + 4].copy_from_slice(&op.kind.to_le_bytes());
+        bytes[base + 4..base + 8].copy_from_slice(&op.arg0.to_le_bytes());
+        bytes[base + 8..base + 12].copy_from_slice(&op.arg1.to_le_bytes());
+        bytes[base + 12..base + 16].copy_from_slice(&op.p0.to_le_bytes());
+        bytes[base + 16..base + 20].copy_from_slice(&op.p1.to_le_bytes());
+    }
+    Ok((bytes, lut_blob))
+}
+
+/// Legacy deterministic encoding of the fused stage list into the 52-byte
+/// stage-mask block. Retained only so `sycl_openvino_backend.rs` keeps
+/// compiling until its migration to [`encode_fusion_ops`]; the Metal and HIP
+/// kernels no longer read this layout.
 pub fn fusion_params(fusion: &PixelStageFusion) -> [u8; PIXEL_FUSION_PARAMS_BYTES] {
     let mut bytes = [0u8; PIXEL_FUSION_PARAMS_BYTES];
     let mut mask = 0u32;
@@ -716,6 +796,7 @@ mod apple {
 
     use super::*;
     use std::ffi::{CString, c_char, c_void};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     const RTLD_NOW: i32 = 2;
     const UNIFIED_MEMORY_SELECTOR: &str = "hasUnifiedMemory";
@@ -877,9 +958,10 @@ mod apple {
         }
 
         unsafe fn get_bytes(&self, buffer: *mut c_void, dst: *mut u8, len: usize) {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u8, usize) =
-                std::mem::transmute(self.send);
-            send(buffer, self.selector("getBytes:length:"), dst, len)
+            let contents = self.ptr0(buffer, "contents") as *const u8;
+            if !contents.is_null() && len > 0 {
+                std::ptr::copy_nonoverlapping(contents, dst, len);
+            }
         }
 
         unsafe fn dispatch_groups(
@@ -888,17 +970,32 @@ mod apple {
             groups: [usize; 3],
             threads: [usize; 3],
         ) {
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct MtlSize {
+                width: usize,
+                height: usize,
+                depth: usize,
+            }
             let send: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_void,
-                [usize; 3],
-                [usize; 3],
+                MtlSize,
+                MtlSize,
             ) = std::mem::transmute(self.send);
             send(
                 encoder,
                 self.selector("dispatchThreadgroups:threadsPerThreadgroup:"),
-                groups,
-                threads,
+                MtlSize {
+                    width: groups[0],
+                    height: groups[1],
+                    depth: groups[2],
+                },
+                MtlSize {
+                    width: threads[0],
+                    height: threads[1],
+                    depth: threads[2],
+                },
             )
         }
 
@@ -978,17 +1075,66 @@ mod apple {
         }
     }
 
-    pub struct MetalDevice {
+    struct MetalBufferSlot {
+        buffer: Owned,
+        capacity: usize,
+    }
+
+    #[derive(Default)]
+    struct MetalBufferPool {
+        src: Option<MetalBufferSlot>,
+        dst: Option<MetalBufferSlot>,
+        params: Option<MetalBufferSlot>,
+        lut: Option<MetalBufferSlot>,
+    }
+
+    impl MetalBufferPool {
+        unsafe fn ensure_slot(
+            slot: &mut Option<MetalBufferSlot>,
+            lib: Lib,
+            device: *mut c_void,
+            need: usize,
+            mode: usize,
+            label: &'static str,
+        ) -> Result<(*mut c_void, bool), ComputeError> {
+            let cap = need.max(4);
+            if let Some(existing) = slot.as_ref() {
+                if existing.capacity >= cap {
+                    return Ok((existing.buffer.ptr, true));
+                }
+            }
+            let raw = unsafe { lib.new_zero_buffer(device, cap, mode) };
+            let buffer = unsafe { Owned::adopt(lib, raw) }.ok_or(ComputeError::BackendUnavailable(label))?;
+            let ptr = buffer.ptr;
+            *slot = Some(MetalBufferSlot {
+                buffer,
+                capacity: cap,
+            });
+            Ok((ptr, false))
+        }
+    }
+
+    /// One process-wide Metal device, command queue and compiled
+    /// `pixel_fusion` pipeline.
+    pub struct MetalContext {
         lib: Lib,
         device: Owned,
         queue: Owned,
         pipeline: Owned,
         pub unified: bool,
         pub limits: MetalLimits,
+        buffer_pool: Mutex<MetalBufferPool>,
     }
 
-    impl MetalDevice {
-        pub fn open() -> Result<Self, ComputeError> {
+    // SAFETY: MTLDevice, MTLCommandQueue and MTLComputePipelineState are
+    // documented thread-safe, and `dispatch` creates a fresh command buffer and
+    // encoder for every call, so the cached handles are only shared for reads.
+    // The cached objects are released at process exit.
+    unsafe impl Send for MetalContext {}
+    unsafe impl Sync for MetalContext {}
+
+    impl MetalContext {
+        fn open() -> Result<Arc<Self>, ComputeError> {
             let lib = Lib::load().ok_or(ComputeError::BackendUnavailable(
                 "Metal frameworks could not be loaded",
             ))?;
@@ -1029,9 +1175,18 @@ mod apple {
                 )
                 .ok_or(ComputeError::BackendUnavailable("pixel_fusion MSL compile failed"))?;
                 let name = CString::new(PIXEL_FUSION_ENTRY).expect("entry has no NUL");
+                let ns_name = Owned::retain(
+                    lib,
+                    lib.ptr1(
+                        lib.class("NSString"),
+                        "stringWithUTF8String:",
+                        name.as_ptr() as *mut c_void,
+                    ),
+                )
+                .ok_or(ComputeError::BackendUnavailable("NSString function name allocation failed"))?;
                 let function = Owned::adopt(
                     lib,
-                    lib.ptr1(library.ptr, "newFunctionWithName:", name.as_ptr() as *mut c_void),
+                    lib.ptr1(library.ptr, "newFunctionWithName:", ns_name.ptr),
                 )
                 .ok_or(ComputeError::BackendUnavailable("pixel_fusion entry missing"))?;
                 error = std::ptr::null_mut();
@@ -1062,23 +1217,75 @@ mod apple {
                         "Metal pipeline reported invalid threadgroup limits",
                     ));
                 }
-                Ok(Self {
+                Ok(Arc::new(Self {
                     lib,
                     device,
                     queue,
                     pipeline,
                     unified,
                     limits,
-                })
+                    buffer_pool: Mutex::new(MetalBufferPool::default()),
+                }))
             }
+        }
+    }
+
+    /// Process-level Metal context cache (P0-05).
+    ///
+    /// A successful open is stored once and shared by every adapter; a failed
+    /// open is not cached, so a later call can retry if the runtime appears.
+    static METAL_CONTEXT: OnceLock<Mutex<Option<Arc<MetalContext>>>> = OnceLock::new();
+
+    /// Returns the shared Metal context, opening it on first use.
+    pub fn shared_context() -> Result<Arc<MetalContext>, ComputeError> {
+        let slot = METAL_CONTEXT.get_or_init(|| Mutex::new(None));
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(context) = guard.as_ref() {
+            return Ok(Arc::clone(context));
+        }
+        let context = MetalContext::open()?;
+        *guard = Some(Arc::clone(&context));
+        Ok(context)
+    }
+
+    pub struct MetalDevice {
+        context: Arc<MetalContext>,
+    }
+
+    impl std::ops::Deref for MetalDevice {
+        type Target = MetalContext;
+
+        fn deref(&self) -> &MetalContext {
+            &self.context
+        }
+    }
+
+    impl MetalDevice {
+        pub fn open() -> Result<Self, ComputeError> {
+            Ok(Self {
+                context: shared_context()?,
+            })
         }
 
         pub fn dispatch(
             &self,
-            params: &[u8; PIXEL_FUSION_PARAMS_BYTES],
+            params: &[u8; PIXEL_FUSION_UNIFORMS_BYTES],
+            lut_blob: &[u8],
             src: &[u8],
             dst: &mut [u8],
         ) -> Result<(), ComputeError> {
+            self.dispatch_reused(params, lut_blob, src, dst).map(|_| ())
+        }
+
+        pub fn dispatch_reused(
+            &self,
+            params: &[u8; PIXEL_FUSION_UNIFORMS_BYTES],
+            lut_blob: &[u8],
+            src: &[u8],
+            dst: &mut [u8],
+        ) -> Result<bool, ComputeError> {
             if src.len() != dst.len() || src.len() % 4 != 0 {
                 return Err(ComputeError::BufferSizeMismatch {
                     expected: src.len(),
@@ -1086,29 +1293,61 @@ mod apple {
                 });
             }
             let _pool = Pool::new(self.lib);
-            let image_mode = storage_mode_for(self.unified, false).as_metal_option();
-            let staging_mode = storage_mode_for(self.unified, true).as_metal_option();
+            let shared_mode = storage_mode_for(self.unified, true).as_metal_option();
+            let lut_fallback = [0u8; 4];
+            let lut = if lut_blob.len() >= 4 {
+                lut_blob
+            } else {
+                &lut_fallback[..]
+            };
             unsafe {
-                let src_buffer = Owned::adopt(self.lib, self.lib.new_buffer(self.device.ptr, src, image_mode))
-                    .ok_or(ComputeError::BackendUnavailable("source buffer allocation failed"))?;
-                let dst_buffer = Owned::adopt(
+                let mut cache = self
+                    .buffer_pool
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (src_ptr, src_reused) = MetalBufferPool::ensure_slot(
+                    &mut cache.src,
                     self.lib,
-                    self.lib.new_zero_buffer(self.device.ptr, dst.len(), image_mode),
-                )
-                .ok_or(ComputeError::BackendUnavailable("destination buffer allocation failed"))?;
-                let params_buffer = Owned::adopt(
+                    self.device.ptr,
+                    src.len(),
+                    shared_mode,
+                    "source buffer allocation failed",
+                )?;
+                let (dst_ptr, dst_reused) = MetalBufferPool::ensure_slot(
+                    &mut cache.dst,
                     self.lib,
-                    self.lib.new_buffer(self.device.ptr, params, staging_mode),
-                )
-                .ok_or(ComputeError::BackendUnavailable("parameter buffer allocation failed"))?;
-                // The MSL declares two LUT buffers at indices 3 and 4. The
-                // point-op path binds zero-length placeholders to keep the
-                // argument table complete.
-                let lut_placeholder = Owned::adopt(
+                    self.device.ptr,
+                    dst.len(),
+                    shared_mode,
+                    "destination buffer allocation failed",
+                )?;
+                let (params_ptr, _) = MetalBufferPool::ensure_slot(
+                    &mut cache.params,
                     self.lib,
-                    self.lib.new_buffer(self.device.ptr, &[0u8; 4], staging_mode),
-                )
-                .ok_or(ComputeError::BackendUnavailable("LUT placeholder allocation failed"))?;
+                    self.device.ptr,
+                    params.len(),
+                    shared_mode,
+                    "parameter buffer allocation failed",
+                )?;
+                let (lut_ptr, _) = MetalBufferPool::ensure_slot(
+                    &mut cache.lut,
+                    self.lib,
+                    self.device.ptr,
+                    lut.len(),
+                    shared_mode,
+                    "LUT buffer allocation failed",
+                )?;
+
+                let write_shared = |buf: *mut c_void, data: &[u8]| {
+                    let ptr = self.lib.ptr0(buf, "contents") as *mut u8;
+                    if !ptr.is_null() && !data.is_empty() {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                    }
+                };
+                write_shared(params_ptr, params);
+                write_shared(src_ptr, src);
+                write_shared(lut_ptr, lut);
+
                 let command =
                     Owned::retain(self.lib, self.lib.ptr0(self.queue.ptr, "commandBuffer"))
                         .ok_or(ComputeError::BackendUnavailable("commandBuffer failed"))?;
@@ -1121,43 +1360,35 @@ mod apple {
                 self.lib.buffer_at_index(
                     encoder.ptr,
                     "setBuffer:offset:atIndex:",
-                    params_buffer.ptr,
+                    params_ptr,
                     0,
                     0,
                 );
                 self.lib.buffer_at_index(
                     encoder.ptr,
                     "setBuffer:offset:atIndex:",
-                    src_buffer.ptr,
+                    src_ptr,
                     0,
                     1,
                 );
                 self.lib.buffer_at_index(
                     encoder.ptr,
                     "setBuffer:offset:atIndex:",
-                    dst_buffer.ptr,
+                    dst_ptr,
                     0,
                     2,
                 );
                 self.lib.buffer_at_index(
                     encoder.ptr,
                     "setBuffer:offset:atIndex:",
-                    lut_placeholder.ptr,
+                    lut_ptr,
                     0,
                     3,
-                );
-                self.lib.buffer_at_index(
-                    encoder.ptr,
-                    "setBuffer:offset:atIndex:",
-                    lut_placeholder.ptr,
-                    0,
-                    4,
                 );
                 let pixel_count = u32::try_from(src.len() / 4).map_err(|_| {
                     ComputeError::BackendUnavailable("pixel count exceeds Metal 32-bit dispatch")
                 })?;
                 let (groups, threads) = self.limits.grid(pixel_count, 1);
-                // Dispatch 1D: the shader indexes pixels with a single gid.
                 self.lib.dispatch_groups(
                     encoder.ptr,
                     [groups as usize, 1, 1],
@@ -1171,8 +1402,8 @@ mod apple {
                 if status != 4 || !error.is_null() {
                     return Err(ComputeError::BackendUnavailable("Metal command failed"));
                 }
-                self.lib.get_bytes(dst_buffer.ptr, dst.as_mut_ptr(), dst.len());
-                Ok(())
+                self.lib.get_bytes(dst_ptr, dst.as_mut_ptr(), dst.len());
+                Ok(src_reused && dst_reused)
             }
         }
     }
@@ -1214,16 +1445,37 @@ mod tests {
         assert!(PIXEL_FUSION_MSL.contains("kernel void pixel_fusion"));
         assert!(PIXEL_FUSION_MSL.contains("#pragma clang fp contract(off)"));
         assert!(PIXEL_FUSION_MSL.contains("[[buffer(0)]]"));
-        assert!(PIXEL_FUSION_MSL.contains("[[buffer(4)]]"));
+        assert!(PIXEL_FUSION_MSL.contains("[[buffer(3)]]"));
         assert!(PIXEL_FUSION_MSL.contains("thread_position_in_grid"));
         assert_eq!(PIXEL_FUSION_MSL.matches("kernel void ").count(), 1);
-        assert!(PIXEL_FUSION_MSL.contains("sizeof(PixelFusionParams) == 52"));
+        assert!(PIXEL_FUSION_MSL.contains("sizeof(PixelFusionOp) == 20"));
+        assert!(PIXEL_FUSION_MSL.contains("sizeof(PixelFusionUniforms) == 336"));
         assert_eq!(PIXEL_FUSION_ENTRY, "pixel_fusion");
     }
 
     #[test]
-    fn params_block_encodes_stage_mask_and_float_values() {
+    fn both_shaders_execute_ordered_ops_and_drop_the_stage_mask() {
+        for source in [PIXEL_FUSION_MSL, crate::hip_backend::PIXEL_FUSION_HIP] {
+            assert!(source.contains("sizeof(PixelFusionOp) == 20"));
+            assert!(source.contains("sizeof(PixelFusionUniforms) == 336"));
+            assert!(source.contains("u.op_count"));
+            assert!(source.contains("u.ops[i]"));
+            assert!(source.contains("PF_LUT1D"));
+            assert!(source.contains("PF_LUT3D"));
+            assert!(source.contains("lut_blob"));
+            assert!(source.contains("op.arg0 < 0"));
+            assert!(source.contains("op.arg1 < 2"));
+            // No fixed bitmask is consulted any more.
+            assert!(!source.contains("stage_mask"));
+        }
+    }
+
+    #[test]
+    fn legacy_fusion_params_still_encodes_stage_mask_for_sycl() {
+        // P0-01 keeps the old symbol alive so `sycl_openvino_backend.rs`
+        // compiles unchanged. It is not fed to the rewritten Metal/HIP kernels.
         let bytes = fusion_params(&fusion());
+        assert_eq!(bytes.len(), PIXEL_FUSION_PARAMS_BYTES);
         assert_eq!(&bytes[0..4], &1u32.to_le_bytes());
         assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
         let mask = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
@@ -1234,6 +1486,306 @@ mod tests {
         assert_eq!(f32::from_le_bytes(bytes[28..32].try_into().unwrap()), 0.25);
         assert_eq!(f32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0.5);
         assert_eq!(f32::from_le_bytes(bytes[48..52].try_into().unwrap()), -0.25);
+    }
+
+    const OP_BRIGHTNESS: i32 = 0;
+    const OP_WHITEN: i32 = 1;
+    const OP_ROSY: i32 = 2;
+    const OP_TEMPERATURE: i32 = 3;
+    const OP_SATURATION: i32 = 4;
+    const OP_LUT1D: i32 = 5;
+    const OP_LUT3D: i32 = 6;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct DecodedOp {
+        kind: i32,
+        arg0: i32,
+        arg1: i32,
+        p0: f32,
+        p1: f32,
+    }
+
+    fn decode_op(bytes: &[u8; PIXEL_FUSION_UNIFORMS_BYTES], index: usize) -> DecodedOp {
+        let base = 16 + index * PIXEL_FUSION_OP_BYTES;
+        DecodedOp {
+            kind: i32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()),
+            arg0: i32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()),
+            arg1: i32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()),
+            p0: f32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()),
+            p1: f32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()),
+        }
+    }
+
+    fn decode_header(bytes: &[u8; PIXEL_FUSION_UNIFORMS_BYTES]) -> (i32, i32, i32, i32) {
+        (
+            i32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            i32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            i32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            i32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+        )
+    }
+
+    fn ramp_lut1d(bias: u8) -> crate::compute_backend::PixelOp {
+        use crate::compute_backend::PixelOp;
+        let mut r = Box::new([0u8; 256]);
+        let mut g = Box::new([0u8; 256]);
+        let mut b = Box::new([0u8; 256]);
+        for i in 0..256 {
+            r[i] = (i as u32 + bias as u32) as u8;
+            g[i] = 255u8.wrapping_sub(i as u8);
+            b[i] = (i as u32 * 2) as u8;
+        }
+        PixelOp::Lut1D { r, g, b }
+    }
+
+    fn warm_lut3d(size: usize) -> crate::compute_backend::PixelOp {
+        use crate::compute_backend::PixelOp;
+        let scale = 1.0 / (size - 1) as f32;
+        let mut table = Vec::with_capacity(size * size * size);
+        for bi in 0..size {
+            for gi in 0..size {
+                for ri in 0..size {
+                    table.push([ri as f32 * scale, gi as f32 * scale, bi as f32 * scale]);
+                }
+            }
+        }
+        PixelOp::Lut3D { size, table }
+    }
+
+    fn expected_descriptor(
+        op: &crate::compute_backend::PixelOp,
+    ) -> (i32, i32, f32, f32) {
+        use crate::compute_backend::PixelOp;
+        match op {
+            PixelOp::Brightness { delta } => {
+                (OP_BRIGHTNESS, 0, delta.clamp(-1.0, 1.0), 0.0)
+            }
+            PixelOp::Whiten { strength } => (OP_WHITEN, 0, strength.clamp(0.0, 1.0), 0.0),
+            PixelOp::Rosy { strength } => (OP_ROSY, 0, strength.clamp(0.0, 1.0), 0.0),
+            PixelOp::Temperature { warmth, tint } => (
+                OP_TEMPERATURE,
+                0,
+                warmth.clamp(-1.0, 1.0),
+                tint.clamp(-1.0, 1.0),
+            ),
+            PixelOp::Saturation { amount } => {
+                (OP_SATURATION, 0, amount.clamp(-1.0, 1.0), 0.0)
+            }
+            PixelOp::Lut1D { .. } => (OP_LUT1D, 0, 0.0, 0.0),
+            PixelOp::Lut3D { size, .. } => (OP_LUT3D, *size as i32, 0.0, 0.0),
+        }
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut value = *state;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        *state = value;
+        value
+    }
+
+    fn permutation_seed_ops() -> Vec<crate::compute_backend::PixelOp> {
+        use crate::compute_backend::PixelOp;
+        vec![
+            PixelOp::Brightness { delta: 0.11 },
+            PixelOp::Whiten { strength: 0.21 },
+            PixelOp::Rosy { strength: 0.31 },
+            PixelOp::Temperature {
+                warmth: 0.41,
+                tint: -0.51,
+            },
+            PixelOp::Saturation { amount: 0.61 },
+            ramp_lut1d(3),
+            warm_lut3d(2),
+            PixelOp::Brightness { delta: -0.71 },
+            PixelOp::Rosy { strength: 0.81 },
+        ]
+    }
+
+    #[test]
+    fn encode_fusion_ops_keeps_order_repeats_and_independent_parameters() {
+        use crate::compute_backend::PixelOp;
+        let fusion = PixelStageFusion::from_stages(vec![
+            PixelOp::Brightness { delta: 0.10 },
+            PixelOp::Whiten { strength: 0.40 },
+            PixelOp::Brightness { delta: 0.20 },
+            ramp_lut1d(7),
+            warm_lut3d(3),
+            PixelOp::Brightness { delta: 0.30 },
+        ])
+        .unwrap();
+        let (bytes, blob) = encode_fusion_ops(37, 23, &fusion).unwrap();
+
+        assert_eq!(bytes.len(), PIXEL_FUSION_UNIFORMS_BYTES);
+        assert_eq!(decode_header(&bytes), (37, 23, 6, 1));
+        let kinds: Vec<i32> = (0..6).map(|i| decode_op(&bytes, i).kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                OP_BRIGHTNESS,
+                OP_WHITEN,
+                OP_BRIGHTNESS,
+                OP_LUT1D,
+                OP_LUT3D,
+                OP_BRIGHTNESS
+            ]
+        );
+        // Three Brightness stages, three different deltas.
+        assert_eq!(decode_op(&bytes, 0).p0, 0.10);
+        assert_eq!(decode_op(&bytes, 2).p0, 0.20);
+        assert_eq!(decode_op(&bytes, 5).p0, 0.30);
+        assert_eq!(decode_op(&bytes, 4).arg1, 3);
+        assert_eq!(decode_op(&bytes, 4).arg0, (768 / 4) as i32);
+        assert!(!blob.is_empty());
+    }
+
+    #[test]
+    fn encode_fusion_ops_survives_random_permutations_with_repeats() {
+        let base = permutation_seed_ops();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..32 {
+            let mut shuffled = base.clone();
+            for i in (1..shuffled.len()).rev() {
+                let j = (xorshift(&mut state) as usize) % (i + 1);
+                shuffled.swap(i, j);
+            }
+            let fusion = PixelStageFusion::from_stages(shuffled.clone()).unwrap();
+            let (bytes, blob) = encode_fusion_ops(11, 12, &fusion).unwrap();
+
+            assert_eq!(decode_header(&bytes), (11, 12, shuffled.len() as i32, 1));
+            let mut cursor = 0usize;
+            for (index, op) in shuffled.iter().enumerate() {
+                let decoded = decode_op(&bytes, index);
+                let (kind, arg1, p0, p1) = expected_descriptor(op);
+                assert_eq!(decoded.kind, kind, "stage {index}");
+                assert_eq!(decoded.arg1, arg1, "stage {index}");
+                assert_eq!(decoded.p0, p0, "stage {index}");
+                assert_eq!(decoded.p1, p1, "stage {index}");
+                match op {
+                    crate::compute_backend::PixelOp::Lut1D { .. } => {
+                        assert_eq!(decoded.arg0 as usize, cursor);
+                        cursor += 768;
+                    }
+                    crate::compute_backend::PixelOp::Lut3D { size, .. } => {
+                        assert_eq!(cursor % 4, 0);
+                        assert_eq!(decoded.arg0 as usize, cursor / 4);
+                        cursor += 12 * (*size) * (*size) * (*size);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(blob.len(), cursor.max(4));
+        }
+    }
+
+    #[test]
+    fn lut_offsets_are_absolute_and_stay_inside_the_blob() {
+        use crate::compute_backend::PixelOp;
+        let lut3d_a = warm_lut3d(3);
+        let lut1d_a = ramp_lut1d(0);
+        let lut1d_b = ramp_lut1d(9);
+        let lut3d_b = warm_lut3d(2);
+        let fusion = PixelStageFusion::from_stages(vec![
+            lut3d_a.clone(),
+            lut1d_a.clone(),
+            lut1d_b.clone(),
+            lut3d_b.clone(),
+            PixelOp::Brightness { delta: 0.05 },
+        ])
+        .unwrap();
+        let (bytes, blob) = encode_fusion_ops(4, 4, &fusion).unwrap();
+
+        assert_eq!(decode_op(&bytes, 0).arg0, 0);
+        assert_eq!(decode_op(&bytes, 1).arg0, 3 * 27 * 4);
+        assert_eq!(decode_op(&bytes, 2).arg0, 3 * 27 * 4 + 768);
+        assert_eq!(decode_op(&bytes, 3).arg0, 3 * 27 + (768 + 768) / 4);
+        assert_eq!(decode_op(&bytes, 3).arg1, 2);
+        assert_eq!(blob.len(), 3 * 27 * 4 + 768 + 768 + 3 * 8 * 4);
+
+        for index in 0..5 {
+            let decoded = decode_op(&bytes, index);
+            match decoded.kind {
+                OP_LUT1D => {
+                    let start = decoded.arg0 as usize;
+                    assert!(decoded.arg0 >= 0);
+                    assert_eq!(start % 4, 0);
+                    assert!(start + 768 <= blob.len());
+                }
+                OP_LUT3D => {
+                    let start = decoded.arg0 as usize * 4;
+                    let size = decoded.arg1 as usize;
+                    assert!(decoded.arg0 >= 0 && decoded.arg1 >= 2);
+                    assert_eq!(start % 4, 0);
+                    assert!(start + 12 * size * size * size <= blob.len());
+                }
+                _ => {}
+            }
+        }
+
+        let (r, g, b) = match &lut1d_a {
+            PixelOp::Lut1D { r, g, b } => (r, g, b),
+            _ => unreachable!(),
+        };
+        let offset = 3 * 27 * 4;
+        assert_eq!(&blob[offset..offset + 256], &r[..]);
+        assert_eq!(&blob[offset + 256..offset + 512], &g[..]);
+        assert_eq!(&blob[offset + 512..offset + 768], &b[..]);
+
+        if let PixelOp::Lut3D { table, .. } = &lut3d_a {
+            for (entry, rgb) in table.iter().enumerate() {
+                for channel in 0..3 {
+                    let at = (entry * 3 + channel) * 4;
+                    let value =
+                        f32::from_le_bytes(blob[at..at + 4].try_into().unwrap());
+                    assert_eq!(value, rgb[channel]);
+                }
+            }
+        } else {
+            unreachable!();
+        }
+
+        // A chain without LUTs still uploads a readable four-byte blob.
+        let plain = PixelStageFusion::from_stages(vec![PixelOp::Brightness { delta: 0.1 }])
+            .unwrap();
+        let (plain_bytes, plain_blob) = encode_fusion_ops(1, 1, &plain).unwrap();
+        assert_eq!(decode_op(&plain_bytes, 0).kind, OP_BRIGHTNESS);
+        assert_eq!(plain_blob.len(), 4);
+    }
+
+    #[test]
+    fn uniforms_block_is_336_bytes_with_declared_field_offsets() {
+        assert_eq!(PIXEL_FUSION_UNIFORMS_BYTES, 336);
+        assert_eq!(PIXEL_FUSION_MAX_OPS, 16);
+        assert_eq!(PIXEL_FUSION_OP_BYTES, 20);
+        assert_eq!(16 + PIXEL_FUSION_MAX_OPS * PIXEL_FUSION_OP_BYTES, 336);
+
+        let (bytes, _) = encode_fusion_ops(7, 9, &fusion()).unwrap();
+        assert_eq!(decode_header(&bytes), (7, 9, 3, 1));
+        // op[0] starts at byte 16; op[15] ends exactly at byte 336.
+        assert_eq!(decode_op(&bytes, 0).kind, OP_BRIGHTNESS);
+        assert_eq!(decode_op(&bytes, 0).p0, 0.25);
+        assert_eq!(16 + 15 * PIXEL_FUSION_OP_BYTES + 20, 336);
+    }
+
+    #[test]
+    fn encode_fusion_ops_rejects_empty_and_oversized_chains() {
+        use crate::compute_backend::PixelOp;
+        assert!(matches!(
+            encode_fusion_ops(1, 1, &PixelStageFusion::new()),
+            Err(ComputeError::EmptyPipeline)
+        ));
+
+        let too_deep: Vec<PixelOp> = (0..(PIXEL_FUSION_MAX_OPS + 1))
+            .map(|i| PixelOp::Brightness {
+                delta: i as f32 * 0.01,
+            })
+            .collect();
+        let fusion = PixelStageFusion::from_stages(too_deep).unwrap();
+        assert!(matches!(
+            encode_fusion_ops(1, 1, &fusion),
+            Err(ComputeError::InvalidParameter(_))
+        ));
     }
 
     #[test]

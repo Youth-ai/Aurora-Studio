@@ -7,13 +7,23 @@
 //! Scope:
 //! - [`WgpuComputeBackend`] and [`WgpuBackendSelector`] select a real adapter
 //!   and cache the resulting `(Device, Queue)` pair.
+//!   [`WgpuComputeBackend::enumerate_adapters_info`] reports every real adapter
+//!   and [`AdapterPreference`] chooses between discrete, integrated and an
+//!   exact adapter name instead of always taking wgpu's default.
+//! - Device loss is observed through the wgpu device-lost callback and error
+//!   scopes. [`WgpuComputeBackend::is_device_lost`] reports it and
+//!   [`WgpuComputeBackend::recreate_device_on_lost`] drops every pipeline and
+//!   pooled buffer tied to the dead device and opens a fresh `(Device, Queue)`.
+//!   A failed recovery returns a typed [`WgpuError`]; nothing panics.
 //! - [`ComputeBackend`] is implemented with a size-class/usage-keyed GPU buffer
 //!   pool and a [`PipelineKey`]-keyed pipeline cache.
 //! - [`PixelStageFusion`] compiles to one dynamically generated WGSL compute
 //!   shader with all seven [`PixelOp`] variants inlined in stage order. The
 //!   output is RGBA8 with the alpha channel copied byte-for-byte.
-//! - Each of the 13 sources in [`crate::shader_catalog::CATALOG`] can be
-//!   compiled and dispatched through [`dispatch_catalog_shader`]. Under
+//! - Each of the 13 sources in [`crate::shader_catalog::CATALOG`] is fed to the
+//!   real naga/driver compiler through [`compile_catalog_shader`] and can be
+//!   dispatched through [`dispatch_catalog_shader`]. A source the real compiler
+//!   rejects is returned as [`WgpuError::ShaderCompile`], never skipped. Under
 //!   [`ExecutionMode::Strict`] a missing adapter, invalid source, bind
 //!   mismatch, or GPU error is a typed refusal: there is **no** silent CPU
 //!   fallback.
@@ -26,7 +36,9 @@
 mod imp {
     use std::collections::HashMap;
     use std::fmt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use wgpu::util::DeviceExt;
@@ -103,6 +115,231 @@ mod imp {
         }
     }
 
+    /// Which real adapter on the host a [`WgpuComputeBackend`] should open.
+    ///
+    /// Selection always runs over the adapters enumerated from the requested
+    /// wgpu backend set; nothing is fabricated when no adapter matches.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum AdapterPreference {
+        /// Take the highest-ranked physical GPU, preferring a discrete GPU over
+        /// a virtual one and a virtual one over integrated. A software adapter
+        /// is used only when it is the only one available.
+        DiscreteFirst,
+        /// Take an integrated GPU when one exists, otherwise the least powerful
+        /// physical adapter. This is the battery-friendly server default.
+        IntegratedLowPower,
+        /// Take the first adapter whose name contains this case-insensitive
+        /// substring. Never substitutes a differently named adapter.
+        ExactNameContains(&'static str),
+    }
+
+    impl Default for AdapterPreference {
+        fn default() -> Self {
+            Self::DiscreteFirst
+        }
+    }
+
+    impl fmt::Display for AdapterPreference {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::DiscreteFirst => f.write_str("discrete-first"),
+                Self::IntegratedLowPower => f.write_str("integrated-low-power"),
+                Self::ExactNameContains(needle) => write!(f, "name~{needle}"),
+            }
+        }
+    }
+
+    /// What one enumerated adapter really is. Every field comes from
+    /// `wgpu::Adapter::get_info()`; no value is inferred.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AdapterInfoSummary {
+        /// Position in the enumeration returned by
+        /// [`WgpuComputeBackend::enumerate_adapters_info`].
+        pub index: usize,
+        pub name: String,
+        pub backend: wgpu::Backend,
+        pub device_type: wgpu::DeviceType,
+        pub vendor: u32,
+        pub device: u32,
+        pub driver: String,
+        pub driver_info: String,
+        pub pci_bus_id: String,
+        /// Whether this adapter is CPU/software (llvmpipe, SwiftShader, WARP,
+        /// Microsoft Basic Render Driver, or `DeviceType::Cpu`).
+        pub is_software: bool,
+    }
+
+    impl AdapterInfoSummary {
+        fn from_info(index: usize, info: &wgpu::AdapterInfo) -> Self {
+            Self {
+                index,
+                name: info.name.clone(),
+                backend: info.backend,
+                device_type: info.device_type,
+                vendor: info.vendor,
+                device: info.device,
+                driver: info.driver.clone(),
+                driver_info: info.driver_info.clone(),
+                pci_bus_id: info.device_pci_bus_id.clone(),
+                is_software: adapter_is_software(info),
+            }
+        }
+    }
+
+    /// The real-adapter ranking used by [`AdapterPreference::DiscreteFirst`].
+    fn adapter_rank(info: &wgpu::AdapterInfo) -> u8 {
+        match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 3,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::Cpu | wgpu::DeviceType::Other => 0,
+        }
+    }
+
+    /// A software rasterizer is never treated as a physical GPU, but it is
+    /// still a real wgpu adapter and may be the only one available.
+    fn adapter_is_software(info: &wgpu::AdapterInfo) -> bool {
+        let name = info.name.to_ascii_lowercase();
+        info.device_type == wgpu::DeviceType::Cpu
+            || name.contains("llvmpipe")
+            || name.contains("swiftshader")
+            || name.contains("software")
+            || name.contains("warp")
+            || name.contains("basic render driver")
+    }
+
+    fn adapter_name_contains(info: &wgpu::AdapterInfo, needle: &str) -> bool {
+        info.name.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    }
+
+    /// Index into `adapters` of the best match, or `None` when an exact name
+    /// was requested and no adapter carries it.
+    fn pick_adapter_index(
+        adapters: &[wgpu::Adapter],
+        preference: AdapterPreference,
+    ) -> Option<usize> {
+        match preference {
+            AdapterPreference::ExactNameContains(needle) => adapters
+                .iter()
+                .position(|adapter| adapter_name_contains(&adapter.get_info(), needle)),
+            AdapterPreference::DiscreteFirst => {
+                let mut best: Option<(usize, u8)> = None;
+                for (index, adapter) in adapters.iter().enumerate() {
+                    let info = adapter.get_info();
+                    if adapter_is_software(&info) {
+                        continue;
+                    }
+                    let rank = adapter_rank(&info);
+                    let better = match best {
+                        Some((_, best_rank)) => rank > best_rank,
+                        None => true,
+                    };
+                    if better {
+                        best = Some((index, rank));
+                    }
+                }
+                best.map(|(index, _)| index)
+                    .or_else(|| adapters.first().map(|_| 0))
+            }
+            AdapterPreference::IntegratedLowPower => {
+                let mut integrated: Option<usize> = None;
+                let mut least_powerful: Option<(usize, u8)> = None;
+                for (index, adapter) in adapters.iter().enumerate() {
+                    let info = adapter.get_info();
+                    if adapter_is_software(&info) {
+                        continue;
+                    }
+                    if integrated.is_none() && info.device_type == wgpu::DeviceType::IntegratedGpu {
+                        integrated = Some(index);
+                    }
+                    let rank = adapter_rank(&info);
+                    let better = match least_powerful {
+                        Some((_, best_rank)) => rank < best_rank,
+                        None => true,
+                    };
+                    if better {
+                        least_powerful = Some((index, rank));
+                    }
+                }
+                integrated
+                    .or_else(|| least_powerful.map(|(index, _)| index))
+                    .or_else(|| adapters.first().map(|_| 0))
+            }
+        }
+    }
+
+    /// Create the wgpu instance for one selector, or refuse when the requested
+    /// backend was not compiled into this build.
+    fn new_instance(selector: WgpuBackendSelector) -> Result<wgpu::Instance, WgpuError> {
+        let enabled = wgpu::Instance::enabled_backend_features();
+        let requested = selector.wgpu_backends();
+        if !enabled.intersects(requested) {
+            return Err(WgpuError::AdapterUnavailable(
+                "requested wgpu backend not compiled into this build",
+            ));
+        }
+        Ok(wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: requested,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        }))
+    }
+
+    /// Open the adapter described by `preference`, or return the real refusals.
+    fn create_adapter(
+        selector: WgpuBackendSelector,
+        preference: AdapterPreference,
+    ) -> Result<wgpu::Adapter, WgpuError> {
+        let instance = new_instance(selector)?;
+        let requested = selector.wgpu_backends();
+        let adapters = futures_lite_block_on(instance.enumerate_adapters(requested));
+        if adapters.is_empty() {
+            // Some backends (or custom builds) do not implement enumeration;
+            // fall back to the documented request-adapter path and still verify
+            // an exact-name request against the real adapter name.
+            let power_preference = match preference {
+                AdapterPreference::IntegratedLowPower => wgpu::PowerPreference::LowPower,
+                AdapterPreference::DiscreteFirst | AdapterPreference::ExactNameContains(_) => {
+                    wgpu::PowerPreference::HighPerformance
+                }
+            };
+            let adapter = futures_lite_block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference,
+                    ..Default::default()
+                },
+            ))
+            .map_err(|err| {
+                WgpuError::AdapterUnavailable(Box::leak(
+                    format!("{err}").into_boxed_str(),
+                ))
+            })?;
+            if let AdapterPreference::ExactNameContains(needle) = preference {
+                let info = adapter.get_info();
+                if !adapter_name_contains(&info, needle) {
+                    return Err(WgpuError::AdapterUnavailable(Box::leak(
+                        format!(
+                            "adapter {:?} does not contain {needle:?}",
+                            info.name
+                        )
+                        .into_boxed_str(),
+                    )));
+                }
+            }
+            return Ok(adapter);
+        }
+        let index = pick_adapter_index(&adapters, preference).ok_or_else(|| {
+            let message = match preference {
+                AdapterPreference::ExactNameContains(needle) => {
+                    format!("no enumerated adapter name contains {needle:?}")
+                }
+                other => format!("no enumerated adapter matched {other}"),
+            };
+            WgpuError::AdapterUnavailable(Box::leak(message.into_boxed_str()))
+        })?;
+        let mut adapters = adapters;
+        Ok(adapters.swap_remove(index))
+    }
+
     /// Why a wgpu operation could not be executed.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum WgpuError {
@@ -124,6 +361,10 @@ mod imp {
         Unsupported(&'static str),
         /// A GPU error was observed through a wgpu error scope.
         Gpu(String),
+        /// The logical device was lost (driver reset, OOM, poll failure or an
+        /// explicit destroy) and every resource bound to it is invalid. Call
+        /// [`WgpuComputeBackend::recreate_device_on_lost`] before retrying.
+        DeviceLost(String),
     }
 
     impl fmt::Display for WgpuError {
@@ -140,11 +381,167 @@ mod imp {
                 }
                 Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
                 Self::Gpu(msg) => write!(f, "GPU error: {msg}"),
+                Self::DeviceLost(msg) => write!(f, "wgpu device lost: {msg}"),
             }
         }
     }
 
     impl std::error::Error for WgpuError {}
+
+    // ---------------------------------------------------------------------
+    // Faults and device-loss state
+    // ---------------------------------------------------------------------
+
+    /// How a GPU fault was classified. The classification drives whether the
+    /// backend marks the device as lost and therefore requires recreation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum WgpuFaultKind {
+        /// A validation error from an error scope: a host bug, not device loss.
+        Validation,
+        /// `wgpu::Error::OutOfMemory`: the device state is no longer trusted.
+        OutOfMemory,
+        /// `wgpu::Error::Internal`: an unexpected backend failure.
+        Internal,
+        /// The device-lost callback fired.
+        DeviceLost,
+        /// `Device::poll` failed (timeout or an impossible submission index).
+        /// After an indefinite wait this means the queue is wedged.
+        PollError,
+        /// Buffer mapping failed (map callback, channel or mapped range).
+        MapError,
+    }
+
+    impl WgpuFaultKind {
+        /// Whether every resource bound to the device must be dropped and a new
+        /// `(Device, Queue)` opened before more work is submitted.
+        pub const fn requires_device_recreation(self) -> bool {
+            matches!(
+                self,
+                Self::OutOfMemory | Self::Internal | Self::DeviceLost | Self::PollError
+            )
+        }
+
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Validation => "validation",
+                Self::OutOfMemory => "out-of-memory",
+                Self::Internal => "internal",
+                Self::DeviceLost => "device-lost",
+                Self::PollError => "poll-error",
+                Self::MapError => "map-error",
+            }
+        }
+    }
+
+    impl fmt::Display for WgpuFaultKind {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.as_str())
+        }
+    }
+
+    /// One observed GPU fault, with the real wgpu message.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct WgpuFault {
+        pub kind: WgpuFaultKind,
+        pub message: String,
+    }
+
+    impl fmt::Display for WgpuFault {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}: {}", self.kind, self.message)
+        }
+    }
+
+    /// Receipt for a successful [`WgpuComputeBackend::recreate_device_on_lost`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct DeviceRecoveryReceipt {
+        /// Whether the old device had actually been reported lost.
+        pub was_lost: bool,
+        /// Monotonic generation of the new device; starts at 1 after the first
+        /// recreation.
+        pub generation: u64,
+        /// Buffers (active plus pooled) dropped with the old device.
+        pub released_buffers: usize,
+        /// Compiled pipelines dropped with the old device.
+        pub released_pipelines: usize,
+        /// Real backend of the replacement device.
+        pub backend: wgpu::Backend,
+        /// Real adapter name of the replacement device.
+        pub adapter_name: String,
+    }
+
+    /// Shared device-loss/fault state. Interior mutability is required because
+    /// the `ComputeBackend` read paths (`download_buffer`) only get `&self`.
+    #[derive(Default)]
+    struct DeviceLossState {
+        lost: AtomicBool,
+        lost_events: AtomicU64,
+        reason: Mutex<Option<String>>,
+        fault: Mutex<Option<WgpuFault>>,
+    }
+
+    impl DeviceLossState {
+        fn mark_lost(&self, reason: String) {
+            self.lost.store(true, Ordering::SeqCst);
+            self.lost_events.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.reason.lock().unwrap_or_else(|poison| poison.into_inner());
+            if guard.is_none() {
+                *guard = Some(reason);
+            }
+        }
+
+        fn record(&self, fault: WgpuFault) {
+            let fatal = fault.kind.requires_device_recreation();
+            {
+                let mut guard = self.fault.lock().unwrap_or_else(|poison| poison.into_inner());
+                *guard = Some(fault.clone());
+            }
+            if fatal {
+                self.mark_lost(format!("{}: {}", fault.kind, fault.message));
+            }
+        }
+
+        fn is_lost(&self) -> bool {
+            self.lost.load(Ordering::SeqCst)
+        }
+
+        fn lost_reason(&self) -> Option<String> {
+            self.reason
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
+        fn last_fault(&self) -> Option<WgpuFault> {
+            self.fault
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        }
+
+        fn lost_events(&self) -> u64 {
+            self.lost_events.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Translate a wgpu scope error into a typed fault. The message is the real
+    /// naga/driver description.
+    fn fault_from_gpu_error(err: &wgpu::Error) -> WgpuFault {
+        match err {
+            wgpu::Error::OutOfMemory { source } => WgpuFault {
+                kind: WgpuFaultKind::OutOfMemory,
+                message: format!("{source}"),
+            },
+            wgpu::Error::Validation { description, .. } => WgpuFault {
+                kind: WgpuFaultKind::Validation,
+                message: description.clone(),
+            },
+            wgpu::Error::Internal { description, .. } => WgpuFault {
+                kind: WgpuFaultKind::Internal,
+                message: description.clone(),
+            },
+        }
+    }
 
     /// One dispatch of a catalog shader.
     ///
@@ -190,34 +587,17 @@ mod imp {
         limits: wgpu::Limits,
         features: wgpu::Features,
         selector: WgpuBackendSelector,
+        preference: AdapterPreference,
+        /// Filled by the wgpu device-lost callback and by fatal scope errors.
+        loss: Arc<DeviceLossState>,
     }
 
     impl WgpuDevice {
-        fn create(selector: WgpuBackendSelector) -> Result<Self, WgpuError> {
-            let enabled = wgpu::Instance::enabled_backend_features();
-            let requested = selector.wgpu_backends();
-            if !enabled.intersects(requested) {
-                return Err(WgpuError::AdapterUnavailable(
-                    "requested wgpu backend not compiled into this build",
-                ));
-            }
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: requested,
-                ..wgpu::InstanceDescriptor::new_without_display_handle()
-            });
-            let adapter = match futures_lite_block_on(instance.request_adapter(
-                &wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    ..Default::default()
-                },
-            )) {
-                Ok(adapter) => adapter,
-                Err(err) => {
-                    return Err(WgpuError::AdapterUnavailable(Box::leak(
-                        format!("{err}").into_boxed_str(),
-                    )))
-                }
-            };
+        fn create_with_preference(
+            selector: WgpuBackendSelector,
+            preference: AdapterPreference,
+        ) -> Result<Self, WgpuError> {
+            let adapter = create_adapter(selector, preference)?;
             let info = adapter.get_info();
             let limits = adapter.limits();
             let features = adapter.features();
@@ -234,6 +614,17 @@ mod imp {
                 Ok(pair) => pair,
                 Err(err) => return Err(WgpuError::DeviceUnavailable(format!("{err}"))),
             };
+            let loss = Arc::new(DeviceLossState::default());
+            {
+                let state = Arc::clone(&loss);
+                device.set_device_lost_callback(move |reason, message| {
+                    let prefix = match reason {
+                        wgpu::DeviceLostReason::Destroyed => "device destroyed by host",
+                        _ => "device lost by driver",
+                    };
+                    state.mark_lost(format!("{prefix}: {message}"));
+                });
+            }
             Ok(Self {
                 device,
                 queue,
@@ -241,7 +632,53 @@ mod imp {
                 limits,
                 features,
                 selector,
+                preference,
+                loss,
             })
+        }
+
+        fn is_lost(&self) -> bool {
+            self.loss.is_lost()
+        }
+
+        fn lost_reason(&self) -> Option<String> {
+            self.loss.lost_reason()
+        }
+
+        fn last_fault(&self) -> Option<WgpuFault> {
+            self.loss.last_fault()
+        }
+
+        fn lost_events(&self) -> u64 {
+            self.loss.lost_events()
+        }
+
+        /// Record a scope error and classify it. Works from `&self` because the
+        /// state is interior-mutable.
+        fn record_gpu_error(&self, err: &wgpu::Error) -> WgpuFault {
+            let fault = fault_from_gpu_error(err);
+            self.loss.record(fault.clone());
+            fault
+        }
+
+        /// Record a failed `Device::poll`.
+        fn record_poll_error(&self, err: &wgpu::PollError) -> WgpuFault {
+            let fault = WgpuFault {
+                kind: WgpuFaultKind::PollError,
+                message: format!("{err}"),
+            };
+            self.loss.record(fault.clone());
+            fault
+        }
+
+        /// Record a buffer-map failure.
+        fn record_map_error(&self, message: String) -> WgpuFault {
+            let fault = WgpuFault {
+                kind: WgpuFaultKind::MapError,
+                message,
+            };
+            self.loss.record(fault.clone());
+            fault
         }
 
         fn probe_record(&self) -> AdapterProbeRecord {
@@ -254,7 +691,9 @@ mod imp {
                 wgpu::DeviceType::VirtualGpu => "virtual",
                 wgpu::DeviceType::Other => "other",
             };
-            let driver_ready = true; // a device was actually created
+            // A lost device is not ready even though the adapter identity is
+            // still known; recovery is required before work resumes.
+            let driver_ready = !self.is_lost();
             let status = if driver_ready {
                 VerificationStatus::DeviceOk
             } else {
@@ -270,6 +709,9 @@ mod imp {
             );
             if info.driver_info.is_empty() {
                 notes.push_str("; driver_info unavailable");
+            }
+            if let Some(reason) = self.lost_reason() {
+                notes.push_str(&format!("; device_lost: {reason}"));
             }
             let backend = match info.backend {
                 wgpu::Backend::Vulkan => Backend::Vulkan,
@@ -376,6 +818,20 @@ mod imp {
         1u64 << (64 - n.leading_zeros())
     }
 
+    /// Pixel count for one dispatch frame. Zero dimensions are refused before
+    /// any buffer is touched, and an overflowing `width * height` is a typed
+    /// error rather than a wrapped shape.
+    fn checked_frame_pixels(width: u32, height: u32) -> Result<usize, WgpuError> {
+        if width == 0 || height == 0 {
+            return Err(WgpuError::InvalidBuffer(
+                "frame dimensions must be non-zero".into(),
+            ));
+        }
+        (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| WgpuError::InvalidBuffer("frame dimensions overflow usize".into()))
+    }
+
     struct LiveBuffer {
         buffer: wgpu::Buffer,
         byte_len: usize,
@@ -408,6 +864,8 @@ mod imp {
         cache_misses: u64,
         /// Timings from the most recent dispatch, recorded in dispatch order.
         last_timing: Option<BackendTiming>,
+        /// Monotonic device generation; bumped by every successful recovery.
+        generation: u64,
     }
 
     impl fmt::Debug for WgpuComputeBackend {
@@ -425,8 +883,18 @@ mod imp {
         /// Create a backend on the requested physical backend, or fail.
         /// This never silently substitutes another backend.
         pub fn new(selector: WgpuBackendSelector) -> Result<Self, WgpuError> {
+            Self::new_with_preference(selector, AdapterPreference::DiscreteFirst)
+        }
+
+        /// Create a backend on the adapter chosen by `preference` inside the
+        /// requested physical backend set, or fail. No other backend or adapter
+        /// class is silently substituted.
+        pub fn new_with_preference(
+            selector: WgpuBackendSelector,
+            preference: AdapterPreference,
+        ) -> Result<Self, WgpuError> {
             Ok(Self {
-                device: WgpuDevice::create(selector)?,
+                device: WgpuDevice::create_with_preference(selector, preference)?,
                 next_buffer_id: 1,
                 next_pipeline_id: 1,
                 active: HashMap::new(),
@@ -438,6 +906,108 @@ mod imp {
                 cache_hits: 0,
                 cache_misses: 0,
                 last_timing: None,
+                generation: 0,
+            })
+        }
+
+        /// Enumerate every real adapter visible to `selector` without creating a
+        /// device. `exact_name` matching runs over these same entries.
+        pub fn enumerate_adapters_info(
+            selector: WgpuBackendSelector,
+        ) -> Result<Vec<AdapterInfoSummary>, WgpuError> {
+            let instance = new_instance(selector)?;
+            let adapters =
+                futures_lite_block_on(instance.enumerate_adapters(selector.wgpu_backends()));
+            Ok(adapters
+                .iter()
+                .enumerate()
+                .map(|(index, adapter)| AdapterInfoSummary::from_info(index, &adapter.get_info()))
+                .collect())
+        }
+
+        /// Enumerate the adapters visible to this backend's selector.
+        pub fn available_adapters(&self) -> Result<Vec<AdapterInfoSummary>, WgpuError> {
+            Self::enumerate_adapters_info(self.device.selector)
+        }
+
+        /// Whether the current logical device has been reported lost. No GPU
+        /// work may be submitted until [`Self::recreate_device_on_lost`]
+        /// succeeds.
+        pub fn is_device_lost(&self) -> bool {
+            self.device.is_lost()
+        }
+
+        /// The real wgpu/driver message behind the loss, if any.
+        pub fn device_lost_reason(&self) -> Option<String> {
+            self.device.lost_reason()
+        }
+
+        /// The most recent classified GPU fault, including non-fatal validation
+        /// errors.
+        pub fn last_fault(&self) -> Option<WgpuFault> {
+            self.device.last_fault()
+        }
+
+        /// How many times the device-lost callback or a fatal scope error
+        /// marked this backend's device as lost.
+        pub fn device_lost_event_count(&self) -> u64 {
+            self.device.lost_events()
+        }
+
+        /// Monotonic generation of the live device (0 before any recovery).
+        pub fn device_generation(&self) -> u64 {
+            self.generation
+        }
+
+        /// The real name of the adapter this backend is running on.
+        pub fn adapter_name(&self) -> &str {
+            &self.device.info.name
+        }
+
+        /// Drop every buffer and pipeline bound to the current `(Device, Queue)`
+        /// and open a fresh pair from the same adapter preference.
+        ///
+        /// The replacement device is created *before* anything is released, so a
+        /// host that cannot open a new device keeps a coherent backend and gets
+        /// the real error instead of a half-destroyed one. Nothing panics: a
+        /// failed replacement is a typed [`WgpuError`].
+        ///
+        /// Calling this when the device was not lost simply rebuilds it, which
+        /// is why the returned receipt reports `was_lost`.
+        pub fn recreate_device_on_lost(
+            &mut self,
+        ) -> Result<DeviceRecoveryReceipt, WgpuError> {
+            let was_lost = self.device.is_lost();
+            let selector = self.device.selector;
+            let preference = self.device.preference;
+            let replacement = WgpuDevice::create_with_preference(selector, preference)?;
+
+            let released_buffers = self.active.len()
+                + self.pool.values().map(Vec::len).sum::<usize>();
+            let released_pipelines = self.pipelines.len();
+            // Every one of these handles belongs to the old Device. Dropping
+            // them before the device keeps the driver from seeing handles whose
+            // owner is already gone.
+            self.active.clear();
+            self.pool.clear();
+            self.pipelines.clear();
+            self.pipeline_cache.clear();
+            self.last_timing = None;
+
+            let old = std::mem::replace(&mut self.device, replacement);
+            // Release the old logical device explicitly. Its buffers and
+            // pipelines are already dropped above.
+            old.device.destroy();
+            drop(old);
+
+            self.generation = self.generation.saturating_add(1);
+            Ok(DeviceRecoveryReceipt {
+                was_lost,
+                generation: self.generation,
+                released_buffers,
+                released_pipelines,
+                backend: self.device.info.backend,
+                adapter_name: self.device.info.name.clone(),
             })
         }
 
@@ -511,6 +1081,15 @@ mod imp {
             wgsl: &str,
             bindings: Vec<wgpu::BindGroupLayoutEntry>,
         ) -> Result<PipelineHandle, WgpuError> {
+            // A pipeline cached for a lost device is invalid: refuse before
+            // handing one out.
+            if self.device.is_lost() {
+                return Err(WgpuError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                ));
+            }
             if let Some(&handle) = self.pipeline_cache.get(&key) {
                 self.cache_hits += 1;
                 return Ok(handle);
@@ -567,7 +1146,12 @@ mod imp {
                 });
             let error = futures_lite_block_on(scope.pop());
             if let Some(err) = error {
-                return Err(WgpuError::PipelineCompile(format!("{err}")));
+                let fault = self.device.record_gpu_error(&err);
+                return Err(if fault.kind.requires_device_recreation() {
+                    WgpuError::DeviceLost(fault.message)
+                } else {
+                    WgpuError::PipelineCompile(fault.message)
+                });
             }
             let handle = PipelineHandle(self.next_pipeline_id);
             self.next_pipeline_id += 1;
@@ -603,15 +1187,34 @@ mod imp {
             staging.slice(..byte_len as u64).map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-            self.device
+            if let Err(err) = self
+                .device
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| WgpuError::Gpu(format!("poll: {e}")))?;
-            let result = rx.recv().map_err(|_| WgpuError::Gpu("map callback lost".into()))?;
-            result.map_err(|e| WgpuError::Gpu(format!("map_async: {e}")))?;
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(WgpuError::DeviceLost(fault.message));
+            }
+            let result = rx.recv().map_err(|_| {
+                let fault = self
+                    .device
+                    .record_map_error("map callback lost".to_string());
+                WgpuError::Gpu(fault.message)
+            })?;
+            result.map_err(|err| {
+                let fault = self
+                    .device
+                    .record_map_error(format!("map_async: {err}"));
+                WgpuError::Gpu(fault.message)
+            })?;
             let view = staging
                 .get_mapped_range(..byte_len as u64)
-                .map_err(|e| WgpuError::Gpu(format!("get_mapped_range: {e}")))?;
+                .map_err(|err| {
+                    let fault = self
+                        .device
+                        .record_map_error(format!("get_mapped_range: {err}"));
+                    WgpuError::Gpu(fault.message)
+                })?;
             let data = view.to_vec();
             drop(view);
             staging.unmap();
@@ -626,6 +1229,13 @@ mod imp {
             &mut self,
             request: CatalogDispatch<'_>,
         ) -> Result<CatalogReceipt, WgpuError> {
+            if self.device.is_lost() {
+                return Err(WgpuError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                ));
+            }
             let entry = shader_catalog::CATALOG
                 .iter()
                 .find(|e| e.pf == request.pf)
@@ -649,7 +1259,7 @@ mod imp {
                     request.storage.len()
                 )));
             }
-            let expected_pixels = request.width as usize * request.height as usize;
+            let expected_pixels = checked_frame_pixels(request.width, request.height)?;
             for (idx, plane) in request.storage.iter().enumerate() {
                 let min = catalog_min_plane_bytes(entry.pf, idx, expected_pixels);
                 if plane.len() < min {
@@ -745,16 +1355,26 @@ mod imp {
             }
             self.device.queue.submit(Some(encoder.finish()));
             let submit_ns = start.elapsed().as_nanos() as u64;
-            self.device
+            if let Err(err) = self
+                .device
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| WgpuError::Gpu(format!("poll: {e}")))?;
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(WgpuError::DeviceLost(fault.message));
+            }
             let wall_ns = start.elapsed().as_nanos() as u64;
             if let Some(err) = futures_lite_block_on(scope.pop()) {
                 // No silent CPU substitution is possible from this module;
-                // both modes surface the real GPU error to the caller.
+                // both modes surface the real GPU error to the caller. Fatal
+                // faults mark the device lost so recovery is explicit.
                 let _ = request.mode;
-                return Err(WgpuError::Gpu(format!("{err}")));
+                let fault = self.device.record_gpu_error(&err);
+                return Err(if fault.kind.requires_device_recreation() {
+                    WgpuError::DeviceLost(fault.message)
+                } else {
+                    WgpuError::Gpu(fault.message)
+                });
             }
             let mut h2d = uniform_bytes as u64;
             for plane in request.storage {
@@ -804,6 +1424,13 @@ mod imp {
             request: CatalogDispatch<'_>,
             readback_binding: u32,
         ) -> Result<(CatalogReceipt, Vec<u8>), WgpuError> {
+            if self.device.is_lost() {
+                return Err(WgpuError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                ));
+            }
             let entry = shader_catalog::CATALOG
                 .iter()
                 .find(|e| e.pf == request.pf)
@@ -817,7 +1444,7 @@ mod imp {
             if request.uniforms.len() != uniform_bytes {
                 return Err(WgpuError::InvalidBuffer("uniform byte length mismatch".into()));
             }
-            let pixels = request.width as usize * request.height as usize;
+            let pixels = checked_frame_pixels(request.width, request.height)?;
             for (idx, plane) in request.storage.iter().enumerate() {
                 let min = catalog_min_plane_bytes(entry.pf, idx, pixels);
                 if plane.len() < min {
@@ -907,12 +1534,21 @@ mod imp {
             }
             self.device.queue.submit(Some(encoder.finish()));
             let submit_ns = start.elapsed().as_nanos() as u64;
-            self.device
+            if let Err(err) = self
+                .device
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| WgpuError::Gpu(format!("poll: {e}")))?;
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(WgpuError::DeviceLost(fault.message));
+            }
             if let Some(err) = futures_lite_block_on(scope.pop()) {
-                return Err(WgpuError::Gpu(format!("{err}")));
+                let fault = self.device.record_gpu_error(&err);
+                return Err(if fault.kind.requires_device_recreation() {
+                    WgpuError::DeviceLost(fault.message)
+                } else {
+                    WgpuError::Gpu(fault.message)
+                });
             }
             let plane_len = request.storage[(readback_binding - 1) as usize].len();
             let data = self.readback(&storage_bufs[(readback_binding - 1) as usize], plane_len)?;
@@ -950,11 +1586,21 @@ mod imp {
             dst: &mut [u8],
             fusion: &PixelStageFusion,
         ) -> Result<ExecutionReceipt, ComputeError> {
-            if src.len() != dst.len() || src.len() % 4 != 0 || src.is_empty() {
+            if src.is_empty() || dst.is_empty() {
+                return Err(ComputeError::InvalidParameter("zero-sized frame"));
+            }
+            if src.len() != dst.len() || src.len() % 4 != 0 {
                 return Err(ComputeError::BufferSizeMismatch {
                     expected: src.len(),
                     actual: dst.len(),
                 });
+            }
+            if self.device.is_lost() {
+                return Err(Self::to_compute_error(WgpuError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                )));
             }
             let pipeline = self.get_or_compile_pipeline(fusion)?;
             let byte_len = src.len();
@@ -1057,14 +1703,22 @@ mod imp {
             }
             self.device.queue.submit(Some(encoder.finish()));
             let submit_ns = start.elapsed().as_nanos() as u64;
-            self.device
+            if let Err(err) = self
+                .device
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|err| Self::to_compute_error(WgpuError::Gpu(format!("{err:?}"))))?;
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(Self::to_compute_error(WgpuError::DeviceLost(fault.message)));
+            }
             if let Some(err) = futures_lite_block_on(scope.pop()) {
-                return Err(ComputeError::BackendUnavailable(Box::leak(
-                    format!("{err}").into_boxed_str(),
-                )));
+                let fault = self.device.record_gpu_error(&err);
+                let wgpu_error = if fault.kind.requires_device_recreation() {
+                    WgpuError::DeviceLost(fault.message)
+                } else {
+                    WgpuError::Gpu(fault.message)
+                };
+                return Err(Self::to_compute_error(wgpu_error));
             }
             let wall_ns = start.elapsed().as_nanos() as u64;
             self.last_timing = Some(BackendTiming {
@@ -1197,15 +1851,15 @@ mod imp {
         }
 
         fn synchronize(&mut self) -> Result<(), ComputeError> {
-            self.device
-                .device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map(|_| ())
-                .map_err(|e| {
-                    ComputeError::BackendUnavailable(Box::leak(
-                        format!("wgpu poll: {e}").into_boxed_str(),
-                    ))
-                })
+            match self.device.device.poll(wgpu::PollType::wait_indefinitely()) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    let fault = self.device.record_poll_error(&err);
+                    Err(ComputeError::BackendUnavailable(Box::leak(
+                        format!("wgpu poll: {}", fault.message).into_boxed_str(),
+                    )))
+                }
+            }
         }
 
         fn dispatch_pixel_fusion(
@@ -1801,24 +2455,58 @@ mod imp {
         }
 
         #[test]
-        fn at_least_four_catalog_shaders_compile_and_dispatch_on_gpu() {
-            let Some(b) = backend() else {
+        fn all_thirteen_catalog_shaders_compile_on_gpu() {
+            let Some(_b) = backend() else {
                 eprintln!("SKIP: no wgpu adapter; shader compile not executed");
                 return;
             };
             let mut gpu = WgpuComputeBackend::new(WgpuBackendSelector::Primary)
                 .expect("live wgpu device for catalog compile");
-            // PF0 (f32 RGBA), PF21105 (packed + mask), PF30013 (packed HSL),
-            // PF90023 (wrinkle composite) cover four distinct uniform layouts
-            // and four distinct storage-plane shapes.
-            for pf in [0u32, 21105, 30013, 90023] {
-                let handle = gpu.compile_catalog_shader(pf).expect("catalog WGSL compile");
-                assert!(handle.0 > 0);
+            assert_eq!(shader_catalog::CATALOG.len(), 13);
+            let mut handles = Vec::new();
+            let mut failures = Vec::new();
+            for entry in shader_catalog::CATALOG {
+                shader_catalog::validate_entry(entry)
+                    .unwrap_or_else(|msg| panic!("{} failed static validation: {msg}", entry.name));
+                match gpu.compile_catalog_shader(entry.pf) {
+                    Ok(handle) => {
+                        assert!(handle.0 > 0);
+                        handles.push((entry.pf, handle));
+                    }
+                    // Collect every failure so one broken source does not hide
+                    // the rest of the catalogue.
+                    Err(err) => failures.push(format!("{} (PF{}): {err}", entry.name, entry.pf)),
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of 13 catalogue shaders failed to compile on adapter {:?}:\n{}",
+                failures.len(),
+                gpu.adapter_name(),
+                failures.join("\n")
+            );
+            // All 13 PF values compile to 13 distinct cached pipelines.
+            let mut pfs: Vec<u32> = handles.iter().map(|(pf, _)| *pf).collect();
+            pfs.sort_unstable();
+            pfs.dedup();
+            assert_eq!(pfs.len(), 13);
+            let stats = gpu.pipeline_cache_stats();
+            assert_eq!(stats.misses, 13, "one real compile per catalogue shader");
+            assert_eq!(stats.hits, 0);
+            assert_eq!(stats.cached_pipelines, 13);
+
+            // A second pass must be served from the pipeline cache.
+            for entry in shader_catalog::CATALOG {
+                let handle = gpu.compile_catalog_shader(entry.pf).expect("cached compile");
+                assert!(
+                    handles.iter().any(|(pf, first)| *pf == entry.pf && *first == handle),
+                    "{} did not return its cached pipeline",
+                    entry.name
+                );
             }
             let stats = gpu.pipeline_cache_stats();
-            assert_eq!(stats.misses, 4);
-            assert_eq!(stats.hits, 0);
-            let _ = b;
+            assert_eq!(stats.hits, 13);
+            assert_eq!(stats.misses, 13);
         }
 
         #[test]
@@ -1919,6 +2607,380 @@ mod imp {
             assert_eq!(size_class(0), 4);
             assert_eq!(size_class(1), 4);
             assert_eq!(size_class(17), 32);
+        }
+
+        #[test]
+        fn repeated_operator_fusion_matches_cpu_oracle_on_gpu() {
+            let Some(_b) = backend() else {
+                eprintln!("SKIP: no wgpu adapter; repeated-op fusion not executed");
+                return;
+            };
+            // The same operator appears twice. Each occurrence must get its own
+            // uniform slot and run in order:
+            // Brightness -> Whiten -> Brightness -> Saturation.
+            let repeated = PixelStageFusion::from_stages(vec![
+                PixelOp::Brightness { delta: 0.07 },
+                PixelOp::Whiten { strength: 0.55 },
+                PixelOp::Brightness { delta: -0.04 },
+                PixelOp::Saturation { amount: 0.25 },
+            ])
+            .expect("valid repeated-stage fusion");
+            let mut cpu = CpuComputeBackend::new();
+            let mut gpu = WgpuComputeBackend::new(WgpuBackendSelector::Primary)
+                .expect("live wgpu device for repeated-op parity");
+            // Odd, even, prime and two-workgroup shapes.
+            for (w, h) in [(1u32, 1u32), (3, 5), (16, 9), (17, 19), (33, 32)] {
+                let input = synthetic_rgba8(w, h);
+                let (expected, _) = cpu
+                    .dispatch_pixel_fusion(&input, &repeated)
+                    .expect("CPU oracle");
+                let (actual, receipt) = gpu
+                    .dispatch_pixel_fusion(&input, &repeated)
+                    .expect("GPU repeated-op fusion dispatch");
+                assert_eq!(receipt.fused_stages, 4);
+                assert_eq!(receipt.memory_passes, 1);
+                assert_eq!(receipt.pixel_count, input.pixel_count());
+                assert_eq!(actual.pixels.len(), expected.pixels.len());
+                let mut max_rgb_delta = 0u32;
+                for (src, (got, want)) in input.pixels.chunks_exact(4).zip(
+                    actual.pixels.chunks_exact(4).zip(expected.pixels.chunks_exact(4)),
+                ) {
+                    for ch in 0..3 {
+                        max_rgb_delta = max_rgb_delta.max(got[ch].abs_diff(want[ch]) as u32);
+                    }
+                    assert_eq!(got[3], src[3], "{w}x{h}: alpha must be preserved");
+                }
+                assert!(
+                    max_rgb_delta <= 1,
+                    "{w}x{h}: repeated-op RGB delta {max_rgb_delta} > 1 ULP"
+                );
+            }
+            // A repeated operator chain must not alias a shorter chain's cache
+            // entry: the pipeline key covers every stage occurrence.
+            let single =
+                PixelStageFusion::from_stages(vec![PixelOp::Brightness { delta: 0.07 }]).unwrap();
+            assert_ne!(repeated.pipeline_key(), single.pipeline_key());
+            let repeated_handle = gpu
+                .get_or_compile_pipeline(&repeated)
+                .expect("repeated pipeline handle");
+            let single_handle = gpu
+                .get_or_compile_pipeline(&single)
+                .expect("single pipeline handle");
+            assert_ne!(repeated_handle, single_handle);
+        }
+
+        #[test]
+        fn device_recreation_invalidates_pool_and_pipelines_then_redispatch_matches() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; device recovery not executed");
+                return;
+            };
+            let fusion = all_seven_ops();
+            let input = synthetic_rgba8(9, 7);
+            let (before, _) = gpu
+                .dispatch_pixel_fusion(&input, &fusion)
+                .expect("initial GPU dispatch");
+            assert!(!gpu.is_device_lost());
+            assert_eq!(gpu.device_generation(), 0);
+            assert_eq!(gpu.pipeline_cache_stats().cached_pipelines, 1);
+            assert!(gpu.pool_stats().pooled_buffers >= 2);
+            assert!(gpu.last_fault().is_none());
+
+            let receipt = gpu.recreate_device_on_lost().expect("device recreation");
+            assert!(
+                !receipt.was_lost,
+                "no fault was injected, so the old device was healthy"
+            );
+            assert_eq!(receipt.generation, 1);
+            assert_eq!(gpu.device_generation(), 1);
+            assert!(receipt.released_pipelines >= 1);
+            assert!(receipt.released_buffers >= 2);
+            assert_eq!(gpu.pipeline_cache_stats().cached_pipelines, 0);
+            assert_eq!(gpu.pool_stats().pooled_buffers, 0);
+            assert_eq!(gpu.pool_stats().active_buffers, 0);
+            assert!(!gpu.is_device_lost());
+            assert!(
+                gpu.last_fault().is_none(),
+                "the replacement device starts with clean fault state"
+            );
+            assert_eq!(gpu.adapter_name(), receipt.adapter_name.as_str());
+
+            // The rebuilt (Device, Queue) must still produce the same bytes and
+            // recompile the pipeline on the new device.
+            let (after, second) = gpu
+                .dispatch_pixel_fusion(&input, &fusion)
+                .expect("post-recovery dispatch");
+            assert_eq!(after.pixels, before.pixels);
+            assert_eq!(second.backend, gpu.backend_identity());
+            assert_eq!(
+                gpu.pipeline_cache_stats().misses,
+                2,
+                "the pipeline must be recompiled after recovery"
+            );
+            assert_eq!(gpu.device_generation(), 1);
+        }
+
+        #[test]
+        fn adapter_enumeration_reports_real_adapters_and_name_selection_is_exact() {
+            let adapters = match WgpuComputeBackend::enumerate_adapters_info(
+                WgpuBackendSelector::Primary,
+            ) {
+                Ok(adapters) => adapters,
+                Err(err) => {
+                    eprintln!("SKIP: no wgpu adapter enumeration on this host ({err})");
+                    return;
+                }
+            };
+            if adapters.is_empty() {
+                eprintln!("SKIP: no wgpu adapter present; enumeration not executed");
+                return;
+            }
+            for (index, adapter) in adapters.iter().enumerate() {
+                assert_eq!(adapter.index, index);
+                assert!(
+                    !adapter.name.is_empty(),
+                    "every enumerated adapter must carry a real name"
+                );
+            }
+
+            // A name that cannot exist must be refused, never substituted.
+            let err = WgpuComputeBackend::new_with_preference(
+                WgpuBackendSelector::Primary,
+                AdapterPreference::ExactNameContains("__aurora_adapter_that_does_not_exist__"),
+            )
+            .unwrap_err();
+            assert!(matches!(err, WgpuError::AdapterUnavailable(_)), "{err}");
+
+            // An existing name must open exactly that adapter.
+            let wanted = adapters[0].name.clone();
+            let leaked: &'static str = Box::leak(wanted.clone().into_boxed_str());
+            match WgpuComputeBackend::new_with_preference(
+                WgpuBackendSelector::Primary,
+                AdapterPreference::ExactNameContains(leaked),
+            ) {
+                Ok(gpu) => {
+                    assert!(
+                        gpu.adapter_name()
+                            .to_ascii_lowercase()
+                            .contains(&wanted.to_ascii_lowercase()),
+                        "selected {:?} instead of {wanted:?}",
+                        gpu.adapter_name()
+                    );
+                    let listed = gpu.available_adapters().expect("live adapter enumeration");
+                    assert!(
+                        listed.iter().any(|adapter| adapter.name == gpu.adapter_name()),
+                        "the selected adapter must appear in the live enumeration"
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "NOTE: enumerated adapter {wanted:?} could not open a device: {err}"
+                    );
+                }
+            }
+
+            // Both policy preferences must select a real enumerated adapter.
+            for preference in [
+                AdapterPreference::DiscreteFirst,
+                AdapterPreference::IntegratedLowPower,
+            ] {
+                match WgpuComputeBackend::new_with_preference(
+                    WgpuBackendSelector::Primary,
+                    preference,
+                ) {
+                    Ok(gpu) => {
+                        assert!(!gpu.adapter_name().is_empty());
+                        let listed =
+                            gpu.available_adapters().expect("live adapter enumeration");
+                        assert!(
+                            listed.iter().any(|adapter| adapter.name == gpu.adapter_name()),
+                            "{preference} selected {:?} which enumeration does not list",
+                            gpu.adapter_name()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("NOTE: {preference} selection is unavailable here: {err}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn allocations_above_max_buffer_size_are_refused_before_gpu_allocation() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; buffer-limit refusal not executed");
+                return;
+            };
+            let limit = gpu.device.limits.max_buffer_size;
+            // Real adapters report far less than 1 TiB; a nonsensical limit is
+            // not a valid basis for this check.
+            if limit == 0 || limit >= (1u64 << 40) {
+                eprintln!("SKIP: adapter reports unusable max_buffer_size={limit}");
+                return;
+            }
+            let oversize = limit as usize + 1;
+            let err = gpu
+                .allocate_buffer(oversize, BufferUsage::StorageRead)
+                .unwrap_err();
+            assert!(
+                matches!(err, ComputeError::BackendUnavailable(_)),
+                "expected a typed refusal, got {err:?}"
+            );
+            assert_eq!(
+                gpu.pool_stats().allocations,
+                0,
+                "no device buffer may be created for an over-limit request"
+            );
+            assert_eq!(gpu.pool_stats().active_buffers, 0);
+
+            // The same device still serves a normal-sized allocation.
+            let id = gpu
+                .allocate_buffer(64, BufferUsage::StorageRead)
+                .expect("small allocation on the same device");
+            gpu.release_buffer(id).expect("release small buffer");
+        }
+
+        #[test]
+        fn zero_sized_frames_are_refused_before_any_dispatch() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; zero-size refusal not executed");
+                return;
+            };
+            let fusion = all_seven_ops();
+            // Public `Image` fields may be assembled by FFI callers, so the
+            // kernels must reject empty/truncated frames themselves.
+            let empty = Image {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+            assert!(matches!(
+                gpu.dispatch_pixel_fusion(&empty, &fusion),
+                Err(ComputeError::InvalidImage(_))
+            ));
+            let truncated = Image {
+                width: 4,
+                height: 4,
+                pixels: Vec::new(),
+            };
+            assert!(matches!(
+                gpu.dispatch_pixel_fusion(&truncated, &fusion),
+                Err(ComputeError::InvalidImage(_))
+            ));
+
+            // Raw byte path: zero length is a typed parameter refusal.
+            let mut dst: Vec<u8> = Vec::new();
+            assert_eq!(
+                gpu.dispatch_fusion_bytes(&[], &mut dst, &fusion),
+                Err(ComputeError::InvalidParameter("zero-sized frame"))
+            );
+
+            // Catalogue path: zero width/height is refused before a pipeline is
+            // compiled or any buffer is created.
+            let uniforms = vec![0u8; catalog_uniform_bytes(21105)];
+            let plane = [0u8; 4];
+            let planes: Vec<&[u8]> = vec![&plane, &plane, &plane, &plane];
+            for (w, h) in [(0u32, 4u32), (4, 0)] {
+                let err = gpu
+                    .dispatch_catalog_shader(CatalogDispatch {
+                        pf: 21105,
+                        uniforms: &uniforms,
+                        storage: &planes,
+                        width: w,
+                        height: h,
+                        mode: ExecutionMode::Strict,
+                    })
+                    .unwrap_err();
+                assert!(matches!(err, WgpuError::InvalidBuffer(_)), "{err}");
+            }
+            assert_eq!(
+                gpu.pipeline_cache_stats().misses,
+                0,
+                "no pipeline may be compiled for an empty frame"
+            );
+        }
+
+        #[test]
+        fn strict_mode_refuses_real_errors_without_pipeline_or_fallback() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; strict refusal not executed");
+                return;
+            };
+            // pf21105 declares four storage planes; supplying none is a real
+            // bind-group mismatch in Strict mode.
+            let uniforms = vec![0u8; catalog_uniform_bytes(21105)];
+            let err = gpu
+                .dispatch_catalog_shader(CatalogDispatch {
+                    pf: 21105,
+                    uniforms: &uniforms,
+                    storage: &[],
+                    width: 8,
+                    height: 8,
+                    mode: ExecutionMode::Strict,
+                })
+                .unwrap_err();
+            assert!(matches!(err, WgpuError::BindLayout(_)), "{err}");
+            assert_eq!(gpu.pipeline_cache_stats().misses, 0);
+            assert_eq!(gpu.pipeline_cache_stats().cached_pipelines, 0);
+
+            // A malformed WGSL source must fail inside real naga validation and
+            // must not leave a cached pipeline behind.
+            let err = gpu
+                .compile_with_layout(
+                    PipelineKey {
+                        name: "invalid-wgsl".to_string(),
+                        stage_signature: 0xBAD0_5EED,
+                    },
+                    "@compute @workgroup_size(1,1,1) fn main( {",
+                    vec![],
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    WgpuError::ShaderCompile(_) | WgpuError::PipelineCompile(_)
+                ),
+                "unexpected error class: {err}"
+            );
+            assert_eq!(gpu.pipeline_cache_stats().cached_pipelines, 0);
+            assert_eq!(gpu.pipeline_cache_stats().hits, 0);
+
+            // A source that compiles but disagrees with the explicit bind group
+            // layout must be rejected by real pipeline validation, and that
+            // validation error must be recorded as a non-fatal fault.
+            let mismatched_layout = vec![wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }];
+            let err = gpu
+                .compile_with_layout(
+                    PipelineKey {
+                        name: "layout-mismatch".to_string(),
+                        stage_signature: 0x5EED_BAAD,
+                    },
+                    "@group(0) @binding(0) var<storage, read> data: array<u32>;\n\
+                     @compute @workgroup_size(1,1,1) fn main() { let _unused = data[0]; }\n",
+                    mismatched_layout,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, WgpuError::PipelineCompile(_) | WgpuError::ShaderCompile(_)),
+                "unexpected error class: {err}"
+            );
+            assert_eq!(gpu.pipeline_cache_stats().cached_pipelines, 0);
+            let fault = gpu.last_fault().expect("real validation error recorded");
+            assert_eq!(fault.kind, WgpuFaultKind::Validation, "{fault}");
+            assert!(!fault.message.is_empty());
+            assert!(
+                !gpu.is_device_lost(),
+                "a validation error is a host bug, not device loss"
+            );
         }
     }
 }

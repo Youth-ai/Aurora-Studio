@@ -28,14 +28,21 @@ struct Params {
 @group(0) @binding(2) var<storage, read> atlas: array<u32>;   // RGBA8 packed, host-provided
 @group(0) @binding(3) var<storage, read_write> out: array<vec4<f32>>; // 280x280 float4
 
-fn sample_rgba8(w: u32, h: u32, data: ptr<storage, array<u32>, read>, u: f32, v: f32) -> vec4<f32> {
-    let fx = clamp(floor(u * f32(w)), 0.0, f32(w - 1u));
-    let fy = clamp(floor(v * f32(h)), 0.0, f32(h - 1u));
-    let ix = u32(fx);
-    let iy = u32(fy);
-    let packed = data[iy * w + ix];
+fn unpack_rgba8(packed: u32) -> vec4<f32> {
     return vec4<f32>(f32(packed & 255u), f32((packed >> 8u) & 255u),
                      f32((packed >> 16u) & 255u), f32((packed >> 24u) & 255u)) * (1.0 / 255.0);
+}
+
+fn sample_base_rgba8(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    let ix = u32(clamp(floor(u * f32(w)), 0.0, f32(w - 1u)));
+    let iy = u32(clamp(floor(v * f32(h)), 0.0, f32(h - 1u)));
+    return unpack_rgba8(base[iy * w + ix]);
+}
+
+fn sample_atlas_rgba8(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    let ix = u32(clamp(floor(u * f32(w)), 0.0, f32(w - 1u)));
+    let iy = u32(clamp(floor(v * f32(h)), 0.0, f32(h - 1u)));
+    return unpack_rgba8(atlas[iy * w + ix]);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -54,8 +61,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let atlas_uv = vec2<f32>(
         f32(gid.x - params.roi_x) / f32(params.roi_width) + 0.5 / f32(params.roi_width),
         f32(gid.y - params.roi_y) / f32(params.roi_height) + 0.5 / f32(params.roi_height));
-    let src = sample_rgba8(params.width, params.height, &base, source_uv.x, source_uv.y);
-    let roi = sample_rgba8(params.atlas_width, params.atlas_height, &atlas, atlas_uv.x, atlas_uv.y);
+    let src = sample_base_rgba8(params.width, params.height, source_uv.x, source_uv.y);
+    let roi = sample_atlas_rgba8(params.atlas_width, params.atlas_height, atlas_uv.x, atlas_uv.y);
     let d0 = (src.x - src.y) * 0.25 + (roi.x - roi.y) * 0.25 * params.degree;
     let d1 = (src.z - src.w) * 0.25 + (roi.z - roi.w) * 0.25 * params.degree;
     out[gid.y * params.width + gid.x] = vec4<f32>(

@@ -8,6 +8,7 @@ use aurora_portrait::platform_runtime::{all_autotune_candidates, probe_all_backe
 use crate::compute::device::{
     Backend as ComputeDeviceBackend, Capabilities, GpuInfo, Precision as ComputePrecision,
 };
+use crate::compute::mode::ComputeMode as ProductComputeMode;
 use crate::compute::policy::install_capabilities;
 use crate::contracts::compute::{
     diagnose_backend_selection, BackendCapability, BackendDiagnostic, BackendKind, BackendPolicy,
@@ -26,6 +27,181 @@ pub struct PlatformCapabilityReport {
     pub ort_providers: Vec<&'static str>,
     pub auto_diagnostic: BackendDiagnostic,
     pub strict_gpu_diagnostic: BackendDiagnostic,
+    /// Structured warnings about conflicting render vs inference environment
+    /// switches. Empty when the configuration is consistent.
+    pub env_conflicts: Vec<String>,
+}
+
+impl PlatformCapabilityReport {
+    /// Compatibility alias for [`Self::env_conflicts`].
+    pub fn env_conflict_warnings(&self) -> &[String] {
+        &self.env_conflicts
+    }
+}
+
+/// One logical environment switch affecting compute, with its raw value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EnvVarSnapshot {
+    name: &'static str,
+    value: Option<String>,
+}
+
+impl EnvVarSnapshot {
+    fn capture(name: &'static str) -> Self {
+        Self { name, value: std::env::var(name).ok() }
+    }
+
+    fn value(&self) -> Option<&str> {
+        self.value.as_deref()
+    }
+
+    fn is_off(&self) -> bool {
+        self.value().is_some_and(|raw| {
+            let trimmed = raw.trim();
+            matches!(trimmed, "" | "0" | "false" | "FALSE" | "False" | "off" | "OFF")
+        })
+    }
+
+    fn is_cpu(&self) -> bool {
+        self.value()
+            .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("cpu"))
+    }
+
+    /// `true` when the value explicitly names a GPU backend.
+    fn implies_gpu(&self) -> bool {
+        self.value().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "cuda" | "metal" | "vulkan" | "dx12" | "hip" | "sycl" | "opencl" | "npu" | "gpu"
+            )
+        })
+    }
+}
+
+fn ort_providers_use_gpu(providers: Option<&str>) -> bool {
+    providers.is_some_and(|raw| {
+        raw.split(',').any(|part| {
+            matches!(
+                part.trim().to_ascii_lowercase().as_str(),
+                "cuda" | "tensorrt" | "directml" | "dml" | "coreml"
+            )
+        })
+    })
+}
+
+fn ort_providers_use_cpu_only(providers: Option<&str>) -> bool {
+    providers.is_some_and(|raw| {
+        let mut saw_any = false;
+        let mut cpu_only = true;
+        for part in raw.split(',') {
+            let token = part.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                continue;
+            }
+            saw_any = true;
+            if token != "cpu" {
+                cpu_only = false;
+            }
+        }
+        saw_any && cpu_only
+    })
+}
+
+fn compute_mode_is_cpu_only(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        raw.trim().eq_ignore_ascii_case("cpu")
+            || matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "cpu_only" | "cpu-only" | "cpuonly"
+            )
+            || ProductComputeMode::parse(raw) == Some(ProductComputeMode::CpuOnly)
+    })
+}
+
+fn compute_mode_requires_gpu(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        raw.trim().eq_ignore_ascii_case("gpu")
+            || matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "strict_gpu" | "strict-gpu" | "strictgpu" | "gpu_only" | "gpu-only"
+            )
+            || ProductComputeMode::parse(raw) == Some(ProductComputeMode::StrictGpu)
+    })
+}
+
+/// Detects contradictory compute environment switches.
+///
+/// The render side is `AURORA_GPU`, `AURORA_PORTRAIT_FORCE_CPU` and
+/// `AURORA_COMPUTE_MODE`; the inference side is `AURORA_ORT_PROVIDERS` and
+/// `AURORA_NATIVE_CUDA_GRAPH`. A conflict means the two halves of the process
+/// would make opposite CPU/GPU choices for the same workload, so it is reported
+/// as a structured warning rather than silently resolved here. This function
+/// never changes the environment and never dispatches work.
+///
+/// Spelling notes: render switches accept `cpu`, `cpu_only`, `gpu` and
+/// `strict_gpu` (the `ComputeMode::parse` spellings), and a set
+/// `AURORA_PORTRAIT_FORCE_CPU` other than `0`/`false` means CPU. Inference
+/// providers are read as a comma-separated list; any CUDA/TensorRT/DirectML/
+/// CoreML provider means GPU, a list of only `cpu` means CPU. An unset switch
+/// carries no direction, so the default host is never reported as a conflict.
+pub fn detect_compute_env_conflicts() -> Vec<String> {
+    detect_compute_env_conflicts_from(&[
+        EnvVarSnapshot::capture("AURORA_GPU"),
+        EnvVarSnapshot::capture("AURORA_PORTRAIT_FORCE_CPU"),
+        EnvVarSnapshot::capture("AURORA_COMPUTE_MODE"),
+        EnvVarSnapshot::capture("AURORA_ORT_PROVIDERS"),
+        EnvVarSnapshot::capture("AURORA_NATIVE_CUDA_GRAPH"),
+    ])
+}
+
+fn detect_compute_env_conflicts_from(vars: &[EnvVarSnapshot]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let gpu = vars.iter().find(|v| v.name == "AURORA_GPU");
+    let force_cpu = vars.iter().find(|v| v.name == "AURORA_PORTRAIT_FORCE_CPU");
+    let mode = vars.iter().find(|v| v.name == "AURORA_COMPUTE_MODE");
+    let ort = vars.iter().find(|v| v.name == "AURORA_ORT_PROVIDERS");
+    let cuda_graph = vars.iter().find(|v| v.name == "AURORA_NATIVE_CUDA_GRAPH");
+
+    let mode_requires_gpu = mode.is_some_and(|v| compute_mode_requires_gpu(v.value()));
+    let mode_cpu_only = mode.is_some_and(|v| compute_mode_is_cpu_only(v.value()));
+    let force_cpu_on = force_cpu.is_some_and(|v| v.value().is_some() && !v.is_off());
+    let render_cpu_only = mode_cpu_only || force_cpu_on || gpu.is_some_and(EnvVarSnapshot::is_cpu);
+    let render_gpu = gpu.is_some_and(EnvVarSnapshot::implies_gpu) || mode_requires_gpu;
+    let ort_gpu = ort.is_some_and(|v| ort_providers_use_gpu(v.value()));
+    let ort_cpu_only = ort.is_some_and(|v| ort_providers_use_cpu_only(v.value()));
+    let graph_off = cuda_graph.is_some_and(EnvVarSnapshot::is_off);
+
+    if render_cpu_only && ort_gpu {
+        warnings.push(format!(
+            "AURORA_GPU/AURORA_PORTRAIT_FORCE_CPU/AURORA_COMPUTE_MODE request CPU-only rendering, but AURORA_ORT_PROVIDERS={} selects GPU inference providers",
+            ort.and_then(EnvVarSnapshot::value).unwrap_or("")
+        ));
+    }
+    if render_gpu && ort_cpu_only {
+        warnings.push(format!(
+            "AURORA_GPU/AURORA_COMPUTE_MODE request GPU rendering, but AURORA_ORT_PROVIDERS={} forces CPU inference",
+            ort.and_then(EnvVarSnapshot::value).unwrap_or("")
+        ));
+    }
+    if mode_requires_gpu && force_cpu_on {
+        warnings.push(
+            "AURORA_COMPUTE_MODE=strict_gpu requires a GPU, but AURORA_PORTRAIT_FORCE_CPU is set"
+                .to_owned(),
+        );
+    }
+    if graph_off && mode_requires_gpu {
+        warnings.push(
+            "AURORA_COMPUTE_MODE=strict_gpu requires a GPU, but AURORA_NATIVE_CUDA_GRAPH disables native CUDA graph execution"
+                .to_owned(),
+        );
+    }
+    if graph_off && ort_gpu {
+        warnings.push(
+            "AURORA_ORT_PROVIDERS selects GPU providers, but AURORA_NATIVE_CUDA_GRAPH disables native CUDA graph execution"
+                .to_owned(),
+        );
+    }
+    warnings
 }
 
 /// Maps the portrait device vocabulary to the contract [`BackendKind`].
@@ -138,6 +314,7 @@ pub fn probe_host_platform(policy: BackendPolicy) -> PlatformCapabilityReport {
     let auto_diagnostic = diagnose_backend_selection(policy, &contract_capabilities);
     let strict_gpu_diagnostic =
         diagnose_backend_selection(BackendPolicy::StrictGpu, &contract_capabilities);
+    let env_conflicts = detect_compute_env_conflicts();
 
     PlatformCapabilityReport {
         portrait_probes,
@@ -145,6 +322,7 @@ pub fn probe_host_platform(policy: BackendPolicy) -> PlatformCapabilityReport {
         ort_providers,
         auto_diagnostic,
         strict_gpu_diagnostic,
+        env_conflicts,
     }
 }
 
@@ -190,6 +368,126 @@ mod tests {
         let _ = caps.any_gpu();
         let candidates = engine_autotune_candidates();
         assert!(candidates.len() >= 18);
+    }
+
+    #[test]
+    fn env_conflict_detection_reports_opposite_cpu_gpu_directions() {
+        // The detector reads CPU/GPU intent from named switches: `cpu`,
+        // `cpu_only`, `strict_gpu`, a force-CPU flag, and provider lists.
+        use super::{EnvVarSnapshot, detect_compute_env_conflicts_from};
+
+        let warnings = detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: Some("cpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: None },
+            EnvVarSnapshot { name: "AURORA_ORT_PROVIDERS", value: None },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: None },
+        ]);
+        assert!(
+            warnings.is_empty(),
+            "CPU render with no inference override is consistent"
+        );
+
+        let warnings = detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: None },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: Some("1".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: None },
+            EnvVarSnapshot {
+                name: "AURORA_ORT_PROVIDERS",
+                value: Some("tensorrt,cuda,cpu".to_owned()),
+            },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: None },
+        ]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("AURORA_ORT_PROVIDERS"));
+        assert!(warnings[0].contains("CPU-only"));
+
+        let warnings = detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: Some("cuda".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: None },
+            EnvVarSnapshot { name: "AURORA_ORT_PROVIDERS", value: Some("cpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: Some("0".to_owned()) },
+        ]);
+        assert!(
+            warnings.iter().any(|w| w.contains("forces CPU inference")),
+            "render GPU vs inference CPU must be reported"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("native CUDA graph")),
+            "CPU inference does not need a CUDA graph"
+        );
+
+        let warnings = detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: None },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: Some("strict_gpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_ORT_PROVIDERS", value: Some("cuda".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: Some("0".to_owned()) },
+        ]);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.contains("native CUDA graph")));
+    }
+
+    #[test]
+    fn env_conflict_detection_ignores_consistent_or_unset_switches() {
+        use super::{
+            EnvVarSnapshot, detect_compute_env_conflicts, detect_compute_env_conflicts_from,
+        };
+
+        assert!(detect_compute_env_conflicts_from(&[]).is_empty());
+        assert!(detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: Some("cuda".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: Some("prefer_gpu".to_owned()) },
+            EnvVarSnapshot {
+                name: "AURORA_ORT_PROVIDERS",
+                value: Some("cuda,cpu".to_owned()),
+            },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: Some("1".to_owned()) },
+        ])
+        .is_empty());
+        // Force-CPU with CPU inference is consistent.
+        assert!(detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: Some("cpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: Some("1".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: Some("cpu_only".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_ORT_PROVIDERS", value: Some("cpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: Some("0".to_owned()) },
+        ])
+        .is_empty());
+        // Strict GPU with CoreML inference is consistent as long as the native
+        // CUDA graph path is not explicitly disabled.
+        assert!(detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: None },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: Some("strict_gpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_ORT_PROVIDERS", value: Some("coreml".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: None },
+        ])
+        .is_empty());
+        // Unset AURORA_COMPUTE_MODE never implies CPU-only: that would flag
+        // every default host configuration as a conflict.
+        assert!(detect_compute_env_conflicts_from(&[
+            EnvVarSnapshot { name: "AURORA_GPU", value: None },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: None },
+            EnvVarSnapshot { name: "AURORA_ORT_PROVIDERS", value: Some("cuda,cpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: None },
+        ])
+        .is_empty());
+
+        // Public entry point reads the live environment and never mutates it.
+        let before = detect_compute_env_conflicts();
+        let report = probe_host_platform(BackendPolicy::Auto);
+        assert_eq!(
+            report.env_conflicts, before,
+            "report must expose the same warnings as the detector"
+        );
+        assert!(
+            report.env_conflict_warnings() == report.env_conflicts.as_slice(),
+            "alias must expose the same warnings"
+        );
     }
 
     #[test]
@@ -282,9 +580,10 @@ mod tests {
                 s.p50_ms, s.p95_ms, s.p99_ms, mp * 1000.0 / s.p50_ms
             );
 
-            // CUDA, WGPU Vulkan, WGPU DX12
+            // CUDA, Metal, WGPU Vulkan, WGPU DX12
             for b in [
                 aurora_portrait::device::Backend::Cuda,
+                aurora_portrait::device::Backend::Metal,
                 aurora_portrait::device::Backend::Vulkan,
                 aurora_portrait::device::Backend::Dx12,
             ] {

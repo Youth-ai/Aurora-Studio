@@ -90,18 +90,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let alpha = clamp(mix_amount, 0.0, 1.0);
-    var target = vec3<f32>(params.target_r, params.target_g, params.target_b);
+    var target_rgb = vec3<f32>(params.target_r, params.target_g, params.target_b);
     if ((params.flags & 16u) != 0u) {
         let mp = model_target[pixel];
-        target = vec3<f32>(f32(mp & 255u), f32((mp >> 8u) & 255u), f32((mp >> 16u) & 255u)) * (1.0 / 255.0);
+        target_rgb = vec3<f32>(f32(mp & 255u), f32((mp >> 8u) & 255u), f32((mp >> 16u) & 255u)) * (1.0 / 255.0);
     } else if ((params.flags & 32u) == 0u) {
-        target = vec3<f32>(fallback_target[pixel * 3u], fallback_target[pixel * 3u + 1u], fallback_target[pixel * 3u + 2u]);
+        target_rgb = vec3<f32>(fallback_target[pixel * 3u], fallback_target[pixel * 3u + 1u], fallback_target[pixel * 3u + 2u]);
     }
     let sr = unpack_byte(src_packed);
     let sg = unpack_byte(src_packed >> 8u);
     let sb = unpack_byte(src_packed >> 16u);
-    let r = quantise_even(sr * (1.0 - alpha) + target.x * alpha);
-    let g = quantise_even(sg * (1.0 - alpha) + target.y * alpha);
-    let b = quantise_even(sb * (1.0 - alpha) + target.z * alpha);
+    let r = quantise_even(sr * (1.0 - alpha) + target_rgb.x * alpha);
+    let g = quantise_even(sg * (1.0 - alpha) + target_rgb.y * alpha);
+    let b = quantise_even(sb * (1.0 - alpha) + target_rgb.z * alpha);
     out[pixel] = rgba(r, g, b, (src_packed >> 24u) & 255u);
 }

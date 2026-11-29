@@ -80,8 +80,8 @@ pub mod native_infer;
 
 // Cross-platform compute layers (platform-agnostic CPU oracle + vendor adapters).
 /// Portable wgpu implementation of `compute_backend::ComputeBackend`
-/// (distinct from the legacy free-function API in `wgpu_backend`).
-pub mod wgpu_compute;
+/// (re-exported from `wgpu_compute_backend` to keep a single implementation).
+pub use wgpu_compute_backend as wgpu_compute;
 
 /// Packed RGBA8 image, row-major, four bytes per pixel.
 #[derive(Clone, Debug, PartialEq, Eq)]
