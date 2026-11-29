@@ -5686,6 +5686,77 @@ fn try_wgpu_effect(
     }
 }
 
+fn fusion_router_backend_requested() -> Option<aurora_portrait::device::Backend> {
+    let raw = std::env::var("AURORA_PORTRAIT_RENDER_BACKEND")
+        .or_else(|_| std::env::var("AURORA_GPU_BACKEND"))
+        .ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cuda" => Some(aurora_portrait::device::Backend::Cuda),
+        "metal" => Some(aurora_portrait::device::Backend::Metal),
+        "hip" | "rocm" => Some(aurora_portrait::device::Backend::Hip),
+        "sycl" | "level_zero" | "ze" => Some(aurora_portrait::device::Backend::Sycl),
+        "vulkan" | "vk" | "wgpu" => Some(aurora_portrait::device::Backend::Vulkan),
+        "dx12" => Some(aurora_portrait::device::Backend::Dx12),
+        "fusion" | "auto_fusion" => Some(aurora_portrait::device::Backend::Cuda),
+        _ => None,
+    }
+}
+
+/// Dispatches unmasked global portrait tone adjustments (`PF30096`, `PF90005`,
+/// `PF90007`) through the process-wide [`FusionRouter`] (`ComputeBackend`),
+/// returning the output image and a standardized [`UnifiedDispatchReceipt`].
+fn try_fusion_router_effect(
+    current: &Image,
+    pf: u32,
+    degree: f32,
+    skin_mask: Option<&[u8]>,
+    preferred: Option<aurora_portrait::device::Backend>,
+    mode: aurora_portrait::autotune::ExecutionMode,
+) -> Option<Result<(Image, aurora_portrait::compute_backend::UnifiedDispatchReceipt), String>> {
+    if skin_mask.is_some() || wgpu_forced_cpu() {
+        return None;
+    }
+    let op = match pf {
+        30096 => aurora_portrait::compute_backend::PixelOp::Temperature {
+            warmth: ((degree - 0.5) * 2.0).clamp(-1.0, 1.0),
+            tint: 0.0,
+        },
+        90005 => aurora_portrait::compute_backend::PixelOp::Whiten {
+            strength: degree.clamp(0.0, 1.0),
+        },
+        90007 => aurora_portrait::compute_backend::PixelOp::Rosy {
+            strength: degree.clamp(0.0, 1.0),
+        },
+        _ => return None,
+    };
+    let fusion = match aurora_portrait::compute_backend::PixelStageFusion::from_stages(vec![op]) {
+        Ok(f) => f,
+        Err(err) => return Some(Err(format!("{err}"))),
+    };
+    let mut guard = match aurora_portrait::platform_runtime::global_fusion_router().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    Some(
+        guard
+            .dispatch_pixel_fusion(current, &fusion, mode, preferred)
+            .map(|outcome| {
+                let owner = aurora_portrait::compute_backend::DeviceResourceOwner::new(
+                    outcome.receipt.backend,
+                    0,
+                );
+                let unified = aurora_portrait::platform_runtime::to_unified_receipt(
+                    &outcome.receipt,
+                    &outcome.timing,
+                    owner,
+                    outcome.fallback_reason,
+                );
+                (outcome.image, unified)
+            })
+            .map_err(|err| format!("{err}")),
+    )
+}
+
 fn apply_portrait_effects_with_report_and_inputs_policy(
     portrait: &mut Vec<u8>,
     width: u32,
@@ -6679,6 +6750,54 @@ fn apply_portrait_effects_impl(
                         run.fallback_reason = Some(match run.fallback_reason.take() {
                             Some(previous) => format!("{previous}; WGPU fallback: {reason}"),
                             None => format!("WGPU fallback: {reason}"),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(preferred_fusion) = fusion_router_backend_requested() {
+            if let Some(fusion_result) = try_fusion_router_effect(
+                &current,
+                pf,
+                degree,
+                skin_mask.as_deref(),
+                Some(preferred_fusion),
+                aurora_portrait::autotune::ExecutionMode::AutoFallback,
+            ) {
+                match fusion_result {
+                    Ok((next, receipt)) => {
+                        log::debug!(
+                            "portrait PF{pf} executed via FusionRouter on {:?}: grid={:?} wall_ns={} fallback={:?}",
+                            receipt.owner.backend,
+                            receipt.grid,
+                            receipt.wall_ns,
+                            receipt.fallback_reason
+                        );
+                        current = next;
+                        run.backend = match receipt.owner.backend {
+                            aurora_portrait::device::Backend::Cuda => PortraitBackend::Cuda,
+                            aurora_portrait::device::Backend::Metal => PortraitBackend::Metal,
+                            aurora_portrait::device::Backend::Vulkan
+                            | aurora_portrait::device::Backend::Dx12
+                            | aurora_portrait::device::Backend::Hip
+                            | aurora_portrait::device::Backend::Sycl => PortraitBackend::Wgpu,
+                            _ => PortraitBackend::Cpu,
+                        };
+                        if let Some(fb) = receipt.fallback_reason {
+                            run.fallback_reason = Some(match run.fallback_reason.take() {
+                                Some(previous) => format!("{previous}; FusionRouter: {fb}"),
+                                None => format!("FusionRouter: {fb}"),
+                            });
+                        }
+                        run.skipped = false;
+                        run.executed = true;
+                        report.effects.push(run);
+                        continue;
+                    }
+                    Err(reason) => {
+                        run.fallback_reason = Some(match run.fallback_reason.take() {
+                            Some(previous) => format!("{previous}; FusionRouter: {reason}"),
+                            None => format!("FusionRouter: {reason}"),
                         });
                     }
                 }
@@ -18143,5 +18262,29 @@ mod tests {
                 "PF{pf} CUDA vs CPU max byte diff {max_diff} > 1"
             );
         }
+    }
+
+    #[test]
+    fn fusion_router_production_route_emits_unified_receipt() {
+        let img = Image::new(
+            8,
+            8,
+            (0..64)
+                .flat_map(|i| [(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255])
+                .collect(),
+        )
+        .unwrap();
+        let res = try_fusion_router_effect(
+            &img,
+            90005,
+            0.5,
+            None,
+            Some(aurora_portrait::device::Backend::Cpu),
+            aurora_portrait::autotune::ExecutionMode::AutoFallback,
+        )
+        .expect("PF90005 unmasked routes via FusionRouter")
+        .expect("CPU AutoFallback succeeds");
+        assert_eq!(res.1.owner.backend, aurora_portrait::device::Backend::Cpu);
+        assert_eq!(res.0.pixels.len(), img.pixels.len());
     }
 }

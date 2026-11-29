@@ -296,6 +296,8 @@ impl Default for PlanExecutor {
 impl PlanExecutor {
     /// Create a new executor with a bounded frame cache of `cache_budget_bytes`.
     pub fn new(cache_budget_bytes: usize) -> Self {
+        static HOST_CAPS_ONCE: std::sync::Once = std::sync::Once::new();
+        HOST_CAPS_ONCE.call_once(crate::platform_dispatch::install_host_capabilities);
         Self {
             cache: FrameCache::new(cache_budget_bytes),
             last_document: None,

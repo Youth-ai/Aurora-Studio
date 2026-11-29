@@ -7,169 +7,247 @@
 //
 // The per-pixel law mirrors `compute_backend::PixelOp::apply_pixel` so the CPU
 // lane stays the byte-exact oracle. Alpha is copied unchanged.
+//
+// Ordered descriptor ABI (identical to `native/cuda/pixel_fusion.cu`):
+//
+//   * `PixelFusionUniforms` is 336 bytes: width, height, op_count, vec_load and
+//     16 `PixelFusionOp` entries of 20 bytes each;
+//   * `ops[0 .. op_count]` run strictly in order, so a stage may repeat and each
+//     repetition keeps its own parameters;
+//   * every stage re-quantises to RGBA8 with the CPU `quantize_u8` law instead
+//     of accumulating all stages in float;
+//   * `lut_blob` holds every Lut1D (768 bytes: r[256], g[256], b[256]) and every
+//     Lut3D (`size^3` RGB float triples) tightly packed in stage order. `arg0`
+//     is a byte offset for LUT1D and a float offset for LUT3D.
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <math.h>
 
 #pragma clang fp contract(off)
 
-struct PixelFusionParams {
-    uint32_t width;
-    uint32_t height;
-    uint32_t stage_count;
-    uint32_t stage_mask;
-    uint32_t lut1d_size;
-    uint32_t lut3d_size;
-    uint32_t flags;
-    float brightness_delta;
-    float whiten_strength;
-    float rosy_strength;
-    float temperature_warmth;
-    float temperature_tint;
-    float saturation_amount;
+#define PIXEL_FUSION_MAX_OPS 16
+
+#define PF_BRIGHTNESS 0
+#define PF_WHITEN 1
+#define PF_ROSY 2
+#define PF_TEMPERATURE 3
+#define PF_SATURATION 4
+#define PF_LUT1D 5
+#define PF_LUT3D 6
+
+struct PixelFusionOp {
+    int kind;   // PF_*
+    int arg0;   // LUT1D: byte offset; LUT3D: float offset
+    int arg1;   // LUT3D: cube size, unused otherwise
+    float p0;   // clamped parameter 0
+    float p1;   // clamped parameter 1
 };
-static_assert(sizeof(PixelFusionParams) == 52, "PixelFusionParams must stay 52 bytes");
 
-static constexpr uint32_t STAGE_BRIGHTNESS  = 1u << 0u;
-static constexpr uint32_t STAGE_WHITEN      = 1u << 1u;
-static constexpr uint32_t STAGE_ROSY        = 1u << 2u;
-static constexpr uint32_t STAGE_TEMPERATURE = 1u << 3u;
-static constexpr uint32_t STAGE_SATURATION  = 1u << 4u;
-static constexpr uint32_t STAGE_LUT1D       = 1u << 5u;
-static constexpr uint32_t STAGE_LUT3D       = 1u << 6u;
+struct PixelFusionUniforms {
+    int width;
+    int height;
+    int op_count;
+    int vec_load; // pixels per thread: 1, 2 or 4
+    PixelFusionOp ops[PIXEL_FUSION_MAX_OPS];
+};
 
-static constexpr float INV255 = 0.0039215686274509803f;
+static_assert(sizeof(PixelFusionOp) == 20, "PixelFusionOp must stay 20 bytes");
+static_assert(sizeof(PixelFusionUniforms) == 336,
+              "PixelFusionUniforms must stay 336 bytes");
 
-__device__ static inline uint8_t round_byte(float value) {
+// `quantize_u8`: (clamp(v,0,1) * 255).round() as u8. `roundf` rounds halfway
+// cases away from zero, matching Rust's `f32::round`.
+__device__ static inline uint8_t to_byte(float value) {
     float clamped = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
     return static_cast<uint8_t>(roundf(clamped * 255.0f));
 }
 
-__device__ static inline float sample_channel(const float4& value, uint32_t channel) {
-    return channel == 0u ? value.x : (channel == 1u ? value.y : value.z);
+__device__ static inline float lut3d_component(
+    const float* c000, const float* c100, const float* c010, const float* c110,
+    const float* c001, const float* c101, const float* c011, const float* c111,
+    int channel, float dr, float dg, float db) {
+    const float omr = 1.0f - dr;
+    const float omg = 1.0f - dg;
+    const float omb = 1.0f - db;
+
+    const float c00 = c000[channel] * omr + c100[channel] * dr;
+    const float c10 = c010[channel] * omr + c110[channel] * dr;
+    const float c01 = c001[channel] * omr + c101[channel] * dr;
+    const float c11 = c011[channel] * omr + c111[channel] * dr;
+    const float c0 = c00 * omg + c10 * dg;
+    const float c1 = c01 * omg + c11 * dg;
+    return c0 * omb + c1 * db;
 }
 
-__device__ static inline float3 sample_lut3d(
-    uint32_t size, const float4* table, float r, float g, float b) {
-    float max_index = static_cast<float>(size - 1u);
-    float rf = fminf(fmaxf(r, 0.0f), 1.0f) * max_index;
-    float gf = fminf(fmaxf(g, 0.0f), 1.0f) * max_index;
-    float bf = fminf(fmaxf(b, 0.0f), 1.0f) * max_index;
+__device__ static inline float3 sample_lut3d(int size, const float* table,
+                                             int r_u8, int g_u8, int b_u8) {
+    const float max_index = static_cast<float>(size - 1);
+    const float rf = (static_cast<float>(r_u8) / 255.0f) * max_index;
+    const float gf = (static_cast<float>(g_u8) / 255.0f) * max_index;
+    const float bf = (static_cast<float>(b_u8) / 255.0f) * max_index;
 
-    uint32_t r0 = static_cast<uint32_t>(rf);
-    uint32_t g0 = static_cast<uint32_t>(gf);
-    uint32_t b0 = static_cast<uint32_t>(bf);
-    uint32_t r1 = r0 + 1u < size ? r0 + 1u : size - 1u;
-    uint32_t g1 = g0 + 1u < size ? g0 + 1u : size - 1u;
-    uint32_t b1 = b0 + 1u < size ? b0 + 1u : size - 1u;
-    r0 = r0 < size ? r0 : size - 1u;
-    g0 = g0 < size ? g0 : size - 1u;
-    b0 = b0 < size ? b0 : size - 1u;
+    int r0 = static_cast<int>(floorf(rf));
+    int g0 = static_cast<int>(floorf(gf));
+    int b0 = static_cast<int>(floorf(bf));
+    if (r0 < 0) r0 = 0;
+    if (g0 < 0) g0 = 0;
+    if (b0 < 0) b0 = 0;
+    if (r0 > size - 1) r0 = size - 1;
+    if (g0 > size - 1) g0 = size - 1;
+    if (b0 > size - 1) b0 = size - 1;
 
-    float dr = rf - static_cast<float>(r0);
-    float dg = gf - static_cast<float>(g0);
-    float db = bf - static_cast<float>(b0);
+    const int r1 = (r0 + 1) < (size - 1) ? (r0 + 1) : (size - 1);
+    const int g1 = (g0 + 1) < (size - 1) ? (g0 + 1) : (size - 1);
+    const int b1 = (b0 + 1) < (size - 1) ? (b0 + 1) : (size - 1);
 
-    float4 c000 = table[r0 + size * (g0 + size * b0)];
-    float4 c100 = table[r1 + size * (g0 + size * b0)];
-    float4 c010 = table[r0 + size * (g1 + size * b0)];
-    float4 c110 = table[r1 + size * (g1 + size * b0)];
-    float4 c001 = table[r0 + size * (g0 + size * b1)];
-    float4 c101 = table[r1 + size * (g0 + size * b1)];
-    float4 c011 = table[r0 + size * (g1 + size * b1)];
-    float4 c111 = table[r1 + size * (g1 + size * b1)];
+    const float dr = rf - static_cast<float>(r0);
+    const float dg = gf - static_cast<float>(g0);
+    const float db = bf - static_cast<float>(b0);
 
-    float3 result = {0.0f, 0.0f, 0.0f};
-    for (uint32_t channel = 0u; channel < 3u; ++channel) {
-        float c00 = sample_channel(c000, channel) * (1.0f - dr) + sample_channel(c100, channel) * dr;
-        float c10 = sample_channel(c010, channel) * (1.0f - dr) + sample_channel(c110, channel) * dr;
-        float c01 = sample_channel(c001, channel) * (1.0f - dr) + sample_channel(c101, channel) * dr;
-        float c11 = sample_channel(c011, channel) * (1.0f - dr) + sample_channel(c111, channel) * dr;
-        float c0 = c00 * (1.0f - dg) + c10 * dg;
-        float c1 = c01 * (1.0f - dg) + c11 * dg;
-        if (channel == 0u) { result.x = c0 * (1.0f - db) + c1 * db; }
-        if (channel == 1u) { result.y = c0 * (1.0f - db) + c1 * db; }
-        if (channel == 2u) { result.z = c0 * (1.0f - db) + c1 * db; }
-    }
+    const float* c000 = table + 3 * (r0 + size * (g0 + size * b0));
+    const float* c100 = table + 3 * (r1 + size * (g0 + size * b0));
+    const float* c010 = table + 3 * (r0 + size * (g1 + size * b0));
+    const float* c110 = table + 3 * (r1 + size * (g1 + size * b0));
+    const float* c001 = table + 3 * (r0 + size * (g0 + size * b1));
+    const float* c101 = table + 3 * (r1 + size * (g0 + size * b1));
+    const float* c011 = table + 3 * (r0 + size * (g1 + size * b1));
+    const float* c111 = table + 3 * (r1 + size * (g1 + size * b1));
+
+    float3 result;
+    result.x = lut3d_component(c000, c100, c010, c110, c001, c101, c011, c111,
+                               0, dr, dg, db);
+    result.y = lut3d_component(c000, c100, c010, c110, c001, c101, c011, c111,
+                               1, dr, dg, db);
+    result.z = lut3d_component(c000, c100, c010, c110, c001, c101, c011, c111,
+                               2, dr, dg, db);
     return result;
 }
 
-// By-value params (52 bytes, 13 words) plus four device pointers, matching the
-// host-side `[params..., src, dst, lut1d, lut3d]` argument array exactly.
+__device__ static inline uchar4 apply_chain(uchar4 px,
+                                            const PixelFusionUniforms& u,
+                                            const unsigned char* lut_blob) {
+    int count = u.op_count;
+    if (count < 0) count = 0;
+    if (count > PIXEL_FUSION_MAX_OPS) count = PIXEL_FUSION_MAX_OPS;
+
+    for (int i = 0; i < count; ++i) {
+        const PixelFusionOp op = u.ops[i];
+        switch (op.kind) {
+            case PF_BRIGHTNESS: {
+                const float d = op.p0;
+                px.x = to_byte(static_cast<float>(px.x) / 255.0f + d);
+                px.y = to_byte(static_cast<float>(px.y) / 255.0f + d);
+                px.z = to_byte(static_cast<float>(px.z) / 255.0f + d);
+                break;
+            }
+            case PF_WHITEN: {
+                const float s = op.p0;
+                if (s == 0.0f) break; // CPU: `if s == 0.0 { return px; }`
+                unsigned char in[3] = {px.x, px.y, px.z};
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float x = static_cast<float>(in[ch]) / 255.0f;
+                    // x + s * 0.35 * (1 - x) * sqrt(x), left-associative.
+                    const float lift = x + ((s * 0.35f) * (1.0f - x)) * sqrtf(x);
+                    in[ch] = to_byte(lift);
+                }
+                px.x = in[0];
+                px.y = in[1];
+                px.z = in[2];
+                break;
+            }
+            case PF_ROSY: {
+                const float s = op.p0;
+                if (s == 0.0f) break;
+                const float r0 = static_cast<float>(px.x) / 255.0f;
+                const float g0 = static_cast<float>(px.y) / 255.0f;
+                const float b0 = static_cast<float>(px.z) / 255.0f;
+                const float r = r0 + (s * 0.14f) * (1.0f - r0);
+                const float g = g0 - (s * 0.03f) * g0;
+                const float b = b0 + (s * 0.02f) * (1.0f - b0);
+                px.x = to_byte(r);
+                px.y = to_byte(g);
+                px.z = to_byte(b);
+                break;
+            }
+            case PF_TEMPERATURE: {
+                const float w = op.p0;
+                const float t = op.p1;
+                const float r =
+                    (static_cast<float>(px.x) / 255.0f + w * 0.15f) + t * 0.06f;
+                const float g = static_cast<float>(px.y) / 255.0f - t * 0.10f;
+                const float b =
+                    (static_cast<float>(px.z) / 255.0f - w * 0.15f) + t * 0.06f;
+                px.x = to_byte(r);
+                px.y = to_byte(g);
+                px.z = to_byte(b);
+                break;
+            }
+            case PF_SATURATION: {
+                const float factor = 1.0f + op.p0;
+                const float r0 = static_cast<float>(px.x) / 255.0f;
+                const float g0 = static_cast<float>(px.y) / 255.0f;
+                const float b0 = static_cast<float>(px.z) / 255.0f;
+                const float luma = (0.2126f * r0 + 0.7152f * g0) + 0.0722f * b0;
+                px.x = to_byte(luma + (r0 - luma) * factor);
+                px.y = to_byte(luma + (g0 - luma) * factor);
+                px.z = to_byte(luma + (b0 - luma) * factor);
+                break;
+            }
+            case PF_LUT1D: {
+                // `arg0` is a byte offset into the blob; a negative descriptor
+                // is a no-op rather than an out-of-bounds read.
+                if (op.arg0 < 0) break;
+                const unsigned char* table = lut_blob + static_cast<unsigned int>(op.arg0);
+                px.x = table[px.x];
+                px.y = table[256 + px.y];
+                px.z = table[512 + px.z];
+                break;
+            }
+            case PF_LUT3D: {
+                if (op.arg0 < 0 || op.arg1 < 2) break;
+                const float* table =
+                    reinterpret_cast<const float*>(lut_blob) + op.arg0;
+                const float3 rgb =
+                    sample_lut3d(op.arg1, table, static_cast<int>(px.x),
+                                 static_cast<int>(px.y), static_cast<int>(px.z));
+                px.x = to_byte(rgb.x);
+                px.y = to_byte(rgb.y);
+                px.z = to_byte(rgb.z);
+                break;
+            }
+            default:
+                break; // unknown op: no-op, never silently guesses a law
+        }
+    }
+    return px;
+}
+
+// Ordered-descriptor entry point. Argument order and launch geometry match the
+// CUDA twin: `(src, lut_blob, dst, uniforms)` with a 2D grid over
+// `(width / vec_load, height)`.
 extern "C" __global__ void pixel_fusion(
-    PixelFusionParams p,
-    uint8_t* __restrict__ src,
-    uint8_t* __restrict__ dst,
-    const uint4* __restrict__ lut1d,
-    const float4* __restrict__ lut3d) {
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t pixel_count = p.width * p.height;
-    if (gid >= pixel_count) {
+    const uchar4* __restrict__ src,
+    const unsigned char* __restrict__ lut_blob,
+    uchar4* __restrict__ dst,
+    PixelFusionUniforms uniforms) {
+    int vec = uniforms.vec_load;
+    if (vec < 1) vec = 1;
+    if (vec > 4) vec = 4;
+
+    const int x0 = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) * vec;
+    const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+    if (y >= uniforms.height || x0 >= uniforms.width) {
         return;
     }
 
-    uint8_t alpha = src[gid * 4u + 3u];
-    float r = static_cast<float>(src[gid * 4u + 0u]) * INV255;
-    float g = static_cast<float>(src[gid * 4u + 1u]) * INV255;
-    float b = static_cast<float>(src[gid * 4u + 2u]) * INV255;
-
-    if ((p.stage_mask & STAGE_BRIGHTNESS) != 0u) {
-        float delta = fminf(fmaxf(p.brightness_delta, -1.0f), 1.0f);
-        r = r + delta;
-        g = g + delta;
-        b = b + delta;
-    }
-    if ((p.stage_mask & STAGE_WHITEN) != 0u) {
-        float strength = fminf(fmaxf(p.whiten_strength, 0.0f), 1.0f);
-        if (strength > 0.0f) {
-            r = r + strength * 0.35f * (1.0f - r) * sqrtf(r);
-            g = g + strength * 0.35f * (1.0f - g) * sqrtf(g);
-            b = b + strength * 0.35f * (1.0f - b) * sqrtf(b);
+    const int row = y * uniforms.width;
+    for (int k = 0; k < vec; ++k) {
+        const int x = x0 + k;
+        if (x >= uniforms.width) {
+            return;
         }
+        const uint32_t index = static_cast<uint32_t>(row + x);
+        dst[index] = apply_chain(src[index], uniforms, lut_blob);
     }
-    if ((p.stage_mask & STAGE_ROSY) != 0u) {
-        float strength = fminf(fmaxf(p.rosy_strength, 0.0f), 1.0f);
-        if (strength > 0.0f) {
-            r = r + strength * 0.14f * (1.0f - r);
-            g = g - strength * 0.03f * g;
-            b = b + strength * 0.02f * (1.0f - b);
-        }
-    }
-    if ((p.stage_mask & STAGE_TEMPERATURE) != 0u) {
-        float warmth = fminf(fmaxf(p.temperature_warmth, -1.0f), 1.0f);
-        float tint = fminf(fmaxf(p.temperature_tint, -1.0f), 1.0f);
-        r = r + warmth * 0.15f + tint * 0.06f;
-        g = g - tint * 0.10f;
-        b = b - warmth * 0.15f + tint * 0.06f;
-    }
-    if ((p.stage_mask & STAGE_SATURATION) != 0u) {
-        float factor = 1.0f + fminf(fmaxf(p.saturation_amount, -1.0f), 1.0f);
-        float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-        r = luma + (r - luma) * factor;
-        g = luma + (g - luma) * factor;
-        b = luma + (b - luma) * factor;
-    }
-    if ((p.stage_mask & STAGE_LUT1D) != 0u) {
-        float ri = fminf(fmaxf(r, 0.0f), 1.0f) * 255.0f;
-        float gi = fminf(fmaxf(g, 0.0f), 1.0f) * 255.0f;
-        float bi = fminf(fmaxf(b, 0.0f), 1.0f) * 255.0f;
-        uint4 rv = lut1d[static_cast<uint32_t>(ri)];
-        uint4 gv = lut1d[static_cast<uint32_t>(gi)];
-        uint4 bv = lut1d[static_cast<uint32_t>(bi)];
-        (void)rv.z; (void)rv.w; (void)gv.x; (void)gv.w; (void)bv.x; (void)bv.y;
-        r = static_cast<float>(rv.x & 255u) * INV255;
-        g = static_cast<float>(gv.y & 255u) * INV255;
-        b = static_cast<float>(bv.z & 255u) * INV255;
-    }
-    if ((p.stage_mask & STAGE_LUT3D) != 0u && p.lut3d_size >= 2u) {
-        float3 mapped = sample_lut3d(p.lut3d_size, lut3d, r, g, b);
-        r = mapped.x;
-        g = mapped.y;
-        b = mapped.z;
-    }
-
-    dst[gid * 4u + 0u] = round_byte(r);
-    dst[gid * 4u + 1u] = round_byte(g);
-    dst[gid * 4u + 2u] = round_byte(b);
-    dst[gid * 4u + 3u] = alpha;
 }

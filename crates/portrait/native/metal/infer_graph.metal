@@ -191,6 +191,14 @@ kernel void k_fill(device uchar* dst [[buffer(0)]],
     else { dst[index] = (uchar)p.bits; }
 }
 
+static inline float aurora_erf(float x) {
+    float s = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    return s * (1.0f - poly * exp(-ax * ax));
+}
+
 kernel void k_unary(device const float* x [[buffer(0)]],
                     device float* y [[buffer(1)]],
                     constant UnaryParams& p [[buffer(9)]],
@@ -206,7 +214,7 @@ kernel void k_unary(device const float* x [[buffer(0)]],
         case 4: r = sin(v); break;
         case 5: r = cos(v); break;
         case 6: r = 1.0f / v; break;
-        case 7: r = erf(v); break;
+        case 7: r = aurora_erf(v); break;
         case 8: r = (v >= 0.0f) ? v : v * p.alpha; break;
         case 9: r = v * clamp(v + 3.0f, 0.0f, 6.0f) / 6.0f; break;
         case 10: r = clamp(p.alpha * v + p.beta, 0.0f, 1.0f); break;

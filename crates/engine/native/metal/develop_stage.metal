@@ -13,13 +13,41 @@
 //  file; it ships as source for the Metal lane and stays IMPLEMENTED, not
 //  COMPILED, until a device test has run.
 //
-//  `DevelopParams` is byte-identical to the WGSL struct (48 bytes), so a host
-//  can share one parameter buffer between the wgpu and Metal paths.
+//  `DevelopParams` is byte-identical to the WGSL struct and to
+//  `DevelopUniform` in gpu_crossplatform.rs (DEVELOP_UNIFORM_BYTES = 48), so a
+//  host can share one parameter buffer between the wgpu and Metal paths.
+//  Field order: float4 wb at 0..15, exposure at 16, highlights 20, shadows 24,
+//  contrast 28, saturation 32, three pad floats at 36..47. The host writes
+//  `2^exposure_ev` into the `exposure` slot (DevelopParams::exposure_scale);
+//  despite its name, this shader treats the field as a linear multiplier,
+//  never as stops. The three pad floats are reserved and never read.
+//
+//  MSL language conformance: MSL 2.4-compatible subset, also valid under MSL
+//  3.0; no MSL 3.0-only builtins. Large image buffers are `device`; the small
+//  read-only parameter block and count are `constant`. No `threadgroup`
+//  memory is used, so there is no workgroup boundary to check: `gid >= count`
+//  returns before any load/store, covering the final partial tile.
+//
+//  Precision contract: all maths is binary32 `float`; no `half` anywhere.
+//  FP16 would lose highlight-toe and sRGB quantisation parity with the WGSL
+//  and CPU paths. `#pragma clang fp contract(off)` prevents FMA contraction
+//  of the tone/saturation chain; the Rust host disables fastMathEnabled too.
+//
+//  Mirrored border note: unlike demosaic, this is a per-pixel develop stage;
+//  it reads only src[gid] and never neighbours, so no CFA mirror is applied
+//  here. Bayer/X-Trans mirrored 5x5 reads belong exclusively to the demosaic
+//  stage before this kernel.
 //
 
 #include <metal_stdlib>
 using namespace metal;
 
+// Keep binary32 multiply-then-add order; fastMathEnabled=NO alone does not
+// guarantee that the compiler refuses FMA contraction.
+#pragma clang fp contract(off)
+
+// ABI pin: DEVELOP_UNIFORM_BYTES = 48 in gpu_crossplatform.rs / WGSL twin.
+// float4(16) + 5 floats + 3 pad floats = 48; std140/std430-free layout.
 struct DevelopParams {
     float4 wb;          // rgb white-balance gains, .w unused
     float exposure;     // linear multiplier, i.e. 2^EV
@@ -31,6 +59,7 @@ struct DevelopParams {
     float pad1;
     float pad2;
 };
+static_assert(sizeof(DevelopParams) == 48, "develop params ABI must stay 48 bytes");
 
 constant float HDR_TOE_K = 1.0f;
 
@@ -99,6 +128,9 @@ kernel void develop_stage(device const float4 *src [[buffer(0)]],
                           constant DevelopParams &params [[buffer(2)]],
                           constant uint &count [[buffer(3)]],
                           uint gid [[thread_position_in_grid]]) {
+    // Grid guard: dispatchThreads may launch a partially filled last tile.
+    // No threadgroup memory/barriers are used, so the only boundary to check
+    // is the global element count; all accesses are src[gid]/dst[gid].
     if (gid >= count) {
         return;
     }

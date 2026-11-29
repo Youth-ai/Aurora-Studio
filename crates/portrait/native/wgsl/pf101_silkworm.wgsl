@@ -28,20 +28,7 @@ fn pack_rgba(r: u32, g: u32, b: u32, a: u32) -> u32 {
     return (r & 255u) | ((g & 255u) << 8u) | ((b & 255u) << 16u) | ((a & 255u) << 24u);
 }
 
-fn sample_rgba(w: u32, h: u32, data: ptr<storage, array<u32>, read>, u: f32, v: f32) -> vec4<f32> {
-    // makeup_material::sample_rgba: x = u*w - 0.5, clamp, then lerp tx then ty.
-    let px = clamp(u * f32(w) - 0.5, 0.0, f32(w - 1u));
-    let py = clamp(v * f32(h) - 0.5, 0.0, f32(h - 1u));
-    let x0 = u32(floor(px));
-    let y0 = u32(floor(py));
-    let x1 = min(x0 + 1u, w - 1u);
-    let y1 = min(y0 + 1u, h - 1u);
-    let tx = px - f32(x0);
-    let ty = py - f32(y0);
-    let a = data[y0 * w + x0];
-    let b = data[y0 * w + x1];
-    let c = data[y1 * w + x0];
-    let d = data[y1 * w + x1];
+fn sample_rgba_bilinear(w: u32, h: u32, a: u32, b: u32, c: u32, d: u32, tx: f32, ty: f32) -> vec4<f32> {
     var res = vec4<f32>(0.0);
     for (var ch = 0u; ch < 4u; ch = ch + 1u) {
         let shift = ch * 8u;
@@ -54,6 +41,36 @@ fn sample_rgba(w: u32, h: u32, data: ptr<storage, array<u32>, read>, u: f32, v: 
         res[ch] = (top * (1.0 - ty) + bottom * ty) * INV255;
     }
     return res;
+}
+
+fn sample_material(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    let px = clamp(u * f32(w) - 0.5, 0.0, f32(w - 1u));
+    let py = clamp(v * f32(h) - 0.5, 0.0, f32(h - 1u));
+    let x0 = u32(floor(px));
+    let y0 = u32(floor(py));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    return sample_rgba_bilinear(
+        w, h,
+        material[y0 * w + x0], material[y0 * w + x1],
+        material[y1 * w + x0], material[y1 * w + x1],
+        px - f32(x0), py - f32(y0),
+    );
+}
+
+fn sample_mask(w: u32, h: u32, u: f32, v: f32) -> vec4<f32> {
+    let px = clamp(u * f32(w) - 0.5, 0.0, f32(w - 1u));
+    let py = clamp(v * f32(h) - 0.5, 0.0, f32(h - 1u));
+    let x0 = u32(floor(px));
+    let y0 = u32(floor(py));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    return sample_rgba_bilinear(
+        w, h,
+        mask[y0 * w + x0], mask[y0 * w + x1],
+        mask[y1 * w + x0], mask[y1 * w + x1],
+        px - f32(x0), py - f32(y0),
+    );
 }
 
 fn soft_light(base: f32, blend: f32) -> f32 {
@@ -92,9 +109,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let packed = src[pixel];
     // Material/mask planes are sampled by explicit UVs. The host binds them at
     // the same extent as the source for this source-level candidate.
-    let mat_sample = sample_rgba(params.width, params.height, &material,
-                                 material_uv[pixel].x, material_uv[pixel].y);
-    let mask_sample = sample_rgba(params.width, params.height, &mask,
+    let mat_sample = sample_material(params.width, params.height,
+                                   material_uv[pixel].x, material_uv[pixel].y);
+    let mask_sample = sample_mask(params.width, params.height,
                                   mask_uv[pixel].x, mask_uv[pixel].y);
     let factor = clamp(mat_sample.w * params.degree01 * mask_sample.x, 0.0, 1.0);
     if (factor <= 0.01) {

@@ -17,7 +17,18 @@
 //!   helpers are whole-buffer operations;
 //! * [`ExecutionMode::Strict`] fails when there is no device, and
 //!   [`ExecutionMode::AutoFallback`] runs the CPU reference and reports
-//!   `backend: Cpu` with the reason — a GPU success is never fabricated.
+//!   `backend: Cpu` with the reason — a GPU success is never fabricated;
+//! * a Tensor Core candidate is never assumed from the vendor name: the SM
+//!   generation is graded by [`TensorCoreCapability`] /
+//!   [`supports_tensor_core`], and [`TensorCoreReport`] records in every
+//!   receipt whether the candidate was enabled and why. The bundled
+//!   `native_infer_ops.ptx` carries no `wmma`/`mma` kernel at all, so a
+//!   candidate that *is* enabled still lowers to the fp32 SIMT matmul, and the
+//!   receipt says so instead of pretending otherwise;
+//! * [`CudaExecutionStats`] accounts the arena (one allocation per planned
+//!   slot, bytes saved by slot sharing) and every byte crossing the bus. Only
+//!   declared graph outputs are downloaded, so an execution performs exactly
+//!   `outputs.len()` device-to-host copies and no intermediate readback.
 //!
 //! What is not claimed: group statistics use a parallel two-pass reduction
 //! instead of the CPU's Welford recurrence, so `GroupNorm` is compared with a
@@ -250,6 +261,14 @@ pub struct CudaGraphExecution {
     pub timing: BackendTiming,
     /// `Some(reason)` when [`ExecutionMode::AutoFallback`] used the CPU.
     pub fallback_reason: Option<&'static str>,
+    /// The tunables this execution ran under.
+    pub config: NativeInferCudaConfig,
+    /// Whether a Tensor Core candidate was enabled, and why. Always present so
+    /// a report can show "refused because SM 6.1 has no Tensor Cores" instead
+    /// of silence.
+    pub tensor_core: TensorCoreReport,
+    /// Arena reuse and bus traffic (all zero for the CPU fallback).
+    pub stats: CudaExecutionStats,
 }
 
 /// True for the checked-in placeholder, i.e. before `nvcc` produced the module.
@@ -270,6 +289,370 @@ pub fn open_native_infer() -> Result<Nvidia, CudaError> {
 /// Whether a real graph execution can run on this host right now.
 pub fn device_available() -> bool {
     open_native_infer().is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Tensor Core gating
+// ---------------------------------------------------------------------------
+//
+// "NVIDIA" is not a capability. A Maxwell or Pascal card JITs the same PTX the
+// kernels were built from, so a successful launch says nothing about whether
+// `mma.sync` (or `wmma`) exists on the SM. This gate answers that separately
+// from a real SM version, and grades the answer instead of collapsing it to a
+// bool: Volta *has* first-generation Tensor Cores, but its `wmma` surface is
+// fp16-only, so an fp32 graph has no usable candidate there.
+
+/// What one SM generation means for a Tensor Core candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TensorCoreCapability {
+    /// SM <= 6.x: Maxwell and Pascal. No Tensor Core hardware of any kind.
+    Unsupported,
+    /// SM 7.0-7.3: Volta / Xavier. Tensor Cores exist, but the `wmma` surface
+    /// is fp16 with fp32 accumulate and this executor's tensors are fp32.
+    VoltaFirstGeneration,
+    /// SM 7.5: Turing. fp16 `wmma` with fp32 accumulate — the oldest SM whose
+    /// candidate this executor can honestly enable.
+    Turing,
+    /// SM 8.0-8.7: Ampere. `mma.sync` with tf32/bf16/fp16 operands.
+    Ampere,
+    /// SM 8.9: Ada. Ampere's surface plus fp8.
+    Ada,
+    /// SM 9.x: Hopper. `wgmma` with tf32/bf16/fp8.
+    Hopper,
+    /// SM 10.x and newer: Blackwell (fifth-generation Tensor Cores).
+    Blackwell,
+    /// The SM version could not be read from the device. Never assumed to be
+    /// capable: an unreadable probe is not evidence of hardware.
+    Unknown,
+}
+
+impl TensorCoreCapability {
+    /// Grades one `(major, minor)` pair as the driver reported it.
+    pub const fn of(sm_major: i32, sm_minor: i32) -> Self {
+        // A zero or negative major is a failed attribute read, not a device.
+        if sm_major < 1 || sm_minor < 0 {
+            return Self::Unknown;
+        }
+        if sm_major >= 10 {
+            return Self::Blackwell;
+        }
+        if sm_major == 9 {
+            return Self::Hopper;
+        }
+        if sm_major == 8 {
+            return if sm_minor >= 9 { Self::Ada } else { Self::Ampere };
+        }
+        if sm_major == 7 {
+            return if sm_minor >= 5 {
+                Self::Turing
+            } else {
+                Self::VoltaFirstGeneration
+            };
+        }
+        Self::Unsupported
+    }
+
+    /// True when the SM really carries Tensor Core hardware, regardless of
+    /// whether this fp32 executor can use it (Volta is `true` here).
+    pub const fn is_present(self) -> bool {
+        !matches!(self, Self::Unsupported | Self::Unknown)
+    }
+
+    /// True when the gate may enable a Tensor Core candidate on this SM.
+    ///
+    /// Turing SM 7.5, Ampere SM 8.0+, Ada SM 8.9, Hopper SM 9.x and Blackwell
+    /// SM 10.x+ qualify; Volta is graded out because the fp32 graph has no
+    /// fp16 operand to feed a first-generation `wmma` tile.
+    pub const fn candidate_enabled(self) -> bool {
+        matches!(
+            self,
+            Self::Turing | Self::Ampere | Self::Ada | Self::Hopper | Self::Blackwell
+        )
+    }
+
+    /// Stable one-line explanation, used verbatim in [`TensorCoreReport`].
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Unsupported => {
+                "SM <= 6.x (Maxwell/Pascal) has no Tensor Core hardware: fp32 SIMT only"
+            }
+            Self::VoltaFirstGeneration => {
+                "SM 7.0-7.3 (Volta) has first-generation Tensor Cores with fp16 wmma only: \
+                 an fp32 graph has no usable candidate"
+            }
+            Self::Turing => "SM 7.5 (Turing): fp16 wmma with fp32 accumulate, candidate enabled",
+            Self::Ampere => {
+                "SM 8.0-8.7 (Ampere): tf32/bf16/fp16 mma with fp32 accumulate, candidate enabled"
+            }
+            Self::Ada => "SM 8.9 (Ada): tf32/bf16/fp8 mma with fp32 accumulate, candidate enabled",
+            Self::Hopper => "SM 9.x (Hopper): wgmma tf32/bf16/fp8, candidate enabled",
+            Self::Blackwell => {
+                "SM 10.x+ (Blackwell): fifth-generation Tensor Cores, candidate enabled"
+            }
+            Self::Unknown => "compute capability unreadable: no Tensor Core support is assumed",
+        }
+    }
+}
+
+/// Whether the SM of one `(major, minor)` pair has Tensor Core hardware.
+///
+/// This is the hardware question only; [`TensorCoreCapability::candidate_enabled`]
+/// is the stricter "may this executor use it" question. Neither function
+/// inspects a product name or a driver version.
+pub const fn supports_tensor_core(sm_major: i32, sm_minor: i32) -> bool {
+    TensorCoreCapability::of(sm_major, sm_minor).is_present()
+}
+
+/// Parses the `SM <major>.<minor>` suffix of `Nvidia::device_label`.
+///
+/// The driver layer keeps the compute-capability attribute private and only
+/// renders it in that label, and no read-only path exposes the number itself.
+/// Parsing the suffix therefore costs no driver call and, unlike a probe
+/// launch, adds nothing to `kernel_launch_count`. The rightmost marker wins so
+/// a product name that happens to contain "SM " cannot shadow the suffix; an
+/// unparseable label returns `None` and the gate stays shut.
+pub fn parse_sm_suffix(label: &str) -> Option<(i32, i32)> {
+    let offset = label.rfind("SM ")?;
+    let token = label.get(offset + 3..)?.split_whitespace().next()?;
+    let (major, minor) = token.split_once('.')?;
+    let major: i32 = major.parse().ok()?;
+    let minor: i32 = minor.parse().ok()?;
+    (major >= 1 && (0..=9).contains(&minor)).then_some((major, minor))
+}
+
+/// Reads the SM version the driver reported for `gpu`, if it can be read.
+///
+/// On a build without the Windows driver layer there is never a device, so the
+/// answer is `None` rather than a guess.
+pub fn probe_sm_version(gpu: &Nvidia) -> Option<(i32, i32)> {
+    read_sm_version(gpu)
+}
+
+#[cfg(windows)]
+fn read_sm_version(gpu: &Nvidia) -> Option<(i32, i32)> {
+    parse_sm_suffix(&gpu.device_label())
+}
+
+#[cfg(not(windows))]
+fn read_sm_version(_gpu: &Nvidia) -> Option<(i32, i32)> {
+    None
+}
+
+/// True when a PTX image contains a Tensor Core matrix instruction.
+///
+/// The check is textual on purpose: a candidate must not be reported as active
+/// because the device could run one, only because the loaded image has one.
+pub fn image_has_tensor_core_kernel(ptx: &str) -> bool {
+    ["wmma", "mma.sync", "wgmma", "tcgen05"]
+        .iter()
+        .any(|marker| ptx.contains(marker))
+}
+
+fn tensor_core_image_note() -> &'static str {
+    if image_has_tensor_core_kernel(NATIVE_INFER_PTX) {
+        "native_infer_ops.ptx carries a tensor-core kernel"
+    } else {
+        "native_infer_ops.ptx carries no wmma/mma kernel: MatMul stays on \
+         ni_matmul_kernel (fp32 SIMT)"
+    }
+}
+
+const TC_REASON_DISABLED_BY_CONFIG: &str =
+    "candidate disabled by config (NativeInferCudaConfig::allow_tensor_core = false)";
+const TC_REASON_UNREADABLE: &str =
+    "compute capability unreadable: no Tensor Core support is assumed";
+const TC_REASON_NO_MATMUL: &str =
+    "no MatMul in this graph: there is no Tensor Core candidate to enable";
+const TC_REASON_BELOW_MIN: &str =
+    "largest MatMul is below tensor_core_min_elements: a Tensor Core tile would not pay off";
+const TC_REASON_NO_DEVICE: &str =
+    "no CUDA device was opened: no Tensor Core candidate could be enabled";
+
+/// Tunables for one native-inference CUDA execution.
+///
+/// [`NativeInferCudaConfig::default`] is the behaviour the three-argument
+/// [`execute_graph_cuda`] has always had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeInferCudaConfig {
+    /// Ask for the Tensor Core matmul candidate on devices that really have
+    /// one. The candidate still needs a tensor-core kernel in the image, which
+    /// [`TensorCoreReport::uses_tensor_core`] reports honestly.
+    pub allow_tensor_core: bool,
+    /// Output elements below which a Tensor Core tile is not worth a candidate
+    /// even on capable hardware (a 16x16 tile is 256 elements).
+    pub tensor_core_min_elements: usize,
+}
+
+impl NativeInferCudaConfig {
+    /// Tensor Core candidate requested, 256-element floor.
+    pub const DEFAULT: Self = Self {
+        allow_tensor_core: true,
+        tensor_core_min_elements: 256,
+    };
+
+    /// No Tensor Core candidate at all; the fp32 SIMT lowering always.
+    pub const fn fp32_only() -> Self {
+        Self {
+            allow_tensor_core: false,
+            tensor_core_min_elements: usize::MAX,
+        }
+    }
+
+    /// Same config with the candidate allowed or refused.
+    pub const fn with_tensor_core(mut self, allow: bool) -> Self {
+        self.allow_tensor_core = allow;
+        self
+    }
+}
+
+impl Default for NativeInferCudaConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Whether a Tensor Core candidate was enabled for one execution, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensorCoreReport {
+    /// SM version read from the device (`None` when it could not be read, or
+    /// when this execution never opened a device).
+    pub sm: Option<(i32, i32)>,
+    /// Grading of [`Self::sm`]; [`TensorCoreCapability::Unknown`] when absent.
+    pub capability: TensorCoreCapability,
+    /// The config asked for the candidate.
+    pub requested: bool,
+    /// The gate let the candidate through for this device and this graph.
+    pub candidate_enabled: bool,
+    /// Whether the loaded image contains a tensor-core kernel at all.
+    pub image_has_tensor_core_kernel: bool,
+    /// Output elements of the largest `MatMul` in the graph; `0` when the graph
+    /// has none or was never scanned (CPU fallback).
+    pub largest_matmul_elements: usize,
+    /// Why the candidate was enabled or refused.
+    pub reason: &'static str,
+    /// What the loaded image can actually run.
+    pub image_note: &'static str,
+}
+
+impl TensorCoreReport {
+    /// True only when the gate opened *and* the image can use it. Today the
+    /// bundled image has no tensor-core kernel, so this is always `false` and
+    /// the lowering field below says `fp32-simt`.
+    pub fn uses_tensor_core(&self) -> bool {
+        self.candidate_enabled && self.image_has_tensor_core_kernel
+    }
+
+    /// The lowering that actually ran: `tensor-core` or `fp32-simt`.
+    pub fn lowering(&self) -> &'static str {
+        if self.uses_tensor_core() {
+            "tensor-core"
+        } else {
+            "fp32-simt"
+        }
+    }
+
+    /// Report for an execution that never opened a device.
+    pub fn no_device(config: &NativeInferCudaConfig) -> Self {
+        Self {
+            sm: None,
+            capability: TensorCoreCapability::Unknown,
+            requested: config.allow_tensor_core,
+            candidate_enabled: false,
+            image_has_tensor_core_kernel: image_has_tensor_core_kernel(NATIVE_INFER_PTX),
+            largest_matmul_elements: 0,
+            reason: TC_REASON_NO_DEVICE,
+            image_note: tensor_core_image_note(),
+        }
+    }
+}
+
+/// Applies the gate to one probed SM and one graph.
+///
+/// Pure: no driver call, no allocation. `largest_matmul_elements` is the output
+/// element count of the biggest `MatMul` in the graph, or `0` when there is
+/// none.
+pub fn tensor_core_report(
+    sm: Option<(i32, i32)>,
+    config: &NativeInferCudaConfig,
+    largest_matmul_elements: usize,
+) -> TensorCoreReport {
+    let capability = match sm {
+        Some((major, minor)) => TensorCoreCapability::of(major, minor),
+        None => TensorCoreCapability::Unknown,
+    };
+    let (candidate_enabled, reason) = if !config.allow_tensor_core {
+        (false, TC_REASON_DISABLED_BY_CONFIG)
+    } else if sm.is_none() {
+        (false, TC_REASON_UNREADABLE)
+    } else if !capability.candidate_enabled() {
+        (false, capability.reason())
+    } else if largest_matmul_elements == 0 {
+        (false, TC_REASON_NO_MATMUL)
+    } else if largest_matmul_elements < config.tensor_core_min_elements {
+        (false, TC_REASON_BELOW_MIN)
+    } else {
+        (true, capability.reason())
+    };
+    TensorCoreReport {
+        sm,
+        capability,
+        requested: config.allow_tensor_core,
+        candidate_enabled,
+        image_has_tensor_core_kernel: image_has_tensor_core_kernel(NATIVE_INFER_PTX),
+        largest_matmul_elements,
+        reason,
+        image_note: tensor_core_image_note(),
+    }
+}
+
+/// Arena reuse and bus traffic for one execution.
+///
+/// [`Self::arena_reused_bytes`] is the device memory the planner's slot sharing
+/// saved: for every slot, the bytes all tensors mapped into it demanded minus
+/// that slot's own capacity. [`Self::device_to_host_copies`] is exactly the
+/// number of declared outputs — anything above that would be an intermediate
+/// readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CudaExecutionStats {
+    /// Slots the plan handed the executor (one allocation each).
+    pub arena_slot_count: usize,
+    /// Bytes actually allocated: every slot's capacity plus the staging buffer.
+    pub arena_allocated_bytes: u64,
+    /// Bytes the plan's reuse saved (see the type docs).
+    pub arena_reused_bytes: u64,
+    /// Bytes copied host-to-device (constants and runtime inputs).
+    pub host_to_device_bytes: u64,
+    /// Bytes copied device-to-host (declared outputs only).
+    pub device_to_host_bytes: u64,
+    /// Host-to-device copies (one per uploaded constant / runtime input).
+    pub host_to_device_copies: usize,
+    /// Device-to-host copies — must equal the declared output count.
+    pub device_to_host_copies: usize,
+    /// Operator kernels launched (the byte-copy kernel is not counted).
+    pub kernel_launch_count: usize,
+    /// Byte-copy kernels launched (staging H2D fills and D2H output copies).
+    pub device_copy_count: usize,
+}
+
+/// Arena reuse implied by a plan, given each tensor's byte length.
+///
+/// Pure and driver-free so the accounting can be checked without a device.
+pub fn arena_reuse_bytes(plan: &MemoryPlan, bytes_of: impl Fn(usize) -> usize) -> u64 {
+    let mut demand = vec![0u64; plan.slot_count];
+    let mut capacity = vec![0u64; plan.slot_count];
+    for lifetime in &plan.lifetimes {
+        if lifetime.slot >= plan.slot_count {
+            continue;
+        }
+        let bytes = bytes_of(lifetime.tensor) as u64;
+        demand[lifetime.slot] = demand[lifetime.slot].saturating_add(bytes);
+        capacity[lifetime.slot] = capacity[lifetime.slot].max(bytes);
+    }
+    demand
+        .iter()
+        .zip(&capacity)
+        .map(|(demand, capacity)| demand.saturating_sub(*capacity))
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +739,7 @@ fn dim(value: usize, what: &'static str) -> GraphResult<i32> {
 // Execution
 // ---------------------------------------------------------------------------
 
-/// Executes `graph` on the GPU.
+/// Executes `graph` on the GPU with the default [`NativeInferCudaConfig`].
 ///
 /// [`ExecutionMode::Strict`] returns [`CudaGraphError::Cuda`] when no device or
 /// no compiled image is available. [`ExecutionMode::AutoFallback`] then runs
@@ -368,9 +751,24 @@ pub fn execute_graph_cuda(
     runtime_inputs: &HashMap<usize, TensorBuffer>,
     mode: ExecutionMode,
 ) -> Result<CudaGraphExecution, CudaGraphError> {
+    execute_graph_cuda_with(graph, runtime_inputs, mode, &NativeInferCudaConfig::DEFAULT)
+}
+
+/// [`execute_graph_cuda`] with explicit tunables.
+///
+/// The config only changes *candidate selection* (today: whether a Tensor Core
+/// matmul candidate may be considered). It never changes the arithmetic the
+/// reference is compared against, and it cannot turn a refusal into a silent
+/// CPU success: [`ExecutionMode::Strict`] semantics are identical.
+pub fn execute_graph_cuda_with(
+    graph: &Graph,
+    runtime_inputs: &HashMap<usize, TensorBuffer>,
+    mode: ExecutionMode,
+    config: &NativeInferCudaConfig,
+) -> Result<CudaGraphExecution, CudaGraphError> {
     let plan = plan_for_execution(graph, runtime_inputs)?;
     let started = Instant::now();
-    match run_on_device(graph, runtime_inputs, &plan) {
+    match run_on_device(graph, runtime_inputs, &plan, config) {
         Ok(mut execution) => {
             execution.timing.wall_ns = elapsed_ns(started);
             Ok(execution)
@@ -389,6 +787,9 @@ pub fn execute_graph_cuda(
                     ..BackendTiming::default()
                 },
                 fallback_reason: Some(reason),
+                config: *config,
+                tensor_core: TensorCoreReport::no_device(config),
+                stats: CudaExecutionStats::default(),
             })
         }
         Err(error) => Err(error),
@@ -399,6 +800,7 @@ fn run_on_device(
     graph: &Graph,
     runtime_inputs: &HashMap<usize, TensorBuffer>,
     plan: &MemoryPlan,
+    config: &NativeInferCudaConfig,
 ) -> Result<CudaGraphExecution, CudaGraphError> {
     let gpu = open_native_infer()?;
     let order = graph.topo_order()?;
@@ -441,8 +843,30 @@ fn run_on_device(
         dim(shape.numel(), "tensor")?;
     }
 
+    // The gate needs one graph fact: how big the largest MatMul is. Below a
+    // 16x16 tile a Tensor Core candidate is pure overhead on every SM.
+    let mut largest_matmul_elements = 0usize;
+    for &index in &order {
+        let node = &graph.nodes[index];
+        if matches!(node.op, OpKind::MatMul) {
+            let elements = shapes.get(&node.output).map_or(0, TensorShape::numel);
+            largest_matmul_elements = largest_matmul_elements.max(elements);
+        }
+    }
+
+    // The gate is applied before any allocation or launch, and its verdict is
+    // copied into the receipt unchanged. `probe_sm_version` parses the label the
+    // driver layer already carries, so the gate costs no driver call and adds
+    // no launch to `kernel_launch_count`.
+    let tensor_core = tensor_core_report(
+        probe_sm_version(&gpu),
+        config,
+        largest_matmul_elements,
+    );
+
     let mut slot_of: HashMap<usize, usize> = HashMap::new();
     let mut capacity: Vec<usize> = vec![0; plan.slot_count];
+    let mut tensor_bytes: HashMap<usize, usize> = HashMap::new();
     for lifetime in &plan.lifetimes {
         if lifetime.slot >= capacity.len() {
             return Err(GraphError::ShapeMismatch(
@@ -457,6 +881,7 @@ fn run_on_device(
                 .unwrap_or(lifetime.dtype),
         );
         slot_of.insert(lifetime.tensor, lifetime.slot);
+        tensor_bytes.insert(lifetime.tensor, bytes);
         capacity[lifetime.slot] = capacity[lifetime.slot].max(bytes);
     }
 
@@ -481,6 +906,15 @@ fn run_on_device(
         .collect();
     let staging = gpu.alloc_buffer(max_bytes)?;
     let staging_handle = staging.handle();
+
+    // Arena accounting. The arena is exactly one allocation per planned slot
+    // plus the single staging buffer every transfer shares, and the planner's
+    // contribution is the byte sum each slot's tenants demanded minus what was
+    // actually allocated for it.
+    let arena_allocated_bytes: u64 = capacity.iter().map(|bytes| (*bytes).max(4) as u64).sum::<u64>()
+        + max_bytes as u64;
+    let arena_reused_bytes =
+        arena_reuse_bytes(plan, |tensor| tensor_bytes.get(&tensor).copied().unwrap_or(0));
 
     let mut dispatches: Vec<Dispatch> = Vec::with_capacity(order.len() + 1);
     let mut uploaded: HashSet<usize> = HashSet::new();
@@ -864,6 +1298,35 @@ fn run_on_device(
         outputs.push(TensorBuffer::from_bytes(dtype, shape, host)?);
     }
 
+    // Invariant: the only device-to-host copies are the declared outputs, and
+    // they all follow the last operator kernel. An intermediate readback would
+    // break both halves — the count and its position in the schedule.
+    let kernel_launch_count = dispatches.iter().filter(|d| d.kernel != K_COPY).count();
+    let device_copy_count = dispatches.len() - kernel_launch_count;
+    debug_assert_eq!(
+        dispatches
+            .iter()
+            .rposition(|d| d.kernel != K_COPY)
+            .map_or(graph.outputs.len(), |last| dispatches[last + 1..]
+                .iter()
+                .filter(|d| d.kernel == K_COPY)
+                .count()),
+        graph.outputs.len(),
+        "device-to-host copies must be exactly the declared outputs"
+    );
+
+    let stats = CudaExecutionStats {
+        arena_slot_count: capacity.len(),
+        arena_allocated_bytes,
+        arena_reused_bytes,
+        host_to_device_bytes: h2d_bytes,
+        device_to_host_bytes: d2h_bytes,
+        host_to_device_copies: uploaded.len(),
+        device_to_host_copies: graph.outputs.len(),
+        kernel_launch_count,
+        device_copy_count,
+    };
+
     Ok(CudaGraphExecution {
         backend: Backend::Cuda,
         outputs,
@@ -875,6 +1338,9 @@ fn run_on_device(
             ..BackendTiming::default()
         },
         fallback_reason: None,
+        config: *config,
+        tensor_core,
+        stats,
     })
 }
 
@@ -1177,6 +1643,58 @@ mod tests {
         inputs
     }
 
+    /// Honest skip: says out loud why the device test did not run, and never
+    /// asserts a pass on the GPU's behalf.
+    fn skip_without_device(label: &str) -> bool {
+        if device_available() {
+            return false;
+        }
+        eprintln!(
+            "[skip] {label}: no CUDA device, or native_infer_ops.ptx is still a placeholder"
+        );
+        true
+    }
+
+    /// `[1, rows, 1, k] x [1, cols, k, 1] -> [1, rows, cols, 1]`, one `MatMul`.
+    fn gemm_graph(rows: usize, k: usize, cols: usize) -> Graph {
+        let mut graph = Graph::new();
+        let a = graph.add_constant(
+            TensorBuffer::from_f32(
+                TensorShape::new(1, rows, 1, k),
+                &(0..rows * k)
+                    .map(|i| ((i % 9) as f32 - 4.0) * 0.01)
+                    .collect::<Vec<f32>>(),
+            )
+            .unwrap(),
+        );
+        let b = graph.add_constant(
+            TensorBuffer::from_f32(
+                TensorShape::new(1, cols, k, 1),
+                &(0..k * cols)
+                    .map(|i| ((i % 7) as f32 - 3.0) * 0.01)
+                    .collect::<Vec<f32>>(),
+            )
+            .unwrap(),
+        );
+        let out = graph.fresh_id();
+        graph.add_node(Node::new(OpKind::MatMul, vec![a, b], out, "matmul"));
+        graph.set_outputs(vec![out]);
+        graph
+    }
+
+    /// Per-slot reuse implied by a plan, recomputed here without calling
+    /// [`arena_reuse_bytes`] so the executor's number has an independent check.
+    fn expected_reuse_bytes(plan: &MemoryPlan) -> u64 {
+        let mut demand = vec![0u64; plan.slot_count];
+        let mut peak = vec![0u64; plan.slot_count];
+        for lifetime in &plan.lifetimes {
+            let bytes = lifetime.shape.byte_len(lifetime.dtype) as u64;
+            demand[lifetime.slot] += bytes;
+            peak[lifetime.slot] = peak[lifetime.slot].max(bytes);
+        }
+        demand.iter().zip(&peak).map(|(d, p)| d - p).sum()
+    }
+
     /// Conv2d -> BatchNorm -> SiLU, i.e. exactly the pair
     /// `fold_conv_batchnorm` rewrites.
     fn conv_batchnorm_graph() -> Graph {
@@ -1287,6 +1805,7 @@ mod tests {
     #[test]
     fn unavailable_device_is_never_reported_as_a_gpu_success() {
         if device_available() {
+            eprintln!("[skip] unavailable_device_is_never_reported_as_a_gpu_success: a device is present");
             return; // the negative case only exists without a usable image
         }
         let graph = every_op_graph();
@@ -1300,14 +1819,22 @@ mod tests {
         assert_eq!(fallback.backend, Backend::Cpu);
         assert!(fallback.fallback_reason.is_some());
         assert!(fallback.dispatches.is_empty());
+        // The receipt is honest about what was *not* decided: no device was
+        // opened, so no SM was read and no Tensor Core candidate exists.
+        assert_eq!(fallback.config, NativeInferCudaConfig::DEFAULT);
+        assert_eq!(fallback.tensor_core.sm, None);
+        assert_eq!(fallback.tensor_core.capability, TensorCoreCapability::Unknown);
+        assert!(!fallback.tensor_core.candidate_enabled);
+        assert_eq!(fallback.tensor_core.reason, TC_REASON_NO_DEVICE);
+        assert_eq!(fallback.stats, CudaExecutionStats::default());
         let reference = execute_graph(&graph, &HashMap::new()).unwrap();
         compare_outputs(&fallback, &reference, 1e-6, "fallback");
     }
 
     #[test]
     fn every_op_kind_matches_the_cpu_reference_on_the_device() {
-        if !device_available() {
-            return; // documented: no driver, or the PTX image is still a placeholder
+        if skip_without_device("every_op_kind_matches_the_cpu_reference_on_the_device") {
+            return;
         }
         let graph = every_op_graph();
         let reference = execute_graph(&graph, &HashMap::new()).unwrap();
@@ -1327,7 +1854,7 @@ mod tests {
 
     #[test]
     fn mini_portrait_residual_network_matches_cpu_within_1e_4() {
-        if !device_available() {
+        if skip_without_device("mini_portrait_residual_network_matches_cpu_within_1e_4") {
             return;
         }
         let graph = mini_portrait_network();
@@ -1343,7 +1870,7 @@ mod tests {
 
     #[test]
     fn folded_conv_batchnorm_graph_matches_the_cpu_reference() {
-        if !device_available() {
+        if skip_without_device("folded_conv_batchnorm_graph_matches_the_cpu_reference") {
             return;
         }
         let graph = conv_batchnorm_graph();
@@ -1358,5 +1885,377 @@ mod tests {
             .expect("cuda graph execution");
         assert!(execution.dispatches.len() >= folded.nodes.len());
         compare_outputs(&execution, &reference, 1e-4, "folded");
+    }
+
+    // -- Tensor Core gating -------------------------------------------------
+
+    #[test]
+    fn tensor_core_gate_grades_real_sm_generations() {
+        // Maxwell (5.x) and Pascal (6.0/6.1/6.2) have no Tensor Core hardware
+        // at all; SM 6.1 is the GTX 1080 Ti class the gate must refuse.
+        for (major, minor) in [(5, 0), (5, 2), (6, 0), (6, 1), (6, 2)] {
+            let capability = TensorCoreCapability::of(major, minor);
+            assert_eq!(capability, TensorCoreCapability::Unsupported, "SM {major}.{minor}");
+            assert!(!supports_tensor_core(major, minor), "SM {major}.{minor}");
+            assert!(!capability.is_present(), "SM {major}.{minor}");
+            assert!(!capability.candidate_enabled(), "SM {major}.{minor}");
+        }
+
+        // Volta (7.0/7.2/7.3): the hardware exists, but its `wmma` surface is
+        // fp16-only, so an fp32 graph still gets no candidate.
+        for (major, minor) in [(7, 0), (7, 2), (7, 3)] {
+            let capability = TensorCoreCapability::of(major, minor);
+            assert_eq!(
+                capability,
+                TensorCoreCapability::VoltaFirstGeneration,
+                "SM {major}.{minor}"
+            );
+            assert!(supports_tensor_core(major, minor), "SM {major}.{minor}");
+            assert!(capability.is_present(), "SM {major}.{minor}");
+            assert!(!capability.candidate_enabled(), "SM {major}.{minor}");
+        }
+
+        // Turing 7.5, Ampere 8.0/8.6/8.7, Ada 8.9, Hopper 9.0, Blackwell
+        // 10.0/10.1/12.0: the candidate is enabled.
+        for (major, minor) in [
+            (7, 5),
+            (8, 0),
+            (8, 6),
+            (8, 7),
+            (8, 9),
+            (9, 0),
+            (10, 0),
+            (10, 1),
+            (12, 0),
+        ] {
+            let capability = TensorCoreCapability::of(major, minor);
+            assert!(supports_tensor_core(major, minor), "SM {major}.{minor}");
+            assert!(capability.is_present(), "SM {major}.{minor}");
+            assert!(capability.candidate_enabled(), "SM {major}.{minor}");
+        }
+
+        // The grading itself, not just the bool.
+        assert_eq!(TensorCoreCapability::of(7, 5), TensorCoreCapability::Turing);
+        assert_eq!(TensorCoreCapability::of(8, 0), TensorCoreCapability::Ampere);
+        assert_eq!(TensorCoreCapability::of(8, 6), TensorCoreCapability::Ampere);
+        assert_eq!(TensorCoreCapability::of(8, 9), TensorCoreCapability::Ada);
+        assert_eq!(TensorCoreCapability::of(9, 0), TensorCoreCapability::Hopper);
+        assert_eq!(
+            TensorCoreCapability::of(10, 0),
+            TensorCoreCapability::Blackwell
+        );
+    }
+
+    #[test]
+    fn unreadable_sm_never_enables_a_candidate() {
+        // A failed attribute read is not evidence of hardware.
+        assert_eq!(TensorCoreCapability::of(0, 0), TensorCoreCapability::Unknown);
+        assert_eq!(TensorCoreCapability::of(-1, 0), TensorCoreCapability::Unknown);
+        assert_eq!(TensorCoreCapability::of(0, 5), TensorCoreCapability::Unknown);
+        assert!(!supports_tensor_core(0, 0));
+        assert!(!TensorCoreCapability::of(0, 0).is_present());
+        assert!(!TensorCoreCapability::of(-1, 0).candidate_enabled());
+
+        let report = tensor_core_report(None, &NativeInferCudaConfig::DEFAULT, 4096);
+        assert_eq!(report.sm, None);
+        assert_eq!(report.capability, TensorCoreCapability::Unknown);
+        assert!(report.requested);
+        assert!(!report.candidate_enabled);
+        assert_eq!(report.reason, TC_REASON_UNREADABLE);
+        assert_eq!(report.lowering(), "fp32-simt");
+    }
+
+    #[test]
+    fn tensor_core_report_records_the_gate_decision() {
+        let config = NativeInferCudaConfig::DEFAULT;
+
+        for sm in [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0)] {
+            let report = tensor_core_report(Some(sm), &config, 4096);
+            assert_eq!(report.sm, Some(sm));
+            assert!(report.requested, "SM {sm:?}");
+            assert!(report.candidate_enabled, "SM {sm:?}");
+            assert_eq!(report.reason, report.capability.reason(), "SM {sm:?}");
+            assert_eq!(report.largest_matmul_elements, 4096);
+            assert_eq!(
+                report.image_has_tensor_core_kernel,
+                image_has_tensor_core_kernel(NATIVE_INFER_PTX)
+            );
+            // Advertising a candidate is not the same as running one: the
+            // lowering claim follows the image, never the device.
+            assert_eq!(
+                report.uses_tensor_core(),
+                report.candidate_enabled && report.image_has_tensor_core_kernel
+            );
+        }
+
+        // SM 6.1 Pascal: absent hardware refuses even a huge matmul.
+        let pascal = tensor_core_report(Some((6, 1)), &config, 1 << 20);
+        assert_eq!(pascal.capability, TensorCoreCapability::Unsupported);
+        assert!(!pascal.candidate_enabled);
+        assert!(pascal.reason.contains("Maxwell/Pascal"));
+        assert_eq!(pascal.lowering(), "fp32-simt");
+
+        // SM 7.0 Volta: present hardware, graded out for fp32.
+        let volta = tensor_core_report(Some((7, 0)), &config, 1 << 20);
+        assert_eq!(
+            volta.capability,
+            TensorCoreCapability::VoltaFirstGeneration
+        );
+        assert!(volta.capability.is_present());
+        assert!(!volta.candidate_enabled);
+        assert!(volta.reason.contains("Volta"));
+        assert!(volta.reason.contains("fp16"));
+
+        // A 3-element matmul would be all tile overhead.
+        let tiny = tensor_core_report(Some((8, 9)), &config, 3);
+        assert!(!tiny.candidate_enabled);
+        assert_eq!(tiny.reason, TC_REASON_BELOW_MIN);
+
+        // No MatMul in the graph at all.
+        let none = tensor_core_report(Some((8, 0)), &config, 0);
+        assert!(!none.candidate_enabled);
+        assert_eq!(none.reason, TC_REASON_NO_MATMUL);
+
+        // The config refuses it outright, whatever the device is.
+        let refused = tensor_core_report(Some((8, 9)), &config.with_tensor_core(false), 1 << 20);
+        assert!(!refused.requested);
+        assert!(!refused.candidate_enabled);
+        assert_eq!(refused.reason, TC_REASON_DISABLED_BY_CONFIG);
+        assert!(!NativeInferCudaConfig::fp32_only().allow_tensor_core);
+        // `default()` and `DEFAULT` must stay the same policy.
+        assert_eq!(NativeInferCudaConfig::default(), NativeInferCudaConfig::DEFAULT);
+    }
+
+    #[test]
+    fn sm_suffix_parsing_reads_the_driver_label() {
+        assert_eq!(
+            parse_sm_suffix("NVIDIA GeForce RTX 4090 · SM 8.9"),
+            Some((8, 9))
+        );
+        assert_eq!(parse_sm_suffix("Tesla V100-SXM2-16GB · SM 7.0"), Some((7, 0)));
+        assert_eq!(parse_sm_suffix("NVIDIA A100-SXM4-40GB · SM 8.0"), Some((8, 0)));
+        assert_eq!(parse_sm_suffix("NVIDIA B200 · SM 10.0"), Some((10, 0)));
+        assert_eq!(parse_sm_suffix("GeForce GTX 1080 Ti · SM 6.1"), Some((6, 1)));
+        // The rightmost marker wins, so a name containing "SM " cannot shadow
+        // the suffix the driver appends.
+        assert_eq!(parse_sm_suffix("SM 9.0 marketing · SM 6.1"), Some((6, 1)));
+        assert_eq!(parse_sm_suffix("no capability here"), None);
+        assert_eq!(parse_sm_suffix("SM x.y"), None);
+        assert_eq!(parse_sm_suffix("SM 8"), None);
+        assert_eq!(parse_sm_suffix("SM 0.0"), None);
+    }
+
+    #[test]
+    fn tensor_core_kernel_detection_is_textual() {
+        assert!(image_has_tensor_core_kernel(
+            ".visible .entry k() { wmma.load.a.sync.aligned }"
+        ));
+        assert!(image_has_tensor_core_kernel(
+            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32"
+        ));
+        assert!(!image_has_tensor_core_kernel(
+            ".visible .entry ni_matmul_kernel(.param .u64 %rd<4>)"
+        ));
+        // The note in every receipt matches the flag, so a rebuilt image cannot
+        // be described by the old text.
+        assert_eq!(
+            tensor_core_report(Some((8, 0)), &NativeInferCudaConfig::DEFAULT, 4096).image_note,
+            tensor_core_image_note()
+        );
+    }
+
+    // -- Arena accounting ---------------------------------------------------
+
+    #[test]
+    fn arena_reuse_accounting_matches_the_plan() {
+        let graph = mini_portrait_network();
+        let inputs = runtime_inputs_for(&graph);
+        let plan = plan_for_execution(&graph, &inputs).expect("planned with runtime shapes");
+
+        let bytes_of = |tensor: usize| -> usize {
+            let lifetime = plan
+                .lifetimes
+                .iter()
+                .find(|lifetime| lifetime.tensor == tensor)
+                .expect("every planned tensor has a lifetime");
+            lifetime.shape.byte_len(lifetime.dtype)
+        };
+        let reuse = arena_reuse_bytes(&plan, bytes_of);
+        assert_eq!(reuse, expected_reuse_bytes(&plan));
+        assert!(
+            reuse > 0,
+            "the portrait network's live ranges overlap, so slots must be reused"
+        );
+        // Reuse can never exceed the bytes the arena allocates, and an empty
+        // byte length accounts nothing.
+        assert_eq!(arena_reuse_bytes(&plan, |_| 0), 0);
+        let naive: usize = plan
+            .lifetimes
+            .iter()
+            .map(|lifetime| lifetime.shape.byte_len(lifetime.dtype))
+            .sum();
+        assert!(reuse as usize <= naive);
+    }
+
+    // -- Device regression: receipts, gate and zero readback -----------------
+
+    #[test]
+    fn arena_stats_match_the_plan_on_a_real_device() {
+        if skip_without_device("arena_stats_match_the_plan_on_a_real_device") {
+            return;
+        }
+        let graph = mini_portrait_network();
+        let inputs = runtime_inputs_for(&graph);
+        let execution = execute_graph_cuda(&graph, &inputs, ExecutionMode::Strict)
+            .expect("cuda graph execution");
+
+        let expected_reuse = expected_reuse_bytes(&execution.plan);
+        assert_eq!(execution.stats.arena_reused_bytes, expected_reuse);
+        assert!(execution.stats.arena_reused_bytes > 0);
+        assert_eq!(execution.stats.arena_slot_count, execution.plan.slot_count);
+        assert!(execution.stats.arena_allocated_bytes > 0);
+        // One allocation per slot plus the single staging buffer can never
+        // exceed twice the no-reuse total: the slots hold a subset of the
+        // tensors and staging is never larger than the biggest of them.
+        let naive: u64 = execution
+            .plan
+            .lifetimes
+            .iter()
+            .map(|lifetime| lifetime.shape.byte_len(lifetime.dtype) as u64)
+            .sum();
+        assert!(execution.stats.arena_allocated_bytes <= 2 * naive);
+
+        // One output, one download.
+        assert_eq!(execution.stats.device_to_host_copies, graph.outputs.len());
+        assert_eq!(
+            execution.stats.device_to_host_bytes,
+            execution.outputs[0].bytes.len() as u64
+        );
+        assert_eq!(
+            execution.stats.device_to_host_bytes,
+            execution.timing.d2h_bytes
+        );
+        assert_eq!(
+            execution.stats.host_to_device_bytes,
+            execution.timing.h2d_bytes
+        );
+        assert!(execution.stats.host_to_device_bytes > 0);
+
+        // Every operator kernel is one node; every other dispatch is a copy.
+        assert_eq!(execution.stats.kernel_launch_count, graph.nodes.len());
+        assert_eq!(
+            execution.stats.device_copy_count,
+            execution.stats.host_to_device_copies + execution.stats.device_to_host_copies
+        );
+        assert_eq!(
+            execution.stats.kernel_launch_count + execution.stats.device_copy_count,
+            execution.dispatches.len()
+        );
+    }
+
+    #[test]
+    fn no_intermediate_readback_on_the_device() {
+        if skip_without_device("no_intermediate_readback_on_the_device") {
+            return;
+        }
+        let graph = every_op_graph();
+        let reference = execute_graph(&graph, &HashMap::new()).unwrap();
+        let execution = execute_graph_cuda(&graph, &HashMap::new(), ExecutionMode::Strict)
+            .expect("cuda graph execution");
+        compare_outputs(&execution, &reference, 1e-4, "no-readback");
+
+        // Strict CUDA regression: one launch per node, no hidden probes.
+        assert_eq!(execution.backend, Backend::Cuda);
+        assert_eq!(execution.stats.kernel_launch_count, graph.nodes.len());
+        // Exactly one device-to-host copy per declared output.
+        assert_eq!(execution.stats.device_to_host_copies, graph.outputs.len());
+        assert_eq!(execution.stats.device_to_host_copies, execution.outputs.len());
+
+        // Structurally: every download sits after the last operator kernel, so
+        // no value is pulled back mid-graph and re-uploaded.
+        let last_operator = execution
+            .dispatches
+            .iter()
+            .rposition(|dispatch| dispatch.kernel != K_COPY)
+            .expect("at least one operator kernel");
+        let tail = &execution.dispatches[last_operator + 1..];
+        assert_eq!(tail.len(), graph.outputs.len());
+        assert!(tail.iter().all(|dispatch| dispatch.kernel == K_COPY));
+        // All uploads happen up front or on first read, never after that tail.
+        assert_eq!(
+            execution.dispatches[..=last_operator]
+                .iter()
+                .filter(|dispatch| dispatch.kernel == K_COPY)
+                .count(),
+            execution.stats.host_to_device_copies
+        );
+    }
+
+    #[test]
+    fn strict_receipt_records_the_sm_and_the_gate() {
+        if skip_without_device("strict_receipt_records_the_sm_and_the_gate") {
+            return;
+        }
+        // 64x64x64 is comfortably above the 256-element floor, so the gate's
+        // decision depends only on the device.
+        let graph = gemm_graph(64, 64, 64);
+        let reference = execute_graph(&graph, &HashMap::new()).unwrap();
+        let execution = execute_graph_cuda(&graph, &HashMap::new(), ExecutionMode::Strict)
+            .expect("cuda graph execution");
+        compare_outputs(&execution, &reference, 1e-4, "gemm");
+
+        let matmul = execution
+            .dispatches
+            .iter()
+            .find(|dispatch| dispatch.kernel == K_MATMUL)
+            .expect("the MatMul lowered to ni_matmul_kernel");
+        assert_eq!(execution.tensor_core.sm, Some(matmul.compute_cap));
+        assert_eq!(
+            execution.tensor_core.capability,
+            TensorCoreCapability::of(matmul.compute_cap.0, matmul.compute_cap.1)
+        );
+        assert_eq!(execution.tensor_core.largest_matmul_elements, 64 * 64);
+        assert!(execution.tensor_core.requested);
+        assert_eq!(
+            execution.tensor_core.candidate_enabled,
+            execution.tensor_core.capability.candidate_enabled(),
+            "the gate must follow the graded capability, not the vendor name"
+        );
+        assert_eq!(
+            execution.tensor_core.image_has_tensor_core_kernel,
+            image_has_tensor_core_kernel(NATIVE_INFER_PTX)
+        );
+        // This image has no tensor-core kernel, so the receipt must not claim
+        // one ran.
+        assert_eq!(
+            execution.tensor_core.lowering(),
+            if execution.tensor_core.uses_tensor_core() {
+                "tensor-core"
+            } else {
+                "fp32-simt"
+            }
+        );
+        assert!(!execution.tensor_core.reason.is_empty());
+        assert!(!execution.tensor_core.image_note.is_empty());
+
+        // Strict receipt for the traffic: two uploads, one download, one kernel.
+        assert_eq!(execution.stats.host_to_device_copies, 2);
+        assert_eq!(execution.stats.device_to_host_copies, 1);
+        assert_eq!(execution.stats.kernel_launch_count, 1);
+
+        // The same graph with the candidate refused by config.
+        let refused = execute_graph_cuda_with(
+            &graph,
+            &HashMap::new(),
+            ExecutionMode::Strict,
+            &NativeInferCudaConfig::fp32_only(),
+        )
+        .expect("cuda graph execution");
+        assert!(!refused.tensor_core.requested);
+        assert!(!refused.tensor_core.candidate_enabled);
+        assert_eq!(refused.tensor_core.reason, TC_REASON_DISABLED_BY_CONFIG);
+        assert_eq!(refused.tensor_core.sm, execution.tensor_core.sm);
+        // The config never changes the arithmetic.
+        compare_outputs(&refused, &reference, 1e-4, "gemm-fp32-only");
     }
 }

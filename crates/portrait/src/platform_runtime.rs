@@ -2,11 +2,13 @@
 //! production `PixelStageFusion` router across CUDA, WGPU (Vulkan/DX12/Metal),
 //! Apple Metal, AMD HIP, Intel SYCL/Level Zero, CPU SIMD, and scalar CPU.
 
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::autotune::{AdapterProbeRecord, BackendTiming, CandidateSpec, ExecutionMode, VerificationStatus};
 use crate::compute_backend::{
-    ComputeBackend, ComputeError, CpuComputeBackend, ExecutionReceipt, PixelStageFusion,
+    BufferId, ComputeBackend, ComputeError, CpuComputeBackend, DeviceResourceOwner,
+    ExecutionReceipt, PixelStageFusion, UnifiedDispatchReceipt,
 };
 use crate::cuda_backend::{self, CudaComputeBackend, FusionLaunchConfig};
 use crate::device::{Backend, DeviceProbe, AUTO_GPU_PRIORITY};
@@ -298,6 +300,44 @@ pub struct RoutedFusionOutcome {
     pub fallback_reason: Option<String>,
 }
 
+/// Linear work-group shape reported by the router's fused pixel receipts.
+///
+/// The fused pixel kernel is launched as one thread per RGBA8 pixel across a
+/// 1-D grid, so the reported geometry is backend-independent.
+pub const PIXEL_FUSION_ROUTER_BLOCK: [u32; 3] = [256, 1, 1];
+
+fn pixel_fusion_grid(pixel_count: usize) -> [u32; 3] {
+    let threads = PIXEL_FUSION_ROUTER_BLOCK[0] as usize;
+    let groups = pixel_count.div_ceil(threads).max(1);
+    [u32::try_from(groups).unwrap_or(u32::MAX), 1, 1]
+}
+
+fn elapsed_ns(started: &Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+/// Converts a backend-local [`ExecutionReceipt`] plus its [`BackendTiming`]
+/// telemetry into the router's cross-backend [`UnifiedDispatchReceipt`].
+///
+/// The launch grid is derived from the receipt's pixel count using the router's
+/// linear work-group shape, so one record shape is logged for CUDA, WGPU and CPU.
+pub fn to_unified_receipt(
+    receipt: &ExecutionReceipt,
+    timing: &BackendTiming,
+    owner: DeviceResourceOwner,
+    fallback_reason: Option<String>,
+) -> UnifiedDispatchReceipt {
+    UnifiedDispatchReceipt::new(
+        owner,
+        pixel_fusion_grid(receipt.pixel_count),
+        PIXEL_FUSION_ROUTER_BLOCK,
+        timing.h2d_bytes,
+        timing.d2h_bytes,
+        timing.wall_ns,
+        fallback_reason,
+    )
+}
+
 /// Stateful cross-platform router that caches live backend contexts and
 /// dispatches [`PixelStageFusion`] under strict or auto-fallback policies.
 pub struct FusionRouter {
@@ -525,6 +565,154 @@ impl FusionRouter {
         }
     }
 
+    /// Mutable access to the router-owned backend instance for `backend`.
+    ///
+    /// Only backends with a router-owned, persistent buffer pool resolve here:
+    /// CPU, CUDA, WGPU Vulkan and WGPU DX12. Metal, HIP and SYCL instances are
+    /// constructed per dispatch in [`Self::dispatch_pixel_fusion`] and have no
+    /// stable pool whose [`BufferId`]s could later be routed.
+    pub fn persistent_backend(
+        &mut self,
+        backend: Backend,
+    ) -> Result<&mut dyn ComputeBackend, ComputeError> {
+        match backend {
+            Backend::Cpu => {
+                let cpu: &mut dyn ComputeBackend = &mut self.cpu;
+                Ok(cpu)
+            }
+            Backend::Cuda => match self.ensure_cuda() {
+                Some(cuda) => {
+                    let cuda: &mut dyn ComputeBackend = cuda;
+                    Ok(cuda)
+                }
+                None => Err(ComputeError::BackendUnavailable(
+                    "CUDA device or PTX unavailable",
+                )),
+            },
+            #[cfg(feature = "wgpu-backend")]
+            Backend::Vulkan => {
+                let wgpu: &mut dyn ComputeBackend = self.ensure_wgpu_vulkan()?;
+                Ok(wgpu)
+            }
+            #[cfg(feature = "wgpu-backend")]
+            Backend::Dx12 => {
+                let wgpu: &mut dyn ComputeBackend = self.ensure_wgpu_dx12()?;
+                Ok(wgpu)
+            }
+            #[cfg(not(feature = "wgpu-backend"))]
+            Backend::Vulkan | Backend::Dx12 => Err(ComputeError::BackendUnavailable(
+                "wgpu-backend feature is disabled",
+            )),
+            Backend::Metal | Backend::Hip | Backend::Sycl => {
+                Err(ComputeError::BackendUnavailable(
+                    "backend has no router-owned persistent buffer pool",
+                ))
+            }
+            Backend::OpenCl | Backend::Npu => Err(ComputeError::BackendUnavailable(
+                "pixel_fusion has no OpenCL/NPU dispatcher",
+            )),
+        }
+    }
+
+    /// Route a fused pixel-stage dispatch between two buffers that already
+    /// reside on `backend`, returning a cross-backend
+    /// [`UnifiedDispatchReceipt`].
+    ///
+    /// # Why the route never changes backend
+    ///
+    /// A [`BufferId`] is only meaningful to the backend instance that allocated
+    /// it, so unlike [`Self::dispatch_pixel_fusion`] this entry point never hops
+    /// to another device. In [`ExecutionMode::Strict`] an unsupported backend or
+    /// buffer is an error. In [`ExecutionMode::AutoFallback`] a backend that has
+    /// no native buffer dispatch (the default trait implementation) runs the
+    /// verified CPU reference over its *own* pooled buffers through
+    /// `download_buffer` / `upload_buffer`; the receipt's `owner` still names the
+    /// pool that holds the data and `fallback_reason` records that the fusion
+    /// executed on the host CPU.
+    pub fn dispatch_buffer_to_buffer(
+        &mut self,
+        backend: Backend,
+        src: BufferId,
+        dst: BufferId,
+        width: u32,
+        height: u32,
+        fusion: &PixelStageFusion,
+        mode: ExecutionMode,
+    ) -> Result<UnifiedDispatchReceipt, ComputeError> {
+        if fusion.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        if width == 0 || height == 0 {
+            return Err(ComputeError::InvalidParameter(
+                "buffer fusion dimensions must be non-zero",
+            ));
+        }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(ComputeError::InvalidParameter(
+                "buffer fusion dimensions overflow",
+            ))?;
+        let byte_len = pixel_count
+            .checked_mul(4)
+            .ok_or(ComputeError::InvalidParameter(
+                "buffer fusion byte length overflow",
+            ))?;
+
+        let started = Instant::now();
+        let handle = self.persistent_backend(backend)?;
+        let owner = DeviceResourceOwner::new(handle.backend(), handle.device_index());
+
+        match handle.dispatch_pixel_fusion_buffer(src, dst, width, height, fusion) {
+            Ok(receipt) => {
+                // The buffers were already resident, so no host transfer is
+                // attributed to this dispatch.
+                let timing = BackendTiming {
+                    wall_ns: elapsed_ns(&started),
+                    ..BackendTiming::default()
+                };
+                Ok(to_unified_receipt(&receipt, &timing, owner, None))
+            }
+            Err(err) if mode == ExecutionMode::Strict => Err(err),
+            Err(err) => {
+                let source = handle.download_buffer(src)?;
+                if source.len() != byte_len {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected: byte_len,
+                        actual: source.len(),
+                    });
+                }
+                let pipeline = handle.get_or_compile_pipeline(fusion)?;
+                let mut fused = vec![0u8; byte_len];
+                fusion.execute_fused_into(&source, &mut fused)?;
+                handle.upload_buffer(dst, &fused)?;
+                let timing = BackendTiming {
+                    wall_ns: elapsed_ns(&started),
+                    h2d_bytes: byte_len as u64,
+                    d2h_bytes: byte_len as u64,
+                    ..BackendTiming::default()
+                };
+                let receipt = ExecutionReceipt {
+                    backend: Backend::Cpu,
+                    pipeline,
+                    fused_stages: fusion.len(),
+                    pixel_count,
+                    memory_passes: 1,
+                    bytes_read: byte_len as u64,
+                    bytes_written: byte_len as u64,
+                };
+                Ok(to_unified_receipt(
+                    &receipt,
+                    &timing,
+                    owner,
+                    Some(format!(
+                        "{} has no native buffer dispatch ({err}); fused on the host CPU over the backend's pooled buffers",
+                        owner.backend
+                    )),
+                ))
+            }
+        }
+    }
+
     /// Execute `fusion` over `image` under `mode` and optional `preferred`
     /// backend. `ExecutionMode::Strict` never substitutes CPU for an unavailable
     /// accelerator.
@@ -578,10 +766,24 @@ impl FusionRouter {
     }
 }
 
+/// Process-wide shared [`FusionRouter`].
+///
+/// The router owns the lazily initialized CUDA / WGPU contexts, their compiled
+/// pipeline caches and their buffer pools. Routing through this single instance
+/// instead of constructing a router per call avoids re-opening drivers and
+/// re-allocating pools, so a warm preview reuses the same device resources.
+pub fn global_fusion_router() -> &'static Mutex<FusionRouter> {
+    static ROUTER: OnceLock<Mutex<FusionRouter>> = OnceLock::new();
+    ROUTER.get_or_init(|| Mutex::new(FusionRouter::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compute_backend::PixelOp;
+    use crate::compute_backend::{
+        BufferUsage, PixelOp, SubmissionState, SubmissionToken, TextureFormat,
+        PIXEL_FUSION_KERNEL_NAME,
+    };
 
     #[test]
     fn host_probe_and_candidates_are_consistent_and_non_empty() {
@@ -655,5 +857,209 @@ mod tests {
                 assert!(got[ch].abs_diff(want[ch]) <= 1, "RGB delta > 1 ULP");
             }
         }
+    }
+
+    fn router_test_fusion() -> PixelStageFusion {
+        PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.08 })
+            .unwrap()
+            .with_stage(PixelOp::Whiten { strength: 0.4 })
+            .unwrap()
+            .with_stage(PixelOp::Saturation { amount: 0.2 })
+            .unwrap()
+    }
+
+    fn router_test_image(width: u32, height: u32) -> Image {
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for i in 0..(width * height) {
+            pixels.push((i * 13 % 256) as u8);
+            pixels.push((i * 29 % 256) as u8);
+            pixels.push((i * 47 % 256) as u8);
+            pixels.push((i * 7 % 256) as u8);
+        }
+        Image::new(width, height, pixels).unwrap()
+    }
+
+    #[test]
+    fn global_router_is_one_shared_process_wide_instance() {
+        let first = global_fusion_router() as *const Mutex<FusionRouter>;
+        let second = global_fusion_router() as *const Mutex<FusionRouter>;
+        assert_eq!(first, second, "global router must be a single instance");
+
+        // The shared instance must be usable without re-initializing anything.
+        let mut guard = global_fusion_router()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let image = router_test_image(5, 3);
+        let fusion = router_test_fusion();
+        let outcome = guard
+            .dispatch_pixel_fusion(&image, &fusion, ExecutionMode::AutoFallback, None)
+            .unwrap();
+        assert_eq!(outcome.image.pixels.len(), image.pixels.len());
+    }
+
+    #[test]
+    fn router_buffer_to_buffer_executes_on_cpu_and_returns_unified_receipt() {
+        let mut router = FusionRouter::new();
+        let fusion = router_test_fusion();
+        let (width, height) = (17u32, 19u32);
+        let image = router_test_image(width, height);
+        let byte_len = image.pixels.len();
+
+        let (src, dst) = {
+            let backend = router.persistent_backend(Backend::Cpu).unwrap();
+            let src = backend
+                .allocate_buffer(byte_len, BufferUsage::StorageRead)
+                .unwrap();
+            let dst = backend
+                .allocate_buffer(byte_len, BufferUsage::StorageWrite)
+                .unwrap();
+            backend.upload_buffer(src, &image.pixels).unwrap();
+            (src, dst)
+        };
+
+        let receipt = router
+            .dispatch_buffer_to_buffer(
+                Backend::Cpu,
+                src,
+                dst,
+                width,
+                height,
+                &fusion,
+                ExecutionMode::Strict,
+            )
+            .expect("CPU buffer-to-buffer route");
+        assert_eq!(receipt.owner, DeviceResourceOwner::new(Backend::Cpu, 0));
+        assert_eq!(receipt.kernel, PIXEL_FUSION_KERNEL_NAME);
+        assert_eq!(receipt.block, PIXEL_FUSION_ROUTER_BLOCK);
+        let pixel_count = (width * height) as usize;
+        assert_eq!(receipt.grid, [pixel_count.div_ceil(256) as u32, 1, 1]);
+        assert_eq!(receipt.h2d_bytes, 0, "resident buffers need no host upload");
+        assert_eq!(receipt.d2h_bytes, 0, "resident buffers need no host readback");
+        assert!(!receipt.fell_back());
+
+        let expected = fusion.execute_fused(&image).unwrap();
+        let actual = router
+            .persistent_backend(Backend::Cpu)
+            .unwrap()
+            .download_buffer(dst)
+            .unwrap();
+        assert_eq!(
+            actual, expected.pixels,
+            "routed buffer dispatch must be byte-exact against the CPU oracle"
+        );
+
+        // Release through the same router-owned pool.
+        let backend = router.persistent_backend(Backend::Cpu).unwrap();
+        backend.release_buffer(src).unwrap();
+        backend.release_buffer(dst).unwrap();
+    }
+
+    #[test]
+    fn router_buffer_route_never_hops_devices_and_validates_inputs() {
+        let mut router = FusionRouter::new();
+        let fusion = router_test_fusion();
+
+        // Metal/HIP/SYCL have no router-owned pool, so a BufferId can never be
+        // replayed there in either mode.
+        for backend in [Backend::Metal, Backend::Hip, Backend::Sycl] {
+            for mode in [ExecutionMode::Strict, ExecutionMode::AutoFallback] {
+                let err = router
+                    .dispatch_buffer_to_buffer(backend, BufferId(1), BufferId(2), 4, 4, &fusion, mode)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, ComputeError::BackendUnavailable(_)),
+                    "{backend} in {mode:?}: {err}"
+                );
+            }
+        }
+
+        assert_eq!(
+            router.dispatch_buffer_to_buffer(
+                Backend::Cpu,
+                BufferId(1),
+                BufferId(2),
+                4,
+                4,
+                &PixelStageFusion::new(),
+                ExecutionMode::Strict,
+            ),
+            Err(ComputeError::EmptyPipeline)
+        );
+        assert_eq!(
+            router.dispatch_buffer_to_buffer(
+                Backend::Cpu,
+                BufferId(1),
+                BufferId(2),
+                0,
+                4,
+                &fusion,
+                ExecutionMode::Strict,
+            ),
+            Err(ComputeError::InvalidParameter(
+                "buffer fusion dimensions must be non-zero"
+            ))
+        );
+
+        // Unknown buffers on a live backend must fail instead of fabricating a
+        // result in either mode.
+        for mode in [ExecutionMode::Strict, ExecutionMode::AutoFallback] {
+            let err = router
+                .dispatch_buffer_to_buffer(Backend::Cpu, BufferId(1), BufferId(2), 4, 4, &fusion, mode)
+                .unwrap_err();
+            assert!(
+                matches!(err, ComputeError::BufferNotFound(_)),
+                "{mode:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_contract_covers_textures_and_async_tokens_on_cpu() {
+        let mut backend = CpuComputeBackend::new();
+        let fusion = router_test_fusion();
+        let (width, height) = (9u32, 5u32);
+        let image = router_test_image(width, height);
+
+        let src = backend
+            .allocate_texture(width, height, TextureFormat::Rgba8Unorm)
+            .unwrap();
+        let dst = backend
+            .allocate_texture(width, height, TextureFormat::Rgba8Unorm)
+            .unwrap();
+        backend.upload_texture(&src, &image.pixels).unwrap();
+
+        let receipt = backend
+            .dispatch_pixel_fusion_texture(&src, &dst, &fusion)
+            .expect("texture-to-texture route");
+        assert_eq!(receipt.backend, Backend::Cpu);
+        assert_eq!(receipt.fused_stages, 3);
+        assert_eq!(receipt.pixel_count, (width * height) as usize);
+
+        let expected = fusion.execute_serial(&image).unwrap();
+        assert_eq!(backend.download_texture(&dst).unwrap(), expected.pixels);
+
+        let (async_image, token) = backend
+            .submit_pixel_fusion_async(&image, &fusion)
+            .expect("eager CPU submission");
+        assert_eq!(async_image.pixels, expected.pixels);
+        assert_eq!(token.owner, DeviceResourceOwner::new(Backend::Cpu, 0));
+        assert_eq!(
+            backend.poll_submission(token),
+            SubmissionState::Completed,
+            "the eager CPU reference is complete when submit returns"
+        );
+
+        let unknown = SubmissionToken {
+            id: token.id + 999,
+            ..token
+        };
+        assert!(matches!(
+            backend.poll_submission(unknown),
+            SubmissionState::Failed(_)
+        ));
+
+        backend.release_texture(src).unwrap();
+        backend.release_texture(dst).unwrap();
     }
 }

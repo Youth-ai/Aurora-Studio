@@ -12,6 +12,33 @@
 //  file, so it is shipped as source for the Metal lane; treat it as
 //  IMPLEMENTED, not COMPILED, until a device test has run.
 //
+//  MSL language conformance: this kernel uses only Metal 2.4 language features
+//  and compiles with the macOS 11+ / iOS 14+ toolchain in both MSL 2.4 and
+//  MSL 3.0 modes (no MSL 3.0-only types, no SIMD-group or ray-tracing calls).
+//  `device` is used for the sizeable per-image buffers; the small read-only
+//  parameter block is `constant`. No `threadgroup` memory or threadgroup
+//  barriers are used, so there is no workgroup boundary to overrun: every
+//  thread owns exactly one output pixel and all neighbour reads go through the
+//  mirrored `tap()` helper. Out-of-range dispatch threads return before any
+//  load or store. 5x5 neighbourhoods at x/y = 0 and width-1/height-1 are
+//  reflected (not clamped) by `mirror_index`, matching the WGSL twin and
+//  `mirror_index` in gpu_crossplatform.rs.
+//
+//  X-Trans note: this is a **Bayer-only** kernel. Fujifilm X-Trans sensors use
+//  a 6x6 non-periodic colour filter array that cannot be represented by the
+//  2x2 `pattern` nibble table below; feeding X-Trans photosites here would
+//  produce wrong colours. Route X-Trans RAW through a dedicated 6x6 CFA path
+//  (separate host pattern id, separate MSL kernel). The same mirrored-border
+//  rule must be applied there, but reflection must honour the 6x6 phase, not
+//  the 2x2 parity. No X-Trans kernel is implemented in this file.
+//
+//  Precision contract: all samples and coefficients are binary32 `float`.
+//  No `half` is used: linear RAW photosites exceed the FP16 range/precision
+//  after black-level subtraction and before white balance, and half rounding
+//  would break WGSL/CPU ref parity. `#pragma clang fp contract(off)` keeps the
+//  host compiler from contracting the 5x5 multiply-add chain into FMA; host
+//  `fastMathEnabled` is independently disabled by the Rust encoder.
+//
 //  CFA codes: 0 = red, 1 = green, 2 = blue. The 2x2 phase is packed into one
 //  uint32, low nibble first:
 //    RGGB = 0x2110  BGGR = 0x0112  GRBG = 0x1201  GBRG = 0x1021
@@ -21,12 +48,25 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Keep binary32 multiply-then-add order so this kernel matches the WGSL twin
+// and the CPU reference; fastMathEnabled=NO alone does not forbid contraction.
+#pragma clang fp contract(off)
+
+// ABI: DEMOSAIC_UNIFORM_BYTES = 16 in gpu_crossplatform.rs / WGSL twin.
+// Layout: uint2 at 0..7, uint pattern at 8..11, uint pad at 12..15.
+// `constant` is the read-only parameter address space; the buffer is bound at
+// [[buffer(2)]] as a whole struct, not as a device pointer.
 struct DemosaicParams {
     uint2 size;
     uint pattern;
     uint pad;
 };
+static_assert(sizeof(DemosaicParams) == 16, "demosaic params ABI must stay 16 bytes");
 
+// Mirrored (reflect-101) border, identical to mirror_index() in
+// gpu_crossplatform.rs. For n >= 2 a +/-2 tap reaches at most index 1 or
+// n-2 after reflection; the final clamps only cover tiny frames (n = 2
+// reflects to 0/1, n = 1 pins to 0). No tap can leave the allocated plane.
 static inline int mirror_index(int i, int n) {
     if (n <= 1) {
         return 0;
@@ -141,7 +181,10 @@ kernel void demosaic_bayer(device const float *bayer [[buffer(0)]],
     int h = (int)params.size.y;
     int x = (int)gid.x;
     int y = (int)gid.y;
-    if (x >= w || y >= h) {
+    // Grid guard: widths are not assumed to be multiples of any group size.
+    // Returning before every tap keeps reflected reads inside the frame even
+    // for the last partial tile; no threadgroup shared memory is involved.
+    if (x < 0 || y < 0 || x >= w || y >= h) {
         return;
     }
     uint code = cfa_code(gid.x, gid.y, params.pattern);

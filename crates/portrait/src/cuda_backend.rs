@@ -26,11 +26,21 @@
 //!   [`ExecutionReceipt`] says `Backend::Cpu`.
 //! * Device-resident buffers come from the crate-wide named pool in
 //!   [`crate::cuda`] (exact-shape reuse, one group per source/LUT/destination
-//!   triple); the per-buffer pool this type exposes is the host staging pool,
-//!   exactly as `CpuComputeBackend` pools host buffers.
+//!   triple). When the driver exposes pinned host memory and a non-blocking
+//!   stream, the hot path instead keeps one resident group per shape (device
+//!   buffers + pinned staging + stream) and issues upload, kernel and readback
+//!   as one ordered async pipeline; repeating a shape then performs zero device
+//!   or pinned allocations. [`CudaComputeBackend::pool_stats`] reports those
+//!   resident groups as pooled, and the host staging pool is still counted
+//!   exactly as `CpuComputeBackend` counts its own.
+//! * The embedded image is inspected, never assumed: [`ptx_target_info`] reads
+//!   the header and [`CudaArchSupport`] compares it with the device the driver
+//!   reports. A card older than the PTX target is a typed refusal, not a
+//!   guessed success, and the kernel needs no tensor/matrix instructions.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::autotune::{
@@ -40,7 +50,7 @@ use crate::compute_backend::{
     BufferId, BufferPoolStats, BufferUsage, ComputeBackend, ComputeError, CpuComputeBackend,
     ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey, PixelOp, PixelStageFusion,
 };
-use crate::cuda::{CudaError, Dispatch, Nvidia};
+use crate::cuda::{CudaError, DeviceBuffer, Dispatch, Nvidia, PinnedBuffer, Stream};
 use crate::device::{Backend, DeviceProbe, Precision};
 use crate::{Image, Refusal};
 
@@ -220,6 +230,206 @@ pub fn open_pixel_fusion() -> Result<Nvidia, CudaError> {
 /// Whether a real fused-pixel dispatch can run on this host right now.
 pub fn device_available() -> bool {
     open_pixel_fusion().is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// NV-01: image / device architecture capability (never assume the newest SM)
+// ---------------------------------------------------------------------------
+
+/// One architecture `scripts/build_cuda_ptx.ps1` compiles for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CudaArchTarget {
+    /// Marketing generation, for reports only.
+    pub family: &'static str,
+    /// `sm_XX` value (75 Turing, 80/86 Ampere, 89 Ada, 100+ Blackwell).
+    pub sm: u32,
+}
+
+/// Every real architecture the build script emits. The image also carries
+/// `compute_89` PTX, which a newer driver JITs forward onto Blackwell and later,
+/// so an old card is never handed a cubin built for a newer SM revision.
+pub const BUILD_ARCHES: &[CudaArchTarget] = &[
+    CudaArchTarget {
+        family: "Turing",
+        sm: 75,
+    },
+    CudaArchTarget {
+        family: "Ampere",
+        sm: 80,
+    },
+    CudaArchTarget {
+        family: "Ampere",
+        sm: 86,
+    },
+    CudaArchTarget {
+        family: "Ada",
+        sm: 89,
+    },
+];
+
+/// What the embedded PTX image itself declares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PtxTargetInfo {
+    /// `.version` (PTX ISA level).
+    pub isa: Option<(u32, u32)>,
+    /// `.target sm_XX`.
+    pub target_sm: Option<u32>,
+    /// `.address_size`.
+    pub address_size: Option<u32>,
+    /// True for the checked-in placeholder, which is never a usable image.
+    pub placeholder: bool,
+}
+
+/// Reads `.version`, `.target` and `.address_size` out of a PTX header.
+pub fn parse_ptx_target(ptx: &str) -> PtxTargetInfo {
+    let isa = crate::cuda::ptx_isa(ptx);
+    let target_sm = ptx
+        .split(".target ")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| c.is_whitespace() || c == ',').next())
+        .and_then(|token| token.strip_prefix("sm_"))
+        .and_then(|digits| digits.parse::<u32>().ok());
+    let address_size = ptx
+        .split(".address_size ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|token| token.parse::<u32>().ok());
+    PtxTargetInfo {
+        isa,
+        target_sm,
+        address_size,
+        placeholder: ptx_is_placeholder(ptx),
+    }
+}
+
+/// Target description of the image this build embeds.
+pub fn ptx_target_info() -> PtxTargetInfo {
+    parse_ptx_target(PIXEL_FUSION_PTX)
+}
+
+/// `sm_XX` integer for a `(major, minor)` compute capability: `(8, 9)` -> 89.
+pub fn sm_number(compute_cap: (i32, i32)) -> u32 {
+    (compute_cap.0.max(0) as u32) * 10 + compute_cap.1.max(0) as u32
+}
+
+/// Capability report for the fused pixel kernel on this host.
+///
+/// `None` on an observed field means "not known yet", never a guessed yes. A
+/// fresh process learns the device's SM from the driver name at probe time; a
+/// backend that already dispatched also fills `driver_version` and
+/// `driver_max_isa` from its last [`Dispatch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaArchSupport {
+    /// Static description of the embedded image.
+    pub image: PtxTargetInfo,
+    /// Real SM revisions the build script covers.
+    pub build_arches: &'static [CudaArchTarget],
+    /// The kernel uses no tensor/matrix instructions, so an SM revision that is
+    /// new enough for the PTX target is sufficient.
+    pub uses_matrix_instructions: bool,
+    /// `-fmad=false`: the kernel keeps the CPU reference's rounding.
+    pub fmad_disabled: bool,
+    /// Largest vector load the kernel issues (4 pixels / `uint4`).
+    pub max_vector_load: u32,
+    /// Alignment the `uint4`/`uint2` paths require; unaligned rows fall back to
+    /// scalar loads, so this is an optimisation and not a correctness limit.
+    pub vector_alignment_bytes: u32,
+    /// The driver loaded the image (or its module was already cached).
+    pub driver_available: bool,
+    /// Device name and SM exactly as the driver reported them.
+    pub device_label: Option<String>,
+    pub device_compute_cap: Option<(i32, i32)>,
+    pub driver_version: Option<i32>,
+    /// Highest PTX ISA this driver can JIT.
+    pub driver_max_isa: Option<(u32, u32)>,
+    /// Whether the device's SM can run the image's `.target`.
+    pub device_sm_sufficient: Option<bool>,
+}
+
+impl CudaArchSupport {
+    /// True when a real dispatch is possible here.
+    pub fn is_usable(&self) -> bool {
+        self.refusal_reason().is_none()
+    }
+
+    /// First reason the kernel cannot run, if any.
+    pub fn refusal_reason(&self) -> Option<&'static str> {
+        if self.image.placeholder {
+            return Some("pixel_fusion.ptx is a placeholder image");
+        }
+        if !self.driver_available {
+            return Some("CUDA driver or the pixel_fusion module is unavailable");
+        }
+        if self.device_sm_sufficient == Some(false) {
+            return Some("device SM is older than the PTX target (rebuild with an older compute_XX)");
+        }
+        None
+    }
+}
+
+fn parse_sm_label(label: &str) -> Option<(i32, i32)> {
+    let tail = label.rsplit("SM ").next()?;
+    let (major, minor) = tail.split_once('.')?;
+    Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
+}
+
+#[cfg(windows)]
+fn device_label_of(gpu: &Nvidia) -> Option<String> {
+    Some(gpu.device_label())
+}
+
+#[cfg(not(windows))]
+fn device_label_of(_gpu: &Nvidia) -> Option<String> {
+    None
+}
+
+/// Static capability report: the embedded image, the build matrix, and, when
+/// the driver answers, the device's own SM. It opens the module, not a dispatch.
+pub fn arch_support() -> CudaArchSupport {
+    let image = ptx_target_info();
+    let (driver_available, device_label, device_compute_cap) = match open_pixel_fusion() {
+        Ok(gpu) => {
+            let label = device_label_of(&gpu);
+            let cap = label.as_deref().and_then(parse_sm_label);
+            (true, label, cap)
+        }
+        Err(_) => (false, None, None),
+    };
+    let device_sm_sufficient = match (device_compute_cap, image.target_sm) {
+        (Some(cap), Some(target)) => Some(sm_number(cap) >= target),
+        _ => None,
+    };
+    CudaArchSupport {
+        image,
+        build_arches: BUILD_ARCHES,
+        uses_matrix_instructions: false,
+        fmad_disabled: true,
+        max_vector_load: 4,
+        vector_alignment_bytes: 16,
+        driver_available,
+        device_label,
+        device_compute_cap,
+        driver_version: None,
+        driver_max_isa: None,
+        device_sm_sufficient,
+    }
+}
+
+/// Process-wide handle to the fused-pixel module.
+///
+/// Resident device buffers, pinned staging and the stream borrow a handle, so
+/// they need a `'static` one. The context and module cache are process-wide in
+/// [`crate::cuda`]; this only stores the cheap handle.
+fn fusion_driver() -> Result<&'static Nvidia, CudaError> {
+    static DRIVER: OnceLock<Nvidia> = OnceLock::new();
+    if let Some(gpu) = DRIVER.get() {
+        return Ok(gpu);
+    }
+    let gpu = open_pixel_fusion()?;
+    let _ = DRIVER.set(gpu);
+    DRIVER
+        .get()
+        .ok_or(CudaError::Unavailable("pixel_fusion driver handle"))
 }
 
 /// Encodes a fusion into the kernel's descriptor array plus the LUT blob.
@@ -404,6 +614,214 @@ fn run_fusion(
     })
 }
 
+// ---------------------------------------------------------------------------
+// NV-02 / NV-03: resident device + pinned + stream group, zero hot allocations
+// ---------------------------------------------------------------------------
+
+/// How many exact shapes stay resident (preview/export interleaving).
+const RESIDENT_FUSION_SLOTS: usize = 2;
+
+/// Host-observed phases of one async dispatch. Total wall time is measured by
+/// the caller, so it also covers resident-group acquisition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FusionPhase {
+    queue_submit_ns: u64,
+    device_exec_ns: u64,
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+/// One shape's fully resident device + pinned + stream set.
+///
+/// Every handle is `'static` because the process-wide driver handle is; the CUDA
+/// context is global and each driver call binds it on the calling thread.
+struct ResidentFusion {
+    // First so the stream is destroyed before the buffers it served.
+    stream: Stream<'static>,
+    source: DeviceBuffer<'static>,
+    lut: DeviceBuffer<'static>,
+    output: DeviceBuffer<'static>,
+    upload: PinnedBuffer<'static>,
+    lut_upload: PinnedBuffer<'static>,
+    readback: PinnedBuffer<'static>,
+    width: u32,
+    height: u32,
+    bytes: usize,
+    lut_capacity: usize,
+}
+
+// SAFETY: the stream, pinned and device handles belong to the process-wide
+// retained domain, not to the thread that allocated them. `CudaComputeBackend`
+// serialises dispatches through `&mut self`, and every driver entry point binds
+// that domain on the calling thread, so moving the group between host threads
+// cannot race a launch or a free. Same argument as
+// `native_infer::cuda_graph::replay::StaticGraph`.
+unsafe impl Send for ResidentFusion {}
+
+impl ResidentFusion {
+    fn matches(&self, width: u32, height: u32, bytes: usize, lut_len: usize) -> bool {
+        self.width == width
+            && self.height == height
+            && self.bytes == bytes
+            && lut_len <= self.lut_capacity
+    }
+
+    fn device_bytes(&self) -> usize {
+        self.bytes * 2 + self.lut_capacity
+    }
+
+    fn pinned_bytes(&self) -> usize {
+        self.bytes * 2 + self.lut_capacity
+    }
+}
+
+/// All-pinned-allocation stats for the resident hot path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CudaResidentStats {
+    /// Exact shapes currently resident.
+    pub resident_groups: usize,
+    /// Resident groups ever built (each is a fresh device + pinned allocation).
+    pub device_groups_allocated: u64,
+    /// Dispatches served by an already-resident group.
+    pub device_group_reuses: u64,
+    /// Device bytes held by resident groups.
+    pub device_buffer_bytes: usize,
+    /// Pinned host bytes held by resident groups.
+    pub pinned_bytes: usize,
+    /// Dispatches that took the async pinned + stream path.
+    pub async_dispatches: u64,
+    /// Dispatches that kept the GPU but fell back to pageable staging because an
+    /// async entry point was absent.
+    pub sync_fallbacks: u64,
+    pub last_h2d_bytes: u64,
+    pub last_d2h_bytes: u64,
+    pub last_queue_submit_ns: u64,
+    pub last_device_exec_ns: u64,
+    pub last_wall_ns: u64,
+}
+
+/// Allocates one resident group. A missing pinned allocator or stream surfaces
+/// as [`CudaError::Unavailable`] so the caller keeps the synchronous device
+/// path instead of treating it as a device failure.
+fn build_resident(
+    gpu: &'static Nvidia,
+    width: u32,
+    height: u32,
+    lut_len: usize,
+) -> Result<ResidentFusion, CudaError> {
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("fusion image")))?;
+    if bytes == 0 {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch("fusion source")));
+    }
+    let lut_capacity = lut_len.max(4);
+    let source = gpu.alloc_buffer(bytes)?;
+    let lut = gpu.alloc_buffer(lut_capacity)?;
+    let output = gpu.alloc_buffer(bytes)?;
+    let upload = gpu.alloc_pinned(bytes)?;
+    let lut_upload = gpu.alloc_pinned(lut_capacity)?;
+    let readback = gpu.alloc_pinned(bytes)?;
+    let stream = gpu.create_stream()?;
+    Ok(ResidentFusion {
+        stream,
+        source,
+        lut,
+        output,
+        upload,
+        lut_upload,
+        readback,
+        width,
+        height,
+        bytes,
+        lut_capacity,
+    })
+}
+
+/// One fused pass over a resident group: upload, launch and readback are queued
+/// on one non-blocking stream and drained by a single `cuStreamSynchronize`.
+fn run_fusion_resident(
+    gpu: &'static Nvidia,
+    resident: &mut ResidentFusion,
+    uniforms: &FusionUniforms,
+    lut_blob: &[u8],
+    source: &[u8],
+    config: FusionLaunchConfig,
+) -> Result<(Vec<u8>, Dispatch, FusionPhase), CudaError> {
+    let bytes = source.len();
+    if bytes == 0 || bytes % 4 != 0 || bytes != resident.bytes {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch("fusion source")));
+    }
+    if lut_blob.is_empty() || lut_blob.len() > resident.lut_capacity {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch("fusion LUT blob")));
+    }
+    let (grid_x, grid_y) = config.grid(
+        uniforms.width.max(0) as u32,
+        uniforms.height.max(0) as u32,
+    );
+
+    let submit_started = Instant::now();
+
+    // Pageable reads go through a pinned bounce buffer so the async copies use
+    // the DMA path the driver documents.
+    resident.upload.copy_from(source);
+    resident.lut_upload.copy_from(lut_blob);
+    gpu.upload_async(
+        &resident.source,
+        &resident.upload.as_slice()[..bytes],
+        &resident.stream,
+    )?;
+    gpu.upload_async(
+        &resident.lut,
+        &resident.lut_upload.as_slice()[..lut_blob.len()],
+        &resident.stream,
+    )?;
+
+    let mut source_arg = resident.source.handle();
+    let mut lut_arg = resident.lut.handle();
+    let mut output_arg = resident.output.handle();
+    let mut block_arg = *uniforms;
+    let mut params: [*mut c_void; 4] = [
+        &mut source_arg as *mut u64 as *mut c_void,
+        &mut lut_arg as *mut u64 as *mut c_void,
+        &mut output_arg as *mut u64 as *mut c_void,
+        &mut block_arg as *mut FusionUniforms as *mut c_void,
+    ];
+    let dispatch = gpu.launch_raw_stream(
+        PIXEL_FUSION_KERNEL,
+        (grid_x, grid_y),
+        (config.block_x, config.block_y),
+        &mut params,
+        &resident.stream,
+    )?;
+    // The kernel wrote `resident.output` earlier on this stream, so the D2H is
+    // ordered after it with no host wait in between.
+    gpu.download_async(
+        &resident.output,
+        resident.readback.as_mut_slice(),
+        &resident.stream,
+    )?;
+    let queue_submit_ns = elapsed_ns(submit_started);
+
+    let sync_started = Instant::now();
+    gpu.stream_sync(&resident.stream)?;
+    let device_exec_ns = elapsed_ns(sync_started);
+
+    let mut output = vec![0u8; bytes];
+    resident.readback.copy_to(&mut output);
+    Ok((
+        output,
+        dispatch,
+        FusionPhase {
+            queue_submit_ns,
+            device_exec_ns,
+        },
+    ))
+}
+
 #[derive(Debug)]
 struct StagingEntry {
     data: Vec<u8>,
@@ -425,6 +843,11 @@ pub struct CudaComputeBackend {
     free_pool: Vec<Vec<u8>>,
     allocations: u64,
     reuses: u64,
+    resident: Vec<ResidentFusion>,
+    resident_allocations: u64,
+    resident_reuses: u64,
+    async_dispatches: u64,
+    sync_fallbacks: u64,
     pipelines: HashMap<PipelineKey, PipelineHandle>,
     cache_hits: u64,
     cache_misses: u64,
@@ -457,6 +880,11 @@ impl CudaComputeBackend {
             free_pool: Vec::new(),
             allocations: 0,
             reuses: 0,
+            resident: Vec::new(),
+            resident_allocations: 0,
+            resident_reuses: 0,
+            async_dispatches: 0,
+            sync_fallbacks: 0,
             pipelines: HashMap::new(),
             cache_hits: 0,
             cache_misses: 0,
@@ -497,9 +925,115 @@ impl CudaComputeBackend {
         self.last_dispatch.as_ref()
     }
 
-    /// Drops every idle host staging buffer.
+    /// Drops every idle host staging buffer. Resident device groups stay.
     pub fn trim_pool(&mut self) {
         self.free_pool.clear();
+    }
+
+    /// Drops every resident device + pinned + stream group.
+    pub fn trim_resident(&mut self) {
+        self.resident.clear();
+    }
+
+    /// Resident hot-path telemetry.
+    pub fn resident_stats(&self) -> CudaResidentStats {
+        CudaResidentStats {
+            resident_groups: self.resident.len(),
+            device_groups_allocated: self.resident_allocations,
+            device_group_reuses: self.resident_reuses,
+            device_buffer_bytes: self.resident.iter().map(ResidentFusion::device_bytes).sum(),
+            pinned_bytes: self.resident.iter().map(ResidentFusion::pinned_bytes).sum(),
+            async_dispatches: self.async_dispatches,
+            sync_fallbacks: self.sync_fallbacks,
+            last_h2d_bytes: self.last_timing.h2d_bytes,
+            last_d2h_bytes: self.last_timing.d2h_bytes,
+            last_queue_submit_ns: self.last_timing.queue_submit_ns,
+            last_device_exec_ns: self.last_timing.device_exec_ns,
+            last_wall_ns: self.last_timing.wall_ns,
+        }
+    }
+
+    /// Architecture report, including the device SM from the last dispatch.
+    pub fn arch_support(&self) -> CudaArchSupport {
+        let mut support = crate::cuda_backend::arch_support();
+        if let Some(dispatch) = self.last_dispatch.as_ref() {
+            support.driver_available = true;
+            support.driver_version = Some(dispatch.driver_version);
+            support.driver_max_isa = Some(crate::cuda::driver_ptx_isa(dispatch.driver_version));
+            support.device_compute_cap = Some(dispatch.compute_cap);
+            support.device_sm_sufficient = support
+                .image
+                .target_sm
+                .map(|target| sm_number(dispatch.compute_cap) >= target);
+        }
+        support
+    }
+
+    /// Makes `(width, height, ≤lut_len)` resident, evicting the least recently
+    /// used group when both slots are taken. A hit allocates nothing.
+    fn acquire_resident(
+        &mut self,
+        gpu: &'static Nvidia,
+        width: u32,
+        height: u32,
+        lut_len: usize,
+    ) -> Result<(), CudaError> {
+        let bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("fusion image")))?;
+        if let Some(index) = self
+            .resident
+            .iter()
+            .position(|entry| entry.matches(width, height, bytes, lut_len))
+        {
+            let entry = self.resident.remove(index);
+            self.resident.push(entry);
+            self.resident_reuses += 1;
+            return Ok(());
+        }
+        if self.resident.len() >= RESIDENT_FUSION_SLOTS {
+            // Dropping the least recently used group frees its device, pinned
+            // and stream resources before the new one is allocated.
+            let _ = self.resident.remove(0);
+        }
+        let entry = build_resident(gpu, width, height, lut_len)?;
+        self.resident.push(entry);
+        self.resident_allocations += 1;
+        Ok(())
+    }
+
+    /// Runs one fused pass on the device, preferring the resident async path.
+    fn run_gpu(
+        &mut self,
+        uniforms: &FusionUniforms,
+        lut_blob: &[u8],
+        source: &[u8],
+        config: FusionLaunchConfig,
+    ) -> Result<(Vec<u8>, Dispatch, FusionPhase), CudaError> {
+        let gpu = fusion_driver()?;
+        let width = uniforms.width.max(0) as u32;
+        let height = uniforms.height.max(0) as u32;
+        match self.acquire_resident(gpu, width, height, lut_blob.len()) {
+            Ok(()) => {
+                let resident = self
+                    .resident
+                    .last_mut()
+                    .ok_or(CudaError::Unavailable("resident fusion group"))?;
+                let result =
+                    run_fusion_resident(gpu, resident, uniforms, lut_blob, source, config)?;
+                self.async_dispatches += 1;
+                Ok(result)
+            }
+            Err(CudaError::Unavailable(_)) => {
+                // Old driver: no pinned allocator, stream or async copy entry
+                // points. Still a real device dispatch, just pageable staging.
+                let (output, dispatch) = run_fusion(gpu, uniforms, lut_blob, source, config)?;
+                self.sync_fallbacks += 1;
+                Ok((output, dispatch, FusionPhase::default()))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Opens the module on first use and remembers it.
@@ -676,23 +1210,15 @@ impl ComputeBackend for CudaComputeBackend {
         let uniforms = fusion_uniforms(input.width, input.height, config.vector_load, &ops)?;
 
         let started = Instant::now();
-        let (pixels, dispatch) = {
-            let gpu = match self.gpu.as_ref() {
-                Some(gpu) => gpu,
-                None => {
-                    return Err(ComputeError::BackendUnavailable(
-                        "CUDA device handle missing after open",
-                    ));
-                }
-            };
-            run_fusion(gpu, &uniforms, &lut_blob, &input.pixels, config).map_err(map_cuda_error)?
-        };
-        let wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let (pixels, dispatch, phase) = self
+            .run_gpu(&uniforms, &lut_blob, &input.pixels, config)
+            .map_err(map_cuda_error)?;
+        let wall_ns = elapsed_ns(started);
 
         let byte_len = input.pixels.len() as u64;
         self.last_timing = BackendTiming {
-            queue_submit_ns: 0,
-            device_exec_ns: 0,
+            queue_submit_ns: phase.queue_submit_ns,
+            device_exec_ns: phase.device_exec_ns,
             wall_ns,
             h2d_bytes: byte_len + lut_blob.len() as u64,
             d2h_bytes: byte_len,
@@ -719,12 +1245,17 @@ impl ComputeBackend for CudaComputeBackend {
     }
 
     fn pool_stats(&self) -> BufferPoolStats {
+        // Resident groups sit idle between dispatches and are reused by the
+        // next exact-shape dispatch, so they are reported as pooled. Each group
+        // owns three logical device buffers (source / LUT / destination).
+        let resident_buffers = self.resident.len() * 3;
+        let resident_bytes: usize = self.resident.iter().map(ResidentFusion::device_bytes).sum();
         BufferPoolStats {
-            allocations: self.allocations,
-            reuses: self.reuses,
+            allocations: self.allocations + self.resident_allocations,
+            reuses: self.reuses + self.resident_reuses,
             active_buffers: self.staging.len(),
-            pooled_buffers: self.free_pool.len(),
-            pooled_bytes: self.free_pool.iter().map(Vec::capacity).sum(),
+            pooled_buffers: self.free_pool.len() + resident_buffers,
+            pooled_bytes: self.free_pool.iter().map(Vec::capacity).sum::<usize>() + resident_bytes,
         }
     }
 
@@ -1053,6 +1584,188 @@ mod tests {
                         got[channel],
                         want[channel]
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ptx_target_info_reads_the_declared_header() {
+        let parsed = parse_ptx_target(
+            ".version 8.0\n.target sm_80, texmode_unified\n.address_size 64\n",
+        );
+        assert_eq!(parsed.isa, Some((8, 0)));
+        assert_eq!(parsed.target_sm, Some(80));
+        assert_eq!(parsed.address_size, Some(64));
+        assert!(!parsed.placeholder);
+
+        // The checked-in image must be a real nvcc output with a target. A
+        // placeholder or a header without `.target` makes the capability probe
+        // say so instead of assuming a device can run it.
+        let embedded = ptx_target_info();
+        assert!(!embedded.placeholder, "checked-in PTX is a placeholder");
+        assert!(embedded.isa.is_some(), "checked-in PTX has no .version");
+        assert!(
+            embedded.target_sm.is_some(),
+            "checked-in PTX has no .target sm_XX"
+        );
+    }
+
+    #[test]
+    fn arch_support_never_assumes_matrix_instructions() {
+        let support = arch_support();
+        assert!(!support.uses_matrix_instructions);
+        assert!(support.fmad_disabled);
+        assert_eq!(support.max_vector_load, 4);
+        assert_eq!(support.vector_alignment_bytes, 16);
+        assert_eq!(support.build_arches.len(), 4);
+        assert!(support.build_arches.iter().any(|arch| arch.sm == 75));
+        assert!(support.build_arches.iter().any(|arch| arch.sm == 89));
+        assert_eq!(sm_number((8, 9)), 89);
+        assert_eq!(sm_number((10, 0)), 100);
+        assert_eq!(parse_sm_label("NVIDIA GeForce RTX 4090 · SM 8.9"), Some((8, 9)));
+        assert_eq!(parse_sm_label("no compute capability here"), None);
+        // A device older than the PTX target is refused, never rounded up.
+        assert!(sm_number((7, 5)) >= 75);
+        assert!(sm_number((6, 1)) < 75);
+
+        if !support.driver_available {
+            assert_eq!(
+                support.refusal_reason(),
+                Some("CUDA driver or the pixel_fusion module is unavailable")
+            );
+            assert!(!support.is_usable());
+        }
+    }
+
+    #[test]
+    fn vector_load_indexing_covers_every_pixel_exactly_once() {
+        // Mirrors `pixel_fusion_kernel` exactly: vec == 4 takes the `uint4`
+        // path only when the 16-byte window fits and is aligned, otherwise the
+        // scalar loop; vec == 2 only when an 8-byte window fits and is aligned.
+        for (width, height) in [(1u32, 1u32), (17, 19), (63, 37), (16, 16), (64, 37)] {
+            for vector_load in [1u32, 2, 4] {
+                let config = FusionLaunchConfig {
+                    block_x: 8,
+                    block_y: 8,
+                    vector_load,
+                };
+                let (grid_x, grid_y) = config.grid(width, height);
+                let mut hits = vec![0u32; (width * height) as usize];
+                for by in 0..grid_y {
+                    for bx in 0..grid_x {
+                        for ty in 0..config.block_y {
+                            for tx in 0..config.block_x {
+                                let x0 = ((bx * config.block_x + tx) * vector_load) as i32;
+                                let y = (by * config.block_y + ty) as i32;
+                                if y >= height as i32 || x0 >= width as i32 {
+                                    continue;
+                                }
+                                let row = y * width as i32;
+                                if vector_load == 4 && x0 + 4 <= width as i32 && ((row + x0) & 3) == 0
+                                {
+                                    for k in 0..4 {
+                                        hits[(row + x0 + k) as usize] += 1;
+                                    }
+                                    continue;
+                                }
+                                if vector_load == 2 && x0 + 2 <= width as i32 && ((row + x0) & 1) == 0
+                                {
+                                    for k in 0..2 {
+                                        hits[(row + x0 + k) as usize] += 1;
+                                    }
+                                    continue;
+                                }
+                                for k in 0..vector_load as i32 {
+                                    let x = x0 + k;
+                                    if x >= width as i32 {
+                                        break;
+                                    }
+                                    hits[(row + x) as usize] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    hits.iter().all(|&count| count == 1),
+                    "{width}x{height} vec_load={vector_load} left a gap or a double write"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resident_stats_start_empty() {
+        let backend = CudaComputeBackend::new();
+        let stats = backend.resident_stats();
+        assert_eq!(stats.resident_groups, 0);
+        assert_eq!(stats.device_groups_allocated, 0);
+        assert_eq!(stats.async_dispatches, 0);
+        assert_eq!(backend.pool_stats().pooled_buffers, 0);
+    }
+
+    #[test]
+    fn vector_load_paths_match_cpu_on_unaligned_widths() {
+        if !device_available() {
+            return; // documented: no driver, or the PTX image is still a placeholder
+        }
+        let fusion = portrait_chain();
+        // Widths that are not a multiple of 4 or 2 leave the `uint4`/`uint2`
+        // windows misaligned for most rows, exercising the scalar fallback.
+        for (width, height) in [(17u32, 19u32), (63, 37)] {
+            let image = synthetic_rgba8(width, height);
+            let reference = fusion.execute_fused(&image).expect("cpu fused");
+            let mut baseline: Option<Vec<u8>> = None;
+            for vector_load in [1u32, 2, 4] {
+                let config = FusionLaunchConfig {
+                    block_x: 16,
+                    block_y: 16,
+                    vector_load,
+                };
+                let mut backend = CudaComputeBackend::with_config(config);
+                let (fused, receipt) = backend
+                    .dispatch_pixel_fusion(&image, &fusion)
+                    .expect("cuda fused dispatch");
+                assert_eq!(receipt.backend, Backend::Cuda);
+                assert_eq!(receipt.pixel_count, (width * height) as usize);
+
+                for (index, (got, want)) in fused
+                    .pixels
+                    .chunks_exact(4)
+                    .zip(reference.pixels.chunks_exact(4))
+                    .enumerate()
+                {
+                    assert_eq!(
+                        got[3], want[3],
+                        "alpha differs at pixel {index} for {width}x{height} vec_load={vector_load}"
+                    );
+                    for channel in 0..3 {
+                        let delta = (got[channel] as i32 - want[channel] as i32).abs();
+                        assert!(
+                            delta <= 1,
+                            "channel {channel} at pixel {index} differs by {delta}: {} vs {} \
+                             for {width}x{height} vec_load={vector_load}",
+                            got[channel],
+                            want[channel]
+                        );
+                    }
+                }
+                // Alpha is carried through untouched by every path.
+                for (got, source) in fused
+                    .pixels
+                    .chunks_exact(4)
+                    .zip(image.pixels.chunks_exact(4))
+                {
+                    assert_eq!(got[3], source[3], "kernel changed alpha");
+                }
+                if let Some(expected) = baseline.as_ref() {
+                    assert_eq!(
+                        &fused.pixels, expected,
+                        "vec_load={vector_load} changed pixels at {width}x{height}"
+                    );
+                } else {
+                    baseline = Some(fused.pixels);
                 }
             }
         }

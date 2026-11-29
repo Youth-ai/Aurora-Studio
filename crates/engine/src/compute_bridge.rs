@@ -13,7 +13,9 @@
 //!
 //! Nothing here is wired into the adapters yet. The runtime still returns its
 //! own `Failure`/`Launch` values; a later migration would have the callers
-//! convert them at the boundary through these functions.
+//! convert them at the boundary through these functions. The unified receipt
+//! helpers follow the same rule: they copy facts from `Launch` and leave
+//! device identity, timing and submission ids to the caller.
 
 #![allow(dead_code)] // Used by the bridge tests; adapters will adopt it later.
 
@@ -25,6 +27,7 @@ use aurora_portrait::device::{
 use crate::contracts::compute::{
     diagnose_backend_selection, BackendCapability, BackendDiagnostic, BackendKind, BackendPolicy,
     DispatchReceipt, FallbackReason, OperationId, Precision as ContractPrecision, ResourceRequest,
+    ResourceOwnership, ResourceResidency, SubmissionStatus, SubmissionToken, UnifiedDispatchReceipt,
 };
 use crate::contracts::frame::{
     AlphaMode, ColorSpace, ContractError, CoordinateSpace, FrameDescriptor, PixelFormat,
@@ -185,6 +188,111 @@ pub(crate) fn dispatch_receipt_for(launch: &Launch, backend: BackendKind) -> Dis
         host_to_device_bytes: 0,
         device_to_host_bytes: 0,
         completed: true,
+    }
+}
+
+/// Build a [`UnifiedDispatchReceipt`] from a raw runtime launch record.
+///
+/// This is a pure extension of [`dispatch_receipt`]: no kernel is launched and
+/// no time is measured. `elapsed_us` stays zero for the caller to fill from its
+/// own timer; `submission` is marked completed because a `Launch` is an adapter
+/// record of an issued dispatch. Device identity defaults to index 0 with no
+/// name, since `Launch` carries neither. `id` is 0 because the runtime does not
+/// issue submission IDs; callers that track submissions should use
+/// [`unified_dispatch_receipt_with_submission`].
+pub(crate) fn unified_dispatch_receipt(launch: &Launch) -> UnifiedDispatchReceipt {
+    unified_dispatch_receipt_for(launch, backend_kind(), BackendPolicy::Auto, 0, None)
+}
+
+/// Build a [`UnifiedDispatchReceipt`] with explicit backend, policy and device.
+///
+/// `mode` is the policy that selected `backend`, `device_index`/`device_name`
+/// identify the device that actually ran the launch. Transfer counters and
+/// `elapsed_us` are left at zero: `Launch` does not carry them, and inventing
+/// numbers would make the receipt a false claim. Callers that need a fallback
+/// reason or a real submission token should use
+/// [`unified_dispatch_receipt_with_submission`].
+pub(crate) fn unified_dispatch_receipt_for(
+    launch: &Launch,
+    backend: BackendKind,
+    mode: BackendPolicy,
+    device_index: u32,
+    device_name: Option<String>,
+) -> UnifiedDispatchReceipt {
+    UnifiedDispatchReceipt {
+        operation: DEFAULT_DISPATCH_OPERATION,
+        backend,
+        device_index,
+        device_name,
+        kernel: Some(launch.kernel),
+        grid: Some(launch.grid),
+        block: Some(launch.block),
+        host_to_device_bytes: 0,
+        device_to_host_bytes: 0,
+        submission: SubmissionToken::completed(0),
+        mode,
+        fallback: None,
+        elapsed_us: 0,
+        completed: true,
+    }
+}
+
+/// Build a [`UnifiedDispatchReceipt`] with a caller-supplied submission token
+/// and elapsed time, preserving a runtime fallback reason.
+///
+/// `completed` is derived from the token's status: a pending or failed token
+/// cannot produce a receipt that claims completion, even if a launch record
+/// was captured for the attempt. `id` is meaningful only when supplied by the
+/// caller; the runtime `Launch` has no submission identity of its own.
+pub(crate) fn unified_dispatch_receipt_with_submission(
+    launch: &Launch,
+    backend: BackendKind,
+    mode: BackendPolicy,
+    device_index: u32,
+    device_name: Option<String>,
+    submission: SubmissionToken,
+    fallback: Option<FallbackReason>,
+    elapsed_us: u64,
+) -> UnifiedDispatchReceipt {
+    let completed = submission.status == SubmissionStatus::Completed;
+    UnifiedDispatchReceipt {
+        operation: DEFAULT_DISPATCH_OPERATION,
+        backend,
+        device_index,
+        device_name,
+        kernel: Some(launch.kernel),
+        grid: Some(launch.grid),
+        block: Some(launch.block),
+        host_to_device_bytes: 0,
+        device_to_host_bytes: 0,
+        submission,
+        mode,
+        fallback,
+        elapsed_us,
+        completed,
+    }
+}
+
+/// Derive [`ResourceOwnership`] from a portrait device probe.
+///
+/// A ready probe owns resources on its device; an unready probe is reported as
+/// pageable host memory so a stale GPU allocation is never implied. CPU probes
+/// always report CPU residency, regardless of their readiness flags.
+pub(crate) fn resource_ownership_from_portrait_probe(
+    probe: &PortraitDeviceProbe,
+) -> ResourceOwnership {
+    let kind = from_portrait_backend(probe.backend);
+    let residency = if kind == BackendKind::Cpu || !probe.is_ready() {
+        ResourceResidency::CpuPageable
+    } else {
+        ResourceResidency::DeviceResident
+    };
+    ResourceOwnership {
+        device_kind: kind,
+        // The portrait probe vocabulary has no device index; all current
+        // adapters hard-code device 0.
+        device_index: 0,
+        residency,
     }
 }
 
@@ -446,6 +554,114 @@ mod tests {
     }
 
     #[test]
+    fn unified_dispatch_receipt_extends_launch_without_mutating_it() {
+        let launch = Launch {
+            kernel: "detail_unified",
+            grid: (4, 2),
+            block: (8, 8),
+            count: 1,
+        };
+        let receipt = unified_dispatch_receipt(&launch);
+        assert_eq!(receipt.operation, DEFAULT_DISPATCH_OPERATION);
+        assert_eq!(receipt.backend, backend_kind());
+        assert_eq!(receipt.device_index, 0);
+        assert_eq!(receipt.device_name, None);
+        assert_eq!(receipt.kernel, Some("detail_unified"));
+        assert_eq!(receipt.grid, Some((4, 2)));
+        assert_eq!(receipt.block, Some((8, 8)));
+        assert_eq!(receipt.mode, BackendPolicy::Auto);
+        assert_eq!(receipt.fallback, None);
+        assert_eq!(receipt.elapsed_us, 0);
+        assert_eq!(receipt.submission.status, SubmissionStatus::Completed);
+        assert!(receipt.submission_completed());
+
+        // The original receipt remains valid and unchanged.
+        let legacy = dispatch_receipt(&launch);
+        assert_eq!(legacy.kernel, Some("detail_unified"));
+        assert_eq!(legacy.backend, receipt.backend);
+
+        let explicit = unified_dispatch_receipt_for(
+            &launch,
+            BackendKind::Vulkan,
+            BackendPolicy::StrictGpu,
+            2,
+            Some("Intel Arc A770".to_owned()),
+        );
+        assert_eq!(explicit.backend, BackendKind::Vulkan);
+        assert_eq!(explicit.device_index, 2);
+        assert_eq!(explicit.device_name.as_deref(), Some("Intel Arc A770"));
+        assert_eq!(explicit.mode, BackendPolicy::StrictGpu);
+    }
+
+    #[test]
+    fn unified_dispatch_receipt_preserves_submission_and_fallback() {
+        let launch = Launch {
+            kernel: "skin_segment",
+            grid: (8, 8),
+            block: (16, 16),
+            count: 1,
+        };
+        let receipt = unified_dispatch_receipt_with_submission(
+            &launch,
+            BackendKind::Cpu,
+            BackendPolicy::PreferGpu,
+            0,
+            Some("cpu-reference".to_owned()),
+            SubmissionToken::completed(42),
+            Some(FallbackReason::Unsupported),
+            1234,
+        );
+        assert_eq!(receipt.submission.id, 42);
+        assert_eq!(receipt.fallback, Some(FallbackReason::Unsupported));
+        assert_eq!(receipt.elapsed_us, 1234);
+        assert!(receipt.completed);
+        assert!(receipt.submission_completed());
+
+        let failed = unified_dispatch_receipt_with_submission(
+            &launch,
+            BackendKind::Cuda,
+            BackendPolicy::StrictGpu,
+            0,
+            None,
+            SubmissionToken::pending(9).fail(),
+            Some(FallbackReason::DeviceLost),
+            7,
+        );
+        assert!(!failed.completed);
+        assert!(!failed.submission_completed());
+    }
+
+    #[test]
+    fn resource_ownership_from_probe_tracks_ready_and_unready_devices() {
+        let base = PortraitDeviceProbe {
+            backend: PortraitBackend::Cuda,
+            driver_ready: true,
+            kernel_compiled: true,
+            fp32: true,
+            fp16: true,
+            max_width: 4096,
+            max_height: 4096,
+        };
+        let ready = resource_ownership_from_portrait_probe(&base);
+        assert_eq!(ready.device_kind, BackendKind::Cuda);
+        assert_eq!(ready.device_index, 0);
+        assert_eq!(ready.residency, ResourceResidency::DeviceResident);
+
+        let unready = resource_ownership_from_portrait_probe(&PortraitDeviceProbe {
+            driver_ready: false,
+            ..base
+        });
+        assert_eq!(unready.residency, ResourceResidency::CpuPageable);
+
+        let cpu = resource_ownership_from_portrait_probe(&PortraitDeviceProbe {
+            backend: PortraitBackend::Cpu,
+            ..base
+        });
+        assert_eq!(cpu.device_kind, BackendKind::Cpu);
+        assert_eq!(cpu.residency, ResourceResidency::CpuPageable);
+    }
+
+    #[test]
     fn backend_kind_matches_the_compiled_driver() {
         #[cfg(windows)]
         assert_eq!(backend_kind(), BackendKind::Cuda);
@@ -482,12 +698,15 @@ mod tests {
             (PortraitBackend::Cuda, BackendKind::Cuda),
             (PortraitBackend::Metal, BackendKind::Metal),
             (PortraitBackend::Vulkan, BackendKind::Vulkan),
+            (PortraitBackend::Dx12, BackendKind::Dx12),
+            (PortraitBackend::Hip, BackendKind::Hip),
+            (PortraitBackend::Sycl, BackendKind::Sycl),
+            (PortraitBackend::OpenCl, BackendKind::OpenCl),
             (PortraitBackend::Npu, BackendKind::Npu),
         ] {
             assert_eq!(from_portrait_backend(portrait), contract);
             assert_eq!(to_portrait_backend(contract), Some(portrait));
         }
-        assert_eq!(to_portrait_backend(BackendKind::OpenCl), None);
     }
 
     #[test]

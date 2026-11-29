@@ -1,0 +1,331 @@
+// ---------------------------------------------------------------------------
+// AuroraStudio `PixelStageFusion` -- HarmonyOS NEXT core-Vulkan compute variant.
+//
+// One full-image pass: one RGBA8 read plus one RGBA8 write for the whole fused
+// point-op chain. The per-pixel law is a literal GLSL mirror of
+// `compute_backend::PixelOp::apply_pixel` (the CPU oracle) and of the CUDA twin
+// `native/cuda/pixel_fusion.cu`, including the per-stage re-quantisation: every
+// stage writes back to RGBA8 before the next one runs instead of accumulating
+// the whole chain in float. Alpha is carried through untouched.
+//
+// This source is strictly core Vulkan 1.0 + GLSL 450: no GLSL extension
+// directive, no vendor extension, no subgroup operation, no 16-bit storage
+// type, no Android external-memory header. The shader never knows whether the
+// host bound an
+// `OH_NativeBuffer` import or a bounded host staging buffer -- it only sees
+// `VkBuffer` ranges. The host decides that from reported device limits; the
+// device/SoC name never selects a path (`harmony_ohos::plan_ohos_vulkan`).
+//
+// Descriptor ABI (byte-identical to the CUDA/Metal/HIP/Adreno twins):
+//
+//   binding 0  PixelFusionUniforms, std430, exactly 336 bytes
+//                offset  0  int   width
+//                offset  4  int   height
+//                offset  8  int   op_count
+//                offset 12  int   vec_load   (pixels per invocation, 1..4)
+//                offset 16  PixelFusionOp[16], 20 bytes each, stride 20
+//                             +0 int kind, +4 int arg0, +8 int arg1,
+//                             +12 float p0, +16 float p1
+//   binding 1  lut_blob as 32-bit words (little-endian bytes)
+//   binding 2  source RGBA8, one 32-bit word per pixel
+//   binding 3  destination RGBA8, one 32-bit word per pixel
+//
+// `std430` is mandatory: under `std140` the `PixelFusionOp` array stride would
+// be rounded to 16 bytes and the block would no longer be 336 bytes. With
+// std430 the struct alignment is 4, `sizeof(PixelFusionOp) == 20`,
+// `sizeof(PixelFusionUniforms) == 16 + 16 * 20 == 336`.
+//
+// `ops[0 .. op_count]` run strictly in order, so a stage may repeat and each
+// repetition keeps its own parameters. `arg0` is a byte offset for PF_LUT1D and
+// float-element offset for PF_LUT3D. LUT3D tables are `size^3` RGB float triples
+// addressed as `3 * (r + size * (g + size * b))`. The kernel never walks the blob
+// on its own: `cuda_backend::encode_stages` owns the layout.
+//
+// Launch geometry: `local_size_x = 64` is fixed and mirrored by
+// `harmony_ohos::OHOS_VK_LOCAL_SIZE_X`. A host that wants a different workgroup
+// width must build a different pipeline; the plan refuses a device whose
+// `maxComputeWorkGroupSize[0]`/`maxComputeWorkGroupInvocations` cannot hold 64.
+//
+// Build (source-level candidate; the Rust host embeds it, it does not compile):
+//   glslc --target-env vulkan1.0 pixel_fusion_ohos.comp -o pixel_fusion_ohos.spv
+//   scripts/build_ohos_native.ps1 compiles and validates the SPIR-V header.
+//
+// Evidence: SOURCE ONLY. Nothing here claims a compiled pipeline, a device run,
+// or byte parity. Arithmetic stays fp32 in every build.
+// ---------------------------------------------------------------------------
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#define PIXEL_FUSION_MAX_OPS 16
+
+#define PF_BRIGHTNESS 0
+#define PF_WHITEN 1
+#define PF_ROSY 2
+#define PF_TEMPERATURE 3
+#define PF_SATURATION 4
+#define PF_LUT1D 5
+#define PF_LUT3D 6
+
+struct PixelFusionOp {
+    int kind;   // PF_*
+    int arg0;   // LUT1D: byte offset; LUT3D: float-element offset
+    int arg1;   // LUT3D: cube size, unused otherwise
+    float p0;   // clamped parameter 0
+    float p1;   // clamped parameter 1
+};
+
+struct PixelFusionUniforms {
+    int width;
+    int height;
+    int op_count;
+    int vec_load; // pixels per invocation: 1..4
+    PixelFusionOp ops[PIXEL_FUSION_MAX_OPS];
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer PixelFusionUniformsBlock {
+    PixelFusionUniforms uniforms;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer PixelFusionLutBlob {
+    uint lut_words[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer PixelFusionSrc {
+    uint src_words[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer PixelFusionDst {
+    uint dst_words[];
+};
+
+// ---------------------------------------------------------------------------
+// Binary32 stage helpers.
+//
+// `precise` keeps the compiler from contracting or reassociating the recovered
+// law. The CUDA twin is built with `-fmad=false`; the Metal/HIP twins use
+// `#pragma clang fp contract(off)`; this is the GLSL equivalent and it is the
+// only thing standing between the shader and an FMA-contracted LUT tap.
+// ---------------------------------------------------------------------------
+
+precise float pf_add(float a, float b) { return a + b; }
+precise float pf_sub(float a, float b) { return a - b; }
+precise float pf_mul(float a, float b) { return a * b; }
+precise float pf_div(float a, float b) { return a / b; }
+precise float pf_sqrt(float a) { return sqrt(a); }
+
+precise float pf_clamp01(float v) { return clamp(v, 0.0, 1.0); }
+
+precise float pf_unit(uint byte_value) { return pf_div(float(byte_value), 255.0); }
+
+// `quantize_u8`: (clamp(v,0,1) * 255).round() with ties away from zero.
+//
+// GLSL `round` leaves the 0.5 tie direction to the implementation, so the tie
+// is made explicit: `clamp(v,0,1) * 255` is in [0, 255] and adding 0.5 to such
+// a binary32 value is exact, so `floor(y + 0.5)` rounds exactly like Rust
+// `f32::round` for the non-negative input.
+precise float pf_quantize(float value) {
+    return floor(pf_add(pf_mul(pf_clamp01(value), 255.0), 0.5));
+}
+
+// One byte of the LUT blob. Every table starts at a 4-byte boundary, so a byte
+// is always inside one 32-bit word of binding 1; RGBA8 bytes are uploaded in
+// native (little-endian) order by the host.
+uint pf_lut_byte(int byte_offset) {
+    return (lut_words[byte_offset >> 2] >> uint((byte_offset & 3) * 8)) & 0xFFu;
+}
+
+// One element of a LUT3D table. `base + offset` is a float-element index, never
+// a byte offset; a uint word and a binary32 element are both 4 bytes.
+precise float pf_lut3d_element(int base, int offset) {
+    return uintBitsToFloat(lut_words[base + offset]);
+}
+
+// Trilinear tap, channel by channel, in the same tap and accumulate order as
+// the CPU reference and the CUDA kernel.
+precise float pf_lut3d_channel(int base, int e000, int e100, int e010, int e110,
+                               int e001, int e101, int e011, int e111,
+                               int channel, float dr, float dg, float db) {
+    float omr = pf_sub(1.0, dr);
+    float omg = pf_sub(1.0, dg);
+    float omb = pf_sub(1.0, db);
+
+    float c00 = pf_add(pf_mul(pf_lut3d_element(base, e000 + channel), omr),
+                       pf_mul(pf_lut3d_element(base, e100 + channel), dr));
+    float c10 = pf_add(pf_mul(pf_lut3d_element(base, e010 + channel), omr),
+                       pf_mul(pf_lut3d_element(base, e110 + channel), dr));
+    float c01 = pf_add(pf_mul(pf_lut3d_element(base, e001 + channel), omr),
+                       pf_mul(pf_lut3d_element(base, e101 + channel), dr));
+    float c11 = pf_add(pf_mul(pf_lut3d_element(base, e011 + channel), omr),
+                       pf_mul(pf_lut3d_element(base, e111 + channel), dr));
+
+    float c0 = pf_add(pf_mul(c00, omg), pf_mul(c10, dg));
+    float c1 = pf_add(pf_mul(c01, omg), pf_mul(c11, dg));
+    return pf_add(pf_mul(c0, omb), pf_mul(c1, db));
+}
+
+precise vec3 pf_sample_lut3d(int size, int base, uvec3 rgb) {
+    float max_index = float(size - 1);
+    float rf = pf_mul(pf_div(float(rgb.x), 255.0), max_index);
+    float gf = pf_mul(pf_div(float(rgb.y), 255.0), max_index);
+    float bf = pf_mul(pf_div(float(rgb.z), 255.0), max_index);
+
+    int r0 = clamp(int(floor(rf)), 0, size - 1);
+    int g0 = clamp(int(floor(gf)), 0, size - 1);
+    int b0 = clamp(int(floor(bf)), 0, size - 1);
+    int r1 = min(r0 + 1, size - 1);
+    int g1 = min(g0 + 1, size - 1);
+    int b1 = min(b0 + 1, size - 1);
+
+    float dr = pf_sub(rf, float(r0));
+    float dg = pf_sub(gf, float(g0));
+    float db = pf_sub(bf, float(b0));
+
+    int e000 = 3 * (r0 + size * (g0 + size * b0));
+    int e100 = 3 * (r1 + size * (g0 + size * b0));
+    int e010 = 3 * (r0 + size * (g1 + size * b0));
+    int e110 = 3 * (r1 + size * (g1 + size * b0));
+    int e001 = 3 * (r0 + size * (g0 + size * b1));
+    int e101 = 3 * (r1 + size * (g0 + size * b1));
+    int e011 = 3 * (r0 + size * (g1 + size * b1));
+    int e111 = 3 * (r1 + size * (g1 + size * b1));
+
+    vec3 out_rgb;
+    out_rgb.x = pf_lut3d_channel(base, e000, e100, e010, e110, e001, e101, e011, e111,
+                                 0, dr, dg, db);
+    out_rgb.y = pf_lut3d_channel(base, e000, e100, e010, e110, e001, e101, e011, e111,
+                                 1, dr, dg, db);
+    out_rgb.z = pf_lut3d_channel(base, e000, e100, e010, e110, e001, e101, e011, e111,
+                                 2, dr, dg, db);
+    return out_rgb;
+}
+
+// ---------------------------------------------------------------------------
+// One RGBA8 pixel. RGBA8 is held in a single 32-bit word with R in the low
+// byte, so an invocation loads and stores exactly one word per pixel.
+// ---------------------------------------------------------------------------
+
+uvec4 pf_unpack(uint word) {
+    return uvec4(word & 0xFFu, (word >> 8) & 0xFFu,
+                 (word >> 16) & 0xFFu, (word >> 24) & 0xFFu);
+}
+
+uint pf_pack(uvec4 px) {
+    return (px.x & 0xFFu) | ((px.y & 0xFFu) << 8) |
+           ((px.z & 0xFFu) << 16) | ((px.w & 0xFFu) << 24);
+}
+
+// One fused stage. Every stage re-quantises to RGBA8 before returning; an
+// unknown kind is a no-op, never a guessed law.
+uvec4 pf_apply_op(uvec4 px, PixelFusionOp op) {
+    if (op.kind == PF_BRIGHTNESS) {
+        px.x = uint(pf_quantize(pf_add(pf_unit(px.x), op.p0)));
+        px.y = uint(pf_quantize(pf_add(pf_unit(px.y), op.p0)));
+        px.z = uint(pf_quantize(pf_add(pf_unit(px.z), op.p0)));
+    } else if (op.kind == PF_WHITEN) {
+        float s = op.p0;
+        if (s != 0.0) { // CPU: `if s == 0.0 { return px; }`
+            float xr = pf_unit(px.x);
+            float xg = pf_unit(px.y);
+            float xb = pf_unit(px.z);
+            // x + s * 0.35 * (1 - x) * sqrt(x), left-associative like the CPU.
+            px.x = uint(pf_quantize(pf_add(
+                xr, pf_mul(pf_mul(pf_mul(s, 0.35), pf_sub(1.0, xr)), pf_sqrt(xr)))));
+            px.y = uint(pf_quantize(pf_add(
+                xg, pf_mul(pf_mul(pf_mul(s, 0.35), pf_sub(1.0, xg)), pf_sqrt(xg)))));
+            px.z = uint(pf_quantize(pf_add(
+                xb, pf_mul(pf_mul(pf_mul(s, 0.35), pf_sub(1.0, xb)), pf_sqrt(xb)))));
+        }
+    } else if (op.kind == PF_ROSY) {
+        float s = op.p0;
+        if (s != 0.0) {
+            float r0 = pf_unit(px.x);
+            float g0 = pf_unit(px.y);
+            float b0 = pf_unit(px.z);
+            float r = pf_add(r0, pf_mul(pf_mul(s, 0.14), pf_sub(1.0, r0)));
+            float g = pf_sub(g0, pf_mul(pf_mul(s, 0.03), g0));
+            float b = pf_add(b0, pf_mul(pf_mul(s, 0.02), pf_sub(1.0, b0)));
+            px.x = uint(pf_quantize(r));
+            px.y = uint(pf_quantize(g));
+            px.z = uint(pf_quantize(b));
+        }
+    } else if (op.kind == PF_TEMPERATURE) {
+        float w = op.p0;
+        float t = op.p1;
+        float r = pf_add(pf_add(pf_unit(px.x), pf_mul(w, 0.15)), pf_mul(t, 0.06));
+        float g = pf_sub(pf_unit(px.y), pf_mul(t, 0.10));
+        float b = pf_add(pf_sub(pf_unit(px.z), pf_mul(w, 0.15)), pf_mul(t, 0.06));
+        px.x = uint(pf_quantize(r));
+        px.y = uint(pf_quantize(g));
+        px.z = uint(pf_quantize(b));
+    } else if (op.kind == PF_SATURATION) {
+        float factor = pf_add(1.0, op.p0);
+        float r0 = pf_unit(px.x);
+        float g0 = pf_unit(px.y);
+        float b0 = pf_unit(px.z);
+        float luma = pf_add(pf_add(pf_mul(0.2126, r0), pf_mul(0.7152, g0)),
+                            pf_mul(0.0722, b0));
+        px.x = uint(pf_quantize(pf_add(luma, pf_mul(pf_sub(r0, luma), factor))));
+        px.y = uint(pf_quantize(pf_add(luma, pf_mul(pf_sub(g0, luma), factor))));
+        px.z = uint(pf_quantize(pf_add(luma, pf_mul(pf_sub(b0, luma), factor))));
+    } else if (op.kind == PF_LUT1D) {
+        // `arg0` is a byte offset; a negative descriptor is a no-op rather than
+        // an out-of-bounds read.
+        if (op.arg0 >= 0) {
+            int table = op.arg0;
+            px.x = pf_lut_byte(table + int(px.x));
+            px.y = pf_lut_byte(table + 256 + int(px.y));
+            px.z = pf_lut_byte(table + 512 + int(px.z));
+        }
+    } else if (op.kind == PF_LUT3D) {
+        if (op.arg0 >= 0 && op.arg1 >= 2) {
+            vec3 rgb = pf_sample_lut3d(op.arg1, op.arg0, px.xyz);
+            px.x = uint(pf_quantize(rgb.x));
+            px.y = uint(pf_quantize(rgb.y));
+            px.z = uint(pf_quantize(rgb.z));
+        }
+    }
+    return px;
+}
+
+uvec4 pf_apply_chain(uvec4 px, int op_count) {
+    for (int i = 0; i < op_count; ++i) {
+        px = pf_apply_op(px, uniforms.ops[i]);
+    }
+    return px;
+}
+
+// Logical kernel entry, mirrored by `harmony_ohos::OHOS_PIXEL_FUSION_ENTRY`.
+// GLSL compute always enters through `main()`; this is the per-pixel entry the
+// candidate record and the host receipts name.
+uint aurora_fused_rgba8_ohos(uint word, int op_count) {
+    return pf_pack(pf_apply_chain(pf_unpack(word), op_count));
+}
+
+void main() {
+    if (uniforms.width <= 0 || uniforms.height <= 0) {
+        return;
+    }
+    int pixel_count = uniforms.width * uniforms.height;
+    int op_count = clamp(uniforms.op_count, 0, PIXEL_FUSION_MAX_OPS);
+
+    int vec = uniforms.vec_load;
+    if (vec < 1) vec = 1;
+    if (vec > 4) vec = 4;
+
+    uint base = gl_GlobalInvocationID.x * uint(vec);
+    if (base >= uint(pixel_count)) {
+        return;
+    }
+
+    // Flat index traversal, so a vector group may cross a row boundary without
+    // any alignment or tiling requirement.
+    for (int k = 0; k < vec; ++k) {
+        uint index = base + uint(k);
+        if (index >= uint(pixel_count)) {
+            break;
+        }
+        dst_words[index] = aurora_fused_rgba8_ohos(src_words[index], op_count);
+    }
+}

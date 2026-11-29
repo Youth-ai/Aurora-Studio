@@ -13,6 +13,20 @@
 //! byte-exact CPU reference from [`crate::compute_backend`], which is also the
 //! host-testable fallback for Strict-mode refusals.
 //!
+//! # Device-aware dispatch
+//!
+//! Hosts report their real accelerator capability with
+//! [`aurora_portrait_declare_backend`] (never inferred from an OS name) and ask
+//! [`aurora_portrait_select_backend`] for a plan each frame. The plan honours
+//! `ExecutionMode::Strict` by refusing, with
+//! [`AuroraStatus::StrictRejected`], any hardware request it cannot satisfy —
+//! it never substitutes CPU silently — while `ExecutionMode::AutoFallback`
+//! degrades along the declared Metal/Vulkan/QNN/NNRt order and records why.
+//! Thermal state and memory pressure gate accelerators and scale the dispatch
+//! budget ([`AuroraDispatchInfo`]); [`aurora_portrait_last_dispatch_info`]
+//! exposes both the plan *and* the backend that actually ran, so a plan is
+//! never mistaken for hardware execution.
+//!
 //! # Wiring note
 //!
 //! The owning agent declares `pub mod mobile_ffi;` in `crates/portrait/src/lib.rs`.
@@ -115,6 +129,217 @@ impl AuroraMemoryPressure {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Device-aware dispatch plan
+// ---------------------------------------------------------------------------
+//
+// The host declares which accelerators it can actually use (Metal / Vulkan /
+// QNN / NNRt); this module never probes hardware and never infers availability
+// from an OS name, matching [`crate::device`]. The plan is a *dispatch
+// decision*, not a hardware-execution claim: the only executable pixel path in
+// this bridge remains the CPU reference in [`crate::compute_backend`], and
+// [`AuroraDispatchInfo::executed_backend`] records that gap explicitly.
+
+/// `preferred_backend` value meaning "no explicit request".
+pub const AURORA_BACKEND_AUTO: i32 = -1;
+
+/// Target backend codes shared with the native hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum AuroraBackend {
+    /// Byte-exact CPU reference path; always declared available.
+    Cpu = 0,
+    /// Apple Metal (iOS/iPadOS).
+    Metal = 1,
+    /// Vulkan / WGPU Compute (Android Adreno/Mali, HarmonyOS, desktop).
+    Vulkan = 2,
+    /// Qualcomm QAIRT / QNN HTP (Hexagon NPU).
+    Qnn = 3,
+    /// HarmonyOS NNRt (with CANN behind it where the device exposes it).
+    Nnrt = 4,
+}
+
+/// Bit for [`AuroraBackend::Cpu`] in `available_mask`. The CPU reference path
+/// exists by construction, so this bit is always set and cannot be cleared.
+pub const AURORA_BACKEND_CPU_BIT: u32 = 1;
+
+impl AuroraBackend {
+    pub const fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Cpu),
+            1 => Some(Self::Metal),
+            2 => Some(Self::Vulkan),
+            3 => Some(Self::Qnn),
+            4 => Some(Self::Nnrt),
+            _ => None,
+        }
+    }
+
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+
+    pub const fn bit(self) -> u32 {
+        1u32 << (self as u32)
+    }
+
+    /// Metal and Vulkan are the heat/power-hungry raster-class accelerators.
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Self::Metal | Self::Vulkan)
+    }
+
+    pub const fn is_accelerator(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+            Self::Qnn => "qnn",
+            Self::Nnrt => "nnrt",
+        }
+    }
+
+    /// Declared preference order for automatic selection. This is a policy
+    /// order, not a hardware ranking: on Apple platforms only Metal is ever
+    /// declared; on Android Adreno both Vulkan and QNN may be declared.
+    pub const AUTO_ORDER: [AuroraBackend; 4] = [
+        AuroraBackend::Metal,
+        AuroraBackend::Vulkan,
+        AuroraBackend::Qnn,
+        AuroraBackend::Nnrt,
+    ];
+}
+
+/// Why the dispatch plan chose (or refused) a backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum AuroraDispatchReason {
+    /// Strict/AutoFallback: the explicitly requested backend was selected.
+    SelectedRequested = 0,
+    /// AutoFallback with no request: highest-priority declared accelerator.
+    SelectedAutoPriority = 1,
+    /// No accelerator was declared; CPU is the reference baseline, not a
+    /// silent fallback.
+    CpuReferenceBaseline = 2,
+    /// AutoFallback: requested backend was not declared available.
+    FallbackUnavailable = 3,
+    /// AutoFallback: requested backend was heat-limited by the thermal policy.
+    FallbackThermal = 4,
+    /// AutoFallback: requested backend was limited by memory pressure.
+    FallbackMemory = 5,
+    /// Strict: requested backend was not declared available.
+    RejectedUnavailable = 6,
+    /// Strict: requested backend was heat-limited by the thermal policy.
+    RejectedThermal = 7,
+    /// Strict: requested backend was limited by memory pressure.
+    RejectedMemory = 8,
+}
+
+impl AuroraDispatchReason {
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+
+    pub const fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::SelectedRequested),
+            1 => Some(Self::SelectedAutoPriority),
+            2 => Some(Self::CpuReferenceBaseline),
+            3 => Some(Self::FallbackUnavailable),
+            4 => Some(Self::FallbackThermal),
+            5 => Some(Self::FallbackMemory),
+            6 => Some(Self::RejectedUnavailable),
+            7 => Some(Self::RejectedThermal),
+            8 => Some(Self::RejectedMemory),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SelectedRequested => "selected_requested",
+            Self::SelectedAutoPriority => "selected_auto_priority",
+            Self::CpuReferenceBaseline => "cpu_reference_baseline",
+            Self::FallbackUnavailable => "fallback_unavailable",
+            Self::FallbackThermal => "fallback_thermal",
+            Self::FallbackMemory => "fallback_memory",
+            Self::RejectedUnavailable => "rejected_unavailable",
+            Self::RejectedThermal => "rejected_thermal",
+            Self::RejectedMemory => "rejected_memory",
+        }
+    }
+
+    pub const fn is_rejection(self) -> bool {
+        matches!(
+            self,
+            Self::RejectedUnavailable | Self::RejectedThermal | Self::RejectedMemory
+        )
+    }
+
+    /// The AutoFallback counterpart of a gating rejection.
+    const fn as_fallback(self) -> Self {
+        match self {
+            Self::RejectedUnavailable => Self::FallbackUnavailable,
+            Self::RejectedThermal => Self::FallbackThermal,
+            Self::RejectedMemory => Self::FallbackMemory,
+            other => other,
+        }
+    }
+}
+
+/// One dispatch decision, merged with the session's current thermal/memory
+/// state when read. `-1` means "no backend".
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuroraDispatchInfo {
+    /// `AURORA_BACKEND_*` or `AURORA_BACKEND_AUTO`.
+    pub requested_backend: i32,
+    /// Planned backend, or -1 when the plan was rejected.
+    pub selected_backend: i32,
+    /// Backend that actually executed pixels, or -1 if nothing ran yet. This
+    /// bridge always executes the CPU reference, so a `metal`/`vulkan` plan
+    /// still reports `executed_backend == 0`.
+    pub executed_backend: i32,
+    /// `AuroraDispatchReason` code.
+    pub reason: i32,
+    pub thermal: i32,
+    pub memory_pressure: i32,
+    /// 1 when the recorded decision/execution ran in Strict mode.
+    pub strict: u32,
+    /// 1 when the requested backend was not the selected one.
+    pub fallback_used: u32,
+    /// 1 when thermal/memory state reduced the dispatch budget below 100%.
+    pub throttled: u32,
+    /// 0..100 share of the declared budget usable under current conditions.
+    pub budget_percent: u32,
+    /// Maximum concurrent dispatches allowed under the current budget (>= 1).
+    pub max_inflight: u32,
+    /// Bit per `AURORA_BACKEND_*` declared by the host. CPU's bit is always set.
+    pub available_mask: u32,
+}
+
+impl AuroraDispatchInfo {
+    const fn baseline() -> Self {
+        Self {
+            requested_backend: AURORA_BACKEND_AUTO,
+            selected_backend: -1,
+            executed_backend: -1,
+            reason: AuroraDispatchReason::CpuReferenceBaseline.code(),
+            thermal: AuroraThermalState::Nominal as i32,
+            memory_pressure: AuroraMemoryPressure::Normal as i32,
+            strict: 0,
+            fallback_used: 0,
+            throttled: 0,
+            budget_percent: 100,
+            max_inflight: 1,
+            available_mask: AURORA_BACKEND_CPU_BIT,
+        }
+    }
+}
+
 /// Pixel stage tags. Alpha is preserved by every stage, as in
 /// [`crate::compute_backend::PixelOp`].
 pub const AURORA_STAGE_BRIGHTNESS: u32 = 0;
@@ -207,6 +432,10 @@ struct SessionState {
     pressure: AuroraMemoryPressure,
     budget: AuroraBudget,
     last_receipt: AuroraReceipt,
+    /// Caller-declared accelerator availability bits. CPU is always declared.
+    available: u32,
+    /// Last dispatch plan; thermal/pressure/budget fields are refreshed on read.
+    last_dispatch: AuroraDispatchInfo,
 }
 
 #[derive(Debug)]
@@ -323,6 +552,186 @@ fn mode_str(mode: ExecutionMode) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Backend selection policy
+// ---------------------------------------------------------------------------
+
+/// Thermal/memory gate for one backend. `None` means the backend may run under
+/// the current conditions. GPU-class work stops at `Serious`; NPU-class work
+/// (lower sustained power) is allowed until `Critical`; CPU is never gated.
+fn acceleration_gate(
+    backend: AuroraBackend,
+    thermal: AuroraThermalState,
+    pressure: AuroraMemoryPressure,
+) -> Option<AuroraDispatchReason> {
+    if !backend.is_accelerator() {
+        return None;
+    }
+    if thermal == AuroraThermalState::Critical {
+        return Some(AuroraDispatchReason::RejectedThermal);
+    }
+    if pressure == AuroraMemoryPressure::Critical {
+        return Some(AuroraDispatchReason::RejectedMemory);
+    }
+    if thermal == AuroraThermalState::Serious && backend.is_gpu() {
+        return Some(AuroraDispatchReason::RejectedThermal);
+    }
+    None
+}
+
+/// Fraction of the declared budget that stays usable. Both inputs are
+/// independent multipliers so a hot *and* memory-pressured device degrades
+/// faster than either condition alone.
+fn dispatch_budget_percent(
+    thermal: AuroraThermalState,
+    pressure: AuroraMemoryPressure,
+) -> u32 {
+    let thermal_pct = match thermal {
+        AuroraThermalState::Nominal => 100u32,
+        AuroraThermalState::Fair => 80,
+        AuroraThermalState::Serious => 50,
+        AuroraThermalState::Critical => 25,
+    };
+    let pressure_pct = match pressure {
+        AuroraMemoryPressure::Normal => 100u32,
+        AuroraMemoryPressure::Warning => 60,
+        AuroraMemoryPressure::Critical => 25,
+    };
+    // Rounded down; the product of two 0..100 factors cannot overflow u32.
+    thermal_pct * pressure_pct / 100
+}
+
+fn dispatch_max_inflight(percent: u32, base: u32) -> u32 {
+    let base = base.max(1);
+    if percent >= 90 {
+        base
+    } else if percent >= 50 {
+        base.min(2)
+    } else {
+        1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackendPlan {
+    backend: AuroraBackend,
+    reason: AuroraDispatchReason,
+    fallback: bool,
+    rejected: bool,
+}
+
+impl BackendPlan {
+    const fn selected(backend: AuroraBackend, reason: AuroraDispatchReason) -> Self {
+        Self {
+            backend,
+            reason,
+            fallback: false,
+            rejected: false,
+        }
+    }
+
+    const fn rejected(reason: AuroraDispatchReason) -> Self {
+        Self {
+            backend: AuroraBackend::Cpu,
+            reason,
+            fallback: false,
+            rejected: true,
+        }
+    }
+}
+
+/// Pure decision function: no session lock, no I/O, no hardware probing.
+///
+/// Strict contract:
+/// - an explicitly requested accelerator is selected exactly, or rejected;
+/// - with no request, the highest-priority *declared* accelerator is selected,
+///   or rejected when thermal/memory policy forbids it;
+/// - CPU is the declared baseline, so "no accelerator declared" is not a
+///   silent fallback and selects CPU with [`AuroraDispatchReason::CpuReferenceBaseline`].
+///
+/// AutoFallback contract: try the request first, then the declared priority
+/// order, and end at CPU while recording why the request was not honored.
+fn plan_backend(
+    requested: Option<AuroraBackend>,
+    mode: ExecutionMode,
+    thermal: AuroraThermalState,
+    pressure: AuroraMemoryPressure,
+    available: u32,
+) -> BackendPlan {
+    let strict = mode == ExecutionMode::Strict;
+    let declared = |backend: AuroraBackend| available & backend.bit() != 0;
+
+    // An explicit CPU request is always honourable: the reference path exists.
+    if requested == Some(AuroraBackend::Cpu) {
+        return BackendPlan::selected(AuroraBackend::Cpu, AuroraDispatchReason::SelectedRequested);
+    }
+
+    let fallback_from = |reason: AuroraDispatchReason| -> BackendPlan {
+        for backend in AuroraBackend::AUTO_ORDER {
+            if !declared(backend) || acceleration_gate(backend, thermal, pressure).is_some() {
+                continue;
+            }
+            return BackendPlan {
+                backend,
+                reason,
+                fallback: true,
+                rejected: false,
+            };
+        }
+        BackendPlan {
+            backend: AuroraBackend::Cpu,
+            reason,
+            fallback: true,
+            rejected: false,
+        }
+    };
+
+    if let Some(backend) = requested {
+        let reason = if !declared(backend) {
+            Some(AuroraDispatchReason::RejectedUnavailable)
+        } else {
+            acceleration_gate(backend, thermal, pressure)
+        };
+        if let Some(reason) = reason {
+            return if strict {
+                BackendPlan::rejected(reason)
+            } else {
+                fallback_from(reason.as_fallback())
+            };
+        }
+        return BackendPlan::selected(backend, AuroraDispatchReason::SelectedRequested);
+    }
+
+    // No explicit request: walk the declared priority order.
+    for backend in AuroraBackend::AUTO_ORDER {
+        if !declared(backend) {
+            continue;
+        }
+        if let Some(reason) = acceleration_gate(backend, thermal, pressure) {
+            if strict {
+                return BackendPlan::rejected(reason);
+            }
+            continue;
+        }
+        return BackendPlan::selected(backend, AuroraDispatchReason::SelectedAutoPriority);
+    }
+
+    BackendPlan::selected(AuroraBackend::Cpu, AuroraDispatchReason::CpuReferenceBaseline)
+}
+
+/// Merge the stored plan with the session's live thermal/memory/budget state.
+fn refresh_dispatch_info(state: &SessionState) -> AuroraDispatchInfo {
+    let percent = dispatch_budget_percent(state.thermal, state.pressure);
+    let mut info = state.last_dispatch;
+    info.thermal = state.thermal as i32;
+    info.memory_pressure = state.pressure as i32;
+    info.throttled = u32::from(percent < 100);
+    info.budget_percent = percent;
+    info.max_inflight = dispatch_max_inflight(percent, state.budget.max_concurrent_dispatches);
+    info.available_mask = state.available;
+    info
+}
+
 fn json_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     for c in text.chars() {
@@ -343,6 +752,10 @@ fn json_escape(text: &str) -> String {
 
 fn capability_json(state: &SessionState) -> String {
     let b = state.budget;
+    let planned = AuroraBackend::from_i32(state.last_dispatch.selected_backend)
+        .map_or("none", AuroraBackend::as_str);
+    let reason = AuroraDispatchReason::from_i32(state.last_dispatch.reason)
+        .map_or("unknown", AuroraDispatchReason::as_str);
     format!(
         concat!(
             "{{\"abi\":\"aurora-portrait-ffi/1\",\"version\":{},",
@@ -350,8 +763,11 @@ fn capability_json(state: &SessionState) -> String {
             "\"budget\":{{\"max_vram_bytes\":{},\"max_staging_bytes\":{},",
             "\"max_shared_mem_bytes\":{},\"max_threads_per_group\":{},",
             "\"max_concurrent_dispatches\":{}}},",
+            "\"declared_backends_mask\":{},\"dispatch_budget_percent\":{},",
+            "\"planned_backend\":\"{}\",\"dispatch_reason\":\"{}\",",
             "\"features\":[\"rgba8_fusion\",\"cancel_token\",\"strict_mode\",",
-            "\"thermal_budget\",\"memory_pressure_budget\"],",
+            "\"thermal_budget\",\"memory_pressure_budget\",\"device_dispatch_plan\",",
+            "\"thermal_dispatch_throttle\"],",
             "\"pixel_status\":\"DESIGNED\",\"name\":\"{}\"}}"
         ),
         AURORA_ABI_VERSION,
@@ -363,6 +779,10 @@ fn capability_json(state: &SessionState) -> String {
         b.max_shared_mem_bytes,
         b.max_threads_per_group,
         b.max_concurrent_dispatches,
+        state.available,
+        dispatch_budget_percent(state.thermal, state.pressure),
+        planned,
+        reason,
         json_escape("Aurora Portrait mobile bridge"),
     )
 }
@@ -509,6 +929,24 @@ fn store_receipt(session: &Session, receipt: AuroraReceipt) {
     }
 }
 
+/// Records that pixels actually ran on `backend`. A previously rejected plan
+/// leaves `selected_backend` at -1; the first real execution then becomes the
+/// CPU baseline so the info never reads "nothing selected, something ran".
+fn record_execution(session: &Session, backend: AuroraBackend) {
+    if let Ok(mut state) = session.state.lock() {
+        let strict = u32::from(state.mode == ExecutionMode::Strict);
+        let info = &mut state.last_dispatch;
+        info.strict = strict;
+        if info.selected_backend < 0 {
+            info.requested_backend = AURORA_BACKEND_AUTO;
+            info.selected_backend = backend.code();
+            info.reason = AuroraDispatchReason::CpuReferenceBaseline.code();
+            info.fallback_used = 0;
+        }
+        info.executed_backend = backend.code();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Exported C ABI
 // ---------------------------------------------------------------------------
@@ -529,6 +967,8 @@ pub extern "C" fn aurora_session_create(mode: c_int, out_handle: *mut u64) -> i3
                 AuroraThermalState::Nominal,
                 AuroraMemoryPressure::Normal,
             );
+            let mut dispatch = AuroraDispatchInfo::baseline();
+            dispatch.strict = u32::from(mode == ExecutionMode::Strict);
             let session = Arc::new(Session {
                 base,
                 state: Mutex::new(SessionState {
@@ -537,6 +977,8 @@ pub extern "C" fn aurora_session_create(mode: c_int, out_handle: *mut u64) -> i3
                     pressure: AuroraMemoryPressure::Normal,
                     budget: initial,
                     last_receipt: AuroraReceipt::default(),
+                    available: AURORA_BACKEND_CPU_BIT,
+                    last_dispatch: dispatch,
                 }),
             });
             let mut reg = match registry().lock() {
@@ -585,6 +1027,152 @@ pub extern "C" fn aurora_session_set_mode(handle: u64, mode: c_int) -> i32 {
             match session.state.lock() {
                 Ok(mut state) => {
                     state.mode = mode;
+                    state.last_dispatch.strict = u32::from(mode == ExecutionMode::Strict);
+                    AuroraStatus::Ok.code()
+                }
+                Err(_) => AuroraStatus::Internal.code(),
+            }
+        },
+        AuroraStatus::Panic.code(),
+    )
+}
+
+/// Declares whether the host can actually use `backend`. This is a
+/// caller-reported capability, never an OS-name inference. CPU is the
+/// reference baseline and cannot be undeclared.
+#[unsafe(no_mangle)]
+pub extern "C" fn aurora_portrait_declare_backend(
+    handle: u64,
+    backend: c_int,
+    available: u32,
+) -> i32 {
+    guard(
+        || {
+            let Some(backend) = AuroraBackend::from_i32(backend) else {
+                return AuroraStatus::InvalidArgument.code();
+            };
+            if available > 1 {
+                return AuroraStatus::InvalidArgument.code();
+            }
+            if !backend.is_accelerator() && available == 0 {
+                return AuroraStatus::InvalidArgument.code();
+            }
+            let session = match get_session(handle) {
+                Ok(s) => s,
+                Err(code) => return code.code(),
+            };
+            match session.state.lock() {
+                Ok(mut state) => {
+                    if available == 1 {
+                        state.available |= backend.bit();
+                    } else {
+                        state.available &= !backend.bit();
+                    }
+                    state.available |= AURORA_BACKEND_CPU_BIT;
+                    AuroraStatus::Ok.code()
+                }
+                Err(_) => AuroraStatus::Internal.code(),
+            }
+        },
+        AuroraStatus::Panic.code(),
+    )
+}
+
+/// Plans the dispatch target for the next frame.
+///
+/// `preferred_backend` is an `AURORA_BACKEND_*` code or `AURORA_BACKEND_AUTO`.
+/// `mode` is `AURORA_MODE_STRICT`, `AURORA_MODE_AUTO_FALLBACK`, or
+/// `AURORA_MODE_SESSION_DEFAULT` to reuse the session's mode.
+///
+/// On rejection `*out_backend_code` is set to -1 and
+/// `AURORA_STATUS_STRICT_REJECTED` is returned; the reason is available from
+/// [`aurora_portrait_last_dispatch_info`]. This function never executes
+/// pixels.
+#[unsafe(no_mangle)]
+pub extern "C" fn aurora_portrait_select_backend(
+    handle: u64,
+    preferred_backend: c_int,
+    mode: c_int,
+    out_backend_code: *mut c_int,
+) -> i32 {
+    guard(
+        || {
+            if out_backend_code.is_null() {
+                return AuroraStatus::NullPointer.code();
+            }
+            let requested_mode = if mode == AURORA_MODE_SESSION_DEFAULT {
+                None
+            } else {
+                match parse_mode(mode) {
+                    Some(mode) => Some(mode),
+                    None => return AuroraStatus::ModeUnsupported.code(),
+                }
+            };
+            let requested = if preferred_backend == AURORA_BACKEND_AUTO {
+                None
+            } else {
+                match AuroraBackend::from_i32(preferred_backend) {
+                    Some(backend) => Some(backend),
+                    None => return AuroraStatus::InvalidArgument.code(),
+                }
+            };
+            let session = match get_session(handle) {
+                Ok(s) => s,
+                Err(code) => return code.code(),
+            };
+            match session.state.lock() {
+                Ok(mut state) => {
+                    let mode = requested_mode.unwrap_or(state.mode);
+                    let plan = plan_backend(
+                        requested,
+                        mode,
+                        state.thermal,
+                        state.pressure,
+                        state.available,
+                    );
+                    state.last_dispatch.requested_backend = preferred_backend;
+                    state.last_dispatch.selected_backend = if plan.rejected {
+                        -1
+                    } else {
+                        plan.backend.code()
+                    };
+                    state.last_dispatch.executed_backend = -1;
+                    state.last_dispatch.reason = plan.reason.code();
+                    state.last_dispatch.fallback_used = u32::from(plan.fallback);
+                    state.last_dispatch.strict = u32::from(mode == ExecutionMode::Strict);
+                    let selected = state.last_dispatch.selected_backend;
+                    unsafe { *out_backend_code = selected };
+                    if plan.rejected {
+                        AuroraStatus::StrictRejected.code()
+                    } else {
+                        AuroraStatus::Ok.code()
+                    }
+                }
+                Err(_) => AuroraStatus::Internal.code(),
+            }
+        },
+        AuroraStatus::Panic.code(),
+    )
+}
+
+/// Reports the last dispatch plan merged with live thermal/memory/budget state.
+#[unsafe(no_mangle)]
+pub extern "C" fn aurora_portrait_last_dispatch_info(
+    handle: u64,
+    out_info: *mut AuroraDispatchInfo,
+) -> i32 {
+    guard(
+        || {
+            if out_info.is_null() {
+                return AuroraStatus::NullPointer.code();
+            }
+            let session = match get_session(handle) {
+                Ok(s) => s,
+                Err(code) => return code.code(),
+            };
+            match session.state.lock() {
+                Ok(state) => {
+                    unsafe { *out_info = refresh_dispatch_info(&state) };
                     AuroraStatus::Ok.code()
                 }
                 Err(_) => AuroraStatus::Internal.code(),
@@ -893,6 +1481,10 @@ pub extern "C" fn aurora_process_rgba8(
             };
             match outcome {
                 Ok(()) => {
+                    // The bridge executes the byte-exact CPU reference only;
+                    // a Metal/Vulkan plan stays a plan until a device executor
+                    // is wired, and the info records that gap.
+                    record_execution(&session, AuroraBackend::Cpu);
                     store_receipt(&session, receipt);
                     AuroraStatus::Ok.code()
                 }
@@ -1281,6 +1873,306 @@ mod tests {
             aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
             AuroraStatus::InvalidArgument.code()
         );
+        aurora_session_destroy(session);
+    }
+
+    // -- device-aware dispatch plan (synthetic; no hardware is probed) ------
+
+    fn declare(handle: u64, backend: AuroraBackend, available: bool) -> i32 {
+        aurora_portrait_declare_backend(handle, backend.code(), u32::from(available))
+    }
+
+    fn select(handle: u64, preferred: i32, mode: i32) -> (i32, i32) {
+        let mut out = -99i32;
+        let code = aurora_portrait_select_backend(handle, preferred, mode, &mut out);
+        (code, out)
+    }
+
+    fn dispatch_info(handle: u64) -> AuroraDispatchInfo {
+        let mut info = AuroraDispatchInfo::baseline();
+        assert_eq!(
+            aurora_portrait_last_dispatch_info(handle, &mut info),
+            AuroraStatus::Ok.code()
+        );
+        info
+    }
+
+    #[test]
+    fn declared_accelerators_drive_automatic_selection() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut session),
+            AuroraStatus::Ok.code()
+        );
+
+        // Nothing declared yet: CPU is the declared baseline, not a fallback.
+        let (code, out) = select(session, AURORA_BACKEND_AUTO, AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Cpu.code());
+        let info = dispatch_info(session);
+        assert_eq!(
+            info.reason,
+            AuroraDispatchReason::CpuReferenceBaseline.code()
+        );
+        assert_eq!(info.available_mask, AURORA_BACKEND_CPU_BIT);
+        assert_eq!(info.fallback_used, 0);
+        assert_eq!(info.executed_backend, -1);
+
+        // Vulkan only: automatic selection lands on Vulkan.
+        assert_eq!(declare(session, AuroraBackend::Vulkan, true), AuroraStatus::Ok.code());
+        let (code, out) = select(session, AURORA_BACKEND_AUTO, AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Vulkan.code());
+
+        // Metal joins: declared priority order puts Metal first.
+        assert_eq!(declare(session, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        let (code, out) = select(session, AURORA_BACKEND_AUTO, AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Metal.code());
+        assert_eq!(
+            dispatch_info(session).reason,
+            AuroraDispatchReason::SelectedAutoPriority.code()
+        );
+
+        // Explicit request wins over the priority order in both modes.
+        for mode in [AURORA_MODE_STRICT, AURORA_MODE_AUTO_FALLBACK] {
+            let (code, out) = select(session, AuroraBackend::Vulkan.code(), mode);
+            assert_eq!(code, AuroraStatus::Ok.code());
+            assert_eq!(out, AuroraBackend::Vulkan.code());
+            let info = dispatch_info(session);
+            assert_eq!(info.reason, AuroraDispatchReason::SelectedRequested.code());
+            assert_eq!(info.strict, u32::from(mode == AURORA_MODE_STRICT));
+        }
+
+        // Undeclaring an accelerator removes it from the plan.
+        assert_eq!(declare(session, AuroraBackend::Metal, false), AuroraStatus::Ok.code());
+        let (code, out) = select(session, AURORA_BACKEND_AUTO, AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Vulkan.code());
+
+        // Argument validation.
+        assert_eq!(
+            aurora_portrait_select_backend(session, AURORA_BACKEND_AUTO, AURORA_MODE_STRICT, ptr::null_mut()),
+            AuroraStatus::NullPointer.code()
+        );
+        assert_eq!(
+            select(session, AURORA_BACKEND_AUTO, 5).0,
+            AuroraStatus::ModeUnsupported.code()
+        );
+        assert_eq!(
+            select(session, 42, AURORA_MODE_STRICT).0,
+            AuroraStatus::InvalidArgument.code()
+        );
+        assert_eq!(
+            aurora_portrait_declare_backend(session, 42, 1),
+            AuroraStatus::InvalidArgument.code()
+        );
+        assert_eq!(
+            aurora_portrait_declare_backend(session, AuroraBackend::Vulkan.code(), 2),
+            AuroraStatus::InvalidArgument.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Cpu, false), AuroraStatus::InvalidArgument.code());
+        assert_eq!(declare(session, AuroraBackend::Cpu, true), AuroraStatus::Ok.code());
+        assert_eq!(
+            aurora_portrait_select_backend(u64::MAX, AURORA_BACKEND_AUTO, AURORA_MODE_STRICT, &mut 0i32),
+            AuroraStatus::InvalidHandle.code()
+        );
+
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn strict_mode_rejects_unavailable_hardware_backend() {
+        let mut strict = 0u64;
+        let mut auto = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut strict),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut auto),
+            AuroraStatus::Ok.code()
+        );
+
+        // No accelerator is declared: Strict must refuse, never run QNN pixels
+        // and never quietly substitute CPU for a hardware request.
+        let (code, out) = select(strict, AuroraBackend::Qnn.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::StrictRejected.code());
+        assert_eq!(out, -1, "rejection must not hand back a usable backend code");
+        let info = dispatch_info(strict);
+        assert_eq!(info.selected_backend, -1);
+        assert_eq!(info.executed_backend, -1);
+        assert_eq!(info.reason, AuroraDispatchReason::RejectedUnavailable.code());
+        assert_eq!(info.strict, 1);
+        assert_eq!(info.requested_backend, AuroraBackend::Qnn.code());
+
+        // AutoFallback honors the same request by degrading to CPU and saying why.
+        let (code, out) = select(auto, AuroraBackend::Qnn.code(), AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Cpu.code());
+        let info = dispatch_info(auto);
+        assert_eq!(info.reason, AuroraDispatchReason::FallbackUnavailable.code());
+        assert_eq!(info.fallback_used, 1);
+
+        // Once the host declares QNN, Strict selects it exactly.
+        assert_eq!(declare(strict, AuroraBackend::Qnn, true), AuroraStatus::Ok.code());
+        let (code, out) = select(strict, AuroraBackend::Qnn.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Qnn.code());
+
+        // AURORA_MODE_SESSION_DEFAULT inherits the session's Strict mode.
+        let (code, out) = select(strict, AuroraBackend::Qnn.code(), AURORA_MODE_SESSION_DEFAULT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Qnn.code());
+        assert_eq!(dispatch_info(strict).strict, 1);
+
+        // Heat: NPU work is allowed while Serious, refused at Critical.
+        assert_eq!(
+            aurora_notify_thermal_state(strict, AuroraThermalState::Serious as i32),
+            AuroraStatus::Ok.code()
+        );
+        let (code, out) = select(strict, AuroraBackend::Qnn.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Qnn.code());
+        assert_eq!(
+            aurora_notify_thermal_state(strict, AuroraThermalState::Critical as i32),
+            AuroraStatus::Ok.code()
+        );
+        let (code, out) = select(strict, AuroraBackend::Qnn.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::StrictRejected.code());
+        assert_eq!(out, -1);
+        assert_eq!(
+            dispatch_info(strict).reason,
+            AuroraDispatchReason::RejectedThermal.code()
+        );
+
+        // CPU is never heat-gated: the reference path remains available.
+        let (code, out) = select(strict, AuroraBackend::Cpu.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Cpu.code());
+
+        aurora_session_destroy(strict);
+        aurora_session_destroy(auto);
+    }
+
+    #[test]
+    fn thermal_and_memory_pressure_limit_dispatch_budget() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Vulkan, true), AuroraStatus::Ok.code());
+
+        let base_inflight = budget(session).max_concurrent_dispatches;
+        let nominal = dispatch_info(session);
+        assert_eq!(nominal.budget_percent, 100);
+        assert_eq!(nominal.throttled, 0);
+        assert_eq!(nominal.max_inflight, base_inflight);
+
+        // Serious heat halves the dispatch budget and blocks GPU-class work.
+        assert_eq!(
+            aurora_notify_thermal_state(session, AuroraThermalState::Serious as i32),
+            AuroraStatus::Ok.code()
+        );
+        let hot = dispatch_info(session);
+        assert_eq!(hot.budget_percent, 50);
+        assert_eq!(hot.throttled, 1);
+        // Serious also drops the recomputed budget to a single dispatch.
+        assert_eq!(hot.max_inflight, 1);
+        let (code, out) = select(session, AuroraBackend::Vulkan.code(), AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Cpu.code());
+        assert_eq!(
+            dispatch_info(session).reason,
+            AuroraDispatchReason::FallbackThermal.code()
+        );
+        // The same GPU request is refused, not downgraded, under Strict.
+        assert_eq!(
+            select(session, AuroraBackend::Vulkan.code(), AURORA_MODE_STRICT).0,
+            AuroraStatus::StrictRejected.code()
+        );
+
+        // Fair + memory warning: 80% * 60% = 48%, single in-flight dispatch.
+        assert_eq!(
+            aurora_notify_thermal_state(session, AuroraThermalState::Fair as i32),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_notify_memory_pressure(session, AuroraMemoryPressure::Warning as i32),
+            AuroraStatus::Ok.code()
+        );
+        let warm = dispatch_info(session);
+        assert_eq!(warm.budget_percent, 48);
+        assert_eq!(warm.throttled, 1);
+        assert_eq!(warm.max_inflight, 1);
+
+        // Memory critical blocks every accelerator.
+        assert_eq!(
+            aurora_notify_memory_pressure(session, AuroraMemoryPressure::Critical as i32),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            select(session, AuroraBackend::Vulkan.code(), AURORA_MODE_STRICT).0,
+            AuroraStatus::StrictRejected.code()
+        );
+        assert_eq!(
+            dispatch_info(session).reason,
+            AuroraDispatchReason::RejectedMemory.code()
+        );
+
+        // Recovery restores the full budget.
+        assert_eq!(
+            aurora_notify_memory_pressure(session, AuroraMemoryPressure::Normal as i32),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_notify_thermal_state(session, AuroraThermalState::Nominal as i32),
+            AuroraStatus::Ok.code()
+        );
+        let cool = dispatch_info(session);
+        assert_eq!(cool.budget_percent, 100);
+        assert_eq!(cool.throttled, 0);
+        assert_eq!(cool.max_inflight, base_inflight);
+
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn dispatch_info_records_cpu_execution_behind_accelerator_plan() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Vulkan, true), AuroraStatus::Ok.code());
+        let (code, out) = select(session, AuroraBackend::Vulkan.code(), AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Vulkan.code());
+
+        let stage = brightness(0.02);
+        let req = request(8, 8, &stage);
+        let src = vec![32u8; 8 * 8 * 4];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::Ok.code()
+        );
+
+        // The plan stays Vulkan, but the pixel path is the CPU reference and
+        // the info says so instead of implying hardware execution.
+        let info = dispatch_info(session);
+        assert_eq!(info.selected_backend, AuroraBackend::Vulkan.code());
+        assert_eq!(info.executed_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.reason, AuroraDispatchReason::SelectedRequested.code());
+
+        let mut receipt = AuroraReceipt::default();
+        assert_eq!(
+            aurora_last_receipt(session, &mut receipt),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(receipt.backend, 0, "receipt backend 0 = CPU reference path");
+
         aurora_session_destroy(session);
     }
 }

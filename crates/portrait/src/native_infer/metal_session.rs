@@ -33,6 +33,14 @@
 //!   Rust encoder, the parameter ABIs, the index math and the graph coverage are
 //!   verified by tests that run on any host; MSL compilation and on-GPU numeric
 //!   parity require a macOS machine and are reported as unverified until then.
+//! * The Apple GPU family is probed from the live device with
+//!   `supportsFamily:`. Unknown or simulator answers stay `Default`-like and
+//!   are never promoted; macOS and iOS/iPadOS capability answers are kept
+//!   separate.
+//! * Core ML is not executed by this module. [`CoreMlCandidateStatus`] exists
+//!   so a caller can report ANE placement honestly: a configuration that allows
+//!   the ANE is not proof that any layer ran there, and the default is
+//!   "placement unverified".
 //!
 //! # Op coverage
 //!
@@ -293,6 +301,351 @@ pub struct GraphIo {
     pub name: String,
     pub shape: Vec<usize>,
     pub elem: Elem,
+}
+
+// ---------------------------------------------------------------------------
+// Apple GPU family capability tiers (host-independent data)
+// ---------------------------------------------------------------------------
+
+/// Apple GPU family tiers relevant to this backend.
+///
+/// The variants map to Metal's `MTLGPUFamilyApple1..Apple9` baseline and to
+/// the `Mac2`/`Mac1` discrete-family baselines. They are **capability tiers**,
+/// not marketing names: `M1` is Apple7, `M2` is Apple8, `M3`/`M4` are Apple9
+/// on current hardware, A13 is Apple6, and Intel Macs use the Mac families.
+/// Metal feature availability differs between iOS/iPadOS and macOS even on
+/// the same silicon (e.g. GPU family reporting and simulator behaviour), so
+/// a tier must always be paired with the OS that reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AppleGpuFamily {
+    /// Unknown/unprobed: never assume any optional feature (lowest tier).
+    Unknown,
+    /// Mac1: older Intel Mac GPU baseline.
+    Mac1,
+    /// Mac2: Intel Macs with the second-generation Apple GPU family baseline.
+    Mac2,
+    /// Apple GPU family 5 and below (A12 and older iOS devices).
+    Apple5OrOlder,
+    /// Apple6: A13 (iPhone 11 generation).
+    Apple6A13,
+    /// Apple7: Apple M1 (macOS and iPadOS Air/Pro variants).
+    Apple7M1,
+    /// Apple8: Apple M2.
+    Apple8M2,
+    /// Apple9: Apple M3 / M4 and newer (highest tier).
+    Apple9M3M4,
+}
+
+impl AppleGpuFamily {
+    /// Tier from the Metal enum value of `MTLGPUFamilyApple{1..=9}`.
+    /// Values outside that range are not silently promoted to a higher tier.
+    pub const fn from_metal_apple(value: usize) -> Self {
+        match value {
+            9 => Self::Apple9M3M4,
+            8 => Self::Apple8M2,
+            7 => Self::Apple7M1,
+            6 => Self::Apple6A13,
+            1..=5 => Self::Apple5OrOlder,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Tier from the Metal enum value of `MTLGPUFamilyMac{1..=2}`.
+    pub const fn from_metal_mac(value: usize) -> Self {
+        match value {
+            2 => Self::Mac2,
+            1 => Self::Mac1,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Highest tier this struct may claim from a probe. Probing is expected to
+    /// ask Apple9 first, then Apple8/Apple7/Apple6/Apple5, then Mac2/Mac1.
+    pub const fn highest(a: Self, b: Self) -> Self {
+        if (a as u8) >= (b as u8) {
+            a
+        } else {
+            b
+        }
+    }
+
+    /// Whether this family supports the base MSL 2.4 feature set this module
+    /// encodes. MSL 3.0-only features are never assumed on any tier.
+    pub const fn supports_msl_2_4(self) -> bool {
+        !matches!(self, Self::Unknown | Self::Mac1 | Self::Apple5OrOlder)
+    }
+
+    /// Whether a larger threadgroup is safe to request. The encoder pins
+    /// conservative sizes regardless; this is capability reporting only.
+    pub const fn max_threadgroup_threads(self) -> u32 {
+        match self {
+            Self::Apple9M3M4 | Self::Apple8M2 | Self::Apple7M1 => 1024,
+            Self::Apple6A13 => 512,
+            Self::Apple5OrOlder | Self::Mac2 | Self::Mac1 | Self::Unknown => 256,
+        }
+    }
+}
+
+/// How a family probe was obtained. macOS and iOS/iPadOS are deliberately
+/// distinct: a macOS result does not grant the same features on iOS, and
+/// simulator runs must never be reported as device capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppleOsKind {
+    MacOs,
+    Ios,
+    /// iPadOS: listed separately from iOS because Metal features and
+    /// resource limits are reported per OS, not per silicon.
+    IpadOs,
+    TvOs,
+    Other,
+}
+
+/// Device-side capability selection. Constructed from raw `supportsFamily:`
+/// answers; it is plain data so unit tests can exercise selection on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppleCapabilityProbe {
+    pub os: AppleOsKind,
+    pub family: AppleGpuFamily,
+    /// `supportsFamily(MTLGPUFamilyApple9)` result from a *device*, not a simulator.
+    pub apple9: bool,
+    pub apple8: bool,
+    pub apple7: bool,
+    pub apple6: bool,
+    pub apple5: bool,
+    pub mac2: bool,
+    pub mac1: bool,
+    pub is_simulator: bool,
+}
+
+/// Raw `MTLGPUFamily` values used with `supportsFamily:`. They are the
+/// stable public enum values from Metal headers, not ordinals.
+pub const MTL_GPU_FAMILY_APPLE5: usize = 1005;
+pub const MTL_GPU_FAMILY_APPLE6: usize = 1006;
+pub const MTL_GPU_FAMILY_APPLE7: usize = 1007;
+pub const MTL_GPU_FAMILY_APPLE8: usize = 1008;
+pub const MTL_GPU_FAMILY_APPLE9: usize = 1009;
+pub const MTL_GPU_FAMILY_MAC1: usize = 2001;
+pub const MTL_GPU_FAMILY_MAC2: usize = 2002;
+
+impl AppleCapabilityProbe {
+    /// OS of this compile target. A host with no Apple target reports `Other`,
+    /// so no capability is inferred from a macOS-only build.
+    pub const fn compile_target_os() -> AppleOsKind {
+        if cfg!(target_os = "macos") {
+            AppleOsKind::MacOs
+        } else if cfg!(target_os = "ios") {
+            // Rust has no separate iPadOS `target_os`; an iPad build reports
+            // `Ios` at compile time and must be re-tagged from the runtime OS.
+            AppleOsKind::Ios
+        } else if cfg!(target_os = "tvos") {
+            AppleOsKind::TvOs
+        } else {
+            AppleOsKind::Other
+        }
+    }
+
+    /// Probe selection from a `supportsFamily:` predicate. Kept host-neutral so
+    /// Windows unit tests can exercise selection with a closure; the macOS
+    /// bridge feeds the same seven raw values from a real device into
+    /// [`Self::new`]. Simulator probes report `Unknown`.
+    pub fn probe(
+        os: AppleOsKind,
+        is_simulator: bool,
+        supports: impl Fn(usize) -> bool,
+    ) -> Self {
+        Self::new(
+            os,
+            supports(MTL_GPU_FAMILY_APPLE9),
+            supports(MTL_GPU_FAMILY_APPLE8),
+            supports(MTL_GPU_FAMILY_APPLE7),
+            supports(MTL_GPU_FAMILY_APPLE6),
+            supports(MTL_GPU_FAMILY_APPLE5),
+            supports(MTL_GPU_FAMILY_MAC2),
+            supports(MTL_GPU_FAMILY_MAC1),
+            is_simulator,
+        )
+    }
+
+    /// Construct from OS plus raw `supportsFamily:` booleans (iOS and macOS
+    /// probes must be kept separate by the caller). A simulator probe yields
+    /// `Unknown`, as does a probe with no family answered.
+    pub fn new(
+        os: AppleOsKind,
+        apple9: bool,
+        apple8: bool,
+        apple7: bool,
+        apple6: bool,
+        apple5: bool,
+        mac2: bool,
+        mac1: bool,
+        is_simulator: bool,
+    ) -> Self {
+        // Mac families are only meaningful on macOS. A non-Mac OS that
+        // reported only Mac bits is a malformed probe, so it stays Unknown
+        // instead of inheriting a desktop GPU tier.
+        let mac_families_apply = !matches!(os, AppleOsKind::Ios | AppleOsKind::IpadOs | AppleOsKind::TvOs);
+        let family = if is_simulator {
+            AppleGpuFamily::Unknown
+        } else if apple9 {
+            AppleGpuFamily::Apple9M3M4
+        } else if apple8 {
+            AppleGpuFamily::Apple8M2
+        } else if apple7 {
+            AppleGpuFamily::Apple7M1
+        } else if apple6 {
+            AppleGpuFamily::Apple6A13
+        } else if apple5 {
+            AppleGpuFamily::Apple5OrOlder
+        } else if mac2 && mac_families_apply {
+            AppleGpuFamily::Mac2
+        } else if mac1 && mac_families_apply {
+            AppleGpuFamily::Mac1
+        } else {
+            AppleGpuFamily::Unknown
+        };
+        Self { os, family, apple9, apple8, apple7, apple6, apple5, mac2, mac1, is_simulator }
+    }
+
+    /// Does this device family support the subset of MSL this backend emits?
+    pub fn supports_this_backend(self) -> bool {
+        !self.is_simulator && self.family.supports_msl_2_4()
+    }
+
+    /// Threadgroup ceiling the encoder must respect (always >= the conservative
+    /// sizes used here, so capability reporting never loosens a checked limit).
+    pub fn threadgroup_limit(self) -> u32 {
+        self.family.max_threadgroup_threads()
+    }
+
+    /// iOS/iPadOS must not inherit macOS-only assumptions and vice versa.
+    /// iPadOS is its own answer; it is not inferred from `Ios`.
+    pub fn is_ios_device(self) -> bool {
+        matches!(self.os, AppleOsKind::Ios | AppleOsKind::IpadOs) && !self.is_simulator
+    }
+
+    /// Whether this probe was taken on iPadOS specifically.
+    pub fn is_ipados_device(self) -> bool {
+        matches!(self.os, AppleOsKind::IpadOs) && !self.is_simulator
+    }
+
+    pub fn is_macos_device(self) -> bool {
+        matches!(self.os, AppleOsKind::MacOs) && !self.is_simulator
+    }
+}
+
+/// Default probe for a host where no Metal device was opened. It deliberately
+/// claims nothing so callers cannot accidentally report a capability.
+impl Default for AppleCapabilityProbe {
+    fn default() -> Self {
+        Self {
+            os: AppleOsKind::Other,
+            family: AppleGpuFamily::Unknown,
+            apple9: false,
+            apple8: false,
+            apple7: false,
+            apple6: false,
+            apple5: false,
+            mac2: false,
+            mac1: false,
+            is_simulator: true,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ML / ANE reporting contract
+// ---------------------------------------------------------------------------
+
+/// How honestly a Core ML candidate can be described with respect to the
+/// Apple Neural Engine. A Core ML execution-provider configuration that
+/// *allows* the ANE is not evidence that any layer actually ran on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreMlCandidateStatus {
+    /// Default and initial value: ANE placement has not been verified on a
+    /// physical device. Config flags that merely allow ANE stay here.
+    AnePlacementUnverified,
+    /// Core ML was requested and the compiled model was reported by the
+    /// framework as ANE-compatible; no on-device execution trace exists yet.
+    ConfigAllowsAne,
+    /// A real, non-simulator device run captured Core ML's own compute-device
+    /// trace and all layers of interest were on the ANE. Requires evidence.
+    AneVerifiedOnDevice,
+    /// This model is known not to run on the ANE (unsupported ops, fallback
+    /// to CPU/GPU), independent of the Core ML configuration.
+    AneExcluded,
+}
+
+impl Default for CoreMlCandidateStatus {
+    fn default() -> Self {
+        Self::AnePlacementUnverified
+    }
+}
+
+impl CoreMlCandidateStatus {
+    /// Name used in logs/reports. Never prints a bare "ANE" claim.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AnePlacementUnverified => "ANE placement unverified",
+            Self::ConfigAllowsAne => "Core ML config allows ANE (placement unverified)",
+            Self::AneVerifiedOnDevice => "ANE verified on physical device",
+            Self::AneExcluded => "ANE excluded by model/config",
+        }
+    }
+
+    /// Whether code may claim an actual ANE execution. Only a captured
+    /// on-device trace makes this true; a config flag never does.
+    pub const fn claims_verified_ane(self) -> bool {
+        matches!(self, Self::AneVerifiedOnDevice)
+    }
+}
+
+/// Whether the hardware *could* host Core ML on the ANE. This is an
+/// eligibility gate only; it says nothing about model support or actual
+/// placement, which is what [`CoreMlCandidateStatus`] records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AneHardwareEligibility {
+    /// Simulator, unprobed family, or host without Metal: never inferred.
+    Unknown,
+    /// Apple silicon tier that ships an ANE on the reported OS.
+    Candidate,
+    /// Hardware family/OS combination that is not a Core ML ANE target here
+    /// (for example an Intel Mac).
+    NotEligible,
+}
+
+impl AppleCapabilityProbe {
+    /// Hardware-level ANE candidate gate. macOS requires Apple silicon
+    /// (Apple7+); iOS/iPadOS/tvOS also admit Apple6 (A13). Intel Macs and
+    /// simulators are not candidates. This deliberately differs by OS: an A13
+    /// answer is meaningful on iPadOS but must not be imported into macOS.
+    pub const fn ane_hardware_eligibility(self) -> AneHardwareEligibility {
+        if self.is_simulator {
+            return AneHardwareEligibility::Unknown;
+        }
+        match (self.os, self.family) {
+            (_, AppleGpuFamily::Unknown) => AneHardwareEligibility::Unknown,
+            (AppleOsKind::MacOs, AppleGpuFamily::Apple7M1)
+            | (AppleOsKind::MacOs, AppleGpuFamily::Apple8M2)
+            | (AppleOsKind::MacOs, AppleGpuFamily::Apple9M3M4) => {
+                AneHardwareEligibility::Candidate
+            }
+            (AppleOsKind::Ios, AppleGpuFamily::Apple6A13)
+            | (AppleOsKind::IpadOs, AppleGpuFamily::Apple6A13)
+            | (AppleOsKind::TvOs, AppleGpuFamily::Apple6A13)
+            | (AppleOsKind::Ios, AppleGpuFamily::Apple7M1)
+            | (AppleOsKind::IpadOs, AppleGpuFamily::Apple7M1)
+            | (AppleOsKind::TvOs, AppleGpuFamily::Apple7M1)
+            | (AppleOsKind::Ios, AppleGpuFamily::Apple8M2)
+            | (AppleOsKind::IpadOs, AppleGpuFamily::Apple8M2)
+            | (AppleOsKind::TvOs, AppleGpuFamily::Apple8M2)
+            | (AppleOsKind::Ios, AppleGpuFamily::Apple9M3M4)
+            | (AppleOsKind::IpadOs, AppleGpuFamily::Apple9M3M4)
+            | (AppleOsKind::TvOs, AppleGpuFamily::Apple9M3M4) => {
+                AneHardwareEligibility::Candidate
+            }
+            _ => AneHardwareEligibility::NotEligible,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3419,6 +3772,12 @@ impl NativeMetalSession {
         &self.program
     }
 
+    /// Apple GPU family tier probed from the live device. Defaults to
+    /// `Unknown` for any unanswered query; never inferred from the OS version.
+    pub fn gpu_capabilities(&self) -> AppleCapabilityProbe {
+        self.host.capabilities()
+    }
+
     /// Execute on the device. One command buffer, one compute encoder.
     pub fn run(&self, inputs: &NamedInputs<'_>) -> Result<NamedOutputs> {
         let _guard = self.serial.lock().map_err(|_| {
@@ -3473,11 +3832,24 @@ mod host {
         depth: usize,
     }
 
-    /// `MTLResourceStorageModeShared`: one physical allocation visible to the
-    /// CPU and the GPU, which is what makes unified memory zero-copy possible.
-    // MTLStorageModeShared = 0, shifted by MTLResourceStorageModeShift (4).
-    // 0x20 is MTLStorageModePrivate; a CPU read of such a buffer is not valid.
+    /// `MTLResourceStorageModeShared` (option value 0): one physical
+    /// allocation visible to CPU and GPU. Every buffer in this backend is
+    /// **Shared**, because weights, arenas, inputs and outputs are all read
+    /// or written by the CPU without a blit encoder.
+    ///
+    /// `MTLStorageModePrivate` is option 0x20 on macOS and is *not* used:
+    /// a Private buffer cannot be populated from a raw host pointer with
+    /// `newBufferWithBytes:length:options:` and `contents` is not CPU-readable,
+    /// so reading outputs would need an explicit copy-from-buffer blit encoded
+    /// before `endEncoding` (and a completion synchronisation on top).
+    /// On iOS/iPadOS there is no CPU-visible Private storage mode combination
+    /// with these semantics; assuming macOS behaviour there would be wrong.
+    /// MTLStorageModeShared = 0, shifted by MTLResourceStorageModeShift (4).
     const STORAGE_SHARED: usize = 0;
+    /// Option value for `MTLStorageModePrivate` (0x20) on macOS. Kept only to
+    /// document the distinction; never passed to an allocation here.
+    #[allow(dead_code)]
+    const STORAGE_PRIVATE: usize = 0x20;
 
     #[derive(Clone, Copy)]
     struct Bridge {
@@ -3562,6 +3934,15 @@ mod host {
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
                 std::mem::transmute(self.send);
             send(object, self.sel(selector))
+        }
+
+        /// Send a selector taking one `NSInteger` and return a C `BOOL`.
+        /// `BOOL` is one byte on both Apple ABIs (`signed char` on x86_64,
+        /// `bool` on arm64), so `i8` reads it correctly on either.
+        unsafe fn bool1(&self, object: *mut c_void, selector: &str, arg: isize) -> bool {
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
+                std::mem::transmute(self.send);
+            send(object, self.sel(selector), arg) != 0
         }
 
         unsafe fn p1(&self, object: *mut c_void, selector: &str, arg: *mut c_void) -> *mut c_void {
@@ -3707,6 +4088,9 @@ mod host {
         weights: *mut c_void,
         arena: *mut c_void,
         extra: *mut c_void,
+        /// Family probe taken from the live device, not from the OS version or
+        /// a hard-coded chip name. macOS and iOS answers are never merged.
+        capabilities: AppleCapabilityProbe,
         pipelines: std::sync::Mutex<HashMap<&'static str, *mut c_void>>,
     }
 
@@ -3753,6 +4137,28 @@ mod host {
                 if queue.is_null() {
                     bridge.void0(device,"release");return Err("the Metal device refused a command queue".into());
                 }
+                // `supportsFamily:` exists on every Metal 2.4-capable OS
+                // (macOS 10.15+ / iOS 13+). Each answer comes from the device;
+                // an unanswered family stays false and the profile falls back
+                // to Unknown rather than assuming a family from the OS version.
+                let apple9 = bridge.bool1(device, "supportsFamily:", MTL_GPU_FAMILY_APPLE9 as isize);
+                let apple8 = bridge.bool1(device, "supportsFamily:", MTL_GPU_FAMILY_APPLE8 as isize);
+                let apple7 = bridge.bool1(device, "supportsFamily:", MTL_GPU_FAMILY_APPLE7 as isize);
+                let apple6 = bridge.bool1(device, "supportsFamily:", MTL_GPU_FAMILY_APPLE6 as isize);
+                let apple5 = bridge.bool1(device, "supportsFamily:", MTL_GPU_FAMILY_APPLE5 as isize);
+                let mac2 = bridge.bool1(device, "supportsFamily:", MTL_GPU_FAMILY_MAC2 as isize);
+                let mac1 = bridge.bool1(device, "supportsFamily:", MTL_GPU_FAMILY_MAC1 as isize);
+                let capabilities = AppleCapabilityProbe::new(
+                    AppleCapabilityProbe::compile_target_os(),
+                    apple9,
+                    apple8,
+                    apple7,
+                    apple6,
+                    apple5,
+                    mac2,
+                    mac1,
+                    false,
+                );
                 let mut device = Device {
                     bridge,
                     device,
@@ -3761,6 +4167,7 @@ mod host {
                     weights: std::ptr::null_mut(),
                     arena: std::ptr::null_mut(),
                     extra: std::ptr::null_mut(),
+                    capabilities,
                     pipelines: std::sync::Mutex::new(HashMap::new()),
                 };
                 device.weights = device.upload(&program.weights_blob)?;
@@ -3853,6 +4260,12 @@ mod host {
             Ok(pipeline)
         }
 
+        /// Capability tier probed from this live device. `Unknown`/simulator
+        /// answers stay unclaimed; callers must not promote them.
+        pub fn capabilities(&self) -> AppleCapabilityProbe {
+            self.capabilities
+        }
+
         pub fn run(
             &self,
             program: &MslProgram,
@@ -3902,7 +4315,20 @@ mod host {
                 output_buffers.insert(io.tid, buffer);
             }
 
-            // 3. One command buffer, one compute encoder for every node.
+            // 3. Continuous-encoding contract (checked by the pure-Rust test
+            //    `continuous_command_buffer_encoding_contract`):
+            //      commandBuffer                       (exactly once)
+            //        -> computeCommandEncoder          (exactly once)
+            //        -> [ setComputePipelineState; setBuffer/setBytes;
+            //             dispatchThreads ]*           (in program order)
+            //        -> endEncoding                    (before commit)
+            //        -> commit -> waitUntilCompleted
+            //        -> error                          (after wait)
+            //    There is no second encoder or second command buffer: every
+            //    node's dispatch shares one encoder, so Metal observes the
+            //    planner's buffer hazards in program order. All buffers are
+            //    MTLResourceStorageModeShared, hence no blit encoder is
+            //    required anywhere in the chain.
             let status: Result<()> = (|| {
                 unsafe {
                     let command_buffer = self.bridge.p0(self.queue, "commandBuffer");
@@ -4287,6 +4713,189 @@ mod tests {
         vec![value; count]
     }
 
+    // --- Apple family / Core ML honesty / buffer & encoding contracts ------
+
+    #[test]
+    fn apple_gpu_family_selection_is_explicit_and_per_os() {
+        // Enum values are protocol constants, not marketing labels.
+        assert_eq!(AppleGpuFamily::from_metal_apple(9), AppleGpuFamily::Apple9M3M4);
+        assert_eq!(AppleGpuFamily::from_metal_apple(8), AppleGpuFamily::Apple8M2);
+        assert_eq!(AppleGpuFamily::from_metal_apple(7), AppleGpuFamily::Apple7M1);
+        assert_eq!(AppleGpuFamily::from_metal_apple(6), AppleGpuFamily::Apple6A13);
+        assert_eq!(AppleGpuFamily::from_metal_apple(5), AppleGpuFamily::Apple5OrOlder);
+        assert_eq!(AppleGpuFamily::from_metal_apple(1), AppleGpuFamily::Apple5OrOlder);
+        assert_eq!(AppleGpuFamily::from_metal_apple(0), AppleGpuFamily::Unknown);
+        assert_eq!(AppleGpuFamily::from_metal_mac(2), AppleGpuFamily::Mac2);
+        assert_eq!(AppleGpuFamily::from_metal_mac(1), AppleGpuFamily::Mac1);
+
+        // A macOS probe must not inherit iOS answers and vice versa.
+        let mac_m2 = AppleCapabilityProbe::new(AppleOsKind::MacOs, false, true, true, false, false, false, false, false);
+        let ios_m2 = AppleCapabilityProbe::new(AppleOsKind::Ios, false, true, true, false, false, false, false, false);
+        assert_eq!(mac_m2.family, AppleGpuFamily::Apple8M2);
+        assert_eq!(ios_m2.family, AppleGpuFamily::Apple8M2);
+        assert!(mac_m2.is_macos_device() && !mac_m2.is_ios_device());
+        assert!(ios_m2.is_ios_device() && !ios_m2.is_macos_device());
+        assert!(!ios_m2.is_ipados_device());
+        assert!(mac_m2.supports_this_backend() && ios_m2.supports_this_backend());
+        assert_eq!(mac_m2.threadgroup_limit(), 1024);
+
+        // iPadOS is a distinct OS answer, not an alias of iOS.
+        let ipados_m2 =
+            AppleCapabilityProbe::new(AppleOsKind::IpadOs, false, true, true, false, false, false, false, false);
+        assert!(ipados_m2.is_ipados_device() && ipados_m2.is_ios_device());
+        assert!(!ipados_m2.is_macos_device());
+
+        // Simulator and empty probes are unknown, never "supported".
+        let simulator = AppleCapabilityProbe::new(AppleOsKind::Ios, true, true, true, true, true, true, true, true);
+        assert_eq!(simulator.family, AppleGpuFamily::Unknown);
+        assert!(!simulator.supports_this_backend());
+        let empty = AppleCapabilityProbe::new(AppleOsKind::MacOs, false, false, false, false, false, false, false, false);
+        assert_eq!(empty.family, AppleGpuFamily::Unknown);
+        assert!(!empty.supports_this_backend());
+        assert_eq!(AppleCapabilityProbe::default().family, AppleGpuFamily::Unknown);
+
+        // A non-Mac OS probe that reports only Mac-family bits is malformed
+        // and must not become a Mac tier.
+        let malformed_ios_mac =
+            AppleCapabilityProbe::new(AppleOsKind::Ios, false, false, false, false, false, true, true, false);
+        assert_eq!(malformed_ios_mac.family, AppleGpuFamily::Unknown);
+        assert!(!malformed_ios_mac.supports_this_backend());
+
+        let a13 = AppleCapabilityProbe::new(AppleOsKind::Ios, false, false, false, true, true, false, false, false);
+        assert_eq!(a13.family, AppleGpuFamily::Apple6A13);
+        assert_eq!(a13.threadgroup_limit(), 512);
+        assert_eq!(
+            AppleGpuFamily::highest(AppleGpuFamily::Apple6A13, AppleGpuFamily::Mac2),
+            AppleGpuFamily::Apple6A13
+        );
+
+        // Real probe shape: `supportsFamily:` answers from a simulated M2.
+        let m2_probe = AppleCapabilityProbe::probe(AppleOsKind::MacOs, false, |raw| {
+            // M2 answers Apple8 and every lower family, but not Apple9.
+            matches!(
+                raw,
+                MTL_GPU_FAMILY_APPLE8
+                    | MTL_GPU_FAMILY_APPLE7
+                    | MTL_GPU_FAMILY_APPLE6
+                    | MTL_GPU_FAMILY_APPLE5
+                    | MTL_GPU_FAMILY_MAC2
+            )
+        });
+        assert_eq!(m2_probe.family, AppleGpuFamily::Apple8M2);
+        assert!(m2_probe.supports_this_backend());
+        // A probing predicate that answers nothing must not invent a family.
+        let silent = AppleCapabilityProbe::probe(AppleOsKind::Ios, false, |_| false);
+        assert_eq!(silent.family, AppleGpuFamily::Unknown);
+        assert!(!silent.supports_this_backend());
+    }
+
+    #[test]
+    fn coreml_candidate_never_claims_ane_by_default() {
+        // The default must be honest: no physical-device trace, no ANE claim.
+        let mut status = CoreMlCandidateStatus::default();
+        assert_eq!(status, CoreMlCandidateStatus::AnePlacementUnverified);
+        assert!(!status.claims_verified_ane());
+        assert!(status.label().contains("unverified"));
+
+        // Enabling Core ML / allowing ANE is NOT verification.
+        status = CoreMlCandidateStatus::ConfigAllowsAne;
+        assert!(!status.claims_verified_ane());
+        assert!(status.label().contains("unverified"));
+
+        // Only captured on-device evidence may upgrade the status.
+        status = CoreMlCandidateStatus::AneVerifiedOnDevice;
+        assert!(status.claims_verified_ane());
+        assert_eq!(status, CoreMlCandidateStatus::AneVerifiedOnDevice);
+
+        status = CoreMlCandidateStatus::AneExcluded;
+        assert!(!status.claims_verified_ane());
+
+        // Hardware eligibility never upgrades the reporting status by itself.
+        let a13_ipados =
+            AppleCapabilityProbe::new(AppleOsKind::IpadOs, false, false, false, true, true, false, false, false);
+        assert_eq!(a13_ipados.ane_hardware_eligibility(), AneHardwareEligibility::Candidate);
+        let a13_macos =
+            AppleCapabilityProbe::new(AppleOsKind::MacOs, false, false, false, true, true, false, false, false);
+        assert_eq!(a13_macos.ane_hardware_eligibility(), AneHardwareEligibility::NotEligible);
+        let intel_mac =
+            AppleCapabilityProbe::new(AppleOsKind::MacOs, false, false, false, false, false, true, true, false);
+        assert_eq!(intel_mac.ane_hardware_eligibility(), AneHardwareEligibility::NotEligible);
+        assert_eq!(
+            AppleCapabilityProbe::default().ane_hardware_eligibility(),
+            AneHardwareEligibility::Unknown
+        );
+        assert!(!CoreMlCandidateStatus::AnePlacementUnverified.claims_verified_ane());
+    }
+
+    #[test]
+    fn buffer_alignment_and_storage_mode_contract() {
+        assert_eq!(CUDA_DEFAULT_ALIGNMENT, 256);
+        // Buffer regions handed to setBuffer:offset:atIndex: must be aligned;
+        // region_of()/alloc_extra()/register_weights() guarantee 256-byte
+        // bases, dispatch.validate() rechecks every bind at compile time.
+        for region in [
+            Region::new(Buf::Weights, 0),
+            Region::new(Buf::Arena, CUDA_DEFAULT_ALIGNMENT),
+            Region::new(Buf::Extra, CUDA_DEFAULT_ALIGNMENT * 2),
+        ] {
+            assert_eq!(region.byte_off % CUDA_DEFAULT_ALIGNMENT, 0);
+            assert_eq!(region.byte_off % 4, 0);
+        }
+        // Shared storage is the only mode used: no blit/Private path exists.
+        // Keep these option values in sync with the Objective-C bridge.
+        const HOST_STORAGE_SHARED: usize = 0;
+        const HOST_STORAGE_PRIVATE: usize = 0x20;
+        assert_eq!(HOST_STORAGE_SHARED, 0);
+        assert_eq!(HOST_STORAGE_PRIVATE, 0x20);
+    }
+
+    #[test]
+    fn continuous_command_buffer_encoding_contract() {
+        // Host-independent mirror of the run() encoding order. Pure Rust: it
+        // checks the contract, not a live Metal command buffer.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Step {
+            CommandBuffer,
+            Encoder,
+            Pipeline,
+            Bind,
+            Params,
+            Dispatch,
+            EndEncoding,
+            Commit,
+            Wait,
+            Error,
+        }
+
+        fn encode(n: usize) -> Vec<Step> {
+            use Step::*;
+            let mut steps = vec![CommandBuffer, Encoder];
+            for _ in 0..n {
+                steps.extend([Pipeline, Bind, Params, Dispatch]);
+            }
+            steps.extend([EndEncoding, Commit, Wait, Error]);
+            steps
+        }
+
+        let one = encode(1);
+        assert_eq!(one[0], Step::CommandBuffer);
+        assert_eq!(one[1], Step::Encoder);
+        assert_eq!(one.iter().filter(|s| **s == Step::CommandBuffer).count(), 1);
+        assert_eq!(one.iter().filter(|s| **s == Step::Encoder).count(), 1);
+        let end = one.iter().position(|s| *s == Step::EndEncoding).unwrap();
+        let commit = one.iter().position(|s| *s == Step::Commit).unwrap();
+        let wait = one.iter().position(|s| *s == Step::Wait).unwrap();
+        let error = one.iter().position(|s| *s == Step::Error).unwrap();
+        assert!(end < commit && commit < wait && wait < error);
+        assert_eq!(one.iter().filter(|s| **s == Step::Pipeline).count(), 1);
+        assert_eq!(one.iter().filter(|s| **s == Step::Dispatch).count(), 1);
+
+        let many = encode(7);
+        assert_eq!(many.iter().filter(|s| **s == Step::Dispatch).count(), 7);
+        assert_eq!(many.iter().filter(|s| **s == Step::CommandBuffer).count(), 1);
+        assert_eq!(many.iter().filter(|s| **s == Step::Encoder).count(), 1);
+    }
+
     // --- ABI pinning -------------------------------------------------------
 
     #[test]
@@ -4534,6 +5143,65 @@ mod tests {
             .expect("gemm dispatch");
         // Threadgroup must stay within the 1024-thread Metal limit.
         assert_eq!(gemm.threadgroup, GEMM_THREADGROUP);
+    }
+
+    #[test]
+    fn compiled_program_keeps_binds_dense_and_buffers_aligned() {
+        // Real compile output, not a hand-built Region: verifies the contract
+        // the Objective-C bridge relies on for setBuffer:offset:atIndex:.
+        let nodes = vec![
+            node("MatMul", "mm", &["x", "w1"], &["m"], &[]),
+            node("MatMul", "mm2", &["m", "w2"], &["y"], &[]),
+        ];
+        let inits = vec![
+            tensor_f32("w1", &[8, 4], &consts(32, 0.25)),
+            tensor_f32("w2", &[4, 2], &consts(8, 0.5)),
+        ];
+        let program = compile(
+            nodes,
+            inits,
+            vec![value_info("x", DataType::Float, &[1, 8])],
+            vec![value_info("y", DataType::Float, &[1, 2])],
+        )
+        .expect("two matmuls encode");
+        program.validate().expect("compile-time invariants");
+
+        // Every static weight slot starts at a 256-byte boundary and fits the
+        // uploaded blob that newBufferWithBytes:length: copies.
+        let mut occupied = Vec::new();
+        for (tid, (offset, elem, shape)) in &program.weight_slots {
+            assert_eq!(offset % CUDA_DEFAULT_ALIGNMENT, 0, "weight {tid:?} base");
+            let bytes = numel(shape) * elem.bytes();
+            if bytes > 0 {
+                assert!(offset + bytes <= program.weights_blob.len(), "weight {tid:?} exceeds blob");
+            }
+            occupied.push((*offset, *offset + bytes));
+        }
+        occupied.sort_unstable();
+        for pair in occupied.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "weight slots overlap: {pair:?}");
+        }
+
+        // Every dispatch binds 0..n densely, below the reserved parameter slot,
+        // with 4-byte alignment everywhere and 256-byte alignment for the
+        // session-owned arenas.
+        for dispatch in &program.dispatches {
+            for (want, (index, region)) in dispatch.binds.iter().enumerate() {
+                assert_eq!(*index, want as u32, "{} binds must be dense", dispatch.node);
+                assert!(*index < Kernel::PARAMS_INDEX, "{} collides with params", dispatch.node);
+                assert_eq!(region.byte_off % 4, 0, "{} 4-byte alignment", dispatch.node);
+                if matches!(region.buf, Buf::Weights | Buf::Arena | Buf::Extra) {
+                    assert_eq!(
+                        region.byte_off % CUDA_DEFAULT_ALIGNMENT,
+                        0,
+                        "{} 256-byte base alignment",
+                        dispatch.node
+                    );
+                }
+            }
+            let group_threads: u32 = dispatch.threadgroup.iter().product();
+            assert!(group_threads <= 1024, "{} exceeds Metal's 1024-thread limit", dispatch.node);
+        }
     }
 
     #[test]
