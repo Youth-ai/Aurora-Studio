@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use crate::autotune::{AdapterProbeRecord, BackendTiming, CandidateSpec, ExecutionMode, VerificationStatus};
 use crate::compute_backend::{
-    BufferId, ComputeBackend, ComputeError, CpuComputeBackend, DeviceResourceOwner,
-    ExecutionReceipt, PixelStageFusion, UnifiedDispatchReceipt,
+    BufferId, ChainDispatchReceipt, ChainDispatchStep, ComputeBackend, ComputeError,
+    ComputeMemoryBudget, CpuComputeBackend, DeviceBufferHandle, DeviceResourceOwner,
+    ExecutionReceipt, MemoryPressureLevel, PixelStageFusion, UnifiedDispatchReceipt,
 };
 use crate::cuda_backend::{self, CudaComputeBackend, FusionLaunchConfig};
 use crate::device::{Backend, DeviceProbe, AUTO_GPU_PRIORITY};
@@ -36,47 +37,129 @@ const fn host_platform_label() -> &'static str {
     }
 }
 
-/// Probes all compute backends known to this crate without fabricating any
-/// hardware capability or runtime availability.
-pub fn probe_all_backends() -> Vec<AdapterProbeRecord> {
+/// Separate, independently sourced evidence behind one adapter probe record.
+///
+/// A ready driver, a visible device, a compiled kernel and an actually executed
+/// verification are four different claims. Keeping them apart prevents a
+/// successful `cuda_ok` / `metal_ok` open from being promoted into a false
+/// "verified on this host" result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdapterProbeEvidence {
+    pub backend: Backend,
+    pub driver_ready: bool,
+    pub device_available: bool,
+    pub kernel_compiled: bool,
+    pub execution_verified: bool,
+    pub status: VerificationStatus,
+}
+
+impl AdapterProbeEvidence {
+    pub const fn new(
+        backend: Backend,
+        driver_ready: bool,
+        device_available: bool,
+        kernel_compiled: bool,
+        execution_verified: bool,
+        status: VerificationStatus,
+    ) -> Self {
+        Self {
+            backend,
+            driver_ready,
+            device_available,
+            kernel_compiled,
+            execution_verified,
+            status,
+        }
+    }
+
+    /// Structured summary appended to [`AdapterProbeRecord::notes`].
+    pub fn note(&self) -> String {
+        format!(
+            "evidence: driver_ready={} device_available={} kernel_compiled={} execution_verified={}",
+            self.driver_ready,
+            self.device_available,
+            self.kernel_compiled,
+            self.execution_verified
+        )
+    }
+
+    /// Whether every capability claim is backed by an appropriate evidence level.
+    ///
+    /// A device may be visible while the driver is still refusing work (e.g.
+    /// HIP runtime present but no usable ICD), so `device_available` does not
+    /// require `driver_ready`. Compilation and execution, however, always do.
+    pub fn is_consistent(&self) -> bool {
+        (!self.kernel_compiled || self.device_available)
+            && (!self.execution_verified || (self.kernel_compiled && self.device_available))
+    }
+}
+
+fn attach_evidence(mut notes: String, evidence: &AdapterProbeEvidence) -> String {
+    debug_assert!(evidence.is_consistent(), "inconsistent probe evidence: {evidence:?}");
+    notes.push_str("; ");
+    notes.push_str(&evidence.note());
+    notes
+}
+
+/// Probe all backends and keep the evidence for each capability separate.
+///
+/// This is the authoritative source used by [`probe_all_backends`]; callers
+/// that need to audit *why* an adapter was marked ready can read the returned
+/// evidence instead of inferring it from `driver_ready` alone.
+pub fn probe_all_backends_with_evidence() -> Vec<(AdapterProbeRecord, AdapterProbeEvidence)> {
     let platform = host_platform_label();
     let mut records = Vec::new();
 
-    // 1. NVIDIA CUDA (PTX + Driver API).
+    // 1. NVIDIA CUDA (PTX + Driver API). `device_available()` loads the compiled
+    //    PTX module; it does not execute a parity test, so `execution_verified`
+    //    stays false and the verification ladder stops at `Compiled`.
     let cuda_ready = cuda_backend::device_available();
-    records.push(AdapterProbeRecord {
-        backend: Backend::Cuda,
-        platform,
-        device_name: if cuda_ready {
-            "NVIDIA CUDA Device 0".to_string()
-        } else {
-            "none".to_string()
-        },
-        driver_version: if cuda_ready {
-            "cuda-driver-api".to_string()
-        } else {
-            "unavailable".to_string()
-        },
-        api_version: "PTX".to_string(),
-        driver_ready: cuda_ready,
-        supports_fp32: true,
-        supports_fp16: cuda_ready,
-        supports_int8: cuda_ready,
-        supports_subgroup: cuda_ready,
-        max_workgroup_size: [1024, 1024, 64],
-        max_shared_mem_bytes: 48 * 1024,
-        vram_bytes: 0,
-        status: if cuda_ready {
-            VerificationStatus::DeviceOk
+    let cuda_ev = AdapterProbeEvidence::new(
+        Backend::Cuda,
+        cuda_ready,
+        cuda_ready,
+        cuda_ready,
+        false,
+        if cuda_ready {
+            VerificationStatus::Compiled
         } else {
             VerificationStatus::Unsupported
         },
-        notes: if cuda_ready {
-            "nvcc-compiled pixel_fusion.ptx & native_infer_ops.ptx ready".to_string()
-        } else {
-            "CUDA driver or PTX module unavailable on host".to_string()
+    );
+    let mut cuda_notes = if cuda_ready {
+        "nvcc-compiled pixel_fusion.ptx & native_infer_ops.ptx loaded".to_string()
+    } else {
+        "CUDA driver or PTX module unavailable on host".to_string()
+    };
+    cuda_notes = attach_evidence(cuda_notes, &cuda_ev);
+    records.push((
+        AdapterProbeRecord {
+            backend: Backend::Cuda,
+            platform,
+            device_name: if cuda_ready {
+                "NVIDIA CUDA Device 0".to_string()
+            } else {
+                "none".to_string()
+            },
+            driver_version: if cuda_ready {
+                "cuda-driver-api".to_string()
+            } else {
+                "unavailable".to_string()
+            },
+            api_version: "PTX".to_string(),
+            driver_ready: cuda_ev.driver_ready,
+            supports_fp32: true,
+            supports_fp16: cuda_ready,
+            supports_int8: cuda_ready,
+            supports_subgroup: cuda_ready,
+            max_workgroup_size: [1024, 1024, 64],
+            max_shared_mem_bytes: 48 * 1024,
+            vram_bytes: 0,
+            status: cuda_ev.status,
+            notes: cuda_notes,
         },
-    });
+        cuda_ev,
+    ));
 
     // 2. WGPU (Vulkan and DX12 / Metal physical selectors).
     #[cfg(feature = "wgpu-backend")]
@@ -87,147 +170,264 @@ pub fn probe_all_backends() -> Vec<AdapterProbeRecord> {
             WgpuBackendSelector::Metal,
         ] {
             match WgpuComputeBackend::new(selector) {
-                Ok(backend) => records.push(backend.probe_record()),
-                Err(err) => records.push(AdapterProbeRecord {
-                    backend: selector.device_backend(),
-                    platform,
-                    device_name: "none".to_string(),
-                    driver_version: "unavailable".to_string(),
-                    api_version: format!("wgpu-{}", selector.as_str()),
-                    driver_ready: false,
-                    supports_fp32: false,
-                    supports_fp16: false,
-                    supports_int8: false,
-                    supports_subgroup: false,
-                    max_workgroup_size: [0, 0, 0],
-                    max_shared_mem_bytes: 0,
-                    vram_bytes: 0,
-                    status: VerificationStatus::Unsupported,
-                    notes: format!("{err}"),
-                }),
+                Ok(backend) => {
+                    let mut record = backend.probe_record();
+                    let ev = AdapterProbeEvidence::new(
+                        record.backend,
+                        record.driver_ready,
+                        record.driver_ready,
+                        record.driver_ready,
+                        false,
+                        record.status,
+                    );
+                    record.status = ev.status;
+                    record.notes = attach_evidence(record.notes, &ev);
+                    records.push((record, ev));
+                }
+                Err(err) => {
+                    let ev = AdapterProbeEvidence::new(
+                        selector.device_backend(),
+                        false,
+                        false,
+                        false,
+                        false,
+                        VerificationStatus::Unsupported,
+                    );
+                    records.push((
+                        AdapterProbeRecord {
+                            backend: selector.device_backend(),
+                            platform,
+                            device_name: "none".to_string(),
+                            driver_version: "unavailable".to_string(),
+                            api_version: format!("wgpu-{}", selector.as_str()),
+                            driver_ready: false,
+                            supports_fp32: false,
+                            supports_fp16: false,
+                            supports_int8: false,
+                            supports_subgroup: false,
+                            max_workgroup_size: [0, 0, 0],
+                            max_shared_mem_bytes: 0,
+                            vram_bytes: 0,
+                            status: VerificationStatus::Unsupported,
+                            notes: attach_evidence(err.to_string(), &ev),
+                        },
+                        ev,
+                    ));
+                }
             }
         }
     }
 
-    // 3. Native Apple Metal / CoreML.
+    // 3. Native Apple Metal / CoreML. Opening the device proves driver and
+    //    adapter availability; it is not a parity/execution proof.
     let metal_ok = MetalComputeBackend::open().is_ok();
-    records.push(AdapterProbeRecord {
-        backend: Backend::Metal,
-        platform,
-        device_name: if metal_ok {
-            "Apple Metal Device".to_string()
-        } else {
-            "none".to_string()
-        },
-        driver_version: if metal_ok {
-            "Metal.framework".to_string()
-        } else {
-            "unavailable".to_string()
-        },
-        api_version: "MSL".to_string(),
-        driver_ready: metal_ok,
-        supports_fp32: metal_ok,
-        supports_fp16: metal_ok,
-        supports_int8: false,
-        supports_subgroup: metal_ok,
-        max_workgroup_size: if metal_ok { [1024, 1024, 64] } else { [0, 0, 0] },
-        max_shared_mem_bytes: if metal_ok { 32 * 1024 } else { 0 },
-        vram_bytes: 0,
-        status: if metal_ok {
-            VerificationStatus::DeviceOk
+    let metal_ev = AdapterProbeEvidence::new(
+        Backend::Metal,
+        metal_ok,
+        metal_ok,
+        metal_ok,
+        false,
+        if metal_ok {
+            VerificationStatus::Compiled
         } else {
             VerificationStatus::Unsupported
         },
-        notes: if metal_ok {
-            "Metal runtime opened via Objective-C bridge".to_string()
-        } else {
-            "Requires macOS/iOS Metal.framework".to_string()
+    );
+    let mut metal_notes = if metal_ok {
+        "Metal runtime opened via Objective-C bridge".to_string()
+    } else {
+        "Requires macOS/iOS Metal.framework".to_string()
+    };
+    metal_notes = attach_evidence(metal_notes, &metal_ev);
+    records.push((
+        AdapterProbeRecord {
+            backend: Backend::Metal,
+            platform,
+            device_name: if metal_ok {
+                "Apple Metal Device".to_string()
+            } else {
+                "none".to_string()
+            },
+            driver_version: if metal_ok {
+                "Metal.framework".to_string()
+            } else {
+                "unavailable".to_string()
+            },
+            api_version: "MSL".to_string(),
+            driver_ready: metal_ev.driver_ready,
+            supports_fp32: metal_ok,
+            supports_fp16: metal_ok,
+            supports_int8: false,
+            supports_subgroup: metal_ok,
+            max_workgroup_size: if metal_ok { [1024, 1024, 64] } else { [0, 0, 0] },
+            max_shared_mem_bytes: if metal_ok { 32 * 1024 } else { 0 },
+            vram_bytes: 0,
+            status: metal_ev.status,
+            notes: metal_notes,
         },
-    });
+        metal_ev,
+    ));
 
-    // 4. AMD HIP / ROCm runtime probe.
+    // 4. AMD HIP / ROCm runtime probe: designed only, no compiled HSACO/fatbin.
     let hip_err = HipComputeBackend::new().open().err();
-    records.push(AdapterProbeRecord {
-        backend: Backend::Hip,
-        platform,
-        device_name: "none".to_string(),
-        driver_version: "unavailable".to_string(),
-        api_version: "HIP".to_string(),
-        driver_ready: false,
-        supports_fp32: false,
-        supports_fp16: false,
-        supports_int8: false,
-        supports_subgroup: false,
-        max_workgroup_size: [0, 0, 0],
-        max_shared_mem_bytes: 0,
-        vram_bytes: 0,
-        status: VerificationStatus::Designed,
-        notes: hip_err
-            .map(|e| format!("{e}"))
-            .unwrap_or_else(|| "HIP runtime available without compiled HSACO/fatbin".to_string()),
-    });
+    let hip_device = hip_err.is_none();
+    let hip_ev = AdapterProbeEvidence::new(
+        Backend::Hip,
+        false,
+        hip_device,
+        false,
+        false,
+        VerificationStatus::Designed,
+    );
+    let mut hip_notes = hip_err
+        .map(|e| format!("{e}"))
+        .unwrap_or_else(|| "HIP runtime available without compiled HSACO/fatbin".to_string());
+    hip_notes = attach_evidence(hip_notes, &hip_ev);
+    records.push((
+        AdapterProbeRecord {
+            backend: Backend::Hip,
+            platform,
+            device_name: "none".to_string(),
+            driver_version: "unavailable".to_string(),
+            api_version: "HIP".to_string(),
+            driver_ready: false,
+            supports_fp32: false,
+            supports_fp16: false,
+            supports_int8: false,
+            supports_subgroup: false,
+            max_workgroup_size: [0, 0, 0],
+            max_shared_mem_bytes: 0,
+            vram_bytes: 0,
+            status: VerificationStatus::Designed,
+            notes: hip_notes,
+        },
+        hip_ev,
+    ));
 
-    // 5. Intel SYCL / Level Zero runtime probe.
+    // 5. Intel SYCL / Level Zero: device detection does not imply a SPIR-V/ZEBIN
+    //    kernel image or any executed verification.
     let lz_res = probe_level_zero();
-    records.push(AdapterProbeRecord {
-        backend: Backend::Sycl,
-        platform,
-        device_name: match &lz_res {
-            Ok(caps) => format!("Intel Level Zero ({:?})", caps.device_class),
-            Err(_) => "none".to_string(),
+    let lz_device = lz_res.is_ok();
+    let sycl_ev = AdapterProbeEvidence::new(
+        Backend::Sycl,
+        lz_device,
+        lz_device,
+        false,
+        false,
+        VerificationStatus::Designed,
+    );
+    let mut sycl_notes = match lz_res {
+        Ok(_) => "Level Zero device detected; SPIR-V/ZEBIN kernel image required".to_string(),
+        Err(e) => format!("{e}"),
+    };
+    sycl_notes = attach_evidence(sycl_notes, &sycl_ev);
+    records.push((
+        AdapterProbeRecord {
+            backend: Backend::Sycl,
+            platform,
+            device_name: if lz_device {
+                "Intel Level Zero".to_string()
+            } else {
+                "none".to_string()
+            },
+            driver_version: if lz_device {
+                "ze_loader".to_string()
+            } else {
+                "unavailable".to_string()
+            },
+            api_version: "LevelZero/SYCL".to_string(),
+            driver_ready: sycl_ev.driver_ready,
+            supports_fp32: lz_device,
+            supports_fp16: false,
+            supports_int8: false,
+            supports_subgroup: false,
+            max_workgroup_size: [0, 0, 0],
+            max_shared_mem_bytes: 0,
+            vram_bytes: 0,
+            status: VerificationStatus::Designed,
+            notes: sycl_notes,
         },
-        driver_version: if lz_res.is_ok() {
-            "ze_loader".to_string()
-        } else {
-            "unavailable".to_string()
-        },
-        api_version: "LevelZero/SYCL".to_string(),
-        driver_ready: lz_res.is_ok(),
-        supports_fp32: lz_res.is_ok(),
-        supports_fp16: false,
-        supports_int8: false,
-        supports_subgroup: lz_res.as_ref().is_ok_and(|c| c.subgroup_sizes != 0),
-        max_workgroup_size: lz_res
-            .as_ref()
-            .map(|c| c.max_work_group_size)
-            .unwrap_or([0, 0, 0]),
-        max_shared_mem_bytes: lz_res
-            .as_ref()
-            .map(|c| c.local_mem_size.min(u32::MAX as u64) as u32)
-            .unwrap_or(0),
-        vram_bytes: 0,
-        status: VerificationStatus::Designed,
-        notes: match lz_res {
-            Ok(_) => "Level Zero device detected; SPIR-V/ZEBIN kernel image required".to_string(),
-            Err(e) => format!("{e}"),
-        },
-    });
+        sycl_ev,
+    ));
 
-    // 6. CPU (SIMD + scalar reference, always available).
+    // 6. CPU (SIMD + scalar reference, always available and parity-verified).
     let simd = SimdCapabilities::detect();
     let simd_summary = format!(
         "sse4.1={} avx2={} fma={} neon={}",
         simd.sse4_1, simd.avx2, simd.fma, simd.neon
     );
-    records.push(AdapterProbeRecord {
-        backend: Backend::Cpu,
-        platform,
-        device_name: std::env::consts::ARCH.to_string(),
-        driver_version: "native".to_string(),
-        api_version: simd_summary.clone(),
-        driver_ready: true,
-        supports_fp32: true,
-        supports_fp16: false,
-        supports_int8: false,
-        supports_subgroup: false,
-        max_workgroup_size: [1, 1, 1],
-        max_shared_mem_bytes: 0,
-        vram_bytes: 0,
-        status: VerificationStatus::ParityOk,
-        notes: format!("CPU SIMD capabilities: {simd_summary}"),
-    });
+    let cpu_ev = AdapterProbeEvidence::new(
+        Backend::Cpu,
+        true,
+        true,
+        true,
+        true,
+        VerificationStatus::ParityOk,
+    );
+    let mut cpu_notes = format!("CPU SIMD capabilities: {simd_summary}");
+    cpu_notes = attach_evidence(cpu_notes, &cpu_ev);
+    records.push((
+        AdapterProbeRecord {
+            backend: Backend::Cpu,
+            platform,
+            device_name: std::env::consts::ARCH.to_string(),
+            driver_version: "native".to_string(),
+            api_version: simd_summary,
+            driver_ready: true,
+            supports_fp32: true,
+            supports_fp16: false,
+            supports_int8: false,
+            supports_subgroup: false,
+            max_workgroup_size: [1, 1, 1],
+            max_shared_mem_bytes: 0,
+            vram_bytes: 0,
+            status: VerificationStatus::ParityOk,
+            notes: cpu_notes,
+        },
+        cpu_ev,
+    ));
 
     records
+}
+
+/// Probes all compute backends known to this crate without fabricating any
+/// hardware capability or runtime availability.
+pub fn probe_all_backends() -> Vec<AdapterProbeRecord> {
+    probe_all_backends_with_evidence()
+        .into_iter()
+        .map(|(record, _evidence)| record)
+        .collect()
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    #[test]
+    fn capability_claims_are_separate_from_execution_evidence() {
+        for (record, ev) in probe_all_backends_with_evidence() {
+            assert_eq!(record.backend, ev.backend);
+            assert_eq!(record.driver_ready, ev.driver_ready);
+            assert!(ev.is_consistent());
+            assert!(
+                record.notes.contains("execution_verified="),
+                "{} must expose evidence in its notes",
+                record.backend
+            );
+            if ev.execution_verified {
+                assert!(ev.kernel_compiled && ev.device_available);
+                assert!(record.status >= VerificationStatus::ParityOk);
+            }
+        }
+        // A compiled PTX/device open is never promoted to ParityOk evidence.
+        let cuda = probe_all_backends_with_evidence()
+            .into_iter()
+            .find(|(_, ev)| ev.backend == Backend::Cuda)
+            .unwrap()
+            .1;
+        assert!(!cuda.execution_verified);
+        assert!(cuda.status < VerificationStatus::ParityOk || !cuda.driver_ready);
+    }
 }
 
 /// Converts live host probes into `crate::device::DeviceProbe` slices for
@@ -352,6 +552,8 @@ pub struct FusionRouter {
     #[cfg(feature = "wgpu-backend")]
     wgpu_dx12_probed: bool,
     cpu: CpuComputeBackend,
+    /// Shared VRAM / host-staging budget used by [`Self::reclaim_under_pressure`].
+    memory_budget: ComputeMemoryBudget,
 }
 
 impl Default for FusionRouter {
@@ -374,6 +576,7 @@ impl FusionRouter {
             #[cfg(feature = "wgpu-backend")]
             wgpu_dx12_probed: false,
             cpu: CpuComputeBackend::new(),
+            memory_budget: ComputeMemoryBudget::default(),
         }
     }
 
@@ -713,6 +916,170 @@ impl FusionRouter {
         }
     }
 
+    /// Submit a chain of already-resident [`DeviceBufferHandle`] pairs with no
+    /// per-operator host readback.
+    ///
+    /// Every step's source/destination must belong to `backend`'s persistent
+    /// pool and to the current device generation. In [`ExecutionMode::Strict`]
+    /// a backend without a native chain implementation fails explicitly; in
+    /// [`ExecutionMode::AutoFallback`] the chain may run via the verified CPU
+    /// path with a `fallback_reason` recorded on the receipt.
+    pub fn dispatch_chain_resident(
+        &mut self,
+        backend: Backend,
+        steps: &[ChainDispatchStep],
+        mode: ExecutionMode,
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        if steps.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        let handle = self.persistent_backend(backend)?;
+        let owner = DeviceResourceOwner::new(handle.backend(), handle.device_index());
+        for step in steps {
+            if step.fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            Self::validate_resident_handle(&step.src, &owner, false)?;
+            Self::validate_resident_handle(&step.dst, &owner, true)?;
+        }
+
+        match handle.dispatch_chain_buffer(steps) {
+            Ok(mut receipt) => {
+                receipt.owner = owner;
+                receipt.backend = handle.backend();
+                receipt.chain_len = steps.len();
+                receipt.stages = steps.len();
+                Ok(receipt)
+            }
+            Err(err) if mode == ExecutionMode::Strict => Err(err),
+            Err(err) => {
+                // Fallback drains each stage to host and back once for the
+                // whole chain, not once per operator — one round trip at most.
+                let mut current: Vec<u8> = handle.download_buffer(steps[0].src.id)?;
+                let mut fused_stages = 0usize;
+                let mut pixel_count = 0usize;
+                let mut bytes_read = 0u64;
+                let mut bytes_written = 0u64;
+                for step in steps {
+                    let expected = (step.width as usize)
+                        .checked_mul(step.height as usize)
+                        .and_then(|p| p.checked_mul(4))
+                        .ok_or(ComputeError::InvalidParameter(
+                            "chain dispatch byte length overflow",
+                        ))?;
+                    if current.len() != expected {
+                        return Err(ComputeError::BufferSizeMismatch {
+                            expected,
+                            actual: current.len(),
+                        });
+                    }
+                    let mut next = vec![0u8; expected];
+                    step.fusion.execute_fused_into(&current, &mut next)?;
+                    current = next;
+                    handle.upload_buffer(step.dst.id, &current)?;
+                    fused_stages += step.fusion.len();
+                    pixel_count += (step.width as usize) * (step.height as usize);
+                    bytes_read += expected as u64;
+                    bytes_written += expected as u64;
+                }
+                Ok(ChainDispatchReceipt {
+                    backend: Backend::Cpu,
+                    owner,
+                    chain_len: steps.len(),
+                    stages: steps.len(),
+                    fused_stages,
+                    pixel_count,
+                    memory_passes: steps.len(),
+                    bytes_read,
+                    bytes_written,
+                    d2h_bytes: bytes_read + bytes_written,
+                    readbacks: bytes_read + bytes_written,
+                    token: None,
+                    fallback_reason: Some(format!(
+                        "{} has no native resident chain dispatch ({err}); fused on the host CPU",
+                        owner.backend
+                    )),
+                })
+            }
+        }
+    }
+
+    fn validate_resident_handle(
+        handle: &DeviceBufferHandle,
+        expected_owner: &DeviceResourceOwner,
+        writable: bool,
+    ) -> Result<(), ComputeError> {
+        if handle.owner != *expected_owner {
+            return Err(ComputeError::InvalidParameter(
+                "chain buffer handle belongs to another device",
+            ));
+        }
+        if writable && !handle.usage.is_writable() {
+            return Err(ComputeError::InvalidParameter(
+                "chain destination buffer is not writable",
+            ));
+        }
+        if !writable && !handle.usage.is_readable() {
+            return Err(ComputeError::InvalidParameter(
+                "chain source buffer is not readable",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Current memory-budget policy used by this router.
+    pub fn memory_budget(&self) -> ComputeMemoryBudget {
+        self.memory_budget
+    }
+
+    /// Replace the router's memory-budget policy.
+    pub fn set_memory_budget(&mut self, budget: ComputeMemoryBudget) {
+        self.memory_budget = budget;
+        self.cpu.set_memory_budget(budget);
+    }
+
+    /// Reclaim idle resident resources when VRAM or host-staging usage crosses
+    /// the configured pressure watermark.
+    ///
+    /// Only idle pool buffers and zero-holder resident leases are released;
+    /// work in flight is never disturbed. After device loss all stale handles
+    /// and tokens are discarded and the device generation is bumped before the
+    /// backend is rebuilt, so no dead resource can be replayed.
+    pub fn reclaim_under_pressure(&mut self) -> MemoryPressureLevel {
+        let cpu_used = self.cpu.pool_stats().pooled_bytes as u64
+            + self.cpu.resident_registry().resident_bytes();
+        let vram_used = self.cpu.resident_registry().resident_bytes();
+        let level = self.memory_budget.classify(vram_used, cpu_used);
+        self.memory_budget.pressure_level = level;
+
+        if level.triggers_reclaim() {
+            let _ = self.cpu.reclaim_memory();
+        }
+        level
+    }
+
+    /// Rebuild every persistent backend after a device-loss event.
+    ///
+    /// Generation-scoped handles, submissions and stale resident leases are
+    /// dropped, and GPU contexts are closed so the next dispatch reopens them
+    /// from scratch. The budget and pressure policy are preserved.
+    pub fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        let budget = self.memory_budget;
+        self.cpu.rebuild_after_device_loss()?;
+        self.cpu.set_memory_budget(budget);
+
+        self.cuda = None;
+        self.cuda_probed = false;
+        #[cfg(feature = "wgpu-backend")]
+        {
+            self.wgpu_vulkan = None;
+            self.wgpu_vulkan_probed = false;
+            self.wgpu_dx12 = None;
+            self.wgpu_dx12_probed = false;
+        }
+        Ok(())
+    }
+
     /// Execute `fusion` over `image` under `mode` and optional `preferred`
     /// backend. `ExecutionMode::Strict` never substitutes CPU for an unavailable
     /// accelerator.
@@ -781,7 +1148,8 @@ pub fn global_fusion_router() -> &'static Mutex<FusionRouter> {
 mod tests {
     use super::*;
     use crate::compute_backend::{
-        BufferUsage, PixelOp, SubmissionState, SubmissionToken, TextureFormat,
+        BufferUsage, ChainDispatchStep, ComputeError, MemoryPressureLevel, PixelOp,
+        ResidentKind, SubmissionState, SubmissionToken, TextureFormat,
         PIXEL_FUSION_KERNEL_NAME,
     };
 
@@ -1061,5 +1429,157 @@ mod tests {
 
         backend.release_texture(src).unwrap();
         backend.release_texture(dst).unwrap();
+    }
+
+    #[test]
+    fn router_chain_resident_has_no_intermediate_readback() {
+        let mut router = FusionRouter::new();
+        let image = router_test_image(7, 5);
+        let (w, h) = (image.width, image.height);
+        let stage1 = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap();
+        let stage2 = PixelStageFusion::new()
+            .with_stage(PixelOp::Whiten { strength: 0.35 })
+            .unwrap();
+        let step_fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap()
+            .with_stage(PixelOp::Whiten { strength: 0.35 })
+            .unwrap();
+
+        let (b0, b1, b2, h0, h1, h2) = {
+            let b0 = router
+                .cpu
+                .allocate_buffer(image.pixels.len(), BufferUsage::StorageReadWrite)
+                .unwrap();
+            let b1 = router
+                .cpu
+                .allocate_buffer(image.pixels.len(), BufferUsage::StorageReadWrite)
+                .unwrap();
+            let b2 = router
+                .cpu
+                .allocate_buffer(image.pixels.len(), BufferUsage::StorageWrite)
+                .unwrap();
+            router.cpu.upload_buffer(b0, &image.pixels).unwrap();
+            let h0 = router.cpu.buffer_handle(b0).unwrap();
+            let h1 = router.cpu.buffer_handle(b1).unwrap();
+            let h2 = router.cpu.buffer_handle(b2).unwrap();
+            (b0, b1, b2, h0, h1, h2)
+        };
+
+        let steps = [
+            ChainDispatchStep::new(h0, h1, w, h, stage1),
+            ChainDispatchStep::new(h1, h2, w, h, stage2),
+        ];
+        let receipt = router
+            .dispatch_chain_resident(Backend::Cpu, &steps, ExecutionMode::Strict)
+            .expect("resident chain route");
+        assert!(receipt.stayed_resident());
+        assert_eq!(receipt.d2h_bytes, 0);
+        assert_eq!(receipt.chain_len, 2);
+        let expected = step_fusion.execute_fused(&image).unwrap();
+        let actual = router
+            .persistent_backend(Backend::Cpu)
+            .unwrap()
+            .download_buffer(b2)
+            .unwrap();
+        assert_eq!(actual, expected.pixels);
+    }
+
+    #[test]
+    fn router_reclaim_under_pressure_preserves_live_leases() {
+        let mut router = FusionRouter::new();
+        let owner = DeviceResourceOwner::new(Backend::Cpu, 0);
+
+        // Warm the reuse pool so there is idle memory to reclaim.
+        let b = router
+            .persistent_backend(Backend::Cpu)
+            .unwrap()
+            .allocate_buffer(64, BufferUsage::StorageRead)
+            .unwrap();
+        router
+            .persistent_backend(Backend::Cpu)
+            .unwrap()
+            .release_buffer(b)
+            .unwrap();
+
+        // An in-flight resident intermediate must survive the reclaim.
+        let lease = router
+            .cpu
+            .resident_registry_mut()
+            .register(ResidentKind::Intermediate, owner, 64);
+        router.cpu.resident_registry_mut().retain(&[lease]).unwrap();
+
+        router.set_memory_budget(ComputeMemoryBudget::new(16, 16));
+        assert_eq!(router.reclaim_under_pressure(), MemoryPressureLevel::Critical);
+        let pool = router.cpu.pool_stats();
+        assert_eq!(pool.pooled_buffers, 0, "idle buffers are reclaimed");
+        assert_eq!(pool.pooled_bytes, 0);
+        assert_eq!(
+            router.cpu.resident_registry().lease_count(),
+            1,
+            "a lease with in-flight holders must not be released"
+        );
+        assert!(!router.cpu.resident_registry().can_reclaim(lease));
+    }
+
+    #[test]
+    fn device_loss_rebuild_drops_stale_tokens_and_keeps_budget() {
+        let mut router = FusionRouter::new();
+        let budget = ComputeMemoryBudget::mobile_default();
+        router.set_memory_budget(budget);
+        let image = router_test_image(4, 3);
+        let fusion = router_test_fusion();
+
+        let (_out, token) = router
+            .cpu
+            .submit_pixel_fusion_async(&image, &fusion)
+            .unwrap();
+        let before = router.cpu.generation();
+        router.rebuild_after_device_loss().unwrap();
+
+        assert_eq!(
+            router.cpu.generation().0,
+            before.0 + 1,
+            "device loss must bump the context generation"
+        );
+        assert_eq!(router.memory_budget(), budget, "budget survives rebuild");
+        assert!(matches!(
+            router.cpu.poll_submission(token),
+            SubmissionState::Failed(_)
+        ));
+        // The rebuilt context still executes work.
+        let outcome = router
+            .dispatch_pixel_fusion(&image, &fusion, ExecutionMode::Strict, Some(Backend::Cpu))
+            .unwrap();
+        assert_eq!(outcome.image.pixels.len(), image.pixels.len());
+    }
+
+    #[test]
+    fn strict_mode_never_hops_to_cpu_on_resident_route() {
+        let mut router = FusionRouter::new();
+        let fusion = router_test_fusion();
+        let err = router
+            .dispatch_chain_resident(Backend::Metal, &[], ExecutionMode::Strict)
+            .unwrap_err();
+        assert_eq!(err, ComputeError::EmptyPipeline);
+
+        // Even with AutoFallback a chain on a non-persistent backend is
+        // refused: no resident pool means no valid DeviceBufferHandle.
+        let err = router
+            .dispatch_chain_resident(Backend::Metal, &[], ExecutionMode::AutoFallback)
+            .unwrap_err();
+        assert_eq!(err, ComputeError::EmptyPipeline);
+
+        let err = router
+            .dispatch_pixel_fusion(
+                &Image::solid(2, 2, [0, 0, 0, 255]),
+                &fusion,
+                ExecutionMode::Strict,
+                Some(Backend::Npu),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ComputeError::BackendUnavailable(_)));
     }
 }

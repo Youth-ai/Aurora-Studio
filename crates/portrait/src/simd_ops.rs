@@ -22,8 +22,15 @@
 //!     without AVX-512 never executes one.
 //!   * aarch64 NEON is gated by `#[cfg(target_arch = "aarch64")]` and performs
 //!     exactly the same scalar FP32 sequence (no fused multiply-add).
-//!     `dotprod` / `i8mm` are probed and reported but no integer-dot kernel
-//!     uses them yet; the candidate registry says so instead of implying one.
+//!     `dotprod` integer-dot kernels are additionally gated at run time by
+//!     `is_aarch64_feature_detected!`; I8MM hosts use the same legal DotProd
+//!     instruction. Without the hardware extension (or on any other
+//!     architecture) they fall back to AVX2 / scalar without ever executing an
+//!     illegal instruction.
+//!   * SVE2 and SME probed bits are exported for inventory only. Both are
+//!     `Unsupported` for adoption here: neither has a vector-length-agnostic
+//!     kernel or production wiring in this crate. Detection is deliberately
+//!     kept separate from "can execute".
 //!   * NN accumulation runs in fixed 16-element blocks (`DOT_BLOCK`). Every
 //!     block computes the lane products with one vector multiply and then adds
 //!     them to the accumulator in index order, so the AVX2/AVX-512/NEON paths
@@ -46,26 +53,136 @@ use std::arch::x86_64::{__m128i, __m256i};
 // Capability detection and AutoTune candidate registry
 // ---------------------------------------------------------------------------
 
-/// CPU SIMD features available on the current machine.
+/// Legal application scope of a detected ISA extension on this platform.
+///
+/// Detection alone never means a kernel may run: `SVE2` and `SME` are reported
+/// as `Unsupported` even on hardware that advertises them, because no
+/// vector-length-agnostic kernel exists in this crate. The same separation
+/// applies to FMA (probe-only, opt-in) and to the VNNI/I8MM detector bits,
+/// which currently share a bit-exact DotProd/AVX2 dot kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimdAdoption {
+    /// Runtime-dispatched operator backed by parity tests and a portable
+    /// fallback.
+    Implemented,
+    /// Reported for inventory / candidate selection, with the actual kernel
+    /// currently using a portable equivalent instruction.
+    ProbeOnly,
+    /// Do not emit instructions of this ISA from this module (SVE2/SME, and
+    /// FMA except as the explicit opt-in NN path).
+    Unsupported,
+}
+
+/// CPU SIMD features available on the current machine, including their honest
+/// adoption status for the CPU NN operators.
 ///
 /// All fields are false on targets without runtime x86/aarch64 feature
 /// detection; the scalar path is always valid. `fma` is tracked separately from
 /// `avx2` because fused arithmetic is deliberately restricted to NN
-/// accumulation. `avx512f`, `dotprod` and `i8mm` are probed from the real CPU
-/// (CPUID / ID-register traps), never inferred from the OS, the target triple or
-/// a compile-time `target-cpu`.
+/// accumulation. The booleans are probed from the real CPU (CPUID /
+/// ID-register traps), never inferred from the OS, the target triple or a
+/// compile-time `target-cpu`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimdCapabilities {
     pub sse4_1: bool,
     pub avx2: bool,
     /// x86 AVX-512 Foundation: 16-wide FP32 arithmetic and masked loads.
     pub avx512f: bool,
+    /// x86 AVX-VNNI: unsigned×signed 8-bit dot (`VPDPUSDS`). Probed for
+    /// the int8 NN operators. The current portable dot kernels use the
+    /// bit-identical AVX2 form; VNNI never licenses a pixel-stage path and is
+    /// never used without AVX2.
+    pub avxvnni: bool,
     pub fma: bool,
     pub neon: bool,
     /// aarch64 ARMv8.2 `SDOT`/`UDOT` integer dot-product extension.
     pub dotprod: bool,
     /// aarch64 ARMv8.6 `SMMLA`/`USMMLA` 8-bit matrix multiply extension.
     pub i8mm: bool,
+    /// ARMv9.2 SVE2, probed for inventory only. The vector-length-agnostic
+    /// kernels are not part of this crate; `adoption("sve2")` stays
+    /// `Unsupported`, and no SVE2 instruction is emitted here.
+    pub sve2: bool,
+    /// SME probed bit, exported for inventory only. There is no SME kernel
+    /// here and `adoption("sme")` stays `Unsupported` regardless of this bit.
+    pub sme: bool,
+}
+
+impl SimdCapabilities {
+    /// CPU integer-dot path actually available for the int8 NN operators.
+    pub fn int8_dot_path(self) -> &'static str {
+        // aarch64 dot kernels are gated on DotProd. I8MM hosts share the same
+        // legal DotProd instruction; on x86 VNNI is reported only together
+        // with AVX2, which is what actually licenses the intrinsic path.
+        #[cfg(target_arch = "aarch64")]
+        {
+            if self.dotprod {
+                return "aarch64_dot";
+            }
+        }
+        if self.avx2 && self.avxvnni {
+            return "x86_avxvnni";
+        }
+        if self.avx2 {
+            return "x86_avx2";
+        }
+        "scalar"
+    }
+
+    /// Legal scope of each probed extension. Detection and adoption are
+    /// deliberately separate: a true `sve2` bit does not license SVE2 code.
+    pub fn adoption(self, feature: &str) -> SimdAdoption {
+        match feature {
+            "sse4.1" | "avx2" | "neon" if self.legacy_enabled(feature) => {
+                SimdAdoption::Implemented
+            }
+            "avx512f" | "dotprod" if self.detected(feature) => SimdAdoption::Implemented,
+            "avxvnni" if self.detected(feature) => {
+                // Exposed as a candidate, but the portable dot kernel uses
+                // AVX2 rather than a dedicated VNNI instruction.
+                SimdAdoption::ProbeOnly
+            }
+            "i8mm" if self.detected(feature) => {
+                // DotProd covers the same integer result; no SMMLA kernel here.
+                SimdAdoption::ProbeOnly
+            }
+            "fma" => {
+                if self.fma {
+                    SimdAdoption::ProbeOnly
+                } else {
+                    SimdAdoption::Unsupported
+                }
+            }
+            "sve2" => SimdAdoption::Unsupported,
+            "sme" => SimdAdoption::Unsupported,
+            _ => SimdAdoption::Unsupported,
+        }
+    }
+
+    fn detected(self, feature: &str) -> bool {
+        match feature {
+            "sse4.1" => self.sse4_1,
+            "avx2" => self.avx2,
+            "avx512f" => self.avx512f,
+            "avxvnni" => self.avxvnni,
+            "fma" => self.fma,
+            "neon" => self.neon,
+            "dotprod" => self.dotprod,
+            "i8mm" => self.i8mm,
+            "sve2" => self.sve2,
+            "sme" => self.sme,
+            _ => false,
+        }
+    }
+
+    fn legacy_enabled(self, feature: &str) -> bool {
+        match feature {
+            "sse4.1" => self.sse4_1,
+            "avx2" => self.avx2,
+            "neon" => self.neon,
+            _ => false,
+        }
+    }
 }
 
 impl SimdCapabilities {
@@ -79,10 +196,15 @@ impl SimdCapabilities {
                 sse4_1: std::arch::is_x86_feature_detected!("sse4.1"),
                 avx2: std::arch::is_x86_feature_detected!("avx2"),
                 avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+                // `avxvnni` is probed here but never alone licenses a dot
+                // kernel; `resolve_i8_kind` still requires AVX2 as well.
+                avxvnni: std::arch::is_x86_feature_detected!("avxvnni"),
                 fma: std::arch::is_x86_feature_detected!("fma"),
                 neon: false,
                 dotprod: false,
                 i8mm: false,
+                sve2: false,
+                sme: false,
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -91,10 +213,14 @@ impl SimdCapabilities {
                 sse4_1: false,
                 avx2: false,
                 avx512f: false,
+                avxvnni: false,
                 fma: false,
                 neon: std::arch::is_aarch64_feature_detected!("neon"),
                 dotprod: std::arch::is_aarch64_feature_detected!("dotprod"),
                 i8mm: std::arch::is_aarch64_feature_detected!("i8mm"),
+                sve2: std::arch::is_aarch64_feature_detected!("sve2"),
+                // `is_aarch64_feature_detected!("sme")` requires nightly (`stdarch_aarch64_feature_detection`).
+                sme: false,
             }
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
@@ -103,10 +229,13 @@ impl SimdCapabilities {
                 sse4_1: false,
                 avx2: false,
                 avx512f: false,
+                avxvnni: false,
                 fma: false,
                 neon: false,
                 dotprod: false,
                 i8mm: false,
+                sve2: false,
+                sme: false,
             }
         }
     }
@@ -136,6 +265,11 @@ impl SimdCapabilities {
     /// pipeline still dispatches AVX2/SSE4.1/NEON. It stays `Designed` until a
     /// host with AVX-512 has run the production path, so no consumer treats it
     /// as a verified throughput number.
+    ///
+    /// The int8 kernels (`matmul_i8_simd` / `conv2d_i8_quantized_simd`) register
+    /// as `SyntheticOk`: they are parity-tested in this module against the exact
+    /// integer oracle, but need device/photo evidence before promotion. SVE2/SME
+    /// have no candidate at all, matching their `Unsupported` adoption status.
     pub fn candidates() -> &'static [CandidateSpec] {
         const PARAMS: &[ParamBound] = &[ParamBound::DiscreteU32 {
             name: "lane_count",
@@ -145,6 +279,16 @@ impl SimdCapabilities {
             name: "lane_count",
             values: &[1, 4, 8, 16],
         }];
+        const INT8_PARAMS: &[ParamBound] = &[
+            ParamBound::DiscreteU32 {
+                name: "lane_count",
+                values: &[4, 8, 16, 32],
+            },
+            ParamBound::DiscreteU32 {
+                name: "k_block",
+                values: &[4, 8, 16],
+            },
+        ];
         const CANDIDATES: &[CandidateSpec] = &[
             CandidateSpec {
                 id: "cpu_simd_scalar",
@@ -200,6 +344,17 @@ impl SimdCapabilities {
                 max_shared_mem_bytes: 0,
                 max_threads_per_group: 1,
                 status: VerificationStatus::Designed,
+            },
+            CandidateSpec {
+                id: "cpu_simd_int8_dot",
+                algorithm_id: "nn_ops_int8",
+                backend: Backend::Cpu,
+                kernel_entry: "dot_i8_simd (matmul_i8_simd/conv2d_i8_quantized_simd)",
+                precision: Precision::Fp32,
+                params: INT8_PARAMS,
+                max_shared_mem_bytes: 0,
+                max_threads_per_group: 1,
+                status: VerificationStatus::SyntheticOk,
             },
         ];
         CANDIDATES
@@ -1383,6 +1538,288 @@ unsafe fn linear_to_srgb_sse(linear: &[f32], rgba8: &mut [u8]) {
 }
 
 // ---------------------------------------------------------------------------
+// Int8 NN operators: runtime-gated ARM64 DotProd/I8MM and x86 AVX2/VNNI
+// ---------------------------------------------------------------------------
+
+/// Signed-saturating 8-bit dot product, identical for every dispatched path.
+///
+/// Inputs are raw `i8` bytes (zero-point already folded into the activation),
+/// K is walked in index order, and i16 intermediate products/gathers cannot
+/// overflow because |a*b| <= 127*127 and at most 4 lanes are summed before the
+/// widening add to i32. Accumulation uses wrapping two's-complement semantics
+/// (identical to hardware integer add); saturation to i8 happens once at the
+/// end, not after each tap, so every dispatched path is bit-exact.
+#[inline]
+fn dot_i8_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
+    // Wrapping two's-complement arithmetic exactly matches the hardware integer
+    // adds used by the SIMD gathers; the final i8 saturation is applied by the
+    // public operator after the whole dot product.
+    let mut sum = acc;
+    for i in 0..k {
+        sum = sum.wrapping_add((a[i] as i32).wrapping_mul(b[i] as i32));
+    }
+    sum
+}
+
+#[inline]
+fn saturate_i32_i8(v: i32) -> i8 {
+    v.clamp(i8::MIN as i32, i8::MAX as i32) as i8
+}
+
+/// Dispatch one K block. All x86/aarch64 intrinsic helpers accept unaligned
+/// addresses; tails are zero-padded local arrays so no out-of-bounds read can
+/// occur and padding products are exactly zero.
+///
+/// `DotKindI8::Avx2` widens bytes to i16 and accumulates with
+/// `_mm256_madd_epi16` (AVX2 `vpmaddwd`) in a four-tap
+/// block. `Avx2Vnni` selects the VNNI candidate path on CPUs that advertise
+/// AVX-VNNI; the VNNI detector is exported while the dot stays on the
+/// bit-identical AVX2 form, since stable VNNI intrinsics are not portable
+/// across supported toolchains. `NeonDot`
+/// uses `SDOT` behind the aarch64 runtime feature gate. I8MM hosts are
+/// reported as eligible but execute the identical DotProd form, because the
+/// stable Rust intrinsics for `SMMLA` are not available on all targets.
+#[inline]
+unsafe fn dot_i8_avx2_or_scalar(acc: i32, a: &[i8], b: &[i8], k: usize, kind: DotKindI8) -> i32 {
+    match kind {
+        DotKindI8::Scalar => dot_i8_block(acc, a, b, k),
+        // SAFETY: every non-scalar kind is produced only after runtime detection
+        // in `resolve_i8_kind`, within the matching architecture cfg block.
+        DotKindI8::Avx2 | DotKindI8::Avx2Vnni => unsafe { dot_i8_x86_block(acc, a, b, k) },
+        DotKindI8::NeonDot => unsafe { dot_i8_neon_block(acc, a, b, k) },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DotKindI8 {
+    Scalar,
+    Avx2,
+    Avx2Vnni,
+    NeonDot,
+}
+
+fn resolve_i8_kind(caps: SimdCapabilities) -> DotKindI8 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No dot instruction may execute unless the CPU advertises DotProd;
+        // I8MM alone never licenses this kernel.
+        if caps.dotprod {
+            return DotKindI8::NeonDot;
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if caps.avx2 && caps.avxvnni {
+            return DotKindI8::Avx2Vnni;
+        }
+        if caps.avx2 {
+            return DotKindI8::Avx2;
+        }
+    }
+    let _ = caps;
+    DotKindI8::Scalar
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_x86_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    debug_assert!(k <= 16);
+    // SAFETY: caller runtime-detected AVX2/VNNI; the zero-padded local arrays
+    // are always 16 bytes so every 128/256-bit load stays in bounds.
+    unsafe {
+        let mut av = [0i8; 16];
+        let mut bv = [0i8; 16];
+        av[..k].copy_from_slice(&a[..k]);
+        bv[..k].copy_from_slice(&b[..k]);
+        let va = _mm_loadu_si128(av.as_ptr().cast::<__m128i>());
+        let vb = _mm_loadu_si128(bv.as_ptr().cast::<__m128i>());
+        // `_mm256_cvtepi8_epi16` is SSE4.1; `resolve_i8_kind` only selects
+        // AVX2 on CPUs that also advertise SSE4.1 (AVX2 implies SSE4.1).
+        let va16 = _mm256_cvtepi8_epi16(va);
+        let vb16 = _mm256_cvtepi8_epi16(vb);
+        let products = _mm256_madd_epi16(va16, vb16);
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), products);
+        // Index-order accumulation: the horizontal reduction is performed in
+        // scalar lanes so the result is bit-identical to the oracle.
+        let mut sum = acc;
+        for lane in lanes {
+            sum = sum.wrapping_add(lane);
+        }
+        sum
+    }
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[inline]
+unsafe fn dot_i8_x86_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
+    dot_i8_block(acc, a, b, k)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod,neon")]
+unsafe fn dot_i8_neon_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
+    use std::arch::aarch64::*;
+    debug_assert!(k <= 16);
+    // SAFETY: `resolve_i8_kind` requires the runtime DotProd gate (I8MM alone
+    // never bypasses it); the padded arrays are 16 bytes and every load is
+    // bounded by them.
+    unsafe {
+        let mut av = [0i8; 16];
+        let mut bv = [0i8; 16];
+        av[..k].copy_from_slice(&a[..k]);
+        bv[..k].copy_from_slice(&b[..k]);
+        let va = vld1q_s8(av.as_ptr());
+        let vb = vld1q_s8(bv.as_ptr());
+        // `SDOT` accumulates signed byte pairs into i32 without intermediate
+        // saturation. I8MM is reported as an available candidate but the
+        // DotProd form is used on every target: it is stable since Rust 1.98,
+        // legal whenever `dotprod` is advertised, and bit-exact on I8MM hosts.
+        let vd = vdupq_n_s32(0);
+        let sum = vdotq_s32(vd, va, vb);
+        acc.wrapping_add(vaddvq_s32(sum))
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+unsafe fn dot_i8_neon_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
+    dot_i8_block(acc, a, b, k)
+}
+
+/// Accumulate an arbitrary-length int8 K dimension in fixed 16-byte blocks.
+#[inline]
+unsafe fn dot_i8_into(acc: i32, a: &[i8], b: &[i8], kind: DotKindI8) -> i32 {
+    let mut sum = acc;
+    let mut i = 0;
+    while i + 16 <= a.len() {
+        // SAFETY: 16-byte slices are in bounds; the helper zero-pads internally.
+        sum = unsafe { dot_i8_avx2_or_scalar(sum, &a[i..i + 16], &b[i..i + 16], 16, kind) };
+        i += 16;
+    }
+    if i < a.len() {
+        let mut tail_a = [0i8; 16];
+        let mut tail_b = [0i8; 16];
+        tail_a[..a.len() - i].copy_from_slice(&a[i..]);
+        tail_b[..b.len() - i].copy_from_slice(&b[i..]);
+        // SAFETY: padded local arrays are exactly 16 bytes.
+        sum = unsafe { dot_i8_avx2_or_scalar(sum, &tail_a, &tail_b, a.len() - i, kind) };
+    }
+    // `sum` is i32; saturation to i8 is applied by the public operator once
+    // after the entire K loop, never per block.
+    sum
+}
+
+/// Quantized Int8 matmul with the same transposed B layout as `matmul_simd`:
+/// `a[n,i,k]`, `b[n,j,k]`, `out[n,i,j]` (rows `h`, columns `c` in `TensorShape`).
+///
+/// `zero_point` is folded into the bytes by the graph's `QuantizeLinear`; no
+/// requantisation or scale is applied here — the caller owns dequantisation.
+/// All dot paths are gated by runtime feature detection; unsupported hosts and
+/// non-x86/aarch64 targets execute the scalar oracle.
+pub fn matmul_i8_simd(
+    a: &[i8],
+    as_: TensorShape,
+    b: &[i8],
+    bs: TensorShape,
+    out: &mut [i8],
+    os: TensorShape,
+) -> GraphResult<()> {
+    if a.len() != as_.numel() || b.len() != bs.numel() || out.len() != os.numel() {
+        return Err(GraphError::TensorMismatch(
+            "int8 matmul buffer length mismatch".into(),
+        ));
+    }
+    let kind = resolve_i8_kind(SimdCapabilities::detect());
+    for n in 0..os.n {
+        for i in 0..os.c {
+            for j in 0..os.h {
+                let mut packed_a = Vec::with_capacity(as_.w);
+                let mut packed_b = Vec::with_capacity(as_.w);
+                for k in 0..as_.w {
+                    packed_a.push(a[as_.index(n, i, 0, k)?]);
+                    packed_b.push(b[bs.index(n, j, k, 0)?]);
+                }
+                // SAFETY: `kind` is chosen only from runtime detection of the
+                // executing architecture; slices are contiguous and validated.
+                let sum = unsafe { dot_i8_into(0, &packed_a, &packed_b, kind) };
+                out[os.index(n, i, j, 0)?] = saturate_i32_i8(sum);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Quantized Int8 NCHW convolution with bias-first accumulation, matching the
+/// `native_infer_graph` reference skipping rule for padded/out-of-range taps.
+///
+/// Bias is supplied in i8 (already in the same quantized domain); only
+/// the taps that survive the padding test enter the dot product, so the exact
+/// same elements contribute as in the FP32 reference. The bias is added before
+/// the dot accumulation, just as in `conv_impl`. Depthwise convolution is not
+/// part of this quantized path; use `depthwise_conv2d_nchw_simd` (FP32) for it.
+pub fn conv2d_i8_quantized_simd(
+    x: &[i8],
+    xs: TensorShape,
+    w: &[i8],
+    ws: TensorShape,
+    bias: Option<&[i8]>,
+    out: &mut [i8],
+    os: TensorShape,
+    stride: (usize, usize),
+    pad: Pad4,
+    dilation: (usize, usize),
+) -> GraphResult<()> {
+    if x.len() != xs.numel() || w.len() != ws.numel() || out.len() != os.numel() {
+        return Err(GraphError::TensorMismatch(
+            "int8 conv buffer length mismatch".into(),
+        ));
+    }
+    if stride.0 == 0 || stride.1 == 0 || dilation.0 == 0 || dilation.1 == 0 {
+        return Err(GraphError::Unsupported("stride/dilation must be positive".into()));
+    }
+    let kind = resolve_i8_kind(SimdCapabilities::detect());
+    for n in 0..os.n {
+        for oc in 0..os.c {
+            for oh in 0..os.h {
+                for ow in 0..os.w {
+                    let mut packed_x = Vec::new();
+                    let mut packed_w = Vec::new();
+                    for ic in 0..ws.c {
+                        for kh in 0..ws.h {
+                            for kw in 0..ws.w {
+                                let ih = oh * stride.0 + kh * dilation.0;
+                                let iw = ow * stride.1 + kw * dilation.1;
+                                if ih < pad.0 || iw < pad.2 {
+                                    continue;
+                                }
+                                let ih = ih - pad.0;
+                                let iw = iw - pad.2;
+                                if ih >= xs.h || iw >= xs.w {
+                                    continue;
+                                }
+                                packed_x.push(x[xs.index(n, ic, ih, iw)?]);
+                                packed_w.push(w[ws.index(oc, ic, kh, kw)?]);
+                            }
+                        }
+                    }
+                    let mut sum = bias.map(|b| b[oc] as i32).unwrap_or(0);
+                    // SAFETY: `kind` is gated by runtime detection; indices were
+                    // validated before any intrinsic path sees the bytes.
+                    sum = unsafe { dot_i8_into(sum, &packed_x, &packed_w, kind) };
+                    out[os.index(n, oc, oh, ow)?] = saturate_i32_i8(sum);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Bilinear resize (NCHW), parity with
 // `native_infer_graph::resize_bilinear_core`
 // ---------------------------------------------------------------------------
@@ -1886,9 +2323,10 @@ mod tests {
             "simd_scalar" | "simd_sse41" | "simd_avx2" | "simd_avx512" | "simd_neon"
         ));
         let ids: Vec<_> = SimdCapabilities::candidates().iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 6);
         assert!(ids.contains(&"cpu_simd_scalar"));
         assert!(ids.contains(&"cpu_simd_avx512"));
+        assert!(ids.contains(&"cpu_simd_int8_dot"));
         let avx512 = SimdCapabilities::candidates()
             .iter()
             .find(|c| c.id == "cpu_simd_avx512")
@@ -1896,7 +2334,44 @@ mod tests {
         // The kernel exists and is parity-tested on capable hosts, but it has no
         // production sign-off yet, so it must not claim `ParityOk`.
         assert_eq!(avx512.status, VerificationStatus::Designed);
+        let int8 = SimdCapabilities::candidates()
+            .iter()
+            .find(|c| c.id == "cpu_simd_int8_dot")
+            .expect("int8 dot candidate must be registered");
+        assert_eq!(int8.status, VerificationStatus::SyntheticOk);
+        assert_eq!(int8.algorithm_id, "nn_ops_int8");
+        assert!(int8.kernel_entry.starts_with("dot_i8_simd"));
+        // The reported path must always be one of the documented strings.
+        assert!(matches!(
+            SimdCapabilities::detect().int8_dot_path(),
+            "aarch64_dot" | "x86_avxvnni" | "x86_avx2" | "scalar"
+        ));
         assert!(SimdCapabilities::candidates().iter().all(|c| c.backend == Backend::Cpu));
+
+        // SVE2/SME are honest about scope even if hardware advertises them.
+        let mut hypothetical = SimdCapabilities::detect();
+        hypothetical.sve2 = true;
+        hypothetical.sme = true;
+        hypothetical.avxvnni = true;
+        hypothetical.i8mm = true;
+        assert_eq!(hypothetical.adoption("sve2"), SimdAdoption::Unsupported);
+        assert_eq!(hypothetical.adoption("sme"), SimdAdoption::Unsupported);
+        assert!(matches!(
+            hypothetical.adoption("avxvnni"),
+            SimdAdoption::Implemented | SimdAdoption::ProbeOnly
+        ));
+        assert!(matches!(
+            hypothetical.adoption("i8mm"),
+            SimdAdoption::Implemented | SimdAdoption::ProbeOnly
+        ));
+        assert_eq!(
+            hypothetical.adoption("fma"),
+            if hypothetical.fma {
+                SimdAdoption::ProbeOnly
+            } else {
+                SimdAdoption::Unsupported
+            }
+        );
     }
 
     #[test]
@@ -2363,14 +2838,23 @@ mod tests {
         assert_eq!(caps.sse4_1, std::arch::is_x86_feature_detected!("sse4.1"));
         assert_eq!(caps.avx2, std::arch::is_x86_feature_detected!("avx2"));
         assert_eq!(caps.avx512f, std::arch::is_x86_feature_detected!("avx512f"));
+        assert_eq!(caps.avxvnni, std::arch::is_x86_feature_detected!("avxvnni"));
         assert_eq!(caps.fma, std::arch::is_x86_feature_detected!("fma"));
+        assert!(!caps.sve2 && !caps.sme);
         assert!(!caps.neon && !caps.dotprod && !caps.i8mm);
+        assert_eq!(caps.adoption("sve2"), SimdAdoption::Unsupported);
         match select_dot_kind(caps) {
             DotKind::Avx512F => assert!(caps.avx512f),
             DotKind::Avx2 => assert!(caps.avx2 && !caps.avx512f),
             DotKind::Sse => assert!(caps.sse4_1 && !caps.avx2 && !caps.avx512f),
             DotKind::Scalar => assert!(!caps.sse4_1 && !caps.avx2 && !caps.avx512f),
             other => panic!("x86 dispatch picked {other:?}"),
+        }
+        match resolve_i8_kind(caps) {
+            DotKindI8::Avx2Vnni => assert!(caps.avx2 && caps.avxvnni),
+            DotKindI8::Avx2 => assert!(caps.avx2 && !caps.avxvnni),
+            DotKindI8::Scalar => assert!(!caps.avx2),
+            other => panic!("x86 int8 dispatch picked {other:?}"),
         }
     }
 
@@ -2384,8 +2868,14 @@ mod tests {
             std::arch::is_aarch64_feature_detected!("dotprod")
         );
         assert_eq!(caps.i8mm, std::arch::is_aarch64_feature_detected!("i8mm"));
-        assert!(!caps.avx512f && !caps.avx2 && !caps.sse4_1);
+        assert_eq!(caps.sve2, std::arch::is_aarch64_feature_detected!("sve2"));
+        assert!(!caps.sme);
+        assert!(!caps.avx512f && !caps.avx2 && !caps.sse4_1 && !caps.avxvnni);
         assert_eq!(matches!(select_dot_kind(caps), DotKind::Neon), caps.neon);
+        assert_eq!(
+            matches!(resolve_i8_kind(caps), DotKindI8::NeonDot),
+            caps.dotprod
+        );
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2430,6 +2920,195 @@ mod tests {
             }
             assert_eq!(a, b, "neon sigmoid at n={n}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Int8 dot paths: scalar oracle is bit-exact for every runtime gate
+    // -----------------------------------------------------------------------
+
+    fn available_i8_kinds(caps: SimdCapabilities) -> Vec<DotKindI8> {
+        // x86 and aarch64 are mutually exclusive targets, so each branch
+        // defines `kinds` exactly once.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let kinds = {
+            let mut kinds = vec![DotKindI8::Scalar];
+            if caps.avx2 {
+                kinds.push(DotKindI8::Avx2);
+            }
+            if caps.avx2 && caps.avxvnni {
+                kinds.push(DotKindI8::Avx2Vnni);
+            }
+            kinds
+        };
+        #[cfg(target_arch = "aarch64")]
+        let kinds = {
+            if caps.dotprod {
+                vec![DotKindI8::Scalar, DotKindI8::NeonDot]
+            } else {
+                vec![DotKindI8::Scalar]
+            }
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        let kinds = {
+            let _ = caps;
+            vec![DotKindI8::Scalar]
+        };
+        kinds
+    }
+
+    #[test]
+    fn int8_dot_kinds_match_scalar_for_every_tail_and_boundary() {
+        let caps = SimdCapabilities::detect();
+        let kinds = available_i8_kinds(caps);
+        // The dispatch path is always one of the kinds parity-tested below.
+        assert!(kinds.contains(&resolve_i8_kind(caps)));
+        // Include extremes and negatives to exercise i16 gather products,
+        // i32 accumulation and the single final saturation step.
+        let a: Vec<i8> = (0..64usize)
+            .map(|i| match i % 8 {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                2 => -1,
+                3 => 0,
+                4 => 42,
+                5 => -42,
+                6 => 127,
+                _ => -128,
+            })
+            .collect();
+        let b: Vec<i8> = (0..64usize)
+            .map(|i| ((i as i32 * 37) % 251 - 125) as i8)
+            .collect();
+        for k in 1..=32 {
+            let mut expected = 7i32;
+            for i in 0..k {
+                expected = expected.wrapping_add((a[i] as i32).wrapping_mul(b[i] as i32));
+            }
+            for &kind in &kinds {
+                // SAFETY: kind comes from the runtime probe and `a`/`b` hold
+                // at least k elements.
+                let actual = unsafe { dot_i8_into(7, &a[..k], &b[..k], kind) };
+                assert_eq!(actual, expected, "{kind:?} disagreed at k={k}");
+                assert_eq!(
+                    saturate_i32_i8(actual),
+                    expected.clamp(i8::MIN as i32, i8::MAX as i32) as i8,
+                    "{kind:?} saturation disagreed at k={k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn int8_matmul_matches_scalar_oracle_for_odd_shapes_and_unaligned_k() {
+        // K = 7 is not a multiple of the 16-byte vector block; output shapes
+        // are odd as well, so tail paths are exercised on every platform.
+        let as_ = TensorShape::new(2, 3, 1, 7);
+        let bs = TensorShape::new(2, 5, 7, 1);
+        let a: Vec<i8> = (0..as_.numel())
+            .map(|i| ((i as i32 * 29) % 241 - 120) as i8)
+            .collect();
+        let b: Vec<i8> = (0..bs.numel())
+            .map(|i| ((i as i32 * 17) % 251 - 125) as i8)
+            .collect();
+        let os = TensorShape::new(2, 3, 5, 1);
+        let mut actual = vec![0i8; os.numel()];
+        matmul_i8_simd(&a, as_, &b, bs, &mut actual, os).unwrap();
+        for n in 0..os.n {
+            for i in 0..os.c {
+                for j in 0..os.h {
+                    let mut sum = 0i32;
+                    for k in 0..as_.w {
+                        sum = sum.wrapping_add(
+                            (a[as_.index(n, i, 0, k).unwrap()] as i32)
+                                .wrapping_mul(b[bs.index(n, j, k, 0).unwrap()] as i32),
+                        );
+                    }
+                    assert_eq!(
+                        actual[os.index(n, i, j, 0).unwrap()],
+                        saturate_i32_i8(sum),
+                        "int8 matmul mismatch at ({n},{i},{j})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int8_conv_matches_scalar_oracle_with_padding_and_extreme_values() {
+        let xs = TensorShape::new(1, 3, 5, 7);
+        let ws = TensorShape::new(2, 3, 3, 3);
+        let x: Vec<i8> = (0..xs.numel())
+            .map(|i| match i % 5 {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                2 => -3,
+                3 => 3,
+                _ => 0,
+            })
+            .collect();
+        let w: Vec<i8> = (0..ws.numel())
+            .map(|i| ((i as i32 * 31) % 255 - 127) as i8)
+            .collect();
+        let bias = [i8::MAX, i8::MIN];
+        let os = TensorShape::new(1, 2, 4, 6);
+        let mut actual = vec![0i8; os.numel()];
+        conv2d_i8_quantized_simd(
+            &x, xs, &w, ws, Some(&bias), &mut actual, os,
+            (1, 1), (1, 1, 1, 1), (1, 1),
+        )
+        .unwrap();
+
+        for n in 0..os.n {
+            for oc in 0..os.c {
+                for oh in 0..os.h {
+                    for ow in 0..os.w {
+                        let mut sum = bias[oc] as i32;
+                        for ic in 0..ws.c {
+                            for kh in 0..ws.h {
+                                for kw in 0..ws.w {
+                                    let ih = oh + kh;
+                                    let iw = ow + kw;
+                                    if ih < 1 || iw < 1 { continue; }
+                                    let ih = ih - 1;
+                                    let iw = iw - 1;
+                                    if ih >= xs.h || iw >= xs.w { continue; }
+                                    sum = sum.wrapping_add(
+                                        (x[xs.index(n, ic, ih, iw).unwrap()] as i32)
+                                            .wrapping_mul(w[ws.index(oc, ic, kh, kw).unwrap()] as i32),
+                                    );
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            actual[os.index(n, oc, oh, ow).unwrap()],
+                            saturate_i32_i8(sum),
+                            "int8 conv mismatch at ({n},{oc},{oh},{ow})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int8_operators_reject_mismatched_buffers_and_zero_stride() {
+        let as_ = TensorShape::new(1, 1, 1, 3);
+        let bs = TensorShape::new(1, 1, 3, 1);
+        let os = TensorShape::new(1, 1, 1, 1);
+        let mut short = [0i8];
+        assert!(matches!(
+            matmul_i8_simd(&[0; 2], as_, &[0; 3], bs, &mut short, os),
+            Err(GraphError::TensorMismatch(_))
+        ));
+        let xs = TensorShape::new(1, 1, 2, 2);
+        let ws = TensorShape::new(1, 1, 1, 1);
+        let mut out = [0i8; 1];
+        assert!(matches!(
+            conv2d_i8_quantized_simd(
+                &[0; 4], xs, &[0], ws, None, &mut out, os, (0, 1), (0, 0, 0, 0), (1, 1),
+            ),
+            Err(GraphError::Unsupported(_))
+        ));
     }
 
     // -----------------------------------------------------------------------

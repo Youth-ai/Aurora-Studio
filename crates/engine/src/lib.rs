@@ -75,6 +75,20 @@ pub mod export;
 pub mod simd_fallback;
 /// Unified portrait effect descriptor and capability registry.
 pub mod portrait_registry;
+/// AMD HIP host discovery, manifest validation, and ROCm/Ryzen AI descriptors.
+pub mod amd_hip_host;
+/// Hardware self-check runner, runtime CPU feature probe, and AutoTune strict invocation.
+pub mod hardware_diag;
+/// Intel Level Zero / SYCL / OpenVINO host discovery and manifest validation.
+pub mod intel_ze_host;
+/// Apple Metal RAW/Develop/Detail/NR host scheduler, MPSGraph & CoreML bridge.
+pub mod metal_host;
+/// Unified performance report schema, sanitization, and v0->v1 migration.
+pub mod perf_report;
+/// Opt-in hardware registry client with strict privacy gate and offline queue.
+pub mod registry_client;
+/// Algorithm benchmark suite, workflow replay, deterministic fixtures, and scheduler.
+pub mod bench_suite;
 mod exif;
 mod file_engine;
 pub mod param_contract;

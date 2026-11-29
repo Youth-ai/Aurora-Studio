@@ -27,11 +27,21 @@
 #         -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build/ohos-arm64
 #
-# NNRt/CANN inference is dispatched by the Rust side through the OHOS Native
-# SDK at runtime; no vendor .so is linked or vendored here.
+# The module creates a core-Vulkan 1.0 compute device/queue and records one
+# vkCmdDispatch per frame from the `pixel_fusion_ohos.comp` SPIR-V supplied by
+# the ArkTS caller (compiled by scripts/build_ohos_native.ps1). XComponent's
+# OH_NativeWindow is acquired/released on the surface callbacks; no Android
+# external-memory or JNI object is involved.
+#
+# NNRt/MindSpore-Lite/CANN symbols are validated by the host and dispatched on
+# a dedicated serialized native worker; no vendor .so is linked or vendored
+# here, and no AI execution is claimed by this build.
 
 cmake_minimum_required(VERSION 3.16)
 project(aurora_portrait_ohos CXX)
+
+set(AURORA_OHOS_NAPI_SOURCES aurora_napi.cpp)
+set(AURORA_OHOS_TYPES Index.d.ts)
 
 if(NOT OHOS_ARCH)
   message(FATAL_ERROR
@@ -77,35 +87,72 @@ set_target_properties(aurora_portrait PROPERTIES
 # find_library(REQUIRED) needs CMake 3.18, while OHOS toolchains still ship
 # 3.16, so check explicitly.
 find_library(ACE_NAPI_LIB ace_napi.z)
+find_library(ACE_NDK_LIB ace_ndk.z)
 find_library(HILOG_NDK_LIB hilog_ndk.z)
+find_library(NATIVE_WINDOW_LIB native_window)
+find_library(VULKAN_LIB vulkan)
 if(NOT ACE_NAPI_LIB)
   message(FATAL_ERROR "libace_napi.z.so not found: is OHOS_NDK / the sysroot set?")
 endif()
 if(NOT HILOG_NDK_LIB)
   message(FATAL_ERROR "libhilog_ndk.z.so not found: is OHOS_NDK / the sysroot set?")
 endif()
+if(NOT NATIVE_WINDOW_LIB)
+  message(FATAL_ERROR
+    "libnative_window.so not found: the OHOS Native SDK is required for "
+    "OH_NativeWindow/XComponent and OH_NativeBuffer support.")
+endif()
+if(NOT VULKAN_LIB)
+  message(FATAL_ERROR
+    "libvulkan.so not found in the OHOS sysroot: HarmonyOS NEXT Vulkan headers "
+    "and loader are required for vkCmdDispatch. Configure with the OHOS "
+    "Native SDK that ships Vulkan 1.0+.")
+endif()
 
-add_library(aurora_ohos SHARED aurora_napi.cpp)
+add_library(aurora_ohos SHARED ${AURORA_OHOS_NAPI_SOURCES})
 set_target_properties(aurora_ohos PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     POSITION_INDEPENDENT_CODE ON
-    # Matches the ArkTS import name in AuroraBridge.ets.
+    # Matches the ArkTS import name in AuroraBridge.ets and Index.d.ts.
     OUTPUT_NAME "aurora_portrait_ohos")
 
 target_include_directories(aurora_ohos PRIVATE "${AURORA_NATIVE_DIR}/include")
+# The OHOS toolchain sets CMAKE_SYSROOT; node_api.h, vulkan/vulkan.h,
+# native_window/external_window.h and ace/xcomponent/* come from that sysroot.
+if(CMAKE_SYSROOT)
+  target_include_directories(aurora_ohos PRIVATE "${CMAKE_SYSROOT}/usr/include")
+endif()
 # NAPI_MODULE() in aurora_napi.cpp expands NODE_GYP_MODULE_NAME.
-target_compile_definitions(aurora_ohos PRIVATE NODE_GYP_MODULE_NAME=aurora_portrait_ohos)
+target_compile_definitions(aurora_ohos PRIVATE
+    NODE_GYP_MODULE_NAME=aurora_portrait_ohos)
 target_compile_options(aurora_ohos PRIVATE -Wall -Wextra -fvisibility=hidden)
+if(ACE_NDK_LIB)
+  set(AURORA_OHOS_ACE_NDK "${ACE_NDK_LIB}")
+else()
+  set(AURORA_OHOS_ACE_NDK "")
+endif()
+
 target_link_libraries(aurora_ohos PRIVATE
     aurora_portrait
     ${ACE_NAPI_LIB}
+    ${AURORA_OHOS_ACE_NDK}
     ${HILOG_NDK_LIB}
+    ${NATIVE_WINDOW_LIB}
+    ${VULKAN_LIB}
     dl
     m
     ${AURORA_OHOS_EXTRA_LIBS})
 
+# The Node-API module exports exactly one entry point; keep the static Rust
+# archive's symbols local so the C ABI is not re-exported by this .so.
+target_link_options(aurora_ohos PRIVATE -Wl,--exclude-libs,ALL)
+
 include(GNUInstallDirs)
+# Ship the ArkTS declarations next to the module so the .so and its types stay
+# versioned together.
+install(FILES "${AURORA_OHOS_TYPES}"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/aurora_portrait_ohos")
 install(TARGETS aurora_ohos
         LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

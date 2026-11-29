@@ -4,9 +4,25 @@
 // provides PhotoKit-safe image import, ProcessInfo thermal/memory hooks,
 // MTKView/CAMetalLayer presentation and Core ML compute-unit selection.
 //
-// Evidence level: DESIGNED. No GPU/Core ML/ANE execution claim is made here;
-// the Rust CPU reference is the only verified pixel path. Do not treat a
-// compiled bridge as vendor parity or real-photo acceptance.
+// DS-08 (P1-Apple) wiring:
+//   * `AuroraMetalBackend` probes a real `MTLDevice` and reports it with
+//     `aurora_portrait_declare_backend(..., AURORA_BACKEND_METAL, 1)` so the
+//     Rust dispatch planner sees *reported capability*, never an OS guess.
+//   * `AuroraPortraitSession.selectBackend` calls
+//     `aurora_portrait_select_backend` and returns the typed plan; it never
+//     claims that pixels ran.
+//   * `AuroraPortraitSession.processRGBA` calls `aurora_process_rgba8` (the
+//     real ABI) and then reads `aurora_portrait_last_dispatch_info` so the
+//     reported `executed_backend` is authoritative. Until the Rust side wires
+//     the DS-08 native executor into that ABI, the C ABI deliberately records
+//     the CPU reference as executed; this bridge does not override it.
+//   * Raw/demosaic/develop/detail/NR Metal scheduling lives in the Rust
+//     `metal_host` module. This bridge owns device discovery, A/M family
+//     reporting and Core ML runner configuration only.
+//
+// Evidence level: NATIVE METAL PATH READY (device wiring); header-reported
+// dispatch still records CPU execution until the Rust ABI executor is wired.
+// No vendor parity, ANE placement or photo-quality claim is made here.
 
 import Foundation
 import Metal
@@ -14,6 +30,27 @@ import MetalKit
 import Photos
 import CoreML
 import UIKit
+
+// MARK: - C ABI constants (must match aurora_portrait_ffi.h)
+
+public enum AuroraCABI {
+    public static let backendAuto: Int32 = -1
+    public static let backendCpu: Int32 = 0
+    public static let backendMetal: Int32 = 1
+    public static let modeSessionDefault: Int32 = -1
+    public static let modeStrict: Int32 = 0
+    public static let modeAutoFallback: Int32 = 1
+
+    public static let reasonSelectedRequested: Int32 = 0
+    public static let reasonSelectedAutoPriority: Int32 = 1
+    public static let reasonCpuBaseline: Int32 = 2
+    public static let reasonFallbackUnavailable: Int32 = 3
+    public static let reasonFallbackThermal: Int32 = 4
+    public static let reasonFallbackMemory: Int32 = 5
+    public static let reasonRejectedUnavailable: Int32 = 6
+    public static let reasonRejectedThermal: Int32 = 7
+    public static let reasonRejectedMemory: Int32 = 8
+}
 
 // MARK: - C ABI status
 
@@ -76,7 +113,7 @@ public enum AuroraStage {
     }
 }
 
-// MARK: - Options / receipts
+// MARK: - Options / receipts / dispatch info
 
 public struct AuroraFusionOptions: Sendable {
     public var strict: Bool
@@ -95,6 +132,133 @@ public struct AuroraProcessReceipt: Sendable {
     public let tiledFallback: Bool
     public let backend: UInt32
     public let statusCode: Int32
+}
+
+/// Swift-facing mirror of the C ABI's `AuroraDispatchInfo`. `executedBackend`
+/// is the authoritative record of which backend actually produced pixels;
+/// `selectedBackend` is only a plan.
+public struct AuroraDispatchSnapshot: Sendable {
+    public let requestedBackend: Int32
+    public let selectedBackend: Int32
+    public let executedBackend: Int32
+    public let reason: Int32
+    public let thermal: Int32
+    public let memoryPressure: Int32
+    public let strict: Bool
+    public let fallbackUsed: Bool
+    public let throttled: Bool
+    public let budgetPercent: UInt32
+    public let maxInflight: UInt32
+    public let availableMask: UInt32
+
+    /// Human-readable reason, for diagnostics only.
+    public var reasonName: String {
+        switch reason {
+        case AuroraCABI.reasonSelectedRequested: return "selected_requested"
+        case AuroraCABI.reasonSelectedAutoPriority: return "selected_auto_priority"
+        case AuroraCABI.reasonCpuBaseline: return "cpu_reference_baseline"
+        case AuroraCABI.reasonFallbackUnavailable: return "fallback_unavailable"
+        case AuroraCABI.reasonFallbackThermal: return "fallback_thermal"
+        case AuroraCABI.reasonFallbackMemory: return "fallback_memory"
+        case AuroraCABI.reasonRejectedUnavailable: return "rejected_unavailable"
+        case AuroraCABI.reasonRejectedThermal: return "rejected_thermal"
+        case AuroraCABI.reasonRejectedMemory: return "rejected_memory"
+        default: return "unknown(\(reason))"
+        }
+    }
+}
+
+// MARK: - A/M device family
+
+/// Diagnostic family derived from a real `MTLDevice.name`. This is reporting,
+/// not capability admission: `aurora_portrait_declare_backend` performs that.
+public enum AuroraAppleDeviceFamily: String, Sendable {
+    case a14, a15, a16, a17, a17Pro, a18, a18Pro
+    case m1, m1Pro, m1Max, m1Ultra
+    case m2, m2Pro, m2Max, m2Ultra
+    case m3, m3Pro, m3Max, m3Ultra
+    case m4, m4Pro, m4Max
+    case intelMac
+    case other
+
+    public static func from(deviceName name: String) -> AuroraAppleDeviceFamily {
+        let lower = name.lowercased()
+        let suffix = lower.contains("ultra") ? "Ultra"
+            : lower.contains("max") ? "Max"
+            : lower.contains("pro") ? "Pro"
+            : ""
+        // Match the longest digit sequence first: A17/A18 are two-digit while
+        // M1..M4 are one digit, so "Apple A17 Pro" must not be parsed as A1.
+        let digits = ["17", "18", "14", "15", "16", "4", "3", "2", "1"]
+        if lower.contains("apple") {
+            for digit in digits {
+                if lower.contains("m\(digit)") || lower.contains("a\(digit)") {
+                    let prefix = lower.contains("m\(digit)") ? "m" : "a"
+                    let key = (prefix + digit + suffix).lowercased()
+                    return AuroraAppleDeviceFamily(rawValue: key) ?? .other
+                }
+            }
+            return .other
+        }
+        if lower.contains("intel") || lower.contains("radeon") || lower.contains("geforce") {
+            return .intelMac
+        }
+        return .other
+    }
+
+    public var isAppleSilicon: Bool {
+        switch self {
+        case .intelMac, .other: return false
+        default: return true
+        }
+    }
+
+    /// A11+/Apple silicon is required by the detail histogram's threadgroup atomics.
+    public var supportsThreadgroupAtomics: Bool { isAppleSilicon }
+}
+
+/// Real `MTLDevice` probe + capability declaration. Never infers availability
+/// from an OS name or from this enum.
+public final class AuroraMetalBackend {
+    public let device: MTLDevice
+    public let family: AuroraAppleDeviceFamily
+    public let unifiedMemory: Bool
+    public let deviceName: String
+
+    public init?(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
+        guard let device else { return nil }
+        self.device = device
+        self.deviceName = device.name
+        self.family = AuroraAppleDeviceFamily.from(deviceName: device.name)
+        if #available(iOS 16.0, *) {
+            self.unifiedMemory = device.hasUnifiedMemory
+        } else {
+            self.unifiedMemory = true // all supported iOS devices are unified
+        }
+    }
+
+    /// Reports real Metal capability to the Rust dispatch planner. Always
+    /// returns `true` for a live device; a strict-mode refusal records why.
+    @discardableResult
+    public func declare(on sessionHandle: UInt64, available: Bool = true) -> Int32 {
+        aurora_portrait_declare_backend(
+            sessionHandle, AuroraCABI.backendMetal, available ? 1 : 0
+        )
+    }
+
+    /// A real command queue. MTLCommandQueue is thread-safe; one per backend.
+    public func makeCommandQueue() -> MTLCommandQueue? {
+        device.makeCommandQueue()
+    }
+
+    /// Allocates a shared buffer for an RGBA8 frame, for callers that need to
+    /// stage pixels into a Metal path without going through the C ABI.
+    public func makeFrameBuffer(width: Int, height: Int) -> MTLBuffer? {
+        guard width > 0, height > 0 else { return nil }
+        return device.makeBuffer(
+            length: width * height * 4, options: .storageModeShared
+        )
+    }
 }
 
 // MARK: - Session
@@ -117,6 +281,9 @@ public final class AuroraPortraitSession {
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
         if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
     }
+
+    /// Raw handle for C ABI calls that need it (e.g. capability declaration).
+    public var handleValue: UInt64 { handle }
 
     private func installSystemHooks() {
         // ProcessInfo.thermalState is polled per frame as well; the notification
@@ -155,6 +322,38 @@ public final class AuroraPortraitSession {
         }
         try auroraCheck(code)
         return String(cString: buffer)
+    }
+
+    /// Device-aware backend plan. This asks the Rust planner; it never executes
+    /// pixels and never claims that a planned backend ran.
+    public func selectBackend(
+        preferred: Int32 = AuroraCABI.backendAuto,
+        mode: Int32 = AuroraCABI.modeSessionDefault
+    ) throws -> Int32 {
+        var selected: Int32 = -1
+        let code = aurora_portrait_select_backend(handle, preferred, mode, &selected)
+        try auroraCheck(code)
+        return selected
+    }
+
+    /// Last plan merged with live thermal/memory/budget state.
+    public func lastDispatchInfo() throws -> AuroraDispatchSnapshot {
+        var raw = AuroraDispatchInfo()
+        try auroraCheck(aurora_portrait_last_dispatch_info(handle, &raw))
+        return AuroraDispatchSnapshot(
+            requestedBackend: raw.requested_backend,
+            selectedBackend: raw.selected_backend,
+            executedBackend: raw.executed_backend,
+            reason: raw.reason,
+            thermal: raw.thermal,
+            memoryPressure: raw.memory_pressure,
+            strict: raw.strict != 0,
+            fallbackUsed: raw.fallback_used != 0,
+            throttled: raw.throttled != 0,
+            budgetPercent: raw.budget_percent,
+            maxInflight: raw.max_inflight,
+            availableMask: raw.available_mask
+        )
     }
 
     public func processRGBA(
@@ -217,7 +416,7 @@ public final class AuroraPortraitSession {
                 request.stage_count = UInt32(rawStages.count)
                 request.stages = stageBuffer.baseAddress
                 request.cancel_token = options.cancelToken
-                request.mode = options.strict ? 0 : 1
+                request.mode = options.strict ? AuroraCABI.modeStrict : AuroraCABI.modeAutoFallback
                 let code = aurora_process_rgba8(handle, &request, src, dst)
                 try auroraCheck(code)
                 var receipt = AuroraReceipt()
@@ -306,10 +505,60 @@ public final class AuroraMetalPreviewView: MTKView {
     }
 }
 
+// MARK: - Core ML runner
+
 /// Core ML compute-unit selection. ANE is selected only when the model
 /// explicitly supports it; this does not claim neural-engine execution.
 public enum AuroraCoreMLPolicy {
     public static func computeUnits(allowNeuralEngine: Bool) -> MLComputeUnits {
         allowNeuralEngine ? .all : .cpuAndGPU
+    }
+}
+
+/// Wraps a real `.mlmodelc` loaded through Core ML and keeps configuration
+/// permission separate from device-verified ANE execution.
+public final class AuroraCoreMLRunner {
+    public let model: MLModel
+    public let configuration: MLModelConfiguration
+    public let modelcURL: URL
+
+    /// Configured compute units; `.all` / `.cpuAndNeuralEngine` only *allow*
+    /// ANE, they do not prove it was used.
+    public var configAllowsANE: Bool {
+        switch configuration.computeUnits {
+        case .all, .cpuAndNeuralEngine: return true
+        default: return false
+        }
+    }
+
+    /// Set externally from Instruments / per-node placement evidence.
+    public private(set) var aneExecutionVerified: Bool = false
+
+    public init(modelcURL: URL, allowNeuralEngine: Bool) throws {
+        let config = MLModelConfiguration()
+        config.computeUnits = AuroraCoreMLPolicy.computeUnits(
+            allowNeuralEngine: allowNeuralEngine
+        )
+        let model = try MLModel(contentsOf: modelcURL, configuration: config)
+        self.model = model
+        self.configuration = config
+        self.modelcURL = modelcURL
+    }
+
+    /// Compiles a `.mlmodel` into a system-managed `.mlmodelc` location.
+    /// Compute units are chosen when the compiled model is loaded via `init`.
+    public static func compile(modelURL: URL) throws -> URL {
+        try MLModel.compileModel(at: modelURL)
+    }
+
+    /// Only caller-supplied external evidence can promote ANE verification.
+    public func applyExternalANEEvidence(_ evidence: Bool) {
+        aneExecutionVerified = evidence && configAllowsANE
+    }
+
+    public func predict(
+        using provider: MLDictionaryFeatureProvider
+    ) throws -> MLFeatureProvider {
+        try model.prediction(from: provider)
     }
 }

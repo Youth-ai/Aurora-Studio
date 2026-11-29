@@ -6578,25 +6578,23 @@ fn try_wgpu_effect(
     }
 }
 
-fn fusion_router_backend_requested() -> Option<aurora_portrait::device::Backend> {
-    let raw = std::env::var("AURORA_PORTRAIT_RENDER_BACKEND")
-        .or_else(|_| std::env::var("AURORA_GPU_BACKEND"))
-        .ok()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "cuda" => Some(aurora_portrait::device::Backend::Cuda),
-        "metal" => Some(aurora_portrait::device::Backend::Metal),
-        "hip" | "rocm" => Some(aurora_portrait::device::Backend::Hip),
-        "sycl" | "level_zero" | "ze" => Some(aurora_portrait::device::Backend::Sycl),
-        "vulkan" | "vk" | "wgpu" => Some(aurora_portrait::device::Backend::Vulkan),
-        "dx12" => Some(aurora_portrait::device::Backend::Dx12),
-        "fusion" | "auto_fusion" => Some(aurora_portrait::device::Backend::Cuda),
-        _ => None,
-    }
-}
-
-/// Dispatches unmasked global portrait tone adjustments (`PF30096`, `PF90005`,
-/// `PF90007`) through the process-wide [`FusionRouter`] (`ComputeBackend`),
-/// returning the output image and a standardized [`UnifiedDispatchReceipt`].
+/// FusionRouter routing is unavailable for the masked skin LUT family
+/// (`PF30096`, `PF90005`, `PF90007`).
+///
+/// [`aurora_portrait::compute_backend::PixelStageFusion`] has no skin-mask
+/// input, and none of its `PixelOp` variants reproduce the 512x512 SkinAdjust
+/// atlas sampler used by `apply_cpu_effect`:
+///   * `Whiten` / `Rosy` / `Temperature` are unrelated global formulas. Using
+///     them here applies a **local skin effect to the entire frame**.
+///   * `Lut3D` is a 64^3 trilinear table; the CPU reference uses an 8x8 grid of
+///     64x64 blue-plane tiles with 1/256 fixed-point sub-pixel weights and a
+///     12-bit quantizer. It cannot be proven byte-equivalent to within 1 LSB.
+///
+/// An equivalent operator is therefore absent. This entry point refuses
+/// unconditionally, so the dispatcher falls back to `try_wgpu_effect`,
+/// `try_cuda_effect` and finally `apply_cpu_effect` -- the paths that actually
+/// carry the real LUT and the skin mask. No `UnifiedDispatchReceipt` is ever
+/// emitted for an effect the router did not really execute.
 fn try_fusion_router_effect(
     current: &Image,
     pf: u32,
@@ -6605,48 +6603,8 @@ fn try_fusion_router_effect(
     preferred: Option<aurora_portrait::device::Backend>,
     mode: aurora_portrait::autotune::ExecutionMode,
 ) -> Option<Result<(Image, aurora_portrait::compute_backend::UnifiedDispatchReceipt), String>> {
-    if skin_mask.is_some() || wgpu_forced_cpu() {
-        return None;
-    }
-    let op = match pf {
-        30096 => aurora_portrait::compute_backend::PixelOp::Temperature {
-            warmth: ((degree - 0.5) * 2.0).clamp(-1.0, 1.0),
-            tint: 0.0,
-        },
-        90005 => aurora_portrait::compute_backend::PixelOp::Whiten {
-            strength: degree.clamp(0.0, 1.0),
-        },
-        90007 => aurora_portrait::compute_backend::PixelOp::Rosy {
-            strength: degree.clamp(0.0, 1.0),
-        },
-        _ => return None,
-    };
-    let fusion = match aurora_portrait::compute_backend::PixelStageFusion::from_stages(vec![op]) {
-        Ok(f) => f,
-        Err(err) => return Some(Err(format!("{err}"))),
-    };
-    let mut guard = match aurora_portrait::platform_runtime::global_fusion_router().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    Some(
-        guard
-            .dispatch_pixel_fusion(current, &fusion, mode, preferred)
-            .map(|outcome| {
-                let owner = aurora_portrait::compute_backend::DeviceResourceOwner::new(
-                    outcome.receipt.backend,
-                    0,
-                );
-                let unified = aurora_portrait::platform_runtime::to_unified_receipt(
-                    &outcome.receipt,
-                    &outcome.timing,
-                    owner,
-                    outcome.fallback_reason,
-                );
-                (outcome.image, unified)
-            })
-            .map_err(|err| format!("{err}")),
-    )
+    let _ = (current, pf, degree, skin_mask, preferred, mode);
+    None
 }
 
 fn apply_portrait_effects_with_report_and_inputs_policy(
@@ -8012,54 +7970,8 @@ fn apply_portrait_effects_impl(
                 }
             }
         }
-        if let Some(preferred_fusion) = fusion_router_backend_requested() {
-            if let Some(fusion_result) = try_fusion_router_effect(
-                &current,
-                pf,
-                degree,
-                skin_mask.as_deref(),
-                Some(preferred_fusion),
-                aurora_portrait::autotune::ExecutionMode::AutoFallback,
-            ) {
-                match fusion_result {
-                    Ok((next, receipt)) => {
-                        log::debug!(
-                            "portrait PF{pf} executed via FusionRouter on {:?}: grid={:?} wall_ns={} fallback={:?}",
-                            receipt.owner.backend,
-                            receipt.grid,
-                            receipt.wall_ns,
-                            receipt.fallback_reason
-                        );
-                        current = next;
-                        run.backend = match receipt.owner.backend {
-                            aurora_portrait::device::Backend::Cuda => PortraitBackend::Cuda,
-                            aurora_portrait::device::Backend::Metal => PortraitBackend::Metal,
-                            aurora_portrait::device::Backend::Vulkan
-                            | aurora_portrait::device::Backend::Dx12
-                            | aurora_portrait::device::Backend::Hip
-                            | aurora_portrait::device::Backend::Sycl => PortraitBackend::Wgpu,
-                            _ => PortraitBackend::Cpu,
-                        };
-                        if let Some(fb) = receipt.fallback_reason {
-                            run.fallback_reason = Some(match run.fallback_reason.take() {
-                                Some(previous) => format!("{previous}; FusionRouter: {fb}"),
-                                None => format!("FusionRouter: {fb}"),
-                            });
-                        }
-                        run.skipped = false;
-                        run.executed = true;
-                        report.effects.push(run);
-                        continue;
-                    }
-                    Err(reason) => {
-                        run.fallback_reason = Some(match run.fallback_reason.take() {
-                            Some(previous) => format!("{previous}; FusionRouter: {reason}"),
-                            None => format!("FusionRouter: {reason}"),
-                        });
-                    }
-                }
-            }
-        }
+        // FIX-01: `try_fusion_router_effect` refuses all masked skin LUT
+        // effects; no FusionRouter dispatch or receipt is emitted here.
         let result = apply_cpu_effect(
             &current,
             pf,
@@ -19826,28 +19738,85 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fusion_router_production_route_emits_unified_receipt() {
-        let img = Image::new(
-            8,
-            8,
-            (0..64)
-                .flat_map(|i| [(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255])
-                .collect(),
-        )
-        .unwrap();
-        let res = try_fusion_router_effect(
-            &img,
-            90005,
-            0.5,
-            None,
+    fn fusion_router_fixture() -> Image {
+        Image::new(8, 8, frame(8, 8)).unwrap()
+    }
+
+    fn fusion_router_try(
+        img: &Image,
+        pf: u32,
+        degree: f32,
+        mask: Option<&[u8]>,
+    ) -> Option<Result<(Image, aurora_portrait::compute_backend::UnifiedDispatchReceipt), String>> {
+        try_fusion_router_effect(
+            img,
+            pf,
+            degree,
+            mask,
             Some(aurora_portrait::device::Backend::Cpu),
             aurora_portrait::autotune::ExecutionMode::AutoFallback,
         )
-        .expect("PF90005 unmasked routes via FusionRouter")
-        .expect("CPU AutoFallback succeeds");
-        assert_eq!(res.1.owner.backend, aurora_portrait::device::Backend::Cpu);
-        assert_eq!(res.0.pixels.len(), img.pixels.len());
+    }
+
+    #[test]
+    fn fusion_router_never_routes_skin_effects_without_proven_equivalence() {
+        let img = fusion_router_fixture();
+        let valid = vec![255u8; 64];
+        let short = vec![255u8; 63];
+        let masks: [Option<&[u8]>; 3] = [None, Some(valid.as_slice()), Some(short.as_slice())];
+        for pf in [30096u32, 90005, 90007] {
+            for mask in masks {
+                let label = mask.map(|m| m.len());
+                assert!(
+                    fusion_router_try(&img, pf, 0.9, mask).is_none(),
+                    "PF{pf} with mask {label:?} must fall back to WGPU/CUDA/CPU"
+                );
+            }
+        }
+        assert_eq!(img.pixels, frame(8, 8), "a refusal must not write pixels");
+    }
+
+    #[test]
+    #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
+    fn fusion_router_fallback_keeps_cpu_mask_boundaries_and_lut_parity() {
+        let img = fusion_router_fixture();
+        for pf in [90005u32, 90007, 30096] {
+            for degree in [0.1f32, 0.9] {
+                let masks = [
+                    vec![0u8; 64],
+                    vec![255u8; 64],
+                    vec![128u8; 64],
+                    (0..64).map(|i| [0u8, 64, 128, 255][i % 4]).collect::<Vec<u8>>(),
+                ];
+                assert!(fusion_router_try(&img, pf, degree, None).is_none());
+                for mask in &masks {
+                    // The only sanctioned path is the masked CPU reference.
+                    let reference = match pf {
+                        90005 => apply_skin_whiten(&img, degree, Some(mask)),
+                        90007 => apply_skin_ruddy(&img, degree, Some(mask)),
+                        30096 => apply_skin_temperature(&img, degree, Some(mask)),
+                        _ => unreachable!(),
+                    }
+                    .expect("CPU reference succeeds with real LUT assets");
+                    if mask.iter().all(|&v| v == 0) {
+                        assert_eq!(reference.pixels, img.pixels, "PF{pf} zero mask preserves source");
+                    }
+                    for px in reference.pixels.chunks_exact(4) {
+                        assert_eq!(px[3], 255, "alpha must be untouched");
+                    }
+                    // Determinism: the same masked CPU call on the same source
+                    // is byte-identical; no router formula is involved.
+                    let again = match pf {
+                        90005 => apply_skin_whiten(&img, degree, Some(mask)),
+                        90007 => apply_skin_ruddy(&img, degree, Some(mask)),
+                        30096 => apply_skin_temperature(&img, degree, Some(mask)),
+                        _ => unreachable!(),
+                    }
+                    .unwrap();
+                    assert_eq!(again.pixels, reference.pixels, "PF{pf} CPU reference unstable");
+                }
+            }
+        }
     }
 
     /// R35 §3.2 (`非中性档` row): the shipped order is **not** "no effect".
