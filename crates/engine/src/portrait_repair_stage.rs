@@ -166,6 +166,8 @@ impl RepairModelPlanes {
 struct BoundOutput {
     ticket: u64,
     source_sha256: [u8; 32],
+    source_size: (u32, u32),
+    stage_layer: bool,
     output: RepairOutput,
     plane_sha256: Vec<RepairPlaneSha256>,
 }
@@ -194,6 +196,35 @@ impl RepairProducerInputs {
         source: &Image,
         output: RepairOutput,
     ) -> Result<(), Refusal> {
+        self.insert_bound(ticket, source, output, false)
+    }
+
+    /// A renderer-produced residual or masked layer from the immutable stage frame.
+    pub(crate) fn insert_stage_layer(
+        &mut self,
+        ticket: u64,
+        source: &Image,
+        output: RepairOutput,
+    ) -> Result<(), Refusal> {
+        if !matches!(
+            output,
+            RepairOutput::DarkCircle { .. }
+                | RepairOutput::OilShine { .. }
+                | RepairOutput::LipLine { .. }
+                | RepairOutput::WhiteHair { .. }
+        ) {
+            return Err(Refusal::ValueOutOfRange("repair stage layer"));
+        }
+        self.insert_bound(ticket, source, output, true)
+    }
+
+    fn insert_bound(
+        &mut self,
+        ticket: u64,
+        source: &Image,
+        output: RepairOutput,
+        stage_layer: bool,
+    ) -> Result<(), Refusal> {
         source.validate()?;
         if ticket == 0 {
             return Err(Refusal::ValueOutOfRange("repair job ticket"));
@@ -201,8 +232,12 @@ impl RepairProducerInputs {
         let pf = output.pf();
         let plane_sha256 = repair_output_plane_sha256(&output);
         self.0
-            .insert(pf, bind(ticket, source, output, plane_sha256));
+            .insert(pf, bind(ticket, source, output, plane_sha256, stage_layer));
         Ok(())
+    }
+
+    pub(super) fn is_stage_layer(&self, pf: u32) -> bool {
+        self.0.get(&pf).is_some_and(|row| row.stage_layer)
     }
 
     /// Build a typed `RepairOutput` from same-job model planes and bind it to
@@ -235,7 +270,7 @@ impl RepairProducerInputs {
         if output.pf() != pf {
             return Err(Refusal::ValueOutOfRange("repair producer PF"));
         }
-        let bound = bind(ticket, source, output, plane_sha256);
+        let bound = bind(ticket, source, output, plane_sha256, false);
         let receipt = bound.receipt(pf);
         self.0.insert(pf, bound);
         Ok(receipt)
@@ -253,6 +288,11 @@ impl RepairProducerInputs {
         for (&pf, bound) in &self.0 {
             hash = ints(hash, [u64::from(pf), bound.ticket]);
             hash = bytes(hash, &bound.source_sha256);
+            hash = ints(hash, [
+                u64::from(bound.source_size.0),
+                u64::from(bound.source_size.1),
+                u64::from(bound.stage_layer),
+            ]);
             for plane in &bound.plane_sha256 {
                 hash = bytes(fnv1a64(hash, plane.name.as_bytes()), &plane.sha256);
             }
@@ -325,10 +365,13 @@ fn bind(
     source: &Image,
     output: RepairOutput,
     plane_sha256: Vec<RepairPlaneSha256>,
+    stage_layer: bool,
 ) -> BoundOutput {
     BoundOutput {
         ticket,
-        source_sha256: sha256_32(&source.pixels),
+        source_sha256: super::portrait_face_input_stage::frame_digest(source),
+        source_size: (source.width, source.height),
+        stage_layer,
         output,
         plane_sha256,
     }
@@ -700,10 +743,11 @@ pub(super) fn apply(
     degree: f32,
     job_id: Option<u64>,
     inputs: Option<&RepairProducerInputs>,
+    stage_sha256: Option<[u8; 32]>,
 ) -> Result<Option<Image>, Refusal> {
     source.validate()?;
     check_degree01(degree, "repair UI")?;
-    check_repair_source_binding(source, pf, job_id, inputs)?;
+    check_repair_source_binding(source, pf, job_id, inputs, stage_sha256)?;
     if degree == 0.0 || (pf == 90131 && degree <= 0.001) {
         return Ok(None);
     }
@@ -785,6 +829,7 @@ fn check_repair_source_binding(
     pf: u32,
     job_id: Option<u64>,
     inputs: Option<&RepairProducerInputs>,
+    stage_sha256: Option<[u8; 32]>,
 ) -> Result<(), Refusal> {
     let Some(bound) = inputs.and_then(|inputs| inputs.0.get(&pf)) else {
         return Ok(());
@@ -792,7 +837,13 @@ fn check_repair_source_binding(
     if bound.ticket == 0 || job_id != Some(bound.ticket) {
         return Err(Refusal::ValueOutOfRange("repair job ticket"));
     }
-    if bound.source_sha256 != sha256_32(&source.pixels) {
+    if bound.source_size != (source.width, source.height) {
+        return Err(Refusal::ShapeMismatch("repair source frame"));
+    }
+    let digest = stage_sha256
+        .filter(|_| bound.stage_layer)
+        .unwrap_or_else(|| sha256_32(&source.pixels));
+    if bound.source_sha256 != digest {
         return Err(Refusal::ValueOutOfRange("repair source frame SHA256"));
     }
     Ok(())

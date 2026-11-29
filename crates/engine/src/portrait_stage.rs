@@ -6827,6 +6827,9 @@ fn apply_portrait_effects_impl(
     };
     // Producer payloads refer to the stage entry frame. Resolve its digest
     // before any effect changes pixels, including for callers without a cached SHA.
+    let repair_uses_stage_frame = |pf| {
+        inputs.receipt.is_some() && inputs.repairs.is_some_and(|rows| rows.is_stage_layer(pf))
+    };
     let needs_stage_digest = effects.iter().any(|&(pf, degree)| {
         degree != 0.0
             && ((inputs.slim.is_some()
@@ -6834,6 +6837,7 @@ fn apply_portrait_effects_impl(
                 || (inputs.face_geometry.is_some() && portrait_face_stage::pair(pf).is_some())
                 || (inputs.historical_tone.is_some() && portrait_historical_tone::supports(pf))
                 || (inputs.historical_skin.is_some() && portrait_historical_skin::PFS.contains(&pf))
+                || repair_uses_stage_frame(pf)
                 || portrait_plump_stage::supports(pf))
     });
     let stage_sha256 = needs_stage_digest.then(|| {
@@ -7539,7 +7543,23 @@ fn apply_portrait_effects_impl(
             continue;
         }
         if repair_stage::PFS.contains(&pf) {
-            match repair_stage::apply(&current, pf, degree, inputs.job_id(), inputs.repairs) {
+            let layer_sha256 = if repair_uses_stage_frame(pf) && degree > 0.0 && degree <= 1.0 {
+                if report.effects.iter().any(|effect| {
+                    effect.executed
+                        && (effect_reprojects_frame(effect.pf)
+                            || matches!(effect.pf, 21076 | 30026 | 90034)
+                            || portrait_plump_stage::supports(effect.pf))
+                }) {
+                    Err(Refusal::ValueOutOfRange("repair stage layer geometry"))
+                } else {
+                    Ok(stage_sha256)
+                }
+            } else {
+                Ok(None)
+            };
+            match layer_sha256.and_then(|sha| {
+                repair_stage::apply(&current, pf, degree, inputs.job_id(), inputs.repairs, sha)
+            }) {
                 Ok(Some(next)) => {
                     current = next;
                     run.skipped = false;
@@ -14080,6 +14100,175 @@ mod tests {
             stale_report.effects[1].refusal,
             Some(Refusal::ValueOutOfRange("historical tone frame digest"))
         );
+    }
+
+    #[test]
+    fn renderer_repair_stage_layer_composes_after_color_but_rejects_stale_inputs() {
+        let (source, mut tone) = portrait_historical_tone::tests::fixture();
+        let masks = PortraitMasks::default();
+        let params = BTreeMap::from([("pc:30009".to_owned(), 0.8), ("pc:90080".to_owned(), 0.5)]);
+        let mut pixels = source.pixels.clone();
+        let receipt = PortraitJobReceipt::from_renderer_receipt(
+            &pixels,
+            source.width,
+            source.height,
+            NormRect::FULL,
+            &params,
+            &masks,
+        );
+        tone.get_mut(&30009).unwrap().ticket = receipt.job_id();
+        let preceding = portrait_historical_tone::apply(
+            &source,
+            Some(receipt.job_id()),
+            30009,
+            0.8,
+            Some(&tone),
+            [0.0; 2],
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(preceding.pixels, source.pixels);
+
+        let effect_rgb = vec![40, 70, 80, 250, 250, 250];
+        let mask = vec![255, 0];
+        let expected = aurora_portrait::kernels::skin_color::oil_shine_mask_blend(
+            &preceding,
+            &effect_rgb,
+            &mask,
+            0.5,
+        )
+        .unwrap();
+        assert_ne!(expected.pixels, preceding.pixels);
+        assert_eq!(&expected.pixels[3..], &preceding.pixels[3..]);
+        let render = |pixels: &mut Vec<u8>, repairs: &RepairProducerInputs| {
+            let mut inputs = PortraitJobInputs::from_renderer_receipt(receipt, &masks);
+            inputs.historical_tone = Some(&tone);
+            inputs.repairs = Some(repairs);
+            apply_portrait_effects_with_report_and_inputs(
+                pixels,
+                source.width,
+                source.height,
+                NormRect::FULL,
+                &params,
+                &inputs,
+            )
+        };
+        let output = || RepairOutput::OilShine {
+            effect_rgb: effect_rgb.clone(),
+            mask: mask.clone(),
+        };
+        let mut repairs = RepairProducerInputs::default();
+        repairs
+            .insert_stage_layer(receipt.job_id(), &source, output())
+            .unwrap();
+        let report = render(&mut pixels, &repairs);
+        assert!(report.effects.iter().all(|row| row.executed));
+        assert_eq!(pixels, expected.pixels);
+
+        pixels.clone_from(&source.pixels);
+        repairs
+            .insert(receipt.job_id(), &preceding, output())
+            .unwrap();
+        let report = render(&mut pixels, &repairs);
+        assert!(report.effects.iter().all(|row| row.executed));
+        assert_eq!(pixels, expected.pixels);
+
+        let reshaped = Image::new(1, 2, source.pixels.clone()).unwrap();
+        for (bound, ticket, exact, refusal) in [
+            (
+                &preceding,
+                receipt.job_id(),
+                false,
+                Refusal::ValueOutOfRange("repair source frame SHA256"),
+            ),
+            (
+                &source,
+                receipt.job_id(),
+                true,
+                Refusal::ValueOutOfRange("repair source frame SHA256"),
+            ),
+            (
+                &source,
+                receipt.job_id() ^ 1,
+                false,
+                Refusal::ValueOutOfRange("repair job ticket"),
+            ),
+            (
+                &reshaped,
+                receipt.job_id(),
+                false,
+                Refusal::ShapeMismatch("repair source frame"),
+            ),
+        ] {
+            pixels.clone_from(&source.pixels);
+            if exact {
+                repairs.insert(ticket, bound, output()).unwrap();
+            } else {
+                repairs.insert_stage_layer(ticket, bound, output()).unwrap();
+            }
+            let report = render(&mut pixels, &repairs);
+            assert!(report.effects[0].executed);
+            assert_eq!(report.effects[1].refusal, Some(refusal));
+            assert_eq!(pixels, preceding.pixels);
+        }
+    }
+
+    #[test]
+    fn renderer_repair_stage_layer_rejects_prior_warp_even_on_identical_pixels() {
+        use aurora_portrait::kernels::double_chin;
+
+        let source = Image::solid(2, 1, [70, 80, 90, 121]);
+        let mut pixels = source.pixels.clone();
+        let masks = PortraitMasks::default();
+        let params = BTreeMap::from([("pc:90034".to_owned(), 1.0), ("pc:90080".to_owned(), 0.5)]);
+        let receipt = PortraitJobReceipt::from_renderer_receipt(
+            &pixels,
+            source.width,
+            source.height,
+            NormRect::FULL,
+            &params,
+            &masks,
+        );
+        let mut repairs = RepairProducerInputs::default();
+        repairs
+            .insert(
+                receipt.job_id(),
+                &source,
+                RepairOutput::DoubleChin {
+                    field: vec![[1.0, 0.0], [-1.0, 0.0]],
+                    mode: double_chin::Mode::Flow,
+                    scale: 1.0,
+                },
+            )
+            .unwrap();
+        repairs
+            .insert_stage_layer(
+                receipt.job_id(),
+                &source,
+                RepairOutput::OilShine {
+                    effect_rgb: vec![40; 6],
+                    mask: vec![255; 2],
+                },
+            )
+            .unwrap();
+        let mut inputs = PortraitJobInputs::from_renderer_receipt(receipt, &masks);
+        inputs.repairs = Some(&repairs);
+        let report = apply_portrait_effects_with_report_and_inputs(
+            &mut pixels,
+            source.width,
+            source.height,
+            NormRect::FULL,
+            &params,
+            &inputs,
+        );
+        assert_eq!(report.effects[0].pf, 90034);
+        assert!(report.effects[0].executed);
+        assert_eq!(report.effects[1].pf, 90080);
+        assert_eq!(
+            report.effects[1].refusal,
+            Some(Refusal::ValueOutOfRange("repair stage layer geometry")),
+        );
+        assert_eq!(pixels, source.pixels);
     }
 
     #[test]

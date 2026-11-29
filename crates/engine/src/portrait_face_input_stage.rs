@@ -1216,7 +1216,7 @@ impl FaceInputBundle {
                 let _ = producer
                     .repairs
                     .get_or_insert_default()
-                    .insert(self.job_id, source, output);
+                    .insert_stage_layer(self.job_id, source, output);
             }
         }
         if want_90116 {
@@ -1240,7 +1240,7 @@ impl FaceInputBundle {
                     let _ = producer
                         .repairs
                         .get_or_insert_default()
-                        .insert(self.job_id, source, output);
+                        .insert_stage_layer(self.job_id, source, output);
                 }
             }
         }
@@ -1257,7 +1257,7 @@ impl FaceInputBundle {
                     let _ = producer
                         .repairs
                         .get_or_insert_default()
-                        .insert(self.job_id, source, output);
+                        .insert_stage_layer(self.job_id, source, output);
                 }
             }
         }
@@ -1442,7 +1442,7 @@ impl FaceInputBundle {
                     let _ = producer
                         .repairs
                         .get_or_insert_default()
-                        .insert(self.job_id, source, out);
+                        .insert_stage_layer(self.job_id, source, out);
                 }
             }
         }
