@@ -82,6 +82,27 @@ pub struct UserTab {
     pub panels: Vec<String>,
 }
 
+/// A tool panel floated over the window, Adobe style: it stays on screen
+/// across stages and tabs and takes no room in the sidebar. Coordinates are
+/// window pixels of its top-left corner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloatingPanel {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Default for FloatingPanel {
+    fn default() -> Self {
+        // Past the right edge: placement pulls it in to sit along the right
+        // side of whatever window it is shown in, clear of the left sidebar.
+        Self { id: String::new(), x: 99_999.0, y: 120.0, w: 300.0, h: 360.0 }
+    }
+}
+
 /// One arrangement of the window: where the tools are, which tabs show, which
 /// browser, and how large things are.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +125,8 @@ pub struct WorkspaceLayout {
     pub pinned_panels: Vec<String>,
     /// The user's own tool tabs, in the order they were made.
     pub user_tabs: Vec<UserTab>,
+    /// Panels floated over the window, back to front.
+    pub floating: Vec<FloatingPanel>,
     /// The tab strip shows each tab's name under its icon.
     pub tab_labels: bool,
     pub tab: String,
@@ -130,6 +153,7 @@ impl Default for WorkspaceLayout {
             panel_order: Default::default(),
             pinned_panels: Vec::new(),
             user_tabs: Vec::new(),
+            floating: Vec::new(),
             tab_labels: false,
             tab: "Exposure".into(),
             inspector_width: 320.0,

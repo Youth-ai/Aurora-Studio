@@ -71,3 +71,19 @@ pub fn render_panel(id: &str, state: &Entity<AppState>, window: &mut Window, cx:
         .or_else(|| metadata::panel(id, state, window, cx))
         .or_else(|| output::panel(id, state, window, cx))
 }
+
+/// The static id of a panel that can float over the window: any panel the
+/// Quick and user tabs take, plus Nodes, which is wanted in view while working
+/// elsewhere.
+pub fn floatable(id: &str) -> Option<&'static str> {
+    if id == "nodes" { Some("nodes") } else { tab_panel(id) }
+}
+
+/// Renders a floating panel by id.
+pub fn render_floating(id: &str, state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    use gpui_kit::IntoElement as _;
+    match id {
+        "nodes" => Some(layers::node_panel(state, window, cx).into_any_element()),
+        _ => render_panel(id, state, window, cx),
+    }
+}
