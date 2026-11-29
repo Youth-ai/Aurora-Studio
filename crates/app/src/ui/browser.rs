@@ -68,11 +68,75 @@ pub struct Browser {
     search: Entity<InputState>,
     scroll: VirtualListScrollHandle,
     width: f32,
+    height: f32,
+    /// The current image the grid last kept in view, so a new one is scrolled to.
+    shown_current: Option<ImageId>,
+    /// Set by a zoom: keeps the current image centered while cells resize.
+    zoom_anchor: bool,
+    /// Cells sliding along their rows after the column count changed.
+    reflow: super::grid_reflow::Reflow,
     last_snapshot: Option<BrowserSnapshot>,
     _subs: Vec<Subscription>,
 }
 
+/// Smallest grid cell; the largest is one photo filling the grid.
+pub const GRID_MIN: f32 = 80.0;
+/// Space a grid cell needs around its image: padding, name and rating rows.
+const CELL_PAD_W: f32 = 8.0;
+const CELL_PAD_H: f32 = 34.0;
+/// Space under each grid row, between its names and the next row's photos.
+const CELL_BOTTOM: f32 = 4.0;
+
+fn grid_columns(width: f32, thumb: f32) -> usize {
+    ((width - 16.0) / (thumb + CELL_PAD_W)).floor().max(1.0) as usize
+}
+
+/// Height of each grid row: its tallest photo (a square slot while a thumbnail
+/// is still loading) plus the cell's padding and name rows.
+fn grid_row_heights(ids: &[ImageId], per_row: usize, thumb: f32, photo_h: impl Fn(ImageId) -> Option<f32>) -> Vec<f32> {
+    let slot = thumb - 8.0;
+    ids.chunks(per_row.max(1))
+        .map(|row| row.iter().map(|id| photo_h(*id).unwrap_or(slot)).fold(0.0, f32::max) + 8.0 + CELL_PAD_H + CELL_BOTTOM)
+        .collect()
+}
+
+/// The cell size at which one photo fills a grid of this size.
+fn grid_fill(width: f32, height: f32, aspect: f32) -> f32 {
+    let (w, h) = (width - 16.0 - CELL_PAD_W, height - CELL_PAD_H - 16.0);
+    // The cell is a square slot the photo fits inside: a landscape frame fills
+    // the width before the height, a portrait one the height before the width.
+    let side = if aspect >= 1.0 { w.min(h * aspect) } else { h.min(w / aspect) };
+    side.max(GRID_MIN)
+}
+
+/// One Ctrl+wheel step: the cell grows or shrinks by a ratio, so each notch
+/// feels the same at any size.
+fn zoomed(size: f32, wheel_px: f32, fill: f32) -> f32 {
+    wheel_zoom(size.min(fill), wheel_px, GRID_MIN, fill)
+}
+
+/// Scales `size` by Ctrl+wheel travel within `min..=max`; shared with the import grid.
+pub fn wheel_zoom(size: f32, wheel_px: f32, min: f32, max: f32) -> f32 {
+    (size * (wheel_px / 360.0).exp()).clamp(min, max)
+}
+
 impl Browser {
+    /// The largest grid cell: the current photo filling the grid on its own.
+    fn fill(&self, cx: &gpui_kit::App) -> f32 {
+        let s = self.state.read(cx);
+        let aspect = s.library.current.and_then(|id| s.preview_state.thumbs.get(&id)).map_or(1.0, |t| {
+            let size = t.size(0);
+            size.width.0.max(1) as f32 / size.height.0.max(1) as f32
+        });
+        grid_fill(self.width, self.height, aspect)
+    }
+
+    /// Images per grid row as laid out now; `None` outside the grid.
+    pub fn grid_row_len(&self, cx: &gpui_kit::App) -> Option<usize> {
+        let s = self.state.read(cx);
+        (s.prefs.view.browser == BrowserMode::Grid).then(|| grid_columns(self.width, s.prefs.view.thumb_size.min(self.fill(cx))))
+    }
+
     pub fn new(state: &Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("Search name or keyword", "搜索文件名或关键词")));
         let initial_snap = BrowserSnapshot::from_state(state.read(cx));
@@ -101,6 +165,10 @@ impl Browser {
             search,
             scroll: VirtualListScrollHandle::new(),
             width: 800.0,
+            height: 600.0,
+            shown_current: None,
+            zoom_anchor: false,
+            reflow: Default::default(),
             last_snapshot: Some(initial_snap),
             _subs: subs,
         }
@@ -115,6 +183,7 @@ impl Browser {
         let sort = s.sort;
         let desc = s.sort_desc;
         let thumb = s.prefs.view.thumb_size;
+        let fill = self.fill(cx);
         let (st1, st2, st3, st4, st5) = (self.state.clone(), self.state.clone(), self.state.clone(), self.state.clone(), self.state.clone());
         let sorts = vec![
             (SortKey::Name, t("Name", "名称").into()),
@@ -194,7 +263,7 @@ impl Browser {
                     // Label (64) + value (46) + padding and gaps take ~150 px, so
                     // anything near that leaves the track no width to drag.
                     div().w(px(250.0)).flex_shrink_0().child(
-                        crate::widgets::ParamSlider::new("thumb-size", t("Size", "大小"), thumb, 80.0, 320.0)
+                        crate::widgets::ParamSlider::new("thumb-size", t("Size", "大小"), thumb.min(fill), GRID_MIN, fill.max(GRID_MIN + 1.0))
                             .compact_label()
                             .on_change(move |v, _, cx| {
                                 st5.update(cx, |s, cx| {
@@ -210,6 +279,32 @@ impl Browser {
 }
 
 /// One thumbnail cell.
+/// A cell leaving a grid row during a reflow: the photo and its name only,
+/// drawn at `x` in the row and fading with `opacity`.
+fn ghost_cell(image: std::sync::Arc<gpui_kit::RenderImage>, name: SharedString, box_size: f32, x: f32, opacity: f32) -> impl IntoElement {
+    let (w, h) = fit(&image, box_size - 8.0);
+    v_flex()
+        .absolute()
+        .left(px(x))
+        .bottom(px(CELL_BOTTOM))
+        .w(px(box_size))
+        .p(px(4.0))
+        .gap_1()
+        .items_center()
+        .opacity(opacity)
+        .child(img(image).w(px(w)).h(px(h)).rounded(px(2.0)).border_1().border_color(hexa(0x000000, 0.6)))
+        .child(div().h(px(12.0)))
+        .child(div().w_full().text_center().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(10.0)).child(name))
+}
+
+/// The size of an image fitted into a `side` x `side` slot at its own aspect ratio.
+fn fit(data: &gpui_kit::RenderImage, side: f32) -> (f32, f32) {
+    let size = data.size(0);
+    let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
+    let k = (side / w).min(side / h);
+    (w * k, h * k)
+}
+
 fn cell(
     state: &Entity<AppState>,
     info: &ImageInfo,
@@ -229,8 +324,22 @@ fn cell(
     let cur_t = crate::motion::toggle(crate::motion::key(&key, "cur"), current, crate::motion::QUICK, window, cx);
     let s = state.read(cx);
     let id = info.id;
-    let thumb = s.preview_state.thumbs.get(&id).cloned();
+    // Past the thumbnail's own resolution, the current image shows its
+    // full preview instead, so a grid zoomed to one photo stays sharp.
+    let big = box_size * window.scale_factor() > 380.0;
+    let thumb = s
+        .preview_state
+        .preview
+        .frame
+        .as_ref()
+        .filter(|f| big && f.image_id == id)
+        .map(|f| f.image.clone())
+        .or_else(|| s.preview_state.thumbs.get(&id).cloned());
     let thumb_failed = thumb.is_none() && s.thumb_failed.contains(&id);
+    // A landscape photo gets a shorter cell rather than empty space in a square
+    // one, so the cell's highlight and the name hug the picture.
+    let fit_size = thumb.as_ref().map(|t| fit(t, box_size - 8.0));
+    let slot_h = fit_size.map_or(box_size - 8.0, |(_, h)| h);
     let eyes_closed = s.eyes.get(&id).map(|r| r.closed).filter(|n| *n > 0);
     let edited = info.has_adjustments;
     let offline = crate::state::files::is_offline(&info.path);
@@ -250,7 +359,6 @@ fn cell(
     let tip_name = name.clone();
     v_flex()
         .id(SharedString::from(format!("thumb-{}", id.0)))
-        .tooltip(move |window, cx| Tooltip::new(tip_name.clone()).build(window, cx))
         // Dropping images here puts them in front of this one (custom order).
         .drag_over::<crate::ui::collections::DraggedImages>(move |d, _, _, _| d.border_l_2().border_color(accent))
         .on_drop(move |d: &crate::ui::collections::DraggedImages, _, cx| {
@@ -288,7 +396,7 @@ fn cell(
             div()
                 .relative()
                 .w_full()
-                .h(px(box_size - 8.0))
+                .h(px(slot_h))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -301,9 +409,11 @@ fn cell(
                             .items_center()
                             .justify_center()
                             .child(
+                                // Sized to the photo, so its frame and the current
+                                // image's outline hug the picture, not the square slot.
                                 img(img_data)
-                                    .max_w_full()
-                                    .max_h_full()
+                                    .w(px(fit_size.map_or(0.0, |(w, _)| w)))
+                                    .h(px(slot_h))
                                     .object_fit(ObjectFit::Contain)
                                     .rounded(px(2.0))
                                     .border_1()
@@ -424,7 +534,11 @@ fn cell(
                         .child(Icon::new(IconName::Star).size(px(9.0)))
                         .child(format!("{rating}"))
                 });
+            // The full name shows on hovering the name itself, not the whole cell:
+            // a tooltip over the photo would sit on top of its context menu.
             let label = div()
+                .id(SharedString::from(format!("thumb-name-{}", id.0)))
+                .tooltip(move |window, cx| Tooltip::new(tip_name.clone()).build(window, cx))
                 .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -623,6 +737,39 @@ mod tests {
         let none = heif_tip(&aurora_engine::HeifInfo::default());
         assert!(none.contains('0'), "{none}");
     }
+
+    #[test]
+    fn grid_rows_take_the_height_of_their_tallest_photo() {
+        use aurora_engine::ImageId;
+        let ids: Vec<ImageId> = (0..5).map(ImageId).collect();
+        // 0, 1 landscape; 2 portrait; 3 still loading; 4 landscape.
+        let h = |id: ImageId| match id.0 {
+            2 => Some(192.0),
+            3 => None,
+            _ => Some(128.0),
+        };
+        let pad = 8.0 + super::CELL_PAD_H + super::CELL_BOTTOM;
+        assert_eq!(super::grid_row_heights(&ids, 2, 200.0, h), vec![128.0 + pad, 192.0 + pad, 128.0 + pad]);
+        assert_eq!(super::grid_row_heights(&ids, 3, 200.0, h), vec![192.0 + pad, 192.0 + pad]);
+    }
+
+    #[test]
+    fn grid_zoom_steps_by_ratio_and_stops_at_one_photo() {
+        let fill = super::grid_fill(1200.0, 700.0, 1.0);
+        assert_eq!(fill, 700.0 - super::CELL_PAD_H - 16.0);
+        // A 3:2 landscape frame grows past the grid's height until it fills
+        // the width or the height, whichever comes first; a 2:3 portrait stops
+        // at the height.
+        assert_eq!(super::grid_fill(1200.0, 700.0, 1.5), (700.0 - super::CELL_PAD_H - 16.0) * 1.5);
+        assert_eq!(super::grid_fill(1200.0, 900.0, 1.5), 1200.0 - 16.0 - super::CELL_PAD_W);
+        assert_eq!(super::grid_fill(1200.0, 700.0, 2.0 / 3.0), fill);
+        assert_eq!(super::grid_columns(1200.0, fill), 1);
+        let up = super::zoomed(200.0, 360.0, fill);
+        let down = super::zoomed(up, -360.0, fill);
+        assert!((down - 200.0).abs() < 0.01, "{down}");
+        assert_eq!(super::zoomed(600.0, 10_000.0, fill), fill);
+        assert_eq!(super::zoomed(100.0, -10_000.0, fill), super::GRID_MIN);
+    }
 }
 
 impl Render for Browser {
@@ -641,10 +788,12 @@ impl Render for Browser {
         let width_probe = {
             let this = this.clone();
             move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _: &mut Window, cx: &mut gpui_kit::App| {
-                let w = f32::from(bounds.size.width);
-                if (this.read(cx).width - w).abs() > 1.0 {
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let b = this.read(cx);
+                if (b.width - w).abs() > 1.0 || (b.height - h).abs() > 1.0 {
                     this.update(cx, |b, cx| {
                         b.width = w;
+                        b.height = h;
                         cx.notify();
                     });
                 }
@@ -673,21 +822,70 @@ impl Render for Browser {
                 .into_any_element()
             }
             BrowserMode::Grid => {
-                let cell_w = thumb + 8.0;
-                let per_row = ((self.width - 16.0) / cell_w).floor().max(1.0) as usize;
-                let rows = count.div_ceil(per_row);
-                let row_h = thumb + 30.0;
-                let sizes = Rc::new(vec![size(px(self.width), px(row_h)); rows]);
+                // Zooming springs to the new size; the largest fills the grid with one photo.
+                let fill = self.fill(cx);
+                let target = thumb.min(fill);
+                let thumb = crate::motion::value(crate::motion::key("browser", "grid-size"), target, crate::motion::GLIDE, window, cx);
+                let per_row = grid_columns(self.width, thumb);
+                // Each row is as tall as its tallest photo, so a row of landscape
+                // frames is not spaced out like a row of portraits.
+                let row_heights = {
+                    let s = self.state.read(cx);
+                    grid_row_heights(&ids, per_row, thumb, |id| s.preview_state.thumbs.get(&id).map(|t| fit(t, thumb - 8.0).1))
+                };
+                // Center the block of columns; the space left over sits on both
+                // sides, and glides when a column comes or goes.
+                let inset = 8.0 + ((self.width - 16.0 - per_row as f32 * (thumb + CELL_PAD_W)) / 2.0).max(0.0);
+                let inset = crate::motion::value(crate::motion::key("browser", "grid-inset"), inset, crate::motion::GLIDE, window, cx);
+                // Keep the current image in view: centered while a zoom settles,
+                // and scrolled to (only if off screen) when it changes.
+                let current = self.state.read(cx).library.current;
+                // A new column count slides cells along their rows; see `grid_reflow`.
+                self.reflow.update(&ids, per_row, current, std::time::Instant::now());
+                if self.reflow.active() {
+                    window.request_animation_frame();
+                }
+                let pitch = thumb + CELL_PAD_W;
+                let row_of = current.and_then(|c| ids.iter().position(|i| *i == c)).map(|i| i / per_row);
+                if let Some(row) = row_of {
+                    if self.zoom_anchor {
+                        self.scroll.scroll_to_item(row, gpui_kit::ScrollStrategy::Center);
+                    } else if self.shown_current != current {
+                        self.scroll.scroll_to_item(row, gpui_kit::ScrollStrategy::Nearest);
+                    }
+                }
+                self.shown_current = current;
+                if (thumb - target).abs() < 0.5 {
+                    self.zoom_anchor = false;
+                }
+                let sizes = Rc::new(row_heights.iter().map(|h| size(px(self.width), px(*h))).collect::<Vec<_>>());
                 let ids = ids.clone();
                 v_virtual_list(this.clone(), "grid", sizes, move |b, range, window, cx| {
                     range
                         .map(|r| {
                             let start = r * per_row;
                             let end = (start + per_row).min(ids.len());
-                            h_flex().px_2().gap_2().children((start..end).filter_map(|i| {
-                                let info = b.state.read(cx).info(ids[i])?.clone();
-                                Some(cell(&b.state, &info, thumb, true, window, cx))
-                            }))
+                            let now = std::time::Instant::now();
+                            // Cells of different heights line up on their name rows.
+                            h_flex()
+                                .relative()
+                                .h_full()
+                                .items_end()
+                                .pl(px(inset))
+                                .pb(px(CELL_BOTTOM))
+                                .gap_2()
+                                .children((start..end).filter_map(|i| {
+                                    let info = b.state.read(cx).info(ids[i])?.clone();
+                                    let shift = b.reflow.offset(info.id, now) * pitch;
+                                    Some(div().relative().left(px(shift)).child(cell(&b.state, &info, thumb, true, window, cx)))
+                                }))
+                                // Cells pushed out of this row slide off its end.
+                                .children(b.reflow.ghosts_in(r, now).filter_map(|(id, col, opacity)| {
+                                    let s = b.state.read(cx);
+                                    let name: SharedString = s.info(id)?.file_name.clone().into();
+                                    let image = s.preview_state.thumbs.get(&id)?.clone();
+                                    Some(ghost_cell(image, name, thumb, inset + col * pitch, opacity))
+                                }))
                         })
                         .collect()
                 })
@@ -745,6 +943,47 @@ impl Render for Browser {
                         ))
                     })
                     .on_prepaint(width_probe)
+                    .when(mode == BrowserMode::Grid && count > 0, |d| {
+                        // Ctrl+wheel (Cmd on macOS) and a trackpad pinch zoom the
+                        // grid. Taken in the capture phase, before the list scrolls.
+                        let fill = self.fill(cx);
+                        let (st, this) = (self.state.clone(), cx.entity());
+                        let (st_pinch, this_pinch) = (self.state.clone(), cx.entity());
+                        d.child(
+                            gpui_kit::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let (st, this) = (st.clone(), this.clone());
+                                    window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                                        if phase != gpui_kit::DispatchPhase::Capture || !bounds.contains(&e.position) || !e.modifiers.secondary(cx) {
+                                            return;
+                                        }
+                                        let dy = f32::from(e.delta.pixel_delta(px(40.0)).y);
+                                        if dy.abs() < 0.01 {
+                                            return;
+                                        }
+                                        this.update(cx, |b, _| b.zoom_anchor = true);
+                                        st.update(cx, |s, cx| {
+                                            s.prefs.view.thumb_size = zoomed(s.prefs.view.thumb_size, dy, fill);
+                                            cx.notify();
+                                        });
+                                        cx.stop_propagation();
+                                    });
+                                },
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                        .on_pinch(move |e: &gpui_kit::PinchEvent, _, cx| {
+                            this_pinch.update(cx, |b, _| b.zoom_anchor = true);
+                            st_pinch.update(cx, |s, cx| {
+                                s.prefs.view.thumb_size = (s.prefs.view.thumb_size.min(fill) * (1.0 + e.delta)).clamp(GRID_MIN, fill);
+                                cx.notify();
+                            });
+                        })
+                    })
                     .when(count == 0, |d| {
                         let st = self.state.clone();
                         d.child(div().absolute().top_0().left_0().size_full().child(crate::motion::enter(

@@ -13771,7 +13771,7 @@ mod tests {
 
     #[test]
     fn pf205_same_frame_gate_rejects_foreign_or_stale_tickets() {
-        let (source, slim) = crate::portrait_slim_stage::tests::fixture();
+        let (source, slim) = super::portrait_slim_stage::tests::fixture();
         let group = face_mesh_group(205).expect("PF205 mesh group");
         let digest = sha256_32(&source.pixels);
         assert_eq!(slim.source_sha256, digest, "fixture must carry this frame");
@@ -14219,9 +14219,10 @@ mod tests {
 
     #[test]
     fn renderer_repair_stage_layer_composes_after_color_but_rejects_stale_inputs() {
-        let (source, mut tone) = portrait_historical_tone::tests::fixture();
+        let source = Image::new(2, 1, vec![132, 116, 104, 27, 160, 100, 70, 81]).unwrap();
         let masks = PortraitMasks::default();
-        let params = BTreeMap::from([("pc:30009".to_owned(), 0.8), ("pc:90080".to_owned(), 0.5)]);
+        // PF5 (order 0) precedes PF90080 (order 17) in `effect_order`.
+        let params = BTreeMap::from([("pc:5".to_owned(), 1.0), ("pc:90080".to_owned(), 0.5)]);
         let mut pixels = source.pixels.clone();
         let receipt = PortraitJobReceipt::from_renderer_receipt(
             &pixels,
@@ -14231,16 +14232,12 @@ mod tests {
             &params,
             &masks,
         );
-        tone.get_mut(&30009).unwrap().ticket = receipt.job_id();
-        let preceding = portrait_historical_tone::apply(
+        let residual_rgb = vec![15.0_f32, 20.0, -10.0, 0.0, 0.0, 0.0];
+        let preceding = aurora_portrait::kernels::eye_bag::compose_image_pf5(
             &source,
-            Some(receipt.job_id()),
-            30009,
-            0.8,
-            Some(&tone),
-            [0.0; 2],
+            &residual_rgb,
+            aurora_portrait::kernels::eye_bag::BlendMode::Vendor,
         )
-        .unwrap()
         .unwrap();
         assert_ne!(preceding.pixels, source.pixels);
 
@@ -14257,7 +14254,6 @@ mod tests {
         assert_eq!(&expected.pixels[3..], &preceding.pixels[3..]);
         let render = |pixels: &mut Vec<u8>, repairs: &RepairProducerInputs| {
             let mut inputs = PortraitJobInputs::from_renderer_receipt(receipt, &masks);
-            inputs.historical_tone = Some(&tone);
             inputs.repairs = Some(repairs);
             apply_portrait_effects_with_report_and_inputs(
                 pixels,
@@ -14268,11 +14264,23 @@ mod tests {
                 &inputs,
             )
         };
+        let insert_preceding = |repairs: &mut RepairProducerInputs| {
+            repairs
+                .insert(
+                    receipt.job_id(),
+                    &source,
+                    RepairOutput::DarkCircle {
+                        residual_rgb: residual_rgb.clone(),
+                    },
+                )
+                .unwrap();
+        };
         let output = || RepairOutput::OilShine {
             effect_rgb: effect_rgb.clone(),
             mask: mask.clone(),
         };
         let mut repairs = RepairProducerInputs::default();
+        insert_preceding(&mut repairs);
         repairs
             .insert_stage_layer(receipt.job_id(), &source, output())
             .unwrap();
@@ -14281,6 +14289,8 @@ mod tests {
         assert_eq!(pixels, expected.pixels);
 
         pixels.clone_from(&source.pixels);
+        let mut repairs = RepairProducerInputs::default();
+        insert_preceding(&mut repairs);
         repairs
             .insert(receipt.job_id(), &preceding, output())
             .unwrap();
@@ -14316,6 +14326,8 @@ mod tests {
             ),
         ] {
             pixels.clone_from(&source.pixels);
+            let mut repairs = RepairProducerInputs::default();
+            insert_preceding(&mut repairs);
             if exact {
                 repairs.insert(ticket, bound, output()).unwrap();
             } else {

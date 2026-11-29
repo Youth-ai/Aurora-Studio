@@ -57,6 +57,45 @@ pub use preview::PreviewState;
 pub use library::LibraryState;
 pub use scopes::ScopeKind;
 pub use nodes::{GraphExt, NewNode, add_shape, flattened, flattened_checked, is_full};
+/// Where up/down lands in a grid of `len` images, `row` to a row: the same
+/// column a row away; from the row above a short last row, the last image
+/// (as Finder and Lightroom do); `None` past the first or last row.
+pub fn grid_step(pos: Option<usize>, dir: isize, row: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let Some(pos) = pos else { return Some(0) };
+    let row = row.max(1);
+    if dir < 0 {
+        return pos.checked_sub(row);
+    }
+    let target = pos + row;
+    if target < len {
+        Some(target)
+    } else if pos / row < (len - 1) / row {
+        Some(len - 1)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod grid_step_tests {
+    use super::grid_step;
+
+    #[test]
+    fn up_and_down_move_a_row_in_the_same_column() {
+        // 10 images, 4 to a row: 0-3 / 4-7 / 8-9.
+        assert_eq!(grid_step(Some(1), 1, 4, 10), Some(5));
+        assert_eq!(grid_step(Some(5), -1, 4, 10), Some(1));
+        assert_eq!(grid_step(Some(2), -1, 4, 10), None, "first row");
+        assert_eq!(grid_step(Some(6), 1, 4, 10), Some(9), "short last row: the last image");
+        assert_eq!(grid_step(Some(9), 1, 4, 10), None, "last row");
+        assert_eq!(grid_step(None, 1, 4, 10), Some(0));
+        assert_eq!(grid_step(Some(0), 1, 1, 3), Some(1), "one per row steps one");
+    }
+}
+
 pub mod open {
     pub use super::source::{create_catalog, create_session, demo, display_name, is_catalog, open, requests};
 }
@@ -892,6 +931,22 @@ impl AppState {
         let pos = self.library.current.and_then(|c| visible.iter().position(|i| *i == c)).unwrap_or(0) as isize;
         let next = (pos + delta).clamp(0, visible.len() as isize - 1) as usize;
         self.select(visible[next], false, false, cx);
+    }
+
+    /// Up (`-1`) or down (`1`) as the browser lays images out: a whole row in
+    /// the grid (`row_len` images), one image in the list. The filmstrip has
+    /// nothing above or below, so there it does nothing.
+    pub fn step_vertical(&mut self, dir: isize, row_len: Option<usize>, cx: &mut Context<Self>) {
+        let row = match (row_len, self.prefs.view.browser) {
+            (Some(n), _) => n,
+            (None, BrowserMode::List) => 1,
+            _ => return,
+        };
+        let visible: Vec<ImageId> = self.visible_images().iter().map(|i| i.id).collect();
+        let pos = self.library.current.and_then(|c| visible.iter().position(|i| *i == c));
+        if let Some(next) = grid_step(pos, dir, row, visible.len()) {
+            self.select(visible[next], false, false, cx);
+        }
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {

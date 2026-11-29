@@ -74,7 +74,9 @@ pub fn layer(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Vec
             let body = crate::tools::render_floating(id, state, window, cx)?;
             let (x, y, w, h) = clamp_into(f, view);
             let (raise, resize, save, save_out) = (state.clone(), state.clone(), state.clone(), state.clone());
-            Some(
+            // Fades in when floated, and again when its stage comes back.
+            Some(crate::motion::enter(
+                SharedString::from(format!("float-{id}-in")),
                 v_flex()
                     .id(SharedString::from(format!("float-{id}")))
                     .absolute()
@@ -116,9 +118,10 @@ pub fn layer(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Vec
                             })
                             .on_mouse_up(MouseButton::Left, move |_, _, cx| save.update(cx, |s, _| s.save_floating()))
                             .on_mouse_up_out(MouseButton::Left, move |_, _, cx| save_out.update(cx, |s, _| s.save_floating())),
-                    )
-                    .into_any_element(),
+                    ),
+                0.0,
             )
+            .into_any_element())
         })
         .collect()
 }

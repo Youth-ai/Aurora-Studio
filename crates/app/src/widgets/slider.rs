@@ -46,7 +46,9 @@ pub enum Scale {
 
 impl Scale {
     fn to_t(self, v: f32, min: f32, max: f32) -> f32 {
-        let t = ((v - min) / (max - min)).clamp(0.0, 1.0);
+        // An empty range (min == max) would give 0/0 = NaN, which a knob's
+        // spring would then hold forever.
+        let t = if max > min { ((v - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
         match self {
             Scale::Linear => t,
             Scale::Power(g) => t.powf(1.0 / g),
@@ -824,7 +826,13 @@ impl RenderOnce for ParamSlider {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_number;
+    use super::{Scale, parse_number};
+
+    #[test]
+    fn an_empty_range_puts_the_knob_at_the_start_not_nan() {
+        assert_eq!(Scale::Linear.to_t(80.0, 80.0, 80.0), 0.0);
+        assert_eq!(Scale::Power(2.0).to_t(5.0, 10.0, 10.0), 0.0);
+    }
 
     #[test]
     fn typed_numbers_tolerate_units_and_signs() {

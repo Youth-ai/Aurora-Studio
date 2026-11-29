@@ -35,8 +35,11 @@ use crate::theme::{Palette, metrics, pal};
 use crate::widgets::{IconBtn, Segmented, row, select, switch_row, text_field};
 use crate::widgets::text::field_state;
 
-/// Thumbnail cell widths the zoom buttons step through.
-const ZOOM_STEPS: [f32; 6] = [96.0, 128.0, 160.0, 208.0, 256.0, 320.0];
+/// Smallest, default and largest thumbnail cell width.
+const THUMB_MIN: f32 = 96.0;
+const THUMB_DEFAULT: f32 = 160.0;
+const THUMB_MAX: f32 = 320.0;
+
 /// Long side of decoded thumbnails, enough for the largest cell.
 const THUMB_PX: u32 = 360;
 /// Thumbnails decoded at once.
@@ -128,7 +131,8 @@ pub struct ImportView {
     hidden_kinds: HashSet<Kind>,
     sort: Sort,
     descending: bool,
-    zoom: usize,
+    /// Thumbnail cell width, set by the size slider and Ctrl+wheel.
+    thumb: f32,
     /// Last clicked file, for Shift-click ranges.
     anchor: Option<usize>,
     /// Files copied so far while importing, out of the total.
@@ -292,7 +296,7 @@ impl ImportView {
             hidden_kinds: HashSet::new(),
             sort: Sort::Name,
             descending: false,
-            zoom: 2,
+            thumb: THUMB_DEFAULT,
             anchor: None,
             progress: None,
         };
@@ -1041,7 +1045,7 @@ impl ImportView {
             .into_any_element()
     }
 
-    fn browser(&mut self, grid_w: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn browser(&mut self, grid_w: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = pal(cx).clone();
         let this = cx.entity();
         let visible = self.visible();
@@ -1054,7 +1058,6 @@ impl ImportView {
         };
 
         let sorts: Vec<(Sort, SharedString)> = vec![(Sort::Name, t("Name", "名称").into()), (Sort::Date, t("Date", "日期").into()), (Sort::Size, t("Size", "大小").into())];
-        let zoom = self.zoom;
         let top = h_flex()
             .h(px(36.0))
             .flex_shrink_0()
@@ -1096,33 +1099,21 @@ impl ImportView {
                 cx.notify();
             })))
             .child(div().w(px(1.0)).h(px(16.0)).bg(p.divider))
-            .child(IconBtn::new("imp-zoom-out", IconName::ZoomOut, t("Smaller thumbnails", "缩小缩略图")).disabled(zoom == 0).on_click({
+            // The same size slider as the library grid.
+            .child(div().w(px(220.0)).flex_shrink_0().child(crate::widgets::ParamSlider::new("imp-thumb-size", t("Size", "大小"), self.thumb, THUMB_MIN, THUMB_MAX).compact_label().on_change({
                 let this = this.clone();
-                move |_, cx| {
+                move |v, _, cx| {
                     this.update(cx, |d, cx| {
-                        d.zoom = d.zoom.saturating_sub(1);
+                        d.thumb = v;
                         cx.notify();
                     })
                 }
-            }))
-            .child(
-                h_flex().w(px(64.0)).h(px(4.0)).rounded(px(2.0)).bg(p.well).child(
-                    div().h_full().rounded(px(2.0)).bg(p.text_muted).w(px(64.0 * (zoom + 1) as f32 / ZOOM_STEPS.len() as f32)),
-                ),
-            )
-            .child(IconBtn::new("imp-zoom-in", IconName::ZoomIn, t("Larger thumbnails", "放大缩略图")).disabled(zoom + 1 >= ZOOM_STEPS.len()).on_click({
-                let this = this.clone();
-                move |_, cx| {
-                    this.update(cx, |d, cx| {
-                        d.zoom = (d.zoom + 1).min(ZOOM_STEPS.len() - 1);
-                        cx.notify();
-                    })
-                }
-            }));
+            })));
 
         let gap = 8.0;
-        let inner = (grid_w - gap * 2.0).max(ZOOM_STEPS[0]);
-        let want = ZOOM_STEPS[self.zoom];
+        let inner = (grid_w - gap * 2.0).max(THUMB_MIN);
+        // Size changes spring to the new width instead of jumping.
+        let want = crate::motion::value(crate::motion::key("import", "zoom"), self.thumb, crate::motion::GLIDE, window, cx);
         let per_row = ((inner + gap) / (want + gap)).floor().max(1.0) as usize;
         let side = ((inner - gap * (per_row as f32 - 1.0)) / per_row as f32).min(want * 1.25);
         let row_h = side * 0.72 + 8.0 + 22.0 + gap;
@@ -1164,6 +1155,31 @@ impl ImportView {
             .size_full()
             .into_any_element()
         };
+        // Ctrl+wheel (Cmd on macOS) scales the thumbnails, as in the library
+        // grid. Taken in the capture phase, before the list scrolls.
+        let body = div().relative().size_full().child(body).child(
+            gpui_kit::canvas(|_, _, _| {}, {
+                let this = this.clone();
+                move |bounds, _, window, _| {
+                    let this = this.clone();
+                    window.on_mouse_event(move |e: &gpui_kit::ScrollEvent, phase, _, cx| {
+                        if phase != gpui_kit::DispatchPhase::Capture || !bounds.contains(&e.position) || !e.modifiers.secondary(cx) {
+                            return;
+                        }
+                        let dy = f32::from(e.delta.pixel_delta(px(40.0)).y);
+                        this.update(cx, |d, cx| {
+                            d.thumb = crate::ui::browser::wheel_zoom(d.thumb, dy, THUMB_MIN, THUMB_MAX);
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    });
+                }
+            })
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
 
         // The action bar says exactly what will happen before it happens.
         let dest_ok = !self.copy || self.dest.is_some();
@@ -1218,7 +1234,7 @@ impl Render for ImportView {
         let grid_w = (f32::from(window.viewport_size().width) - side_w - 1.0).max(200.0);
         let sidebar = div().w(px(side_w)).h_full().flex_shrink_0().child(self.sidebar(window, cx));
         let rule = div().w(px(1.0)).h_full().flex_shrink_0().bg(p.divider);
-        let browser = div().flex_1().h_full().min_w_0().child(self.browser(grid_w, cx));
+        let browser = div().flex_1().h_full().min_w_0().child(self.browser(grid_w, window, cx));
         h_flex().id("import-workspace").size_full().map(|d| {
             if view.inspector_right { d.child(browser).child(rule).child(sidebar) } else { d.child(sidebar).child(rule).child(browser) }
         })
@@ -1228,6 +1244,16 @@ impl Render for ImportView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_wheel_scales_import_thumbnails_within_their_range() {
+        use crate::ui::browser::wheel_zoom;
+        let up = wheel_zoom(THUMB_DEFAULT, 120.0, THUMB_MIN, THUMB_MAX);
+        assert!(up > THUMB_DEFAULT && up < THUMB_MAX, "{up}");
+        assert!((wheel_zoom(up, -120.0, THUMB_MIN, THUMB_MAX) - THUMB_DEFAULT).abs() < 0.01);
+        assert_eq!(wheel_zoom(THUMB_DEFAULT, 10_000.0, THUMB_MIN, THUMB_MAX), THUMB_MAX);
+        assert_eq!(wheel_zoom(THUMB_DEFAULT, -10_000.0, THUMB_MIN, THUMB_MAX), THUMB_MIN);
+    }
 
     #[test]
     fn naming_replaces_every_token() {

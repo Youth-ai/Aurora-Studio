@@ -53,6 +53,8 @@ actions!(
         SelectCurrentOnly,
         NextImage,
         PrevImage,
+        ImageBelow,
+        ImageAbove,
         ZoomFit,
         Zoom100,
         ZoomIn,
@@ -187,6 +189,8 @@ pub fn shortcuts() -> Vec<Shortcut> {
     add("clear-compare", "Clear compare variant", "取消对比变体", image, &["shift-escape"], Box::new(ClearCompareVariant));
     add("next", "Next image", "下一张", image, &["right"], Box::new(NextImage));
     add("prev", "Previous image", "上一张", image, &["left"], Box::new(PrevImage));
+    add("image-below", "Image below (grid row)", "下方的图像（网格下一行）", image, &["down"], Box::new(ImageBelow));
+    add("image-above", "Image above (grid row)", "上方的图像（网格上一行）", image, &["up"], Box::new(ImageAbove));
     add("rotate-left", "Rotate left", "向左旋转", image, &["secondary-alt-l"], Box::new(RotateLeft));
     add("auto-rotate", "Auto rotate", "自动旋转", image, &[], Box::new(AutoRotate));
     add("closed-eyes", "Check closed eyes", "检查闭眼", image, &[], Box::new(CheckClosedEyes));

@@ -27,6 +27,12 @@ const NODE_DOCK_H: f32 = 300.0;
 use crate::theme::{hexa, metrics, pal};
 use crate::widgets::surface::Surface;
 
+/// A stage's sidebar fading in when the stage opens. The viewer between the
+/// sidebars is not faded: the photo stays on screen while the tools change.
+fn stage_fade(key: String, el: gpui_kit::AnyElement) -> impl IntoElement {
+    motion::enter(gpui_kit::SharedString::from(key), div().h_full().flex().flex_shrink_0().child(el), 0.0)
+}
+
 /// The workspace's focus handle, so a control that borrowed the keyboard (a
 /// typed slider value) can hand it back and shortcuts keep working.
 pub struct WorkspaceFocus(pub FocusHandle);
@@ -422,6 +428,15 @@ impl Workspace {
             }))
             .on_action(cx.listener(|this, _: &NextImage, _, cx| this.with_state(cx, |s, cx| s.step(1, cx))))
             .on_action(cx.listener(|this, _: &PrevImage, _, cx| this.with_state(cx, |s, cx| s.step(-1, cx))))
+            // Up and down follow the layout: a row in the grid, one item in the list.
+            .on_action(cx.listener(|this, _: &ImageBelow, _, cx| {
+                let row = this.browser.read(cx).grid_row_len(cx);
+                this.with_state(cx, |s, cx| s.step_vertical(1, row, cx))
+            }))
+            .on_action(cx.listener(|this, _: &ImageAbove, _, cx| {
+                let row = this.browser.read(cx).grid_row_len(cx);
+                this.with_state(cx, |s, cx| s.step_vertical(-1, row, cx))
+            }))
             .on_action(cx.listener(|this, _: &ZoomFit, _, cx| this.with_state(cx, |s, cx| s.set_zoom(None, None, cx))))
             .on_action(cx.listener(|this, _: &Zoom100, _, cx| {
                 this.with_state(cx, |s, cx| {
@@ -914,29 +929,31 @@ impl Render for Workspace {
                     d.child(div().flex_1().min_h_0().child(super::welcome::render(&self.state, window, cx)))
                 } else if let Some((left, right)) = super::stages::sidebars(stage, &self.state, window, cx) {
                     // Cull and Export: the same viewer and browser between the stage's own sidebars.
-                    d.child(toolbar::toolbar(&self.state, window, cx)).child(motion::enter(
-                        gpui_kit::SharedString::from(format!("workspace-{}", stage.id())),
-                        h_flex().flex_1().min_h_0().child(left).child(center).child(right),
-                        6.0,
-                    ))
-                } else {
+                    // Only the sidebars fade in; the photo in the middle stays put.
+                    let id = stage.id();
                     d.child(toolbar::toolbar(&self.state, window, cx)).child(
-                        motion::enter(
-                            "workspace-main",
-                            h_flex().flex_1().min_h_0().map(|d| match (view.inspector_right, inspector_panel) {
-                                (true, Some(panel)) => d.child(center).child(inspector_handle).child(panel),
-                                (false, Some(panel)) => d.child(panel).child(inspector_handle).child(center),
-                                (_, None) => d.child(center),
-                            }),
-                            6.0,
-                        ),
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(stage_fade(format!("workspace-{id}-left"), left))
+                            .child(center)
+                            .child(stage_fade(format!("workspace-{id}-right"), right)),
                     )
+                } else {
+                    let panel = inspector_panel.map(|p| stage_fade("workspace-main-inspector".into(), p.into_any_element()));
+                    d.child(toolbar::toolbar(&self.state, window, cx)).child(h_flex().flex_1().min_h_0().map(|d| match (view.inspector_right, panel) {
+                        (true, Some(panel)) => d.child(center).child(inspector_handle).child(panel),
+                        (false, Some(panel)) => d.child(panel).child(inspector_handle).child(center),
+                        (_, None) => d.child(center),
+                    }))
                 }
             })
             // The welcome page has nothing for the status bar to report.
             .when(!showing && !welcome, |d| d.child(statusbar::status_bar(&self.state, notice, self.notice_serial, window, cx)))
-            // Floating tool panels sit over every stage, as in Adobe's apps.
-            .when(!showing && !welcome && !culling, |d| d.children(super::floating::layer(&self.state, window, cx)));
+            // Floating tool panels sit over the stages that work on a photo, as in
+            // Adobe's apps. Import has no photo for them; Export's own panels sit
+            // where they would float.
+            .when(!showing && !welcome && !culling && !importing && stage != crate::state::Stage::Export, |d| d.children(super::floating::layer(&self.state, window, cx)));
         // Finder file drops reach GPUI as an `ExternalPaths` drag
         // (gpui-pre-macos forwards the platform file URLs); import them.
         #[cfg(target_os = "macos")]
