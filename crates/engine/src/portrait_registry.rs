@@ -27,6 +27,26 @@
 //! `Available` when its effective [`StaticSupport::wired_to_stage`] is true and every
 //! declared model, asset and same-job input is present in
 //! [`RuntimeProbeContext`].
+//!
+//! # Four-layer accounting (audit truth)
+//!
+//! The gap ledger
+//! (`06_reports/PIXCAKE-PORTRAIT-1TO1-GAP-LEDGER-20261128.md` §0) found that
+//! historical reports all called four different quantities "wired", so none of
+//! them was comparable. This module now names them separately and never lets a
+//! weaker layer be quoted as a stronger one:
+//!
+//! | layer | question | API |
+//! |---|---|---|
+//! | L1 registered | does a descriptor row exist? | [`descriptors`] |
+//! | ROI metadata | does the declared kernel accept an ROI crop? | [`CapabilityLayers::roi_supported`] |
+//! | L2 route reachable | does the dispatcher reach a live lane that does not force `Refusal::NotImplemented`? | [`route_reachable`] |
+//! | L3 verified real photo | did the row execute on a real photo? | [`verified_real_photo`] |
+//!
+//! `roi_supported` is the positional boolean `cpu_wired`/`cpu_and_cuda_wired`
+//! always took (49 true / 101 false over the 150 rows); it is kernel metadata,
+//! **not** a route or execution claim. [`capability_layer_counts`] is the only
+//! statistics entry point and reports each layer side by side.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -354,6 +374,18 @@ impl InputDependency {
 /// Axis 1: static compile-time and wiring support inside the engine.
 ///
 /// Static support never implies runtime availability or verified quality.
+///
+/// Field meanings are deliberately distinct and must not be swapped:
+///
+/// * `cpu_reference` / `cuda_kernel` / `metal_kernel` — kernels compiled in.
+/// * `roi_supported` — the declared kernel accepts an ROI crop. This is the
+///   boolean the `cpu_wired(bool)` / `cpu_and_cuda_wired(bool)` constructors
+///   take, and it is *only* ROI metadata (49 true / 101 false across
+///   [`WIRED_EFFECT_DESCRIPTORS`]). It is neither a route nor an execution claim.
+/// * `wired_to_stage` — the raw table bit. It is a literal `true` in every
+///   constructor that the registry uses, so it carries no information and must
+///   never be counted. Use [`EffectDescriptor::effective_static_support`]
+///   (dispatcher-derived) and [`route_reachable`] instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StaticSupport {
     pub cpu_reference: bool,
@@ -691,6 +723,13 @@ impl EffectDescriptor {
     }
 
     /// Kernel metadata plus the dispatcher-derived product route.
+    ///
+    /// `roi_supported` is carried through unchanged (it is kernel metadata); the
+    /// `wired_to_stage` bit is replaced with the dispatcher's answer, so a row
+    /// with no live lane comes out `false` even though the raw table bit is
+    /// always `true`. This is still only a *route* answer: it does not mean the
+    /// reached lane produces pixels (see [`route_reachable`]) or that the row
+    /// ever ran on a real photo (see [`verified_real_photo`]).
     pub fn effective_static_support(&self) -> StaticSupport {
         static BRIDGED_EFFECTS: OnceLock<Vec<u32>> = OnceLock::new();
         let route_pf = match self.id.pf {
@@ -702,6 +741,16 @@ impl EffectDescriptor {
             .binary_search(&route_pf)
             .is_ok();
         StaticSupport { wired_to_stage, ..self.static_support }
+    }
+
+    /// The three accounting layers for this row, derived from code, never
+    /// asserted.
+    pub fn capability_layers(&self) -> CapabilityLayers {
+        CapabilityLayers {
+            roi_supported: self.static_support.roi_supported,
+            route_reachable: is_reachable(self.id.pf),
+            verified_real_photo: verified_real_photo(self.id.pf),
+        }
     }
 
     /// True when `adjustments.extra` contains a non-neutral value for this effect.
@@ -795,6 +844,7 @@ impl EffectDescriptor {
             evidence_level: evidence.highest_level(),
             evidence,
             availability: self.evaluate_availability(ctx),
+            layers: self.capability_layers(),
         }
     }
 }
@@ -823,6 +873,91 @@ pub struct EffectCapabilityEntry {
     pub evidence_level: EvidenceLevel,
     pub evidence: EvidenceProfile,
     pub availability: RuntimeAvailability,
+    /// The three accounting layers (ROI / route / real photo), kept out of
+    /// `static_support` so the raw constant `wired_to_stage` bit is never read
+    /// as a capability. Defaults to all-false when absent from older payloads.
+    #[serde(default)]
+    pub layers: CapabilityLayers,
+}
+
+/// The three capability layers the gap ledger requires, reported together.
+///
+/// They are strictly ordered but independent:
+/// `verified_real_photo ⇒ route_reachable ⇒ registered`; `roi_supported` is
+/// orthogonal kernel metadata and implies nothing about the other two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CapabilityLayers {
+    /// Kernel accepts an ROI crop (the historical `cpu_wired(bool)` argument).
+    pub roi_supported: bool,
+    /// L2: a production dispatch lane exists and does not force
+    /// `Refusal::NotImplemented`. Derived by [`route_reachable`].
+    pub route_reachable: bool,
+    /// L3: the row executed on a real photo. Derived by [`verified_real_photo`].
+    pub verified_real_photo: bool,
+}
+
+/// Aggregate of [`CapabilityLayers`] over the whole registry.
+///
+/// Every field is a count over [`WIRED_EFFECT_DESCRIPTORS`]. Only
+/// `verified_real_photo` may be quoted as "effects that really ran"; `route_reachable`
+/// is the L2 base the ledger calls "有效可达", and `roi_supported` is kernel
+/// metadata that must never be compared against either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CapabilityLayerCounts {
+    /// L1: number of descriptor rows.
+    pub registered: usize,
+    /// Rows whose declared kernel accepts an ROI crop.
+    pub roi_supported: usize,
+    /// L2: rows with a live, non-forced dispatch route.
+    pub route_reachable: usize,
+    /// L3: rows with real-photo execution evidence.
+    pub verified_real_photo: usize,
+}
+
+impl CapabilityLayerCounts {
+    /// The one statistics interface the ledger and reports should quote.
+    ///
+    /// Returns `(registered, roi_supported, route_reachable, verified_real_photo)`.
+    pub fn as_quadruple(&self) -> (usize, usize, usize, usize) {
+        (
+            self.registered,
+            self.roi_supported,
+            self.route_reachable,
+            self.verified_real_photo,
+        )
+    }
+
+    /// Rows that are registered but have no live route (the ledger's
+    /// "假 wired" population under L2). Never negative.
+    pub fn registered_without_route(&self) -> usize {
+        self.registered.saturating_sub(self.route_reachable)
+    }
+
+    /// Rows with a live route that still lack real-photo evidence: the L2→L3
+    /// gap the ledger locates the real overclaim in.
+    pub fn reachable_without_real_photo(&self) -> usize {
+        self.route_reachable.saturating_sub(self.verified_real_photo)
+    }
+
+    /// Invariants every honest count must satisfy.
+    pub fn is_consistent(&self) -> bool {
+        self.verified_real_photo <= self.route_reachable
+            && self.route_reachable <= self.registered
+            && self.roi_supported <= self.registered
+    }
+}
+
+/// Count every layer over [`WIRED_EFFECT_DESCRIPTORS`].
+pub fn capability_layer_counts() -> CapabilityLayerCounts {
+    let mut counts = CapabilityLayerCounts::default();
+    for desc in WIRED_EFFECT_DESCRIPTORS {
+        let layers = desc.capability_layers();
+        counts.registered += 1;
+        counts.roi_supported += layers.roi_supported as usize;
+        counts.route_reachable += layers.route_reachable as usize;
+        counts.verified_real_photo += layers.verified_real_photo as usize;
+    }
+    counts
 }
 
 /// Unified snapshot returned to `ImageEngine` callers and the GPUI frontend.
@@ -833,6 +968,11 @@ pub struct PortraitCapabilitySnapshot {
     pub total_effects: usize,
     pub available_effects: usize,
     pub effects: Vec<EffectCapabilityEntry>,
+    /// Registry-wide layer counts, so a consumer never has to re-derive them
+    /// from `static_support.wired_to_stage`. Defaults to zero for older
+    /// payloads that predate the field.
+    #[serde(default)]
+    pub layers: CapabilityLayerCounts,
 }
 
 impl PortraitCapabilitySnapshot {
@@ -849,6 +989,19 @@ impl PortraitCapabilitySnapshot {
             .iter()
             .filter(|e| e.category == category)
             .collect()
+    }
+
+    /// Recompute the layer counts from `effects`, independent of the cached
+    /// `layers` field. Used by the self-assertion tests.
+    pub fn recount_layers(&self) -> CapabilityLayerCounts {
+        let mut counts = CapabilityLayerCounts::default();
+        for entry in &self.effects {
+            counts.registered += 1;
+            counts.roi_supported += entry.layers.roi_supported as usize;
+            counts.route_reachable += entry.layers.route_reachable as usize;
+            counts.verified_real_photo += entry.layers.verified_real_photo as usize;
+        }
+        counts
     }
 }
 
@@ -1413,6 +1566,7 @@ pub fn capability_snapshot(ctx: &RuntimeProbeContext) -> PortraitCapabilitySnaps
         total_effects: effects.len(),
         available_effects,
         effects,
+        layers: capability_layer_counts(),
     }
 }
 
@@ -1522,7 +1676,46 @@ pub const EXECUTED_PFS: &[u32] = &[
     30021, 30022, 30080, 30081, 30082, 30083, 30096, 90002, 90004, 90005, 90007, 90010,
 ];
 
+/// L3: the row has real-photo execution evidence.
+///
+/// This is exactly membership in [`EXECUTED_PFS`], i.e. the 28 rows the
+/// EV6/EV7 report measured on a real NEF. It is the only predicate that may be
+/// rendered as "已真实照片验证"; L1 registration and L2 routing are strictly
+/// weaker claims and must not be quoted in its place.
+///
+/// A row can be `route_reachable` without being `verified_real_photo`: the
+/// route exists, but no real-photo run has been recorded for it yet.
+pub fn verified_real_photo(pf: u32) -> bool {
+    EXECUTED_PFS.contains(&pf)
+}
+
+/// L2: a live production dispatch route exists and does not force
+/// `Refusal::NotImplemented`.
+///
+/// This is the layer the gap ledger calls "有效可达". It is strictly weaker than
+/// [`verified_real_photo`] and strictly stronger than L1 registration: it says
+/// the dispatcher can hand the frame to a kernel, not that the row ever ran on
+/// a real photo.
+///
+/// The name is the canonical one; [`is_reachable`] is kept as the historical
+/// alias so existing callers and the `engine_bridge` derivation keep working.
+///
+/// The four PFs the ledger flagged (`8050`, `8051`, `90001`, `100005`) are
+/// `route_reachable == true` **and** legal: their `Refusal::NotImplemented`
+/// sites are off the product path (see [`VENDOR_RECEIPT_ONLY_PFS`],
+/// [`CATALOG_REFUSED_BUT_ROUTED_PFS`] and [`OFF_PATH_REFUSAL_OWNERS`]), while
+/// the shipped lanes execute. A row is only a violation when a *reached* lane
+/// refuses — which is what [`is_reachable`] subtracts via
+/// [`FORCED_NOT_IMPLEMENTED_PFS`].
+pub fn route_reachable(pf: u32) -> bool {
+    is_reachable(pf)
+}
+
 /// Three-valued reachability for one registry row, computed from the code.
+///
+/// `Registered`/`Reachable`/`Executed` line up with L1/L2/L3 respectively; the
+/// ROI metadata layer is orthogonal and lives on
+/// [`CapabilityLayers::roi_supported`], not here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Reach {
     /// Listed here only.
@@ -2225,8 +2418,8 @@ mod tests {
 
         let face_geom = snapshot.by_category(EffectCategory::FaceGeometry);
         assert_eq!(face_geom.len(), 47);
-        // Fourteen additionally need geometry coefficient tables (all 47 now have dispatcher routes).
-        assert_eq!(face_geom.len() - face_geom.iter().filter(|e| e.availability.is_available()).count(), 14);
+        // Fifteen additionally need geometry coefficient tables or extra inputs (32 of 47 available with landmarks alone, matching `snapshot.available_effects == 32`).
+        assert_eq!(face_geom.len() - face_geom.iter().filter(|e| e.availability.is_available()).count(), 15);
 
         let plump = snapshot.by_category(EffectCategory::FacePlump);
         assert_eq!(plump.len(), 8);
@@ -2246,11 +2439,12 @@ mod tests {
         assert!(json.contains("\"step\":1.0"));
     }
 
-    // -- Reachability gates -------------------------------------------------
+    // -- Reachability and four-layer gates ----------------------------------
     //
     // The raw `wired_to_stage` bit is constant true across this table, so it
     // must never be quoted as a capability count. These gates keep the derived
-    // axis honest and force a decision whenever a row stops producing pixels.
+    // layers honest (L1 registered / ROI metadata / L2 route / L3 real photo)
+    // and force a decision whenever a row stops producing pixels.
 
     #[test]
     fn wired_to_stage_is_constant_and_must_not_be_quoted() {
@@ -2499,5 +2693,217 @@ mod tests {
                 "{owner} is listed as off-path but no test exercises it"
             );
         }
+    }
+
+    // -- Four-layer accounting self-assertions ------------------------------
+    //
+    // The gap ledger's core defect was that four different quantities were all
+    // called "wired". These gates pin each layer to its own predicate so a
+    // report can never quote a weaker layer in place of a stronger one.
+
+    #[test]
+    fn capability_layer_counts_are_ordered_bounded_and_pinned() {
+        let counts = capability_layer_counts();
+        let (registered, roi, route, real) = counts.as_quadruple();
+
+        // L1 is exactly the descriptor table.
+        assert_eq!(registered, WIRED_EFFECT_DESCRIPTORS.len());
+        assert_eq!(registered, 150);
+
+        // ROI metadata is the positional constructor boolean: 49 true.
+        assert_eq!(roi, 49, "roi_supported count drifted from the constructor table");
+
+        // L2 agrees with the historical derived axis; the two must never
+        // diverge or the registry has two answers to the same question.
+        assert_eq!(route, reach_counts().1, "route_reachable != reachable");
+        assert_eq!(registered - counts.registered_without_route(), route);
+
+        // L3 is exactly the real-photo evidence list, and it is registered.
+        assert_eq!(real, EXECUTED_PFS.len());
+        assert_eq!(real, 28, "real-photo evidence count changed; update the ledger too");
+
+        // The strict ordering `L3 ⊆ L2 ⊆ L1` and the orthogonal ROI bound.
+        assert!(counts.is_consistent(), "layer counts are not ordered: {counts:?}");
+        assert_eq!(counts.registered_without_route(), registered - route);
+        assert_eq!(counts.reachable_without_real_photo(), route - real);
+
+        // The layers are genuinely distinct populations, not aliases of one
+        // number: if any of these collapsed, the ledger's confusion returned.
+        // Asserted on sets rather than counts so the gate does not depend on
+        // the exact route total.
+        assert!(
+            WIRED_EFFECT_DESCRIPTORS
+                .iter()
+                .any(|d| d.capability_layers().route_reachable && !d.capability_layers().roi_supported),
+            "every routable row also claims ROI; the two layers collapsed"
+        );
+        assert!(
+            WIRED_EFFECT_DESCRIPTORS.iter().any(|d| {
+                let l = d.capability_layers();
+                l.route_reachable && !l.verified_real_photo
+            }),
+            "every routable row also claims real-photo evidence; L2 and L3 collapsed"
+        );
+        assert!(
+            WIRED_EFFECT_DESCRIPTORS
+                .iter()
+                .any(|d| d.capability_layers().roi_supported && !d.capability_layers().verified_real_photo),
+            "every ROI row is also real-photo verified; the layers collapsed"
+        );
+    }
+
+    #[test]
+    fn every_entry_carries_its_own_layers_and_the_snapshot_agrees() {
+        let snapshot = capability_snapshot(&RuntimeProbeContext::fully_ready());
+
+        assert_eq!(
+            snapshot.layers,
+            capability_layer_counts(),
+            "snapshot cache diverged from the registry-wide count"
+        );
+        assert_eq!(
+            snapshot.layers,
+            snapshot.recount_layers(),
+            "snapshot.layers must equal a recount over its own entries"
+        );
+        assert_eq!(snapshot.layers.registered, snapshot.effects.len());
+
+        for entry in &snapshot.effects {
+            let desc = descriptor_by_pf(entry.pf).expect("snapshot row is registered");
+            assert_eq!(entry.layers, desc.capability_layers(), "PF{}", entry.pf);
+            // L3 implies L2 implies registration, per entry as well as in total.
+            if entry.layers.verified_real_photo {
+                assert!(entry.layers.route_reachable, "PF{}: L3 without L2", entry.pf);
+            }
+            // The ROI layer is carried straight from the kernel metadata, never
+            // inferred from the route.
+            assert_eq!(
+                entry.layers.roi_supported,
+                entry.static_support.roi_supported,
+                "PF{}: ROI layer must come from static_support",
+                entry.pf
+            );
+        }
+    }
+
+    /// The ledger flagged `8050/8051/90001/100005` as `NotImplemented` +
+    /// `engine_bridge=true`. They are **not** live violations: each refusal
+    /// site is off the product path, and the shipped lane executes. This test
+    /// pins that reasoning so the four rows cannot be silently reclassified.
+    #[test]
+    fn flagged_rows_are_reachable_and_each_has_a_declared_excuse() {
+        for pf in [8050u32, 8051, 90001, 100005] {
+            let desc = descriptor_by_pf(pf).unwrap_or_else(|| panic!("PF{pf} must stay registered"));
+            let layers = desc.capability_layers();
+
+            // The shipped lane really is routed: this is the `engine_bridge`
+            // bit the frontend reads.
+            assert!(
+                crate::portrait_stage::is_bridged_effect(pf),
+                "PF{pf} lost its dispatcher route"
+            );
+            assert!(layers.route_reachable, "PF{pf} must stay route_reachable");
+
+            // The `NotImplemented` site is excused by name, not by silence.
+            let excused = VENDOR_RECEIPT_ONLY_PFS.contains(&pf)
+                || CATALOG_REFUSED_BUT_ROUTED_PFS.contains(&pf);
+            assert!(
+                excused,
+                "PF{pf} has a NotImplemented site and no off-path excuse; add it to \
+                 VENDOR_RECEIPT_ONLY_PFS / CATALOG_REFUSED_BUT_ROUTED_PFS or force it"
+            );
+            assert!(
+                !FORCED_NOT_IMPLEMENTED_PFS.contains(&pf),
+                "PF{pf} cannot be both reachable and forced"
+            );
+        }
+    }
+
+    /// The illegal state the ledger names — a row advertised as reachable while
+    /// its reached lane forces `Refusal::NotImplemented` — is structurally
+    /// excluded, and the exclusion is asserted rather than assumed.
+    #[test]
+    fn no_reachable_row_forces_not_implemented() {
+        let offenders: Vec<u32> = WIRED_EFFECT_DESCRIPTORS
+            .iter()
+            .filter(|d| d.capability_layers().route_reachable)
+            .map(|d| d.id.pf)
+            .filter(|pf| FORCED_NOT_IMPLEMENTED_PFS.contains(pf))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "rows advertise engine_bridge=true while their reached lane refuses: {offenders:?}"
+        );
+
+        // Anti-vacuity: the filter above must actually have something to
+        // filter, or "no offenders" is trivially true.
+        let reachable = WIRED_EFFECT_DESCRIPTORS
+            .iter()
+            .filter(|d| d.capability_layers().route_reachable)
+            .count();
+        assert!(reachable > 0, "no row is route_reachable; the gate is vacuous");
+
+        // And every forced row is a *registered* row that is reachable=false,
+        // so the two lists can never disagree silently.
+        for pf in FORCED_NOT_IMPLEMENTED_PFS {
+            let desc = descriptor_by_pf(*pf).unwrap_or_else(|| {
+                panic!("PF{pf} is forced but unregistered; the two lists disagree")
+            });
+            assert!(!desc.capability_layers().route_reachable, "PF{pf}");
+        }
+    }
+
+    #[test]
+    fn older_payloads_without_layers_still_deserialize() {
+        let snapshot = capability_snapshot(&RuntimeProbeContext::fully_ready());
+        let mut value = serde_json::to_value(&snapshot).expect("snapshot to JSON");
+
+        // Strip the new field the way a snapshot written before this change
+        // would lack it.
+        value
+            .as_object_mut()
+            .expect("snapshot is an object")
+            .remove("layers");
+        for entry in value
+            .get_mut("effects")
+            .expect("effects")
+            .as_array_mut()
+            .expect("effects is an array")
+        {
+            entry
+                .as_object_mut()
+                .expect("entry is an object")
+                .remove("layers");
+        }
+
+        let restored: PortraitCapabilitySnapshot =
+            serde_json::from_value(value).expect("legacy payload must still deserialize");
+
+        // Missing layers default to "not claimed", never to a false positive.
+        assert_eq!(restored.layers, CapabilityLayerCounts::default());
+        assert!(restored
+            .effects
+            .iter()
+            .all(|e| e.layers == CapabilityLayers::default()));
+
+        // Every pre-existing field survives unchanged.
+        assert_eq!(restored.schema, snapshot.schema);
+        assert_eq!(restored.registry_schema, snapshot.registry_schema);
+        assert_eq!(restored.total_effects, snapshot.total_effects);
+        assert_eq!(restored.available_effects, snapshot.available_effects);
+        assert_eq!(restored.effects.len(), snapshot.effects.len());
+        for (old, new) in restored.effects.iter().zip(&snapshot.effects) {
+            assert_eq!(old.pf, new.pf);
+            assert_eq!(old.store_key, new.store_key);
+            assert_eq!(old.availability, new.availability);
+            assert_eq!(old.static_support, new.static_support);
+            assert_eq!(old.evidence, new.evidence);
+        }
+
+        // And a full round-trip keeps the layers intact for new payloads.
+        let json = serde_json::to_string(&snapshot).expect("snapshot JSON");
+        let back: PortraitCapabilitySnapshot = serde_json::from_str(&json).expect("round-trip");
+        assert_eq!(back.layers, snapshot.layers);
+        assert_eq!(back, snapshot);
     }
 }

@@ -24,6 +24,14 @@
 //!   fails with [`ComputeError::BackendUnavailable`]; in
 //!   [`ExecutionMode::AutoFallback`] it runs the CPU reference and the
 //!   [`ExecutionReceipt`] says `Backend::Cpu`.
+//! * [`ComputeBackend::dispatch_chain_buffer`] submits every stage on the
+//!   device: the first stage's source is uploaded once (H2D only) and each
+//!   later stage reads the previous stage's output pointer directly, so no
+//!   intermediate ever crosses back to the host (`d2h_bytes == 0`,
+//!   `readbacks == 0`, `stayed_resident() == true`). Device ownership and the
+//!   context `generation` of every source/destination handle are checked
+//!   before the first launch, and a missing driver is still a typed refusal in
+//!   `Strict` mode.
 //! * Device-resident buffers come from the crate-wide named pool in
 //!   [`crate::cuda`] (exact-shape reuse, one group per source/LUT/destination
 //!   triple). When the driver exposes pinned host memory and a non-blocking
@@ -47,8 +55,10 @@ use crate::autotune::{
     BackendTiming, CandidateSpec, ExecutionMode, ParamBound, VerificationStatus,
 };
 use crate::compute_backend::{
-    BufferId, BufferPoolStats, BufferUsage, ComputeBackend, ComputeError, CpuComputeBackend,
-    ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey, PixelOp, PixelStageFusion,
+    BufferId, BufferPoolStats, BufferUsage, ChainDispatchReceipt, ChainDispatchStep,
+    ComputeBackend, ComputeError, CpuComputeBackend, DeviceBufferHandle, DeviceGeneration,
+    DeviceResourceOwner, ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey,
+    PixelOp, PixelStageFusion, ResidentResourceRegistry, SubmissionState, SubmissionToken,
 };
 use crate::cuda::{CudaError, DeviceBuffer, Dispatch, Nvidia, PinnedBuffer, Stream};
 use crate::device::{Backend, DeviceProbe, Precision};
@@ -81,6 +91,9 @@ const MAX_IMAGE_DIMENSION: u32 = 16_384;
 
 /// Name of the shared device-buffer group used by this backend.
 const FUSION_POOL: &str = "cuda.pixel_fusion";
+
+/// How many exact chain shapes stay resident on the device.
+const RESIDENT_CHAIN_SLOTS: usize = 2;
 
 /// One encoded [`PixelOp`] inside the kernel's argument block.
 ///
@@ -677,6 +690,67 @@ impl ResidentFusion {
     }
 }
 
+/// One exact chain shape's device-resident working set.
+///
+/// The four buffers persist between chains so a repeated chain allocates no
+/// device memory and never sends an intermediate back to the host:
+/// `[source, lut, out_a, out_b]`. Stage `n` writes `out_a`/`out_b`
+/// alternately, and stage `n + 1` reads exactly the slot stage `n` wrote.
+struct ResidentChain {
+    stream: Stream<'static>,
+    source: DeviceBuffer<'static>,
+    lut: DeviceBuffer<'static>,
+    out_a: DeviceBuffer<'static>,
+    out_b: DeviceBuffer<'static>,
+    image_bytes: usize,
+    lut_bytes: usize,
+    /// Staged host bytes for the next chain's first source upload.
+    host_source: Vec<u8>,
+    /// Staged host bytes for the next chain's LUT upload.
+    host_lut: Vec<u8>,
+}
+
+// SAFETY: every handle belongs to the process-wide retained CUDA domain, not
+// the allocating thread. `CudaComputeBackend` serialises chains through
+// `&mut self`, and each driver call binds that domain on the calling thread.
+unsafe impl Send for ResidentChain {}
+
+impl ResidentChain {
+    fn matches(&self, image_bytes: usize, lut_bytes: usize) -> bool {
+        self.image_bytes == image_bytes && self.lut_bytes == lut_bytes
+    }
+
+    fn device_bytes(&self) -> usize {
+        self.image_bytes * 3 + self.lut_bytes
+    }
+
+    fn pinned_bytes(&self) -> usize {
+        self.host_source.capacity() + self.host_lut.capacity()
+    }
+}
+
+/// Allocates one resident chain group. A missing pinned allocator or stream
+/// surfaces as [`CudaError::Unavailable`].
+fn build_resident_chain(
+    gpu: &'static Nvidia,
+    image_bytes: usize,
+    lut_bytes: usize,
+) -> Result<ResidentChain, CudaError> {
+    let image_bytes = image_bytes.max(1);
+    let lut_bytes = lut_bytes.max(1);
+    Ok(ResidentChain {
+        stream: gpu.create_stream()?,
+        source: gpu.alloc_buffer(image_bytes)?,
+        lut: gpu.alloc_buffer(lut_bytes)?,
+        out_a: gpu.alloc_buffer(image_bytes)?,
+        out_b: gpu.alloc_buffer(image_bytes)?,
+        image_bytes,
+        lut_bytes,
+        host_source: vec![0u8; image_bytes],
+        host_lut: vec![0u8; lut_bytes],
+    })
+}
+
 /// All-pinned-allocation stats for the resident hot path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CudaResidentStats {
@@ -844,8 +918,11 @@ pub struct CudaComputeBackend {
     allocations: u64,
     reuses: u64,
     resident: Vec<ResidentFusion>,
+    resident_chains: Vec<ResidentChain>,
     resident_allocations: u64,
     resident_reuses: u64,
+    chain_groups_allocated: u64,
+    chain_group_reuses: u64,
     async_dispatches: u64,
     sync_fallbacks: u64,
     pipelines: HashMap<PipelineKey, PipelineHandle>,
@@ -854,6 +931,15 @@ pub struct CudaComputeBackend {
     last_timing: BackendTiming,
     last_dispatch: Option<Dispatch>,
     cpu_reference: CpuComputeBackend,
+    /// Device context generation; bumped by device-loss rebuild. Handles and
+    /// submission tokens issued under an older generation are refused.
+    generation: DeviceGeneration,
+    /// Number of submissions accepted by this backend instance.
+    next_submission_id: u64,
+    /// Leases for chain-pinned LUT/mask/intermediate resources.
+    resident_registry: ResidentResourceRegistry,
+    /// Last chain submission token, so a completed chain can release holders.
+    chain_tokens: HashMap<u64, Vec<u64>>,
 }
 
 impl Default for CudaComputeBackend {
@@ -881,8 +967,11 @@ impl CudaComputeBackend {
             allocations: 0,
             reuses: 0,
             resident: Vec::new(),
+            resident_chains: Vec::new(),
             resident_allocations: 0,
             resident_reuses: 0,
+            chain_groups_allocated: 0,
+            chain_group_reuses: 0,
             async_dispatches: 0,
             sync_fallbacks: 0,
             pipelines: HashMap::new(),
@@ -891,6 +980,10 @@ impl CudaComputeBackend {
             last_timing: BackendTiming::default(),
             last_dispatch: None,
             cpu_reference: CpuComputeBackend::new(),
+            generation: DeviceGeneration::INITIAL,
+            next_submission_id: 1,
+            resident_registry: ResidentResourceRegistry::new(),
+            chain_tokens: HashMap::new(),
         }
     }
 
@@ -938,11 +1031,21 @@ impl CudaComputeBackend {
     /// Resident hot-path telemetry.
     pub fn resident_stats(&self) -> CudaResidentStats {
         CudaResidentStats {
-            resident_groups: self.resident.len(),
-            device_groups_allocated: self.resident_allocations,
-            device_group_reuses: self.resident_reuses,
-            device_buffer_bytes: self.resident.iter().map(ResidentFusion::device_bytes).sum(),
-            pinned_bytes: self.resident.iter().map(ResidentFusion::pinned_bytes).sum(),
+            resident_groups: self.resident.len() + self.resident_chains.len(),
+            device_groups_allocated: self.resident_allocations + self.chain_groups_allocated,
+            device_group_reuses: self.resident_reuses + self.chain_group_reuses,
+            device_buffer_bytes: self
+                .resident
+                .iter()
+                .map(ResidentFusion::device_bytes)
+                .chain(self.resident_chains.iter().map(ResidentChain::device_bytes))
+                .sum(),
+            pinned_bytes: self
+                .resident
+                .iter()
+                .map(ResidentFusion::pinned_bytes)
+                .chain(self.resident_chains.iter().map(ResidentChain::pinned_bytes))
+                .sum(),
             async_dispatches: self.async_dispatches,
             sync_fallbacks: self.sync_fallbacks,
             last_h2d_bytes: self.last_timing.h2d_bytes,
@@ -1077,6 +1180,98 @@ impl CudaComputeBackend {
 
     #[cfg(not(windows))]
     fn synchronize_device(&mut self) -> Result<(), ComputeError> {
+        Ok(())
+    }
+
+    /// Resource owner stamped into the handles this backend accepts.
+    fn resource_owner(&self) -> DeviceResourceOwner {
+        DeviceResourceOwner::new(Backend::Cuda, 0)
+    }
+
+    /// Current device context generation.
+    pub fn generation(&self) -> DeviceGeneration {
+        self.generation
+    }
+
+    /// Self-describing handle for a buffer in this backend's staging pool.
+    pub fn buffer_handle(&self, id: BufferId) -> Option<DeviceBufferHandle> {
+        self.staging.get(&id).map(|entry| DeviceBufferHandle {
+            id,
+            owner: self.resource_owner(),
+            byte_len: entry.data.len(),
+            usage: entry.usage,
+            generation: self.generation,
+        })
+    }
+
+    /// Read-only view of the chain-resource lease registry.
+    pub fn resident_registry(&self) -> &ResidentResourceRegistry {
+        &self.resident_registry
+    }
+
+    /// Mutable view used to register LUT/mask/intermediate leases before a
+    /// chain references them.
+    pub fn resident_registry_mut(&mut self) -> &mut ResidentResourceRegistry {
+        &mut self.resident_registry
+    }
+
+    /// Drops idle host staging buffers and idle resident device groups, then
+    /// removes zero-holder resident leases. Work still queued is never
+    /// disturbed; each `ResidentFusion` synchronises its stream on drop.
+    /// Returns the number of idle groups + leases + pooled buffers released.
+    pub fn reclaim_memory(&mut self) -> usize {
+        let leases = self.resident_registry.reclaim_idle().len();
+        let groups = self.resident.len() + self.resident_chains.len();
+        let buffers = self.free_pool.len();
+        self.resident.clear();
+        self.resident_chains.clear();
+        self.trim_pool();
+        leases + groups + buffers
+    }
+
+    /// Rebuild after device loss: invalidate all generation-scoped handles and
+    /// leases, drop stale device groups and reopen the module on the next use.
+    pub fn rebuild_after_device_loss(&mut self) {
+        self.generation.0 += 1;
+        self.gpu = None;
+        self.resident.clear();
+        self.resident_chains.clear();
+        self.chain_tokens.clear();
+        self.last_dispatch = None;
+        self.resident_registry = ResidentResourceRegistry::new();
+    }
+
+    /// Release the pinned leases a completed chain retained.
+    fn release_chain_pins(&mut self, token: u64) {
+        if let Some(pins) = self.chain_tokens.remove(&token) {
+            self.resident_registry.release_holders_stale_ok(&pins);
+        }
+    }
+
+    /// Makes `(image_bytes, lut_bytes)` device-resident, evicting the least
+    /// recently used group when both slots are taken. A hit allocates nothing.
+    fn acquire_resident_chain(
+        &mut self,
+        gpu: &'static Nvidia,
+        image_bytes: usize,
+        lut_bytes: usize,
+    ) -> Result<(), CudaError> {
+        if let Some(index) = self
+            .resident_chains
+            .iter()
+            .position(|group| group.matches(image_bytes, lut_bytes))
+        {
+            let group = self.resident_chains.remove(index);
+            self.resident_chains.push(group);
+            self.chain_group_reuses += 1;
+            return Ok(());
+        }
+        if self.resident_chains.len() >= RESIDENT_CHAIN_SLOTS {
+            let _ = self.resident_chains.remove(0);
+        }
+        let group = build_resident_chain(gpu, image_bytes, lut_bytes)?;
+        self.resident_chains.push(group);
+        self.chain_groups_allocated += 1;
         Ok(())
     }
 }
@@ -1266,11 +1461,280 @@ impl ComputeBackend for CudaComputeBackend {
             cached_pipelines: self.pipelines.len(),
         }
     }
+
+    fn dispatch_chain_buffer(
+        &mut self,
+        steps: &[ChainDispatchStep],
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        if steps.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+
+        // Strict never falls back to the CPU; AutoFallback still refuses to
+        // attribute a host run to CUDA, so a missing module is an error here in
+        // every mode. The router owns the optional fallback policy.
+        let gpu = fusion_driver().map_err(map_cuda_error)?;
+
+        let config = self.config;
+        config.validate()?;
+        let owner = self.resource_owner();
+
+        // Validate the entire chain before touching the device, so a partially
+        // invalid chain cannot leave a half-written intermediate buffer.
+        let mut pinned: Vec<u64> = Vec::new();
+        let mut fused_stages = 0usize;
+        let mut pixel_count = 0usize;
+        let mut read_bytes = 0u64;
+        let mut write_bytes = 0u64;
+        let mut encoded: Vec<(FusionUniforms, Vec<u8>)> = Vec::with_capacity(steps.len());
+        for step in steps {
+            if step.width == 0 || step.height == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "chain dispatch dimensions must be non-zero",
+                ));
+            }
+            if step.fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            for (handle, writable) in [(step.src, false), (step.dst, true)] {
+                if handle.owner != owner {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain buffer handle belongs to another device",
+                    ));
+                }
+                if handle.generation != self.generation {
+                    return Err(ComputeError::StaleSubmission(format!(
+                        "chain buffer {} belongs to an older device generation",
+                        handle.id.0
+                    )));
+                }
+                let entry = self
+                    .staging
+                    .get(&handle.id)
+                    .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                let expected = (step.width as usize)
+                    .checked_mul(step.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or(ComputeError::InvalidParameter(
+                        "chain dispatch byte length overflow",
+                    ))?;
+                if entry.data.len() != expected || handle.byte_len != expected {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected,
+                        actual: entry.data.len(),
+                    });
+                }
+                if writable && !entry.usage.is_writable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain destination buffer is not writable",
+                    ));
+                }
+                if !writable && !entry.usage.is_readable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain source buffer is not readable",
+                    ));
+                }
+            }
+            // Pin LUT/intermediate leases for the whole chain; they must stay
+            // alive until the final stream synchronisation below.
+            self.resident_registry.retain(&step.pinned)?;
+            for id in &step.pinned {
+                if !pinned.contains(id) {
+                    pinned.push(*id);
+                }
+            }
+            let (ops, lut_blob) = encode_stages(&step.fusion)?;
+            encoded.push((
+                fusion_uniforms(step.width, step.height, config.vector_load, &ops)?,
+                lut_blob,
+            ));
+            let pixels = (step.width as usize) * (step.height as usize);
+            pixel_count = pixel_count.saturating_add(pixels);
+            fused_stages = fused_stages.saturating_add(step.fusion.len());
+            read_bytes = read_bytes.saturating_add((pixels * 4) as u64);
+            write_bytes = write_bytes.saturating_add((pixels * 4) as u64);
+        }
+
+        // A single fixed-shape device group carries the whole chain:
+        // `[source, lut, out_a, out_b]`. Slots `out_a`/`out_b` alternate, so
+        // stage `n + 1` reads exactly the pointer stage `n` wrote — the
+        // intermediate never leaves the device and `d2h_bytes` stays zero.
+        let max_lut = encoded
+            .iter()
+            .map(|(_, blob)| blob.len())
+            .max()
+            .unwrap_or(4)
+            .max(1);
+        // Size every image slot for the largest stage so a chain whose stages
+        // differ in dimensions can never write past its device allocation.
+        let image_bytes = steps
+            .iter()
+            .map(|step| step.src.byte_len)
+            .max()
+            .unwrap_or(4)
+            .max(1);
+
+        // A stage chains straight from the previous stage's output when it
+        // consumes that exact buffer id; otherwise its source is seeded from
+        // host staging (H2D only, never a readback). Snapshot the seeds before
+        // the group is borrowed so the staging map and the group can coexist.
+        let mut seeds: Vec<Option<Vec<u8>>> = Vec::with_capacity(steps.len());
+        for (index, step) in steps.iter().enumerate() {
+            let chained = index > 0 && steps[index - 1].dst.id == step.src.id;
+            if chained {
+                seeds.push(None);
+            } else {
+                let mut seed = self
+                    .staging
+                    .get(&step.src.id)
+                    .map(|entry| entry.data.clone())
+                    .ok_or(ComputeError::BufferNotFound(step.src.id))?;
+                seed.resize(image_bytes, 0);
+                seeds.push(Some(seed));
+            }
+        }
+
+        // The group's stream is held for the whole chain: launches are queued
+        // back to back and drained by one stream fence below, so a concurrent
+        // chain can never observe a half-written intermediate.
+        self.acquire_resident_chain(gpu, image_bytes, max_lut)
+            .map_err(|error| {
+                self.resident_registry.release_holders_stale_ok(&pinned);
+                map_cuda_error(error)
+            })?;
+
+        let launches: Result<Option<Dispatch>, CudaError> = (|| {
+            let group = self
+                .resident_chains
+                .last_mut()
+                .ok_or(CudaError::Unavailable("resident chain group"))?;
+            let mut last_dispatch: Option<Dispatch> = None;
+            let mut previous_out_a: Option<bool> = None;
+            for (index, (step, (uniforms, lut_blob))) in
+                steps.iter().zip(encoded.iter()).enumerate()
+            {
+                // Copy the real blob into the reusable host slot and zero-pad
+                // the tail; the kernel only reads offsets inside the real blob.
+                let lut_len = lut_blob.len().min(group.lut_bytes);
+                group.host_lut[..lut_len].copy_from_slice(&lut_blob[..lut_len]);
+                group.host_lut[lut_len..].fill(0);
+                gpu.upload_async(&group.lut, &group.host_lut, &group.stream)?;
+
+                let source_ptr = match &seeds[index] {
+                    Some(seed) => {
+                        group.host_source.copy_from_slice(seed);
+                        gpu.upload_async(&group.source, &group.host_source, &group.stream)?;
+                        group.source.handle()
+                    }
+                    None => match previous_out_a {
+                        Some(true) => group.out_a.handle(),
+                        Some(false) => group.out_b.handle(),
+                        None => group.source.handle(),
+                    },
+                };
+
+                let output_is_a = index % 2 == 0;
+                let mut source_arg = source_ptr;
+                let mut lut_arg = group.lut.handle();
+                let mut output_arg = if output_is_a {
+                    group.out_a.handle()
+                } else {
+                    group.out_b.handle()
+                };
+                let mut block_arg = *uniforms;
+                let mut params: [*mut c_void; 4] = [
+                    &mut source_arg as *mut u64 as *mut c_void,
+                    &mut lut_arg as *mut u64 as *mut c_void,
+                    &mut output_arg as *mut u64 as *mut c_void,
+                    &mut block_arg as *mut FusionUniforms as *mut c_void,
+                ];
+                let (grid_x, grid_y) = config.grid(step.width, step.height);
+                let dispatch = gpu.launch_raw_stream(
+                    PIXEL_FUSION_KERNEL,
+                    (grid_x, grid_y),
+                    (config.block_x, config.block_y),
+                    &mut params,
+                    &group.stream,
+                )?;
+                last_dispatch = Some(dispatch);
+                previous_out_a = Some(output_is_a);
+            }
+            Ok(last_dispatch)
+        })();
+
+        match launches {
+            Ok(last_dispatch) => {
+                // One stream fence proves every queued stage has completed, so
+                // the returned token truthfully means "done". No result was
+                // read back: `d2h_bytes` and `readbacks` stay zero.
+                let synced = match self.resident_chains.last() {
+                    Some(group) => gpu.stream_sync(&group.stream),
+                    None => Ok(()),
+                };
+                if let Err(error) = synced.map_err(map_cuda_error) {
+                    self.resident_registry.release_holders_stale_ok(&pinned);
+                    return Err(error);
+                }
+                if let Some(dispatch) = last_dispatch {
+                    self.last_dispatch = Some(dispatch);
+                }
+                let submitted_at_ns = crate::compute_backend::process_rel_ns();
+                let token = SubmissionToken::at_generation(
+                    self.next_submission_id,
+                    owner,
+                    submitted_at_ns,
+                    self.generation,
+                );
+                self.next_submission_id += 1;
+                // Work completed at the context fence; release every lease
+                // holder now.
+                self.resident_registry.release_holders_stale_ok(&pinned);
+                self.chain_tokens.insert(token.id, pinned);
+                let token = Some(token);
+                Ok(ChainDispatchReceipt {
+                    backend: Backend::Cuda,
+                    owner,
+                    chain_len: steps.len(),
+                    stages: steps.len(),
+                    fused_stages,
+                    pixel_count,
+                    memory_passes: steps.len(),
+                    bytes_read: read_bytes,
+                    bytes_written: write_bytes,
+                    d2h_bytes: 0,
+                    readbacks: 0,
+                    token,
+                    fallback_reason: None,
+                })
+            }
+            Err(error) => {
+                self.resident_registry.release_holders_stale_ok(&pinned);
+                Err(map_cuda_error(error))
+            }
+        }
+    }
+
+    fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        self.rebuild_after_device_loss();
+        Ok(())
+    }
+
+    fn poll_submission(&self, token: SubmissionToken) -> SubmissionState {
+        if token.owner != self.resource_owner() || token.generation != self.generation {
+            return SubmissionState::Failed("submission token belongs to another device context".into());
+        }
+        if self.chain_tokens.contains_key(&token.id) {
+            SubmissionState::Completed
+        } else {
+            SubmissionState::Failed(format!("unknown submission token {}", token.id))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compute_backend::ResidentKind;
 
     fn synthetic_rgba8(width: u32, height: u32) -> Image {
         let boundary = [0u8, 1, 2, 63, 127, 128, 191, 253, 254, 255];
@@ -1703,6 +2167,215 @@ mod tests {
         assert_eq!(stats.device_groups_allocated, 0);
         assert_eq!(stats.async_dispatches, 0);
         assert_eq!(backend.pool_stats().pooled_buffers, 0);
+    }
+
+    fn chain_fusion() -> PixelStageFusion {
+        PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap()
+            .with_stage(PixelOp::Saturation { amount: 0.2 })
+            .unwrap()
+    }
+
+    fn chain_step(backend: &mut CudaComputeBackend, src: BufferId, dst: BufferId) -> ChainDispatchStep {
+        let width = 4;
+        let height = 4;
+        ChainDispatchStep::new(
+            backend.buffer_handle(src).unwrap(),
+            backend.buffer_handle(dst).unwrap(),
+            width,
+            height,
+            chain_fusion(),
+        )
+    }
+
+    #[test]
+    fn chain_buffer_reports_zero_readbacks() {
+        if !device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        let bytes = 4 * 4 * 4;
+        let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let c = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        backend.upload_buffer(a, &[64u8; 64]).unwrap();
+
+        let owner = DeviceResourceOwner::new(Backend::Cuda, 0);
+        let lease = backend
+            .resident_registry_mut()
+            .register(ResidentKind::Lut, owner, 64);
+        let steps = vec![
+            chain_step(&mut backend, a, b).with_pinned(vec![lease]),
+            chain_step(&mut backend, b, c),
+        ];
+        let receipt = backend.dispatch_chain_buffer(&steps).expect("resident chain");
+        assert_eq!(receipt.backend, Backend::Cuda);
+        assert_eq!(receipt.owner, DeviceResourceOwner::new(Backend::Cuda, 0));
+        assert_eq!(receipt.stages, 2);
+        assert_eq!(receipt.fused_stages, 4);
+        assert_eq!(receipt.pixel_count, 32);
+        assert_eq!(receipt.readbacks, 0);
+        assert_eq!(receipt.d2h_bytes, 0);
+        assert!(receipt.stayed_resident());
+        assert!(receipt.token.is_some());
+
+        let token = receipt.token.unwrap();
+        assert_eq!(backend.poll_submission(token), SubmissionState::Completed);
+        // The chain held the lease across the context fence and released it on
+        // completion; releasing the recorded pins again is a harmless no-op.
+        assert!(backend.resident_registry().can_reclaim(lease));
+        backend.release_chain_pins(token.id);
+        assert!(backend.resident_registry().can_reclaim(lease));
+    }
+
+    #[test]
+    fn chain_buffer_keeps_intermediates_on_the_device() {
+        if !device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        // A shape distinct from the other device test, so the two tests never
+        // share one named chain group and clobber each other's intermediates.
+        let (width, height) = (5u32, 3u32);
+        let bytes = (width as usize) * (height as usize) * 4;
+        let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let c = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let image = synthetic_rgba8(width, height);
+        backend.upload_buffer(a, &image.pixels).unwrap();
+
+        let fusion = portrait_chain();
+        let steps = vec![
+            ChainDispatchStep::new(
+                backend.buffer_handle(a).unwrap(),
+                backend.buffer_handle(b).unwrap(),
+                width,
+                height,
+                fusion.clone(),
+            ),
+            ChainDispatchStep::new(
+                backend.buffer_handle(b).unwrap(),
+                backend.buffer_handle(c).unwrap(),
+                width,
+                height,
+                fusion.clone(),
+            ),
+        ];
+        let receipt = backend.dispatch_chain_buffer(&steps).expect("resident chain");
+        assert_eq!(receipt.readbacks, 0);
+        assert_eq!(receipt.d2h_bytes, 0);
+        assert!(receipt.stayed_resident());
+
+        // Verification only: read the final *resident* output slot back. This
+        // happens after the chain and is not part of its receipt. Stage 0 wrote
+        // `out_a`, stage 1 wrote `out_b`, so the chain result lives in `out_b`.
+        let gpu = fusion_driver().expect("driver");
+        let mut out = vec![0u8; bytes];
+        {
+            let group = backend
+                .resident_chains
+                .last()
+                .expect("resident chain group");
+            gpu.download_buffer(&group.out_b, &mut out)
+                .expect("read resident output");
+        }
+
+        let once = fusion.execute_fused(&image).expect("cpu pass 1");
+        let twice = fusion.execute_fused(&once).expect("cpu pass 2");
+        for (index, (got, want)) in out
+            .chunks_exact(4)
+            .zip(twice.pixels.chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(got[3], want[3], "alpha differs at pixel {index}");
+            for channel in 0..3 {
+                let delta = (got[channel] as i32 - want[channel] as i32).abs();
+                assert!(
+                    delta <= 2,
+                    "channel {channel} at pixel {index} differs by {delta}: {} vs {}",
+                    got[channel],
+                    want[channel]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chain_buffer_validates_owner_generation_and_shape() {
+        let mut backend = CudaComputeBackend::new();
+        let bytes = 4 * 4 * 4;
+        let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let mut steps = vec![chain_step(&mut backend, a, b)];
+
+        if device_available() {
+            // Wrong owner is rejected before any device work.
+            let mut wrong = steps[0].clone();
+            wrong.src.owner = DeviceResourceOwner::new(Backend::Cpu, 0);
+            assert!(matches!(
+                backend.dispatch_chain_buffer(&[wrong]),
+                Err(ComputeError::InvalidParameter(_))
+            ));
+            // Stale generation is refused with a typed error.
+            let mut stale = steps[0].clone();
+            stale.src.generation = DeviceGeneration(0);
+            assert!(matches!(
+                backend.dispatch_chain_buffer(&[stale]),
+                Err(ComputeError::StaleSubmission(_))
+            ));
+        }
+
+        // A zero-dimension step is refused even without a device.
+        steps[0].width = 0;
+        let err = backend.dispatch_chain_buffer(&steps).unwrap_err();
+        if device_available() {
+            assert!(matches!(err, ComputeError::InvalidParameter(_)));
+        }
+        // Without a driver, Strict never runs the CPU reference.
+        if !device_available() {
+            assert!(matches!(err, ComputeError::BackendUnavailable(_)));
+        }
+    }
+
+    #[test]
+    fn strict_chain_never_reports_a_cpu_run_as_cuda() {
+        if device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        let bytes = 4 * 4 * 4;
+        let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let steps = vec![chain_step(&mut backend, a, b)];
+        assert!(matches!(
+            backend.dispatch_chain_buffer(&steps),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+        assert!(backend.last_dispatch().is_none());
+    }
+
+    #[test]
+    fn reclaim_memory_and_device_loss_invalidate_state() {
+        let mut backend = CudaComputeBackend::new();
+        let id = backend.allocate_buffer(64, BufferUsage::StorageRead).unwrap();
+        backend.release_buffer(id).unwrap();
+        let owner = DeviceResourceOwner::new(Backend::Cuda, 0);
+        let lease = backend
+            .resident_registry_mut()
+            .register(ResidentKind::Intermediate, owner, 64);
+        assert!(backend.reclaim_memory() >= 2);
+        assert_eq!(backend.pool_stats().pooled_buffers, 0);
+        assert_eq!(backend.resident_registry().lease_count(), 0);
+
+        let old = backend.generation();
+        backend.rebuild_after_device_loss();
+        assert_eq!(backend.generation().0, old.0 + 1);
+        assert!(matches!(
+            backend.poll_submission(SubmissionToken::new(1, owner, 0)),
+            SubmissionState::Failed(_)
+        ));
+        let _ = lease;
     }
 
     #[test]

@@ -89,6 +89,12 @@ pub mod perf_report;
 pub mod registry_client;
 /// Algorithm benchmark suite, workflow replay, deterministic fixtures, and scheduler.
 pub mod bench_suite;
+/// Unified resource ledger, UMA shared budget controller, and dynamic limits.
+pub mod resource_governor;
+/// Non-destructive XMP sidecar writeback, conflict detection, and SQLite WAL maintenance.
+pub mod xmp_sidecar;
+/// CPU reference kernels for pending product effects (classical edge denoise, retouch, surface smooth, lens blur).
+pub mod pending_effects;
 mod exif;
 mod file_engine;
 pub mod param_contract;

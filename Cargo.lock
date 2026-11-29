@@ -505,6 +505,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-performance-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aurora-portrait"
 version = "0.1.0"
 dependencies = [

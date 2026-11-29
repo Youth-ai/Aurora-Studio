@@ -284,6 +284,31 @@ impl RenderPlan {
         Some(NodeCacheKey { node, revision, hash: ctx.hash(node, revision, &params) })
     }
 
+    /// The recursive fingerprint of `node`'s output: this node's parameter
+    /// subset plus, transitively, everything that feeds it. Pass it as
+    /// [`Self::cache_key`]'s `revision` to get an *incremental* node key.
+    ///
+    /// Because the fingerprint is recursive only over the node's own inputs, an
+    /// edit to a sibling branch leaves this node's revision — and therefore its
+    /// cache key — untouched, while every node downstream of the edited branch
+    /// gets a new one. That is the key a per-node result cache must use to
+    /// re-run exactly the changed subgraph.
+    ///
+    /// Uses the same repaired graph and the same parameter encoding as the
+    /// dirty comparison (`layer_params`), so a revision change is exactly a
+    /// recompute need. Returns `None` when `node` is not on the render path.
+    pub fn node_revision(&self, document: &AdjustmentSet, node: NodeId) -> Option<u64> {
+        if !self.contains(node) {
+            return None;
+        }
+        let graph = document
+            .nodes
+            .clone()
+            .unwrap_or_default()
+            .repaired(&document.layers);
+        Some(graph.fingerprints(&document.layers).get(&node).copied().unwrap_or(0))
+    }
+
     /// Records every node in the plan as executed. The sentinels
     /// [`NodeGraph::INPUT`] and [`NodeGraph::OUTPUT`] are recorded too, because
     /// they are part of `order`; tests that count pixel work should filter to
@@ -462,7 +487,12 @@ fn global_params(document: &AdjustmentSet) -> Option<Vec<u8>> {
 ///
 /// Name, `mask_uuid`, `style` metadata and `select_point` are deliberately
 /// absent: they are identity/interface data, not pixels.
-fn layer_params(layer: Option<&Layer>) -> Option<Vec<u8>> {
+///
+/// This is the single encoding of "what a layer node consumes". The dirty
+/// comparison and [`RenderPlan::cache_key`] use it here, and the node/branch
+/// fingerprints in [`crate::layers`] hash these exact bytes, so "changed"
+/// cannot mean two different things on the render, preview and dirty paths.
+pub(crate) fn layer_params(layer: Option<&Layer>) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     struct LayerParams<'a> {
         kind: LayerKind,

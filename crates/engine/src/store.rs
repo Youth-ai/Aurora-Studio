@@ -671,6 +671,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("creating a temporary beside {}", path.display())),
         }
     };
+    // Flush the bytes to stable storage before the rename publishes them; a
+    // crash between rename and flush could otherwise expose an empty or torn
+    // file under the final name.
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     // Windows cannot rename an open file; close the handle before publishing.
     drop(file);
@@ -684,8 +687,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     // Best effort: the bytes are already published, so a failed directory sync
     // weakens the crash guarantee but must not make the caller retry a write
-    // that actually succeeded. `sync_parent` is a no-op off Unix.
-    crate::output::sync_parent(&tmp);
+    // that actually succeeded. Sync the directory that now holds `path` (the
+    // rename target), which is also the temporary's parent. `sync_parent` is a
+    // no-op off Unix, where `std` exposes no directory fsync.
+    crate::output::sync_parent(path);
     Ok(())
 }
 
@@ -910,6 +915,56 @@ mod tests {
         assert!(bytes.iter().all(|b| *b == bytes[0]));
         assert_eq!(fs::read(other).unwrap(), b"not ours");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn atomic_write_publishes_exact_bytes_and_overwrites_shorter_payloads() {
+        let temp = TempFolder::new();
+        let path = temp.path().join("data.json");
+        let long = vec![b'a'; 4096];
+        write_atomic(&path, &long).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), long);
+
+        // A shorter payload must fully replace the old file, not leave a tail.
+        write_atomic(&path, b"short").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"short");
+
+        // Nothing but the target remains in the folder.
+        let names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["data.json".to_string()]);
+    }
+
+    #[test]
+    fn atomic_write_creates_missing_parent_directories() {
+        let temp = TempFolder::new();
+        let path = temp.path().join("nested").join("deeper").join("file.txt");
+        assert!(!path.parent().unwrap().exists());
+        write_atomic(&path, b"payload").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_previous_file_and_cleans_up() {
+        let temp = TempFolder::new();
+        // A directory at the target name makes the rename fail deterministically.
+        let path = temp.path().join("blocked");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"intact").unwrap();
+
+        let err = write_atomic(&path, b"new bytes").unwrap_err();
+        assert!(err.downcast_ref::<StoreError>().is_some());
+        assert!(path.is_dir(), "the existing directory is untouched");
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"intact");
+        // The temporary that failed to publish is removed.
+        assert!(
+            fs::read_dir(temp.path())
+                .unwrap()
+                .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")),
+            "a failed write must not leave a temporary behind"
+        );
     }
 
     #[test]

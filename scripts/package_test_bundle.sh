@@ -9,6 +9,13 @@
 #   ./scripts/package_test_bundle.sh --dry-run
 #   ./scripts/package_test_bundle.sh --target linux-x64 --bin-dir target/x86_64-unknown-linux-gnu/release
 #   ./scripts/package_test_bundle.sh --target android-arm64 --candidates-source /path/to/candidates.json
+#   ./scripts/package_test_bundle.sh --target windows-x64 --dot-aape-source /path/to/dot-aape.json
+#
+# The bundle-manifest.json records version, Git SHA, toolchain, the AAPE backend
+# vocabulary, the SHA256 of every checked-in kernel source, the legal model
+# allowlist, runtime dependencies, diagnostic tools, test assets, the privacy
+# summary and the Dot AAPE slot state. Missing binaries are marked reserved or
+# missing; this script never writes a stub executable or fake data.
 #
 set -euo pipefail
 umask 022
@@ -35,6 +42,7 @@ GIT_SHA=''
 BIN_DIR=''
 OUT_DIR=''
 CANDIDATES_SOURCE=''
+DOT_AAPE_SOURCE=''
 DRY_RUN=0
 FORCE=0
 ALLOW_MISSING=0
@@ -47,11 +55,12 @@ while [ "$#" -gt 0 ]; do
         --bin-dir)           [ "$#" -ge 2 ] || fail '--bin-dir needs a value'; BIN_DIR="$2"; shift 2 ;;
         --out-dir)           [ "$#" -ge 2 ] || fail '--out-dir needs a value'; OUT_DIR="$2"; shift 2 ;;
         --candidates-source) [ "$#" -ge 2 ] || fail '--candidates-source needs a value'; CANDIDATES_SOURCE="$2"; shift 2 ;;
+        --dot-aape-source)   [ "$#" -ge 2 ] || fail '--dot-aape-source needs a value'; DOT_AAPE_SOURCE="$2"; shift 2 ;;
         --dry-run)           DRY_RUN=1; shift ;;
         --force)             FORCE=1; shift ;;
         --allow-missing-binaries) ALLOW_MISSING=1; shift ;;
         -h|--help)
-            sed -n '2,18p' "$0"
+            sed -n '2,25p' "$0"
             exit 0 ;;
         *) fail "unknown argument: $1 (try --help)" ;;
     esac
@@ -144,6 +153,277 @@ default_target() {
         macos) printf 'macos-arm64' ;;
         linux) if [ "$(host_arch)" = arm64 ]; then printf 'linux-arm64'; else printf 'linux-x64'; fi ;;
         *) printf 'windows-x64' ;;
+    esac
+}
+
+# --- manifest data collectors ----------------------------------------------
+# Everything below reads on-disk repository state only. Values that cannot be
+# determined are recorded as 'unknown'; nothing is launched.
+
+collect_toolchain() {
+    TOOLCHAIN_RUSTC='unknown'
+    TOOLCHAIN_RUSTC_HOST='unknown'
+    TOOLCHAIN_CARGO='unknown'
+    TOOLCHAIN_MSVC='not used on this host'
+    TOOLCHAIN_XCODE='not used on this host'
+    if command -v rustc >/dev/null 2>&1; then
+        value="$(rustc --version 2>/dev/null | awk '{print $2}' | head -n 1)"
+        [ -n "$value" ] && TOOLCHAIN_RUSTC="$value"
+        value="$(rustc --version --verbose 2>/dev/null | sed -n 's/^host: //p' | head -n 1)"
+        [ -n "$value" ] && TOOLCHAIN_RUSTC_HOST="$value"
+    fi
+    if command -v cargo >/dev/null 2>&1; then
+        value="$(cargo --version 2>/dev/null | head -n 1)"
+        [ -n "$value" ] && TOOLCHAIN_CARGO="$value"
+    fi
+    case "$(host_os)" in
+        windows)
+            vswhere=''
+            # MSYS/Git Bash exports Windows variables upper-cased; native shells
+            # keep the documented mixed case. Try both spellings.
+            pf86="$(printenv 'ProgramFiles(x86)' 2>/dev/null || true)"
+            [ -n "$pf86" ] || pf86="$(printenv 'PROGRAMFILES(X86)' 2>/dev/null || true)"
+            if [ -n "$pf86" ] && [ -f "$pf86/Microsoft Visual Studio/Installer/vswhere.exe" ]; then
+                vswhere="$pf86/Microsoft Visual Studio/Installer/vswhere.exe"
+            fi
+            install=''
+            if [ -n "$vswhere" ]; then
+                install="$("$vswhere" -latest -products '*' -property installationPath 2>/dev/null | head -n 1 | tr -d '\r')"
+            fi
+            if [ -n "$install" ] && [ -d "$install" ]; then
+                # Glob the versioned toolset path instead of walking the whole
+                # MSVC tree; the tree is large and `find` over it is slow on
+                # MSYS.
+                cl_path=''
+                for candidate in "$install"/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe; do
+                    [ -f "$candidate" ] && cl_path="$candidate"
+                done
+                if [ -n "$cl_path" ]; then
+                    version="$(printf '%s' "$cl_path" | sed -n 's|.*/MSVC/\([0-9][0-9.]*\)/.*|\1|p')"
+                    if [ -n "$version" ]; then TOOLCHAIN_MSVC="MSVC $version"; else TOOLCHAIN_MSVC='MSVC cl.exe present (version not captured)'; fi
+                fi
+            fi
+            if [ "$TOOLCHAIN_MSVC" = 'not used on this host' ] && command -v cl.exe >/dev/null 2>&1; then
+                TOOLCHAIN_MSVC='MSVC cl.exe on PATH (version not captured)'
+            fi
+            ;;
+        macos)
+            if command -v xcrun >/dev/null 2>&1; then
+                value="$(xcrun --version 2>/dev/null | head -n 1)"
+                [ -n "$value" ] && TOOLCHAIN_XCODE="$value"
+            fi
+            ;;
+    esac
+}
+
+# BackendId vocabulary from aurora-performance-contracts (serde snake_case),
+# with a per-backend "kernel sources exist" flag. A listed backend is not
+# evidence that it ran; packaging launches no binary.
+BACKEND_IDS='cpu cuda metal vulkan dx12 hip sycl opencl npu unknown'
+
+backend_has_sources() {
+    case "$1" in
+        cuda)   [ -d "$ROOT/crates/engine/native/cuda" ] || [ -d "$ROOT/crates/portrait/native/cuda" ] ;;
+        metal)  [ -d "$ROOT/crates/engine/native/metal" ] || [ -d "$ROOT/crates/portrait/native/metal" ] ;;
+        vulkan) [ -d "$ROOT/crates/engine/native/wgsl" ] || [ -d "$ROOT/crates/portrait/native/wgsl" ] || [ -d "$ROOT/crates/portrait/native/vulkan" ] ;;
+        dx12)   [ -d "$ROOT/crates/portrait/native/hlsl" ] ;;
+        hip)    [ -d "$ROOT/crates/engine/native/hip" ] || [ -d "$ROOT/crates/portrait/native/hip" ] ;;
+        sycl)   [ -d "$ROOT/crates/engine/native/intel" ] || [ -d "$ROOT/crates/portrait/native/intel" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+primary_backend() {
+    case "$1" in
+        windows) printf 'dx12' ;;
+        macos|ios) printf 'metal' ;;
+        android|harmonyos|linux) printf 'vulkan' ;;
+        *) printf 'cpu' ;;
+    esac
+}
+
+# Kernel hashes: every checked-in kernel source, grouped by backend.
+# Arrays are parallel (Bash 3.2 has no associative arrays). Hashing runs in one
+# sha256sum/wc process: on MSYS, one process per file costs about a second each.
+KERNEL_BACKEND=()
+KERNEL_PATH=()
+KERNEL_BYTES=()
+KERNEL_SHA=()
+
+collect_kernel_hashes() {
+    # Groups mirror Get-KernelHashes in package_test_bundle.ps1: per backend,
+    # every file from every listed dir/extension, then sorted by full relative
+    # path (LC_ALL=C). That is why vulkan/ sorts before wgsl/.
+    kernel_group() {
+        backend="$1"
+        shift
+        group_files=''
+        for pair in "$@"; do
+            dir="${pair%:*}"
+            ext="${pair##*:}"
+            [ -d "$ROOT/$dir" ] || continue
+            while IFS= read -r file; do
+                [ -n "$file" ] || continue
+                group_files="$group_files$dir/$(basename -- "$file")
+"
+            done <<EOF
+$(find "$ROOT/$dir" -maxdepth 1 -type f -name "*$ext" 2>/dev/null)
+EOF
+        done
+        [ -n "$group_files" ] || return 0
+        while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            full_paths+=("$ROOT/$rel")
+            KERNEL_BACKEND+=("$backend")
+            KERNEL_PATH+=("$rel")
+        done <<EOF
+$(printf '%s' "$group_files" | LC_ALL=C sort -u)
+EOF
+    }
+
+    full_paths=()
+    kernel_group cuda 'crates/engine/native/cuda:.ptx' 'crates/portrait/native/cuda:.ptx'
+    kernel_group metal 'crates/engine/native/metal:.metal' 'crates/portrait/native/metal:.metal'
+    kernel_group vulkan 'crates/engine/native/wgsl:.wgsl' 'crates/portrait/native/wgsl:.wgsl' 'crates/portrait/native/vulkan:.comp'
+    kernel_group hip 'crates/engine/native/hip:.hip' 'crates/portrait/native/hip:.hip'
+    kernel_group sycl 'crates/engine/native/intel:.cl' 'crates/portrait/native/intel:.cl'
+    kernel_group dx12 'crates/portrait/native/hlsl:.hlsl'
+
+    KERNEL_COUNT="${#full_paths[@]}"
+    [ "$KERNEL_COUNT" -gt 0 ] || return 0
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash_output="$(sha256sum -- "${full_paths[@]}")"
+    elif command -v shasum >/dev/null 2>&1; then
+        hash_output="$(shasum -a 256 -- "${full_paths[@]}")"
+    else
+        fail 'sha256sum or shasum is required to compute checksums'
+    fi
+    if [ "$KERNEL_COUNT" -gt 1 ]; then
+        size_output="$(wc -c -- "${full_paths[@]}" | sed '$d')"
+    else
+        size_output="$(wc -c -- "${full_paths[@]}")"
+    fi
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        KERNEL_SHA+=("${line%% *}")
+    done <<EOF
+$hash_output
+EOF
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        KERNEL_BYTES+=("${trimmed%% *}")
+    done <<EOF
+$size_output
+EOF
+}
+
+# Legal model allowlist: only the model_candidates mapping block and the
+# fp16_sibling fallbacks name real models. Test literals such as
+# "not-a-model.onnx" are outside those blocks and stay out of the list.
+MODEL_NAMES=()
+
+collect_model_allowlist() {
+    source="$ROOT/crates/engine/src/aimask/mod.rs"
+    [ -f "$source" ] || { MODEL_COUNT=0; return 0; }
+    extracted="$(awk '
+        /fn[[:space:]]+model_candidates/ { inmapping=1 }
+        /fn[[:space:]]+fp16_sibling/     { infp16=1 }
+        (inmapping || infp16) {
+            line=$0
+            while (match(line, /"[A-Za-z0-9_.-]+\.onnx"/)) {
+                token=substr(line, RSTART+1, RLENGTH-2)
+                if (!(token in seen)) { seen[token]=1; print token }
+                line=substr(line, RSTART+RLENGTH)
+            }
+        }
+        inmapping && /^[[:space:]]*_[[:space:]]*=>[[:space:]]*"AIModels\/Common"/ { inmapping=0 }
+        infp16 && /^}/ { infp16=0 }
+    ' "$source")"
+    if [ -n "$extracted" ]; then
+        while IFS= read -r name; do
+            [ -n "$name" ] && MODEL_NAMES+=("$name")
+        done <<EOF
+$extracted
+EOF
+    fi
+    MODEL_COUNT="${#MODEL_NAMES[@]}"
+}
+
+# Diagnostic tools: real engine binaries, located in the same search dirs.
+TOOL_NAMES=('aurora-hardware-registry' 'aurora_device_check' 'aimask_probe' 'demosaic_probe' 'eye_probe')
+TOOL_DESC=(
+    'Performance-report collector; serves the read-only Dot AutoTune export.'
+    'Non-interactive backend/inference device probe.'
+    'ONNX segmentation model availability and session probe.'
+    'RAW demosaic stage probe.'
+    'Closed-eye detection probe.'
+)
+TOOL_STATUS=()
+TOOL_PATHS=()
+
+collect_diagnostic_tools() {
+    exe=''
+    case "$TARGET" in windows-*) exe='.exe' ;; esac
+    index=0
+    while [ "$index" -lt "${#TOOL_NAMES[@]}" ]; do
+        file="${TOOL_NAMES[$index]}$exe"
+        if path="$(find_artifact "$file")"; then
+            TOOL_STATUS+=('included')
+            TOOL_PATHS+=("$path")
+        else
+            TOOL_STATUS+=('missing')
+            TOOL_PATHS+=('')
+        fi
+        index=$((index + 1))
+    done
+    TOOL_COUNT="${#TOOL_STATUS[@]}"
+    TOOL_INCLUDED=0
+    for status in "${TOOL_STATUS[@]}"; do
+        [ "$status" = included ] && TOOL_INCLUDED=$((TOOL_INCLUDED + 1))
+    done
+    return 0
+}
+
+contract_version() {
+    source="$ROOT/crates/perf-contracts/src/lib.rs"
+    if [ -f "$source" ]; then
+        version="$(sed -n 's/.*CONTRACT_VERSION[[:space:]]*:[[:space:]]*&str[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$source" | head -n 1)"
+        [ -n "$version" ] && { printf '%s' "$version"; return 0; }
+    fi
+    printf 'unknown'
+}
+
+# Runtime dependencies: load-time expectations of the built binary, never
+# bundled. Emitted one per line as name|role|source.
+collect_runtime_dependencies() {
+    case "$PLATFORM" in
+        windows)
+            RUNTIME_DEPENDENCIES='onnxruntime|AI inference runtime|operator-supplied; loaded at run time from runtime/onnxruntime/ or the Capture One installation
+libraw-25.dll|RAW decoding (plus its MSYS2 mingw64 runtime DLLs)|operator-supplied; built by scripts/build-libraw-windows.ps1 into vendor/libraw
+d3d12.dll / dxgi.dll / d3dcompiler_47.dll|Direct3D 12 compute|ships with Windows 10/11
+OpenCL.dll|optional OpenCL probe|ships with the GPU driver
+Microsoft Visual C++ Redistributable|MSVC C/C++ runtime|required on the test machine'
+            ;;
+        macos|ios)
+            RUNTIME_DEPENDENCIES='libonnxruntime*.dylib|AI inference runtime|operator-supplied; discovered via the libonnxruntime search list
+Metal / Metal Performance Shaders|GPU compute|ships with macOS / iOS'
+            ;;
+        android)
+            RUNTIME_DEPENDENCIES='libEGL.so / libGLESv3.so / Vulkan loader|GPU compute|ships with Android'
+            ;;
+        harmonyos)
+            RUNTIME_DEPENDENCIES='Vulkan loader / NNRt|GPU compute and neural runtime|ships with HarmonyOS NEXT'
+            ;;
+        linux)
+            RUNTIME_DEPENDENCIES='libonnxruntime.so|AI inference runtime|operator-supplied
+Vulkan loader (libvulkan.so.1)|GPU compute|ships with the GPU driver'
+            ;;
+        *)
+            RUNTIME_DEPENDENCIES=''
+            ;;
     esac
 }
 
@@ -263,26 +543,66 @@ done
 
 CANDIDATE_STATE='reserved'
 CANDIDATE_COUNT=0
+CANDIDATE_COUNT_KNOWN=0
 if [ -n "$CANDIDATES_SOURCE" ]; then
     [ -f "$CANDIDATES_SOURCE" ] || fail "--candidates-source not found: $CANDIDATES_SOURCE"
     if grep -q '^[[:space:]]*\[' "$CANDIDATES_SOURCE" || grep -q '"candidates"' "$CANDIDATES_SOURCE"; then
         CANDIDATE_STATE='included'
-        if command -v python3 >/dev/null 2>&1; then
-            CANDIDATE_COUNT="$(python3 - "$CANDIDATES_SOURCE" <<'PY' 2>/dev/null || printf '0'
+        # 'command -v python3' is not enough: on Windows the Microsoft Store
+        # app-execution alias satisfies it but exits non-zero, so a plain
+        # '|| printf 0' would silently turn a real export into 0 records.
+        # Only accept a plain non-negative integer from a Python that actually
+        # ran; otherwise report the count as unknown rather than inventing 0.
+        candidate_python=''
+        for candidate in python3 python; do
+            if command -v "$candidate" >/dev/null 2>&1 \
+                && "$candidate" -c 'import sys' >/dev/null 2>&1; then
+                candidate_python="$candidate"
+                break
+            fi
+        done
+        if [ -n "$candidate_python" ]; then
+            candidate_value="$("$candidate_python" - "$CANDIDATES_SOURCE" <<'PY' 2>/dev/null || printf ''
 import json, sys
 with open(sys.argv[1], 'r', encoding='utf-8') as handle:
     data = json.load(handle)
-items = data if isinstance(data, list) else data.get('candidates', [])
-print(len(items) if isinstance(items, list) else 0)
+items = data if isinstance(data, list) else data.get('candidates')
+# A missing or non-list 'candidates' value is not an empty registry: print
+# nothing so the shell reports the count as unknown instead of inventing 0.
+if not isinstance(items, list):
+    raise SystemExit(2)
+print(len(items))
 PY
 )"
+            case "$candidate_value" in
+                ''|*[!0-9]*) warn 'the candidate export could not be parsed: the record count is reported as unknown' ;;
+                *) CANDIDATE_COUNT="$candidate_value"; CANDIDATE_COUNT_KNOWN=1 ;;
+            esac
         else
-            warn 'python3 is unavailable: candidate count could not be read; it is reported as 0'
+            warn 'no working Python interpreter was found: the candidate record count is reported as unknown'
         fi
     else
         fail "--candidates-source must be a JSON array or an object with a 'candidates' array: $CANDIDATES_SOURCE"
     fi
 fi
+
+DOT_AAPE_STATE='reserved'
+DOT_AAPE_COUNT=0
+DOT_AAPE_FILE='dot-aape/dot-aape.pending.json'
+if [ -n "$DOT_AAPE_SOURCE" ]; then
+    [ -f "$DOT_AAPE_SOURCE" ] || fail "--dot-aape-source not found: $DOT_AAPE_SOURCE"
+    DOT_AAPE_STATE='included'
+    DOT_AAPE_COUNT=1
+    DOT_AAPE_FILE='dot-aape/dot-aape.json'
+fi
+
+CONTRACT_VERSION="$(contract_version)"
+collect_toolchain
+collect_kernel_hashes
+collect_model_allowlist
+collect_diagnostic_tools
+collect_runtime_dependencies
+PRIMARY_BACKEND="$(primary_backend "$PLATFORM")"
 
 # --- deterministic synthetic assets ----------------------------------------
 # Byte-identical to scripts/package_test_bundle.ps1. Formats are ASCII Netpbm
@@ -396,9 +716,8 @@ read -r -d '' PRIVACY_NOTICE <<'PRIVACY_NOTICE_EOF' || true
 # Privacy Notice
 
 This notice applies to the Aurora Studio test bundle identified by `bundleName`
-in `bundle-manifest.json`. This is the same text written by the PowerShell
-packaging script; the requirements are in English so that no encoding layer can
-alter them.
+in `bundle-manifest.json`. Both packaging scripts write this same text; the
+requirements are in English so that no encoding layer can alter them.
 
 ## 1. Uploads are OFF by default
 
@@ -500,17 +819,45 @@ if [ "$DRY_RUN" -eq 1 ]; then
         printf '    %-40s %8s bytes  %s\n' "${ASSET_NAMES[$index]}" "${ASSET_SIZES[$index]}" "${ASSET_HASHES[$index]}"
     done
     printf '\n'
-    if [ "$CANDIDATE_STATE" = included ]; then
+    if [ "$CANDIDATE_STATE" = included ] && [ "$CANDIDATE_COUNT_KNOWN" -eq 0 ]; then
+        printf '  candidates/             INCLUDED  record count unknown (no working Python) from %s\n' "$CANDIDATES_SOURCE"
+    elif [ "$CANDIDATE_STATE" = included ]; then
         printf '  candidates/             INCLUDED  %s candidate record(s) from %s\n' "$CANDIDATE_COUNT" "$CANDIDATES_SOURCE"
     else
         printf '  candidates/             RESERVED  no export supplied; pass --candidates-source <json>\n'
     fi
     printf '  autotune/               RESERVED  drop-in slot; no AutoTune implementation is duplicated\n'
+    if [ "$DOT_AAPE_STATE" = included ]; then
+        printf '  dot-aape/               INCLUDED  %s (contract %s)\n' "$DOT_AAPE_SOURCE" "$CONTRACT_VERSION"
+    else
+        printf '  dot-aape/               RESERVED  no Dot export supplied; contract version %s\n' "$CONTRACT_VERSION"
+    fi
+    printf '  bin/tools/\n'
+    for index in 0 1 2 3 4; do
+        exe=''
+        case "$TARGET" in windows-*) exe='.exe' ;; esac
+        if [ "${TOOL_STATUS[$index]}" = included ]; then
+            printf '    %-30s INCLUDED  bin/tools/%s%s\n' "${TOOL_NAMES[$index]}" "${TOOL_NAMES[$index]}" "$exe"
+        else
+            printf '    %-30s MISSING    bin/tools/%s%s\n' "${TOOL_NAMES[$index]}" "${TOOL_NAMES[$index]}" "$exe"
+        fi
+    done
     printf '  PRIVACY-NOTICE.md       would be written (uploads off by default)\n'
-    printf '  bundle-manifest.json    would be written (version, Git SHA, target, SHA256)\n'
+    printf '  bundle-manifest.json    would be written (version, Git SHA, toolchain, backends,\n'
+    printf '                          kernel hashes, model allowlist, runtime deps, diagnostics,\n'
+    printf '                          Dot AAPE slot, target, SHA256)\n'
     printf '  SHA256SUMS.txt          would be written\n'
     printf '\ndry-run: no directories, copies, manifests or checksum files were written.\n'
     exit 0
+fi
+
+# --- missing-binary gate ----------------------------------------------------
+# A real run with no primary artifact would produce a bundle that contains only
+# reserved slots. That is honest, but it is almost always a mistake (the build
+# was not run, or --bin-dir points at the wrong place), so refuse it unless the
+# caller explicitly opts in. No stub executable is ever written either way.
+if [ "$MAIN_INCLUDED" -eq 0 ] && [ "$ALLOW_MISSING" -eq 0 ]; then
+    fail "primary artifact(s) not found ($MAIN_ARTIFACTS) in: ${SEARCH_DIRS[*]}. Build the target first (scripts/build_all_platforms.ps1 -Target $TARGET) or pass --allow-missing-binaries."
 fi
 
 # --- safety check -----------------------------------------------------------
@@ -523,7 +870,7 @@ if [ -e "$BUNDLE_DIR" ]; then
 fi
 
 # --- build the tree ---------------------------------------------------------
-mkdir -p -- "$BUNDLE_DIR/bin" "$BUNDLE_DIR/autotune" "$BUNDLE_DIR/assets" "$BUNDLE_DIR/candidates"
+mkdir -p -- "$BUNDLE_DIR/bin" "$BUNDLE_DIR/bin/tools" "$BUNDLE_DIR/autotune" "$BUNDLE_DIR/dot-aape" "$BUNDLE_DIR/assets" "$BUNDLE_DIR/candidates"
 
 for entry in "${FOUND_MAIN[@]}"; do
     cp -- "${entry#*|}" "$BUNDLE_DIR/bin/${entry%%|*}"
@@ -534,6 +881,16 @@ for entry in "${FOUND_OPTIONAL[@]}"; do
     cp -- "${rest#*|}" "$BUNDLE_DIR/bin/$name"
 done
 
+exe=''
+case "$TARGET" in windows-*) exe='.exe' ;; esac
+index=0
+while [ "$index" -lt "${#TOOL_NAMES[@]}" ]; do
+    if [ "${TOOL_STATUS[$index]}" = included ]; then
+        cp -- "${TOOL_PATHS[$index]}" "$BUNDLE_DIR/bin/tools/${TOOL_NAMES[$index]}$exe"
+    fi
+    index=$((index + 1))
+done
+
 # bin/README.txt
 {
     printf 'Aurora Studio test bundle - bin/\n\n'
@@ -542,7 +899,15 @@ done
             printf '  %-22s INCLUDED  bin/%s\n' 'Aurora Studio' "${entry%%|*}"
         done
     else
-        printf '  %-22s RESERVED  expected %s\n' 'Aurora Studio' "$(for name in $MAIN_ARTIFACTS; do printf 'bin/%s ' "$name"; done)"
+        expected_main=''
+        for name in $MAIN_ARTIFACTS; do
+            if [ -z "$expected_main" ]; then
+                expected_main="bin/$name"
+            else
+                expected_main="$expected_main, bin/$name"
+            fi
+        done
+        printf '  %-22s RESERVED  expected %s\n' 'Aurora Studio' "$expected_main"
     fi
     for index in 0 1 2; do
         found=0
@@ -556,11 +921,22 @@ done
             printf '  %-22s           reason: %s\n' '' "${OPTIONAL_REASON[$index]}"
         fi
     done
+    printf '\nDiagnostic tools (bin/tools/):\n'
+    index=0
+    while [ "$index" -lt "${#TOOL_NAMES[@]}" ]; do
+        if [ "${TOOL_STATUS[$index]}" = included ]; then
+            printf '  %-30s INCLUDED  bin/tools/%s%s\n' "${TOOL_NAMES[$index]}" "${TOOL_NAMES[$index]}" "$exe"
+        else
+            printf '  %-30s MISSING   bin/tools/%s%s\n' "${TOOL_NAMES[$index]}" "${TOOL_NAMES[$index]}" "$exe"
+            printf '  %-30s           reason: %s%s was not found in the search directories; build it with cargo (crates/engine binaries) and pass --bin-dir to include it\n' '' "${TOOL_NAMES[$index]}" "$exe"
+        fi
+        index=$((index + 1))
+    done
     cat <<'BIN_EOF'
 
 Reserved entries are slots only. This packager never creates stub
 executables or fake data. Build a component, place the artifact in a
-search directory (or pass --bin-dir), then rerun packaging.
+search directory (or pass a bin-dir option), then rerun packaging.
 Machine-readable status: ../bundle-manifest.json
 BIN_EOF
 } > "$BUNDLE_DIR/bin/README.txt"
@@ -648,8 +1024,8 @@ cat > "$BUNDLE_DIR/assets/README.md" <<'ASSETS_EOF'
 # Synthetic test assets
 
 All files in this directory are generated deterministically by
-`scripts/package_test_bundle.ps1` or `scripts/package_test_bundle.sh`. They are
-plain ASCII Netpbm images:
+`scripts/package_test_bundle.ps1` (or `scripts/package_test_bundle.sh`). They
+are plain ASCII Netpbm images:
 
 | File | Format | Use |
 |---|---|---|
@@ -678,9 +1054,9 @@ Export source (read-only references):
 - record type: `aurora_portrait::autotune::CandidateSpec`
 
 Accepted JSON shape: either a top-level array of candidate objects, or an
-object with a `candidates` array. Supply it with:
-
-    package_test_bundle.sh --target <target> --candidates-source <export.json>
+object with a `candidates` array. Supply it with the packaging script's
+candidates-source option (`-CandidatesSource` in PowerShell, `--candidates-source`
+in the POSIX shell):
 
 If no export is supplied, `autotune-candidates.pending.json` records the
 reserved state and `bundle-manifest.json` marks this section `reserved`. The
@@ -703,9 +1079,28 @@ else
     "engineAggregator": "aurora_engine::platform_dispatch::engine_autotune_candidates",
     "candidateType": "aurora_portrait::autotune::CandidateSpec"
   },
-  "note": "No candidate export was supplied. The packager does not synthesize candidate data or reimplement AutoTune. Export the registry and pass --candidates-source <file>."
+  "note": "No candidate export was supplied. The packager does not synthesize candidate data or reimplement AutoTune. Export the registry and pass it with the candidates-source option."
 }
 PENDING_EOF
+fi
+
+# dot-aape/ slot
+if [ "$DOT_AAPE_STATE" = included ]; then
+    cp -- "$DOT_AAPE_SOURCE" "$BUNDLE_DIR/$DOT_AAPE_FILE"
+else
+    {
+        printf '{\n'
+        printf '  "schema": "aurora-studio-dot-aape-slot/1",\n'
+        printf '  "status": "reserved",\n'
+        printf '  "contractCrate": "aurora-performance-contracts",\n'
+        printf '  "contractVersion": "%s",\n' "$CONTRACT_VERSION"
+        printf '  "contractSource": "crates/perf-contracts/src/lib.rs",\n'
+        printf '  "envelopes": ["HardwareCapabilities", "RuntimePressureSnapshot", "ResourceBudgetSnapshot", "WorkloadDescriptor", "ExecutionPolicy", "DispatchReceipt"],\n'
+        printf '  "consumers": ["aurora_engine::resource_governor", "aurora_portrait::platform_runtime", "Dot AutoTune"],\n'
+        printf '  "expectedDropIn": ["hardware-capabilities.json", "runtime-pressure.json", "resource-budget.json", "workload.json", "execution-policy.json", "dispatch-receipts/"],\n'
+        printf '  "note": "No Dot AAPE export was supplied. The packager does not synthesize envelopes, measurements or receipts; a missing file means no producer has run for this target."\n'
+        printf '}\n'
+    } > "$BUNDLE_DIR/$DOT_AAPE_FILE"
 fi
 
 printf '%s\n' "$PRIVACY_NOTICE" > "$BUNDLE_DIR/PRIVACY-NOTICE.md"
@@ -746,11 +1141,19 @@ json_escape() {
     printf '  "createdAt": "%s",\n' "$CREATED_AT"
     printf '  "createdBy": "scripts/package_test_bundle.sh",\n'
     printf '  "checksumAlgorithm": "SHA256",\n'
+    printf '  "toolchain": {\n'
+    printf '    "rustc": "%s",\n' "$(json_escape "$TOOLCHAIN_RUSTC")"
+    printf '    "rustcHostTriple": "%s",\n' "$(json_escape "$TOOLCHAIN_RUSTC_HOST")"
+    printf '    "cargo": "%s",\n' "$(json_escape "$TOOLCHAIN_CARGO")"
+    printf '    "msvc": "%s",\n' "$(json_escape "$TOOLCHAIN_MSVC")"
+    printf '    "xcode": "%s",\n' "$(json_escape "$TOOLCHAIN_XCODE")"
+    printf '    "packagingHost": "%s %s"\n  },\n' "$(host_os)" "$(host_arch)"
     printf '  "sections": {\n'
     printf '    "bin": "bin/README.txt",\n'
     printf '    "autotune": "autotune/autotune-slot.json",\n'
     printf '    "assets": "assets/assets-manifest.json",\n'
-    printf '    "candidates": "%s"\n  },\n' "$CANDIDATE_FILE"
+    printf '    "candidates": "%s",\n' "$CANDIDATE_FILE"
+    printf '    "dotAape": "%s"\n  },\n' "$DOT_AAPE_FILE"
     printf '  "privacy": {\n'
     printf '    "notice": "PRIVACY-NOTICE.md",\n'
     printf '    "defaultUpload": false,\n'
@@ -760,18 +1163,128 @@ json_escape() {
     printf '    "collectsRawFiles": false,\n'
     printf '    "collectsFaceOrBiometricData": false,\n'
     printf '    "collectsUserPaths": false\n  },\n'
-    printf '  "candidates": {\n    "status": "%s",\n    "count": %s,\n    "file": "%s"\n  },\n' "$CANDIDATE_STATE" "$CANDIDATE_COUNT" "$CANDIDATE_FILE"
+    printf '  "backends": {\n'
+    printf '    "vocabularySource": "aurora-performance-contracts BackendId (crates/perf-contracts/src/lib.rs)",\n'
+    printf '    "primaryForTarget": "%s",\n' "$PRIMARY_BACKEND"
+    printf '    "items": [\n'
+    first=1
+    for backend in $BACKEND_IDS; do
+        [ "$first" -eq 1 ] || printf ',\n'
+        if backend_has_sources "$backend"; then present=true; else present=false; fi
+        printf '      {"id": "%s", "kernelSourcesPresent": %s, "exercisedWhilePackaging": false}' "$backend" "$present"
+        first=0
+    done
+    printf '\n    ],\n'
+    printf '    "note": "kernelSourcesPresent records that checked-in kernel sources exist for the backend; it does not mean the backend loaded, matched a reference or met a performance target. Packaging launches no binary."\n  },\n'
+    printf '  "kernelHashes": {\n'
+    printf '    "algorithm": "SHA256",\n'
+    printf '    "scope": "checked-in kernel sources compiled into or loaded by the binary",\n'
+    printf '    "count": %s,\n' "$KERNEL_COUNT"
+    printf '    "files": [\n'
+    index=0
+    while [ "$index" -lt "$KERNEL_COUNT" ]; do
+        comma=','
+        if [ "$index" -eq "$((KERNEL_COUNT - 1))" ]; then comma=''; fi
+        printf '      {"backend": "%s", "path": "%s", "bytes": %s, "sha256": "%s"}%s\n' \
+            "${KERNEL_BACKEND[$index]}" "${KERNEL_PATH[$index]}" "${KERNEL_BYTES[$index]}" "${KERNEL_SHA[$index]}" "$comma"
+        index=$((index + 1))
+    done
+    printf '    ],\n'
+    printf '    "note": "A hash proves which kernel text this bundle corresponds to. It is not evidence that a backend ran, matched a reference, or met a performance target."\n  },\n'
+    printf '  "modelAllowlist": {\n'
+    printf '    "source": "crates/engine/src/aimask/mod.rs (model_candidates and fp16_sibling blocks)",\n'
+    printf '    "provider": "ONNX Runtime (loaded at run time from the local Capture One installation)",\n'
+    printf '    "shippedInBundle": false,\n'
+    printf '    "distributionNote": "Model weights are third-party Capture One assets. They are never packaged, downloaded or embedded; the allowlist names the files the runtime may load from a licensed local installation.",\n'
+    printf '    "allowlist": ['
+    first=1
+    # Guard the expansion: under `set -u`, Bash 3.2 (macOS) errors on an empty
+    # "${MODEL_NAMES[@]}", so only iterate when the array has entries.
+    if [ "$MODEL_COUNT" -gt 0 ]; then
+        for name in "${MODEL_NAMES[@]}"; do
+            [ "$first" -eq 1 ] || printf ', '
+            printf '"%s"' "$(json_escape "$name")"
+            first=0
+        done
+    fi
+    printf '],\n'
+    printf '    "expectedLocation": "AIModels/Common/ subfolders of the local Capture One installation (see the mapping table in the source file)"\n  },\n'
+    printf '  "runtimeDependencies": {\n'
+    printf '    "note": "No runtime dependency is bundled. The names below are load-time expectations of the built binary, recorded so a tester can prepare the machine.",\n'
+    printf '    "dependencies": [\n'
+    first=1
+    while IFS='|' read -r dep_name dep_role dep_source; do
+        [ -n "$dep_name" ] || continue
+        [ "$first" -eq 1 ] || printf ',\n'
+        printf '      {"name": "%s", "role": "%s", "source": "%s", "shippedInBundle": false}' \
+            "$(json_escape "$dep_name")" "$(json_escape "$dep_role")" "$(json_escape "$dep_source")"
+        first=0
+    done <<EOF
+$RUNTIME_DEPENDENCIES
+EOF
+    printf '\n    ]\n  },\n'
+    printf '  "diagnosticTools": [\n'
+    index=0
+    while [ "$index" -lt "${#TOOL_NAMES[@]}" ]; do
+        comma=','
+        if [ "$index" -eq "$((${#TOOL_NAMES[@]} - 1))" ]; then comma=''; fi
+        if [ "${TOOL_STATUS[$index]}" = included ]; then
+            reason=''
+        else
+            reason="${TOOL_NAMES[$index]}$exe was not found in the search directories; build it with cargo (crates/engine binaries) and pass --bin-dir to include it"
+        fi
+        printf '    {"name": "%s", "expectedFile": "bin/tools/%s%s", "status": "%s", "description": "%s", "reason": "%s"}%s\n' \
+            "${TOOL_NAMES[$index]}" "${TOOL_NAMES[$index]}" "$exe" "${TOOL_STATUS[$index]}" \
+            "$(json_escape "${TOOL_DESC[$index]}")" "$(json_escape "$reason")" "$comma"
+        index=$((index + 1))
+    done
+    printf '  ],\n'
+    printf '  "testAssets": {\n'
+    printf '    "manifest": "assets/assets-manifest.json",\n'
+    printf '    "count": 4,\n'
+    printf '    "synthetic": true,\n'
+    printf '    "source": "generated deterministically by this packaging script",\n'
+    printf '    "files": [\n'
+    for index in 0 1 2 3; do
+        comma=','
+        if [ "$index" -eq 3 ]; then comma=''; fi
+        printf '      {"path": "assets/%s", "bytes": %s, "sha256": "%s"}%s\n' \
+            "${ASSET_NAMES[$index]}" "${ASSET_SIZES[$index]}" "${ASSET_HASHES[$index]}" "$comma"
+    done
+    printf '    ]\n  },\n'
+    printf '  "dotAape": {\n'
+    printf '    "status": "%s",\n' "$DOT_AAPE_STATE"
+    printf '    "count": %s,\n' "$DOT_AAPE_COUNT"
+    printf '    "file": "%s",\n' "$DOT_AAPE_FILE"
+    printf '    "contractCrate": "aurora-performance-contracts",\n'
+    printf '    "contractVersion": "%s",\n' "$CONTRACT_VERSION"
+    printf '    "contractSource": "crates/perf-contracts/src/lib.rs",\n'
+    if [ "$DOT_AAPE_STATE" = included ]; then
+        printf '    "note": "The supplied Dot export is copied verbatim; the packager does not validate its semantics."\n  },\n'
+    else
+        printf '    "note": "Reserved drop-in slot. Nothing is synthesized; supply the Dot AAPE export to include real data."\n  },\n'
+    fi
+    # An export whose records could not be counted is reported as null, not 0:
+    # a zero would claim the export was empty, which the script cannot know.
+    if [ "$CANDIDATE_STATE" = included ] && [ "$CANDIDATE_COUNT_KNOWN" -eq 0 ]; then
+        CANDIDATE_COUNT_JSON='null'
+    else
+        CANDIDATE_COUNT_JSON="$CANDIDATE_COUNT"
+    fi
+    printf '  "candidates": {\n    "status": "%s",\n    "count": %s,\n    "file": "%s"\n  },\n' "$CANDIDATE_STATE" "$CANDIDATE_COUNT_JSON" "$CANDIDATE_FILE"
     printf '  "components": [\n'
     printf '    {\n'
     printf '      "name": "Aurora Studio",\n      "role": "primary",\n'
     printf '      "status": "%s",\n      "required": true,\n' "$(if [ "$MAIN_INCLUDED" -eq 1 ]; then printf included; else printf reserved; fi)"
     printf '      "files": ['
-    first=1
-    for name in $MAIN_ARTIFACTS; do
-        [ "$first" -eq 1 ] || printf ', '
-        printf '"bin/%s"' "$name"
-        first=0
-    done
+    if [ "$MAIN_INCLUDED" -eq 1 ]; then
+        first=1
+        for name in $MAIN_ARTIFACTS; do
+            [ "$first" -eq 1 ] || printf ', '
+            printf '"bin/%s"' "$name"
+            first=0
+        done
+    fi
     printf '],\n'
     printf '      "expectedFiles": ['
     first=1
@@ -799,11 +1312,33 @@ json_escape() {
         done
         printf ',\n    {\n'
         printf '      "name": "%s",\n      "role": "reserved-slot",\n' "${OPTIONAL_NAMES[$index]}"
+        printf '      "status": "%s",\n      "required": false,\n' "$(if [ "$found" -eq 1 ]; then printf included; else printf reserved; fi)"
         if [ "$found" -eq 1 ]; then printf '      "status": "included",\n      "files": ["bin/%s"],\n' "${OPTIONAL_FILES[$index]}"; else printf '      "status": "reserved",\n      "files": [],\n'; fi
         printf '      "expectedFiles": ["bin/%s"],\n' "${OPTIONAL_FILES[$index]}"
         printf '      "description": "%s",\n' "${OPTIONAL_DESC[$index]}"
         if [ "$found" -eq 1 ]; then printf '      "reason": ""\n'; else printf '      "reason": "%s"\n' "${OPTIONAL_REASON[$index]}"; fi
         printf '    }'
+    done
+    index=0
+    while [ "$index" -lt "${#TOOL_NAMES[@]}" ]; do
+        if [ "${TOOL_STATUS[$index]}" = included ]; then
+            status='included'
+            files="[\"bin/tools/${TOOL_NAMES[$index]}$exe\"]"
+            reason=''
+        else
+            status='missing'
+            files='[]'
+            reason="${TOOL_NAMES[$index]}$exe was not found in the search directories; build it with cargo (crates/engine binaries) and pass --bin-dir to include it"
+        fi
+        printf ',\n    {\n'
+        printf '      "name": "%s",\n      "role": "diagnostic-tool",\n' "${TOOL_NAMES[$index]}"
+        printf '      "status": "%s",\n      "required": false,\n' "$status"
+        printf '      "files": %s,\n' "$files"
+        printf '      "expectedFiles": ["bin/tools/%s%s"],\n' "${TOOL_NAMES[$index]}" "$exe"
+        printf '      "description": "%s",\n' "$(json_escape "${TOOL_DESC[$index]}")"
+        printf '      "reason": "%s"\n' "$(json_escape "$reason")"
+        printf '    }'
+        index=$((index + 1))
     done
     printf '\n  ],\n'
     printf '  "files": [\n'
@@ -822,8 +1357,10 @@ json_escape() {
     printf '  "notes": [\n'
     printf '    "No binary was launched while packaging; presence is not runtime or device evidence.",\n'
     printf '    "Reserved components are slots: no stub executable or fabricated data is shipped.",\n'
-    printf '    "AutoTune and candidate files are integration slots; packaging does not reimplement them.",\n'
+    printf '    "AutoTune, candidate and Dot AAPE files are integration slots; packaging does not reimplement them.",\n'
     printf '    "Assets are synthetic ASCII Netpbm files generated deterministically by this script.",\n'
+    printf '    "Kernel hashes cover checked-in sources only; no compiled kernel was executed.",\n'
+    printf '    "The model allowlist names third-party ONNX models that are never bundled or downloaded.",\n'
     printf '    "Manifest paths are relative; no host username, home directory or absolute path is recorded.",\n'
     printf '    "Uploads are off by default; see PRIVACY-NOTICE.md."\n'
     printf '  ]\n}\n'
@@ -846,8 +1383,17 @@ printf '  target      : %s (%s)\n' "$TARGET" "$TRIPLE"
 printf '  version     : %s\n' "$VERSION"
 printf '  git         : %s (dirty files: %s)\n' "$GIT_SHA" "$GIT_DIRTY"
 printf '  files       : %s (SHA256SUMS.txt covers the manifest too)\n' "$FILE_COUNT"
-printf '  candidates  : %s (%s record(s))\n' "$CANDIDATE_STATE" "$CANDIDATE_COUNT"
+if [ "$CANDIDATE_STATE" = included ] && [ "$CANDIDATE_COUNT_KNOWN" -eq 0 ]; then
+    printf '  candidates  : %s (record count unknown)\n' "$CANDIDATE_STATE"
+else
+    printf '  candidates  : %s (%s record(s))\n' "$CANDIDATE_STATE" "$CANDIDATE_COUNT"
+fi
 printf '  autotune    : reserved slot\n'
+printf '  dot-aape    : %s (contract %s)\n' "$DOT_AAPE_STATE" "$CONTRACT_VERSION"
+printf '  kernels     : %s checked-in source(s) hashed\n' "$KERNEL_COUNT"
+printf '  models      : %s name(s) allowlisted; 0 bundled\n' "$MODEL_COUNT"
+printf '  diagnostics : %s/%s included\n' "$TOOL_INCLUDED" "${#TOOL_NAMES[@]}"
+printf '  toolchain   : %s / %s\n' "$TOOLCHAIN_RUSTC" "$TOOLCHAIN_CARGO"
 if [ "$MAIN_INCLUDED" -eq 1 ]; then
     printf '  primary     : %s\n' "$(for entry in "${FOUND_MAIN[@]}"; do printf 'bin/%s ' "${entry%%|*}"; done)"
 else

@@ -14,7 +14,7 @@
 //! (`-Flash`, `-Outdoor Daylight`, ...).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Whether a binding is the body's own profile or Capture One's generic one.
@@ -153,7 +153,7 @@ fn catalog() -> Option<&'static Catalog> {
     static CATALOG: OnceLock<Option<Catalog>> = OnceLock::new();
     CATALOG
         .get_or_init(|| {
-            let path = core_config_path();
+            let path = core_config_path()?;
             let bytes = std::fs::read(&path).ok()?;
             let xml = crate::decode_cdx(&bytes).ok()?;
             Some(parse_catalog(&xml))
@@ -161,17 +161,79 @@ fn catalog() -> Option<&'static Catalog> {
         .as_ref()
 }
 
-/// `$AURORA_CORECONFIG`, else the Capture One install, else the crate's
-/// `testdata` copy (which is what `cargo test` runs against).
-fn core_config_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("AURORA_CORECONFIG") {
-        return PathBuf::from(path);
+/// `$AURORA_CORECONFIG`, else a Capture One install, else the crate's
+/// `testdata` copy when the test binary itself is what is asking.
+///
+/// The install search is per platform: Windows keeps its Program Files copy,
+/// macOS checks the app bundle's resources. Capture One's macOS layout is not
+/// documented, so a few plausible bundle locations are tried and the first
+/// existing file wins; nothing is hardcoded to a user directory. `None` is the
+/// honest answer on a machine with no config: the relative `testdata` path is
+/// only reachable under `#[cfg(test)]`, because it exists solely inside the
+/// crate checkout that `cargo test` runs from.
+fn core_config_path() -> Option<PathBuf> {
+    let override_path = std::env::var_os("AURORA_CORECONFIG").map(PathBuf::from);
+    core_config_path_from(override_path.as_deref())
+}
+
+/// [`core_config_path`] with the environment already read, so the search order
+/// can be tested without mutating a process-wide variable.
+fn core_config_path_from(override_path: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(test)]
+    let test_fallback = Some(PathBuf::from("testdata/coreConfig.cdx"));
+    #[cfg(not(test))]
+    let test_fallback = None;
+    resolve_core_config(override_path, install_core_config_candidates(), test_fallback)
+}
+
+/// Pure search order: the explicit override, then the first installed
+/// candidate that exists, then the test-only relative fallback.
+///
+/// The fallback is a parameter so production callers pass `None` and the
+/// relative `testdata` path can never be reached outside `#[cfg(test)]`.
+fn resolve_core_config(
+    override_path: Option<&Path>,
+    candidates: Vec<PathBuf>,
+    test_fallback: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return Some(path.to_path_buf());
     }
-    let install = PathBuf::from(r"C:\Program Files\Capture One\Capture One\coreConfig.cdx");
-    if install.is_file() {
-        return install;
+    if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+        return Some(found);
     }
-    PathBuf::from("testdata/coreConfig.cdx")
+    test_fallback
+}
+
+/// Where an installed Capture One may keep `coreConfig.cdx`, best first.
+///
+/// Windows uses Program Files. macOS puts the bundle under `/Applications`;
+/// the resources live inside it, and the exact subdirectory differs between
+/// releases, so each plausible one is listed. An empty list is a real answer:
+/// an unknown platform has no install to look for.
+fn install_core_config_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        vec![PathBuf::from(r"C:\Program Files\Capture One\Capture One\coreConfig.cdx")]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = PathBuf::from("/Applications/Capture One.app/Contents");
+        let mut candidates = Vec::new();
+        for rel in [
+            "Resources/coreConfig.cdx",
+            "Frameworks/ImageProcessing.framework/Resources/coreConfig.cdx",
+            "MacOS/coreConfig.cdx",
+            "coreConfig.cdx",
+        ] {
+            candidates.push(bundle.join(rel));
+        }
+        candidates
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Vec::new()
+    }
 }
 
 fn parse_catalog(xml: &str) -> Catalog {
@@ -495,5 +557,89 @@ mod tests {
                 "a differently spelled model must fall back to the default, not guess"
             );
         }
+    }
+
+    /// The override wins even when the file is absent: that is a deliberate
+    /// caller choice, not a reason to silently load another install.
+    #[test]
+    fn override_wins_before_any_installed_candidate() {
+        let override_path = PathBuf::from("/definitely/not/here/coreConfig.cdx");
+        let resolved = resolve_core_config(
+            Some(&override_path),
+            vec![PathBuf::from("candidate-one")],
+            Some(PathBuf::from("testdata/coreConfig.cdx")),
+        );
+        assert_eq!(resolved, Some(override_path));
+    }
+
+    /// With no override, the first existing candidate wins — order matters, so
+    /// a test can pin which install layout is preferred — and it beats the
+    /// test-only fallback.
+    #[test]
+    fn first_existing_candidate_wins() {
+        let dir = std::env::temp_dir().join(format!("portrait-coreconfig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("present.cdx");
+        std::fs::write(&present, b"<x/>").unwrap();
+        let absent = dir.join("absent.cdx");
+
+        let resolved = resolve_core_config(
+            None,
+            vec![absent.clone(), present.clone()],
+            Some(PathBuf::from("testdata/coreConfig.cdx")),
+        );
+        assert_eq!(resolved, Some(present), "must skip the absent candidate before the fallback");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The relative `testdata` path is the last resort, and only when the test
+    /// binary asks: production callers pass `None` and get `None`.
+    #[test]
+    fn testdata_fallback_is_last_and_optional() {
+        assert_eq!(
+            resolve_core_config(None, Vec::new(), Some(PathBuf::from("testdata/coreConfig.cdx"))),
+            Some(PathBuf::from("testdata/coreConfig.cdx"))
+        );
+        assert_eq!(resolve_core_config(None, Vec::new(), None), None);
+    }
+
+    /// Every platform the engine ships for has an install path to probe, and
+    /// the platform-specific ones do not leak onto the others.
+    #[test]
+    fn install_candidates_are_platform_specific() {
+        let candidates = install_core_config_candidates();
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(candidates.len(), 1, "{candidates:?}");
+            assert!(candidates[0].ends_with("coreConfig.cdx"), "{candidates:?}");
+            assert!(candidates[0].starts_with(r"C:\Program Files"), "{candidates:?}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!candidates.is_empty(), "macOS must probe the app bundle");
+            let bundle = Path::new("/Applications/Capture One.app/Contents");
+            for candidate in &candidates {
+                assert!(candidate.starts_with(bundle), "{candidate:?} is outside the bundle");
+                assert!(candidate.ends_with("coreConfig.cdx"), "{candidate:?}");
+            }
+            assert!(
+                candidates.iter().any(|path| path.ends_with("Frameworks/ImageProcessing.framework/Resources/coreConfig.cdx")),
+                "ImageProcessing.framework resources must be probed: {candidates:?}"
+            );
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        assert!(candidates.is_empty(), "unknown platform must not guess: {candidates:?}");
+    }
+
+    /// The override is honored verbatim, including a path that does not exist
+    /// yet — that is the caller's deliberate choice, not a lookup miss.
+    #[test]
+    fn override_is_honored_even_when_the_file_is_absent() {
+        let override_path = Path::new("/tmp/aurora-coreconfig-override.cdx");
+        assert_eq!(
+            core_config_path_from(Some(override_path)),
+            Some(override_path.to_path_buf())
+        );
     }
 }

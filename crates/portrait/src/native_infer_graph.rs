@@ -74,6 +74,10 @@ pub enum DType {
     Fp32,
     Fp16,
     Int8,
+    /// 32-bit signed integer, used by shape / index operators.
+    Int32,
+    /// 64-bit signed integer: ONNX `Shape`, `Gather` indices and shape tensors.
+    Int64,
 }
 
 impl DType {
@@ -83,7 +87,14 @@ impl DType {
             Self::Fp32 => 4,
             Self::Fp16 => 2,
             Self::Int8 => 1,
+            Self::Int32 => 4,
+            Self::Int64 => 8,
         }
+    }
+
+    /// True for the two signed integer dtypes.
+    pub fn is_integer(self) -> bool {
+        matches!(self, Self::Int32 | Self::Int64)
     }
 }
 
@@ -216,6 +227,88 @@ impl TensorBuffer {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         Ok(())
+    }
+
+    /// Build an Int64 tensor from a row-major value slice.
+    pub fn from_i64(shape: TensorShape, values: &[i64]) -> GraphResult<Self> {
+        if values.len() != shape.numel() {
+            return Err(GraphError::TensorMismatch(format!(
+                "{} values for {shape:?} (need {})",
+                values.len(),
+                shape.numel()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(values.len() * 8);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Self::from_bytes(DType::Int64, shape, bytes)
+    }
+
+    /// Build an Int32 tensor from a row-major value slice.
+    pub fn from_i32(shape: TensorShape, values: &[i32]) -> GraphResult<Self> {
+        if values.len() != shape.numel() {
+            return Err(GraphError::TensorMismatch(format!(
+                "{} values for {shape:?} (need {})",
+                values.len(),
+                shape.numel()
+            )));
+        }
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Self::from_bytes(DType::Int32, shape, bytes)
+    }
+
+    /// Decode the payload as `i64`. `Int64`/`Int32` are exact; an `Fp32` buffer
+    /// is accepted only when every value is a finite integer, which keeps a
+    /// shape tensor built through the FP32 path usable as an index.
+    pub fn i64_values(&self) -> GraphResult<Vec<i64>> {
+        match self.dtype {
+            DType::Int64 => {
+                if self.bytes.len() % 8 != 0 {
+                    return Err(GraphError::TensorMismatch(
+                        "Int64 buffer length is not a multiple of 8".to_string(),
+                    ));
+                }
+                Ok(self
+                    .bytes
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect())
+            }
+            DType::Int32 => {
+                if self.bytes.len() % 4 != 0 {
+                    return Err(GraphError::TensorMismatch(
+                        "Int32 buffer length is not a multiple of 4".to_string(),
+                    ));
+                }
+                Ok(self
+                    .bytes
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)
+                    .collect())
+            }
+            DType::Fp32 => {
+                let values = self.f32_values()?;
+                values
+                    .into_iter()
+                    .map(|v| {
+                        if v.is_finite() && v.fract() == 0.0 && v >= i64::MIN as f32 && v <= i64::MAX as f32 {
+                            Ok(v as i64)
+                        } else {
+                            Err(GraphError::TensorMismatch(format!(
+                                "value {v} is not an exact int64 index"
+                            )))
+                        }
+                    })
+                    .collect()
+            }
+            other => Err(GraphError::TensorMismatch(format!(
+                "{other:?} is not an integer tensor"
+            ))),
+        }
     }
 }
 
@@ -811,6 +904,106 @@ pub fn fold_conv_batchnorm(graph: &mut Graph) -> GraphResult<FoldReport> {
     graph.nodes = indexed.into_iter().map(|(_, node)| node).collect();
 
     Ok(FoldReport { fused })
+}
+
+/// Report from [`fold_constants`].
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ConstantFoldReport {
+    /// Original node indices replaced by constants, in topological order.
+    pub folded_nodes: Vec<usize>,
+    /// Number of tensors that were moved into `Graph::constants`.
+    pub constants_produced: usize,
+}
+
+/// Every tensor id a node reads, including parameter tensors held in the
+/// operator attributes rather than `Node::inputs` (conv weight/bias, BatchNorm
+/// statistics, GroupNorm scale/offset).
+fn node_operands(node: &Node) -> Vec<usize> {
+    let mut ids = node.inputs.clone();
+    match &node.op {
+        OpKind::Conv2d { weight, bias, .. } | OpKind::DepthwiseConv2d { weight, bias, .. } => {
+            ids.push(*weight);
+            if let Some(b) = bias {
+                ids.push(*b);
+            }
+        }
+        OpKind::BatchNorm {
+            scale,
+            offset,
+            mean,
+            var,
+            ..
+        } => {
+            ids.extend([*scale, *offset, *mean, *var]);
+        }
+        OpKind::GroupNorm { scale, offset, .. } => ids.extend([*scale, *offset]),
+        _ => {}
+    }
+    ids
+}
+
+/// Constant folding: evaluate every node whose operands are all constants and
+/// replace its output with a constant of the same tensor id.
+///
+/// Because the output id is preserved, no consumer rewriting is required — the
+/// id simply resolves from `Graph::constants` on the next pass. Nodes that read
+/// a runtime input are left untouched, so a graph with dynamic inputs still
+/// folds the constant subgraph in front of them.
+///
+/// The pass is idempotent: a second call folds nothing new.
+pub fn fold_constants(graph: &mut Graph) -> GraphResult<ConstantFoldReport> {
+    let order = graph.topo_order()?;
+    let mut known: HashMap<usize, TensorBuffer> = graph.constants.clone();
+    let mut folded_nodes: Vec<usize> = Vec::new();
+    let mut constants_produced = 0usize;
+
+    for &index in &order {
+        let node = graph.nodes[index].clone();
+        let operands = node_operands(&node);
+        if operands.is_empty() || !operands.iter().all(|id| known.contains_key(id)) {
+            continue;
+        }
+        // Reuse the normal shape inference and execution paths on a one-node
+        // graph carrying only this node's operands.
+        let mut tensors: HashMap<usize, TensorBuffer> = operands
+            .iter()
+            .map(|id| (*id, known[id].clone()))
+            .collect();
+        let mut mini = Graph::new();
+        mini.constants = tensors.clone();
+        mini.nodes.push(node.clone());
+        let shapes = match mini.infer_shapes() {
+            Ok(shapes) => shapes,
+            Err(_) => continue,
+        };
+        if execute_node(&mini, &node, &shapes, &mut tensors).is_err() {
+            continue;
+        }
+        let produced = match tensors.remove(&node.output) {
+            Some(tensor) => tensor,
+            None => continue,
+        };
+        known.insert(node.output, produced.clone());
+        graph.constants.insert(node.output, produced);
+        folded_nodes.push(index);
+        constants_produced += 1;
+    }
+
+    if !folded_nodes.is_empty() {
+        let folded: HashSet<usize> = folded_nodes.iter().copied().collect();
+        let mut kept = Vec::with_capacity(graph.nodes.len() - folded.len());
+        for (index, node) in std::mem::take(&mut graph.nodes).into_iter().enumerate() {
+            if !folded.contains(&index) {
+                kept.push(node);
+            }
+        }
+        graph.nodes = kept;
+    }
+
+    Ok(ConstantFoldReport {
+        folded_nodes,
+        constants_produced,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,6 +1671,821 @@ pub fn max_abs_diff(a: &TensorBuffer, b: &TensorBuffer) -> GraphResult<f32> {
 }
 
 // ---------------------------------------------------------------------------
+// Rank-N shape / index reference kernels and symbolic shape inference
+// ---------------------------------------------------------------------------
+//
+// `Graph` / `OpKind` describe a fixed 4-D FP32 NCHW compute graph whose device
+// lowering is matched exhaustively by the CUDA executor. ONNX shape and index
+// operators (`Shape`, `Gather`, `ScatterND`, `ConstantOfShape`, integer
+// arithmetic) are rank-N and carry `int64` payloads, so they are provided here
+// as self-contained reference kernels plus symbolic shape inference. A frontend
+// can evaluate them against a static shape and constant-fold the result before
+// lowering the compute graph.
+
+/// Checked element count for an arbitrary-rank shape.
+fn shape_count(shape: &[usize]) -> GraphResult<usize> {
+    shape.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim)
+            .ok_or_else(|| GraphError::ShapeMismatch(format!("shape {shape:?} overflows usize")))
+    })
+}
+
+/// Row-major strides for an arbitrary-rank shape.
+fn row_major_strides_n(shape: &[usize]) -> GraphResult<Vec<usize>> {
+    let mut strides = vec![1usize; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1]
+            .checked_mul(shape[i + 1])
+            .ok_or_else(|| GraphError::ShapeMismatch("stride overflows usize".into()))?;
+    }
+    Ok(strides)
+}
+
+fn normalize_axis_n(axis: i64, rank: usize, op: &str) -> GraphResult<usize> {
+    if rank == 0 {
+        return Err(GraphError::ShapeMismatch(format!("{op} needs rank >= 1")));
+    }
+    let norm = if axis < 0 { axis + rank as i64 } else { axis };
+    if norm < 0 || norm >= rank as i64 {
+        return Err(GraphError::ShapeMismatch(format!(
+            "{op} axis {axis} out of range for rank {rank}"
+        )));
+    }
+    Ok(norm as usize)
+}
+
+fn normalize_index_n(index: i64, dim: usize, op: &str) -> GraphResult<usize> {
+    if dim == 0 {
+        return Err(GraphError::ShapeMismatch(format!(
+            "{op} indexes a zero-length axis"
+        )));
+    }
+    let norm = if index < 0 { index + dim as i64 } else { index };
+    if norm < 0 || norm >= dim as i64 {
+        return Err(GraphError::ShapeMismatch(format!(
+            "{op} index {index} out of range for dim {dim}"
+        )));
+    }
+    Ok(norm as usize)
+}
+
+#[inline]
+fn read_f32_at(bytes: &[u8], index: usize) -> f32 {
+    let o = index * 4;
+    f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+}
+
+#[inline]
+fn write_f32_at(bytes: &mut [u8], index: usize, value: f32) {
+    let o = index * 4;
+    bytes[o..o + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
+fn read_i32_at(bytes: &[u8], index: usize) -> i32 {
+    let o = index * 4;
+    i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+}
+
+#[inline]
+fn write_i32_at(bytes: &mut [u8], index: usize, value: i32) {
+    let o = index * 4;
+    bytes[o..o + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
+fn read_i64_at(bytes: &[u8], index: usize) -> i64 {
+    let o = index * 8;
+    i64::from_le_bytes([
+        bytes[o],
+        bytes[o + 1],
+        bytes[o + 2],
+        bytes[o + 3],
+        bytes[o + 4],
+        bytes[o + 5],
+        bytes[o + 6],
+        bytes[o + 7],
+    ])
+}
+
+#[inline]
+fn write_i64_at(bytes: &mut [u8], index: usize, value: i64) {
+    let o = index * 8;
+    bytes[o..o + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Owned rank-N tensor, the companion to [`TensorBuffer`] for operators whose
+/// rank and dtype are decided at run time instead of fixed 4-D FP32.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tensor {
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    pub bytes: Vec<u8>,
+}
+
+impl Tensor {
+    /// Zero-filled tensor for a rank-N shape.
+    pub fn zeros(dtype: DType, shape: Vec<usize>) -> GraphResult<Self> {
+        let count = shape_count(&shape)?;
+        let len = count
+            .checked_mul(dtype.byte_width())
+            .ok_or_else(|| GraphError::ShapeMismatch("tensor byte length overflows".into()))?;
+        Ok(Self {
+            dtype,
+            shape,
+            bytes: vec![0u8; len],
+        })
+    }
+
+    /// Wrap existing bytes after checking their length against the descriptor.
+    pub fn from_bytes(dtype: DType, shape: Vec<usize>, bytes: Vec<u8>) -> GraphResult<Self> {
+        let expected = shape_count(&shape)?
+            .checked_mul(dtype.byte_width())
+            .ok_or_else(|| GraphError::ShapeMismatch("tensor byte length overflows".into()))?;
+        if bytes.len() != expected {
+            return Err(GraphError::TensorMismatch(format!(
+                "tensor {shape:?}/{dtype:?} needs {expected} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        Ok(Self {
+            dtype,
+            shape,
+            bytes,
+        })
+    }
+
+    pub fn from_f32(shape: Vec<usize>, values: &[f32]) -> GraphResult<Self> {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Self::from_bytes(DType::Fp32, shape, bytes)
+    }
+
+    pub fn from_i32(shape: Vec<usize>, values: &[i32]) -> GraphResult<Self> {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Self::from_bytes(DType::Int32, shape, bytes)
+    }
+
+    pub fn from_i64(shape: Vec<usize>, values: &[i64]) -> GraphResult<Self> {
+        let mut bytes = Vec::with_capacity(values.len() * 8);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        Self::from_bytes(DType::Int64, shape, bytes)
+    }
+
+    /// Element count, validating the payload length.
+    pub fn numel(&self) -> GraphResult<usize> {
+        let count = shape_count(&self.shape)?;
+        let expected = count
+            .checked_mul(self.dtype.byte_width())
+            .ok_or_else(|| GraphError::ShapeMismatch("tensor byte length overflows".into()))?;
+        if self.bytes.len() != expected {
+            return Err(GraphError::TensorMismatch(format!(
+                "tensor {:?}/{:?} holds {} bytes, expected {expected}",
+                self.shape,
+                self.dtype,
+                self.bytes.len()
+            )));
+        }
+        Ok(count)
+    }
+
+    pub fn f32_values(&self) -> GraphResult<Vec<f32>> {
+        if self.dtype != DType::Fp32 {
+            return Err(GraphError::TensorMismatch(format!(
+                "expected Fp32 tensor, got {:?}",
+                self.dtype
+            )));
+        }
+        Ok(self
+            .bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// Decode an integer payload (`Int64`/`Int32`, or an integral `Fp32`).
+    pub fn i64_values(&self) -> GraphResult<Vec<i64>> {
+        match self.dtype {
+            DType::Int64 => Ok(self.bytes.chunks_exact(8).map(|c| read_i64_at(c, 0)).collect()),
+            DType::Int32 => Ok(self
+                .bytes
+                .chunks_exact(4)
+                .map(|c| read_i32_at(c, 0) as i64)
+                .collect()),
+            DType::Fp32 => self
+                .f32_values()?
+                .into_iter()
+                .map(|v| {
+                    if v.is_finite() && v.fract() == 0.0 {
+                        Ok(v as i64)
+                    } else {
+                        Err(GraphError::TensorMismatch(format!(
+                            "value {v} is not an exact int64 index"
+                        )))
+                    }
+                })
+                .collect(),
+            other => Err(GraphError::TensorMismatch(format!(
+                "{other:?} is not an integer tensor"
+            ))),
+        }
+    }
+}
+
+/// ONNX `Shape`: the (optionally sliced) input shape as an `int64` vector.
+pub fn shape_reference(
+    input_shape: &[usize],
+    start: Option<i64>,
+    end: Option<i64>,
+) -> GraphResult<Tensor> {
+    let rank = input_shape.len() as i64;
+    let clamp = |value: i64| -> usize {
+        let v = if value < 0 { value + rank } else { value };
+        v.clamp(0, rank) as usize
+    };
+    let s = start.map(clamp).unwrap_or(0);
+    let e = end.map(clamp).unwrap_or(rank as usize);
+    let dims: Vec<i64> = if s <= e {
+        input_shape[s..e].iter().map(|&d| d as i64).collect()
+    } else {
+        Vec::new()
+    };
+    Tensor::from_i64(vec![dims.len()], &dims)
+}
+
+/// ONNX `Size`: total element count as a scalar `int64`.
+pub fn size_reference(input_shape: &[usize]) -> GraphResult<Tensor> {
+    let count = shape_count(input_shape)? as i64;
+    Tensor::from_i64(Vec::new(), &[count])
+}
+
+/// ONNX `Gather` along `axis`, copying whole elements so every dtype works.
+pub fn gather_reference(
+    data: &Tensor,
+    indices: &Tensor,
+    axis: i64,
+) -> GraphResult<Tensor> {
+    let rank = data.shape.len();
+    let axis = normalize_axis_n(axis, rank, "Gather")?;
+    let axis_dim = data.shape[axis];
+    let outer = shape_count(&data.shape[..axis])?;
+    let inner = shape_count(&data.shape[axis + 1..])?;
+    let idx = indices.i64_values()?;
+    let idx_count = idx.len();
+    let mut out_shape = Vec::with_capacity(rank - 1 + indices.shape.len());
+    out_shape.extend_from_slice(&data.shape[..axis]);
+    out_shape.extend_from_slice(&indices.shape);
+    out_shape.extend_from_slice(&data.shape[axis + 1..]);
+    let mut out = Tensor::zeros(data.dtype, out_shape)?;
+    let width = data.dtype.byte_width();
+    for o in 0..outer {
+        for (k, &raw) in idx.iter().enumerate() {
+            let i = normalize_index_n(raw, axis_dim, "Gather")?;
+            let src = ((o * axis_dim + i) * inner) * width;
+            let dst = ((o * idx_count + k) * inner) * width;
+            out.bytes[dst..dst + inner * width]
+                .copy_from_slice(&data.bytes[src..src + inner * width]);
+        }
+    }
+    Ok(out)
+}
+
+/// ONNX `ScatterND` reduction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScatterReduction {
+    None,
+    Add,
+    Mul,
+}
+
+fn scatter_write(
+    out: &mut [u8],
+    dst: usize,
+    updates: &[u8],
+    src: usize,
+    dtype: DType,
+    reduction: ScatterReduction,
+) -> GraphResult<()> {
+    match dtype {
+        DType::Fp32 => {
+            let a = read_f32_at(out, dst);
+            let b = read_f32_at(updates, src);
+            let v = match reduction {
+                ScatterReduction::None => b,
+                ScatterReduction::Add => a + b,
+                ScatterReduction::Mul => a * b,
+            };
+            write_f32_at(out, dst, v);
+            Ok(())
+        }
+        DType::Int32 => {
+            let a = read_i32_at(out, dst);
+            let b = read_i32_at(updates, src);
+            let v = match reduction {
+                ScatterReduction::None => b,
+                ScatterReduction::Add => a
+                    .checked_add(b)
+                    .ok_or_else(|| GraphError::Unsupported("ScatterND Int32 overflow".into()))?,
+                ScatterReduction::Mul => a
+                    .checked_mul(b)
+                    .ok_or_else(|| GraphError::Unsupported("ScatterND Int32 overflow".into()))?,
+            };
+            write_i32_at(out, dst, v);
+            Ok(())
+        }
+        DType::Int64 => {
+            let a = read_i64_at(out, dst);
+            let b = read_i64_at(updates, src);
+            let v = match reduction {
+                ScatterReduction::None => b,
+                ScatterReduction::Add => a
+                    .checked_add(b)
+                    .ok_or_else(|| GraphError::Unsupported("ScatterND Int64 overflow".into()))?,
+                ScatterReduction::Mul => a
+                    .checked_mul(b)
+                    .ok_or_else(|| GraphError::Unsupported("ScatterND Int64 overflow".into()))?,
+            };
+            write_i64_at(out, dst, v);
+            Ok(())
+        }
+        other => Err(GraphError::Unsupported(format!(
+            "ScatterND dtype {other:?}"
+        ))),
+    }
+}
+
+/// ONNX `ScatterND`: copy `data`, then scatter each `updates` slice selected by
+/// an `indices` tuple of depth `k = indices.shape.last()`.
+pub fn scatter_nd_reference(
+    data: &Tensor,
+    indices: &Tensor,
+    updates: &Tensor,
+    reduction: ScatterReduction,
+) -> GraphResult<Tensor> {
+    let data_rank = data.shape.len();
+    let idx_rank = indices.shape.len();
+    if idx_rank == 0 {
+        return Err(GraphError::ShapeMismatch(
+            "ScatterND indices must have rank >= 1".into(),
+        ));
+    }
+    let k = indices.shape[idx_rank - 1];
+    if k == 0 || k > data_rank {
+        return Err(GraphError::ShapeMismatch(format!(
+            "ScatterND index depth {k} for data rank {data_rank}"
+        )));
+    }
+    if updates.dtype != data.dtype {
+        return Err(GraphError::TensorMismatch(
+            "ScatterND updates dtype differs from data".into(),
+        ));
+    }
+    let num_updates = shape_count(&indices.shape[..idx_rank - 1])?;
+    let slice_size = shape_count(&data.shape[k..])?;
+    let expected = num_updates
+        .checked_mul(slice_size)
+        .ok_or_else(|| GraphError::ShapeMismatch("ScatterND update count overflows".into()))?;
+    if updates.numel()? != expected {
+        return Err(GraphError::ShapeMismatch(format!(
+            "ScatterND updates hold {} elements, expected {expected}",
+            updates.numel()?
+        )));
+    }
+    let idx = indices.i64_values()?;
+    if idx.len() != num_updates * k {
+        return Err(GraphError::ShapeMismatch(
+            "ScatterND index count disagrees with its shape".into(),
+        ));
+    }
+    let strides = row_major_strides_n(&data.shape)?;
+    let mut out = data.clone();
+    for u in 0..num_updates {
+        let mut base = 0usize;
+        for d in 0..k {
+            let i = normalize_index_n(idx[u * k + d], data.shape[d], "ScatterND")?;
+            base = base
+                .checked_add(i * strides[d])
+                .ok_or_else(|| GraphError::ShapeMismatch("ScatterND offset overflows".into()))?;
+        }
+        for s in 0..slice_size {
+            scatter_write(
+                &mut out.bytes,
+                base + s,
+                &updates.bytes,
+                u * slice_size + s,
+                data.dtype,
+                reduction,
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+/// ONNX `ConstantOfShape`: fill a tensor described by an `int64` shape payload.
+pub fn constant_of_shape_reference(
+    shape: &Tensor,
+    value: Option<f64>,
+    dtype: DType,
+) -> GraphResult<Tensor> {
+    let dims = shape.i64_values()?;
+    let mut out_shape = Vec::with_capacity(dims.len());
+    for &d in &dims {
+        if d < 0 {
+            return Err(GraphError::ShapeMismatch(format!(
+                "ConstantOfShape negative dim {d}"
+            )));
+        }
+        out_shape.push(d as usize);
+    }
+    let count = shape_count(&out_shape)?;
+    let fill = value.unwrap_or(0.0);
+    match dtype {
+        DType::Fp32 => Tensor::from_f32(out_shape, &vec![fill as f32; count]),
+        DType::Int32 => Tensor::from_i32(out_shape, &vec![fill as i32; count]),
+        DType::Int64 => Tensor::from_i64(out_shape, &vec![fill as i64; count]),
+        other => Err(GraphError::Unsupported(format!(
+            "ConstantOfShape dtype {other:?}"
+        ))),
+    }
+}
+
+/// ONNX integer elementwise arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntBinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+/// NumPy-style broadcast of two rank-N shapes.
+fn broadcast_dims(a: &[usize], b: &[usize]) -> GraphResult<Vec<usize>> {
+    let rank = a.len().max(b.len());
+    let (da, db) = (rank - a.len(), rank - b.len());
+    let mut out = vec![1usize; rank];
+    for i in 0..rank {
+        let x = if i < da { 1 } else { a[i - da] };
+        let y = if i < db { 1 } else { b[i - db] };
+        out[i] = if x == y {
+            x
+        } else if x == 1 {
+            y
+        } else if y == 1 {
+            x
+        } else {
+            return Err(GraphError::ShapeMismatch(format!(
+                "cannot broadcast {a:?} and {b:?}"
+            )));
+        };
+    }
+    Ok(out)
+}
+
+/// Flat offset into `in_shape` for output coordinate `flat` of `out_shape`.
+fn broadcast_offset(
+    flat: usize,
+    out_shape: &[usize],
+    out_strides: &[usize],
+    in_shape: &[usize],
+    in_strides: &[usize],
+) -> usize {
+    let rank = out_shape.len();
+    let diff = rank - in_shape.len();
+    let mut rem = flat;
+    let mut offset = 0usize;
+    for i in 0..rank {
+        let stride = out_strides[i];
+        let coord = if stride == 0 { 0 } else { rem / stride };
+        rem %= stride.max(1);
+        if i >= diff {
+            let j = i - diff;
+            let c = if in_shape[j] == 1 { 0 } else { coord };
+            offset += c * in_strides[j];
+        }
+    }
+    offset
+}
+
+/// Integer elementwise arithmetic with NumPy broadcasting. `Int64` operands
+/// promote the result to `Int64`; division/modulo by zero is refused.
+pub fn int_elementwise_reference(
+    op: IntBinaryOp,
+    a: &Tensor,
+    b: &Tensor,
+) -> GraphResult<Tensor> {
+    if !a.dtype.is_integer() || !b.dtype.is_integer() {
+        return Err(GraphError::Unsupported(
+            "integer elementwise needs Int32/Int64 operands".into(),
+        ));
+    }
+    let dtype = if a.dtype == DType::Int64 || b.dtype == DType::Int64 {
+        DType::Int64
+    } else {
+        DType::Int32
+    };
+    let out_shape = broadcast_dims(&a.shape, &b.shape)?;
+    let a_strides = row_major_strides_n(&a.shape)?;
+    let b_strides = row_major_strides_n(&b.shape)?;
+    let out_strides = row_major_strides_n(&out_shape)?;
+    let total = shape_count(&out_shape)?;
+    let av = a.i64_values()?;
+    let bv = b.i64_values()?;
+    let mut outv = Vec::with_capacity(total);
+    for flat in 0..total {
+        let ai = broadcast_offset(flat, &out_shape, &out_strides, &a.shape, &a_strides);
+        let bi = broadcast_offset(flat, &out_shape, &out_strides, &b.shape, &b_strides);
+        let (x, y) = (av[ai], bv[bi]);
+        let value = match op {
+            IntBinaryOp::Add => x.wrapping_add(y),
+            IntBinaryOp::Sub => x.wrapping_sub(y),
+            IntBinaryOp::Mul => x.wrapping_mul(y),
+            IntBinaryOp::Div => x.checked_div(y).ok_or_else(|| {
+                GraphError::Unsupported(format!("integer division {x} / {y}"))
+            })?,
+            IntBinaryOp::Mod => x.checked_rem(y).ok_or_else(|| {
+                GraphError::Unsupported(format!("integer modulo {x} % {y}"))
+            })?,
+        };
+        outv.push(value);
+    }
+    if dtype == DType::Int64 {
+        Tensor::from_i64(out_shape, &outv)
+    } else {
+        let narrowed: GraphResult<Vec<i32>> = outv
+            .iter()
+            .map(|&v| {
+                i32::try_from(v)
+                    .map_err(|_| GraphError::Unsupported(format!("Int32 result {v} overflows")))
+            })
+            .collect();
+        Tensor::from_i32(out_shape, &narrowed?)
+    }
+}
+
+/// ONNX `Cast` between the reference dtypes.
+pub fn cast_reference(source: &Tensor, to: DType) -> GraphResult<Tensor> {
+    if source.dtype == to {
+        return Ok(source.clone());
+    }
+    let shape = source.shape.clone();
+    match (source.dtype, to) {
+        (DType::Int32 | DType::Int64, DType::Int32 | DType::Int64) => {
+            let v = source.i64_values()?;
+            if to == DType::Int64 {
+                Tensor::from_i64(shape, &v)
+            } else {
+                let narrowed: GraphResult<Vec<i32>> = v
+                    .iter()
+                    .map(|&x| {
+                        i32::try_from(x).map_err(|_| {
+                            GraphError::Unsupported(format!("Int32 cast overflow {x}"))
+                        })
+                    })
+                    .collect();
+                Tensor::from_i32(shape, &narrowed?)
+            }
+        }
+        (DType::Int32 | DType::Int64, DType::Fp32) => {
+            let v = source.i64_values()?;
+            let f: Vec<f32> = v.iter().map(|&x| x as f32).collect();
+            Tensor::from_f32(shape, &f)
+        }
+        (DType::Fp32, DType::Int64) => {
+            let v: Vec<i64> = source.f32_values()?.iter().map(|&x| x as i64).collect();
+            Tensor::from_i64(shape, &v)
+        }
+        (DType::Fp32, DType::Int32) => {
+            let v: Vec<i32> = source.f32_values()?.iter().map(|&x| x as i32).collect();
+            Tensor::from_i32(shape, &v)
+        }
+        (from, to) => Err(GraphError::Unsupported(format!(
+            "cast {from:?} -> {to:?}"
+        ))),
+    }
+}
+
+/// One dimension of a possibly-dynamic shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dim {
+    /// Statically known extent.
+    Static(usize),
+    /// Extent resolved from the runtime input shape.
+    Dynamic,
+}
+
+impl Dim {
+    pub fn static_value(self) -> Option<usize> {
+        match self {
+            Self::Static(v) => Some(v),
+            Self::Dynamic => None,
+        }
+    }
+
+    pub fn is_dynamic(self) -> bool {
+        matches!(self, Self::Dynamic)
+    }
+}
+
+/// A rank-N shape whose extents may be static or resolved at run time.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DynShape(pub Vec<Dim>);
+
+impl DynShape {
+    pub fn static_shape(shape: &[usize]) -> Self {
+        Self(shape.iter().map(|&d| Dim::Static(d)).collect())
+    }
+
+    pub fn from_optional(shape: &[Option<usize>]) -> Self {
+        Self(
+            shape
+                .iter()
+                .map(|d| d.map(Dim::Static).unwrap_or(Dim::Dynamic))
+                .collect(),
+        )
+    }
+
+    pub fn to_optional(&self) -> Vec<Option<usize>> {
+        self.0.iter().map(|d| d.static_value()).collect()
+    }
+
+    pub fn rank(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Concrete dims when every extent is static.
+    pub fn as_static(&self) -> Option<Vec<usize>> {
+        self.0.iter().map(|d| d.static_value()).collect()
+    }
+
+    pub fn numel(&self) -> Option<usize> {
+        self.0.iter().try_fold(1usize, |acc, d| acc.checked_mul(d.static_value()?))
+    }
+
+    /// Fill `Dynamic` dims from a runtime shape, requiring static dims to agree.
+    pub fn resolve(&self, runtime: &[usize]) -> GraphResult<Vec<usize>> {
+        if runtime.len() != self.0.len() {
+            return Err(GraphError::ShapeMismatch(format!(
+                "runtime rank {} does not match {:?}",
+                runtime.len(),
+                self.0
+            )));
+        }
+        let mut out = Vec::with_capacity(runtime.len());
+        for (dim, &r) in self.0.iter().zip(runtime) {
+            match dim {
+                Dim::Static(v) if *v != r => {
+                    return Err(GraphError::ShapeMismatch(format!(
+                        "runtime dim {r} disagrees with static {v}"
+                    )))
+                }
+                Dim::Static(v) => out.push(*v),
+                Dim::Dynamic => out.push(r),
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn broadcast_dim(a: Dim, b: Dim) -> GraphResult<Dim> {
+    match (a, b) {
+        (Dim::Static(x), Dim::Static(y)) => {
+            if x == y {
+                Ok(Dim::Static(x))
+            } else if x == 1 {
+                Ok(Dim::Static(y))
+            } else if y == 1 {
+                Ok(Dim::Static(x))
+            } else {
+                Err(GraphError::ShapeMismatch(format!(
+                    "cannot broadcast {x} and {y}"
+                )))
+            }
+        }
+        // An unknown extent must be 1 or the known one, so the result is known.
+        (Dim::Static(x), Dim::Dynamic) | (Dim::Dynamic, Dim::Static(x)) => Ok(Dim::Static(x)),
+        (Dim::Dynamic, Dim::Dynamic) => Ok(Dim::Dynamic),
+    }
+}
+
+/// Symbolic `Shape` output: a rank-1 tensor whose length is the sliced rank.
+pub fn infer_shape_op_dyn(
+    input: &DynShape,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> GraphResult<DynShape> {
+    let rank = input.rank() as i64;
+    let clamp = |value: i64| -> usize {
+        let v = if value < 0 { value + rank } else { value };
+        v.clamp(0, rank) as usize
+    };
+    let s = start.map(clamp).unwrap_or(0);
+    let e = end.map(clamp).unwrap_or(rank as usize);
+    let len = if s <= e { e - s } else { 0 };
+    Ok(DynShape(vec![Dim::Static(len)]))
+}
+
+/// Symbolic `Gather` output shape.
+pub fn infer_gather_dyn(
+    data: &DynShape,
+    indices: &DynShape,
+    axis: i64,
+) -> GraphResult<DynShape> {
+    let rank = data.rank();
+    let axis = normalize_axis_n(axis, rank, "Gather")?;
+    let mut out = Vec::with_capacity(rank - 1 + indices.rank());
+    out.extend_from_slice(&data.0[..axis]);
+    out.extend_from_slice(&indices.0);
+    out.extend_from_slice(&data.0[axis + 1..]);
+    Ok(DynShape(out))
+}
+
+/// Symbolic `ScatterND` output shape: data keeps its shape. The index depth `k`
+/// and the updates rank are validated whenever they are statically known.
+pub fn infer_scatter_nd_dyn(
+    data: &DynShape,
+    indices: &DynShape,
+    updates: &DynShape,
+) -> GraphResult<DynShape> {
+    let data_rank = data.rank();
+    let idx_rank = indices.rank();
+    if idx_rank == 0 {
+        return Err(GraphError::ShapeMismatch(
+            "ScatterND indices must have rank >= 1".into(),
+        ));
+    }
+    if let Some(k) = indices.0[idx_rank - 1].static_value() {
+        if k == 0 || k > data_rank {
+            return Err(GraphError::ShapeMismatch(format!(
+                "ScatterND index depth {k} for data rank {data_rank}"
+            )));
+        }
+        let expected_rank = idx_rank - 1 + (data_rank - k);
+        if updates.rank() != expected_rank {
+            return Err(GraphError::ShapeMismatch(format!(
+                "ScatterND updates rank {} != {expected_rank}",
+                updates.rank()
+            )));
+        }
+    }
+    Ok(data.clone())
+}
+
+/// Symbolic `ConstantOfShape` output shape from a constant shape payload.
+pub fn infer_constant_of_shape_dyn(shape: &Tensor) -> GraphResult<DynShape> {
+    let dims = shape.i64_values()?;
+    let mut out = Vec::with_capacity(dims.len());
+    for &d in &dims {
+        if d < 0 {
+            return Err(GraphError::ShapeMismatch(format!(
+                "ConstantOfShape negative dim {d}"
+            )));
+        }
+        out.push(Dim::Static(d as usize));
+    }
+    Ok(DynShape(out))
+}
+
+/// Symbolic integer elementwise broadcast.
+pub fn infer_int_elementwise_dyn(a: &DynShape, b: &DynShape) -> GraphResult<DynShape> {
+    let rank = a.rank().max(b.rank());
+    let (da, db) = (rank - a.rank(), rank - b.rank());
+    let mut out = Vec::with_capacity(rank);
+    for i in 0..rank {
+        let x = if i < da { Dim::Static(1) } else { a.0[i - da] };
+        let y = if i < db { Dim::Static(1) } else { b.0[i - db] };
+        out.push(broadcast_dim(x, y)?);
+    }
+    Ok(DynShape(out))
+}
+
+/// Infer every tensor shape given the concrete shapes of the runtime inputs.
+///
+/// Unlike [`Graph::infer_shapes_with`], this variant requires a shape for each
+/// declared runtime input, which makes the dynamic entry point explicit: the
+/// same graph can be inferred against several input shapes in turn.
+pub fn infer_shapes_dynamic(
+    graph: &Graph,
+    runtime_shapes: &HashMap<usize, TensorShape>,
+) -> GraphResult<HashMap<usize, TensorShape>> {
+    for &id in &graph.runtime_inputs {
+        if !runtime_shapes.contains_key(&id) {
+            return Err(GraphError::ShapeMismatch(format!(
+                "runtime input {id} has no shape for dynamic inference"
+            )));
+        }
+    }
+    graph.infer_shapes_with(runtime_shapes)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1858,5 +2866,297 @@ mod tests {
         assert_eq!(res.outputs[0].shape, TensorShape::new(1, 2, 8, 8));
         assert!(values.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(values.iter().any(|&v| v > 0.5));
+    }
+
+    #[test]
+    fn integer_dtypes_and_rank_n_tensor_helpers() {
+        assert_eq!(DType::Int32.byte_width(), 4);
+        assert_eq!(DType::Int64.byte_width(), 8);
+        assert!(DType::Int64.is_integer() && !DType::Fp32.is_integer());
+
+        let t = Tensor::from_i64(vec![2, 3], &(0..6).collect::<Vec<_>>()).unwrap();
+        assert_eq!(t.numel().unwrap(), 6);
+        assert_eq!(t.i64_values().unwrap(), vec![0, 1, 2, 3, 4, 5]);
+        let i32t = Tensor::from_i32(vec![3], &[-1, 0, 7]).unwrap();
+        assert_eq!(i32t.i64_values().unwrap(), vec![-1, 0, 7]);
+        // An FP32 payload holding exact integers is a valid index source.
+        let exact = Tensor::from_f32(vec![3], &[1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(exact.i64_values().unwrap(), vec![1, 2, 3]);
+        let fractional = Tensor::from_f32(vec![2], &[1.5, 2.0]).unwrap();
+        assert!(fractional.i64_values().is_err());
+        // Length is validated, never truncated.
+        assert!(Tensor::from_i64(vec![2], &[1, 2, 3]).is_err());
+        // Rank-0 scalar has exactly one element.
+        assert_eq!(Tensor::from_i64(vec![], &[42]).unwrap().numel().unwrap(), 1);
+    }
+
+    #[test]
+    fn shape_size_gather_and_scatter_nd_references() {
+        // Shape slicing mirrors ONNX start/end (negative wraps, clamped).
+        assert_eq!(
+            shape_reference(&[2, 3, 4], None, None).unwrap().i64_values().unwrap(),
+            vec![2, 3, 4]
+        );
+        let mid = shape_reference(&[2, 3, 4, 5], Some(1), Some(-1)).unwrap();
+        assert_eq!(mid.shape, vec![2]);
+        assert_eq!(mid.i64_values().unwrap(), vec![3, 4]);
+        assert!(shape_reference(&[2, 3], Some(2), Some(1))
+            .unwrap()
+            .i64_values()
+            .unwrap()
+            .is_empty());
+        assert_eq!(size_reference(&[3, 4, 5]).unwrap().i64_values().unwrap(), vec![60]);
+
+        // Gather along axis 1 with a negative index; dtype preserved.
+        let data = Tensor::from_f32(
+            vec![2, 3, 2],
+            &(0..12).map(|i| i as f32).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let idx = Tensor::from_i64(vec![2], &[2, -1]).unwrap();
+        let gathered = gather_reference(&data, &idx, 1).unwrap();
+        assert_eq!(gathered.shape, vec![2, 2, 2]);
+        assert_eq!(
+            gathered.f32_values().unwrap(),
+            vec![4.0, 5.0, 4.0, 5.0, 10.0, 11.0, 10.0, 11.0]
+        );
+        // axis = -3 normalizes to 0.
+        let g0 = gather_reference(&data, &Tensor::from_i64(vec![1], &[1]).unwrap(), -3).unwrap();
+        assert_eq!(g0.shape, vec![1, 3, 2]);
+        assert!(gather_reference(&data, &Tensor::from_i64(vec![1], &[7]).unwrap(), 0).is_err());
+
+        // ScatterND depth 1 replaces whole rows; Add accumulates.
+        let base = Tensor::from_f32(vec![3, 3], &[0.0; 9]).unwrap();
+        let sc_idx = Tensor::from_i64(vec![2, 1], &[0, 2]).unwrap();
+        let upd = Tensor::from_f32(vec![2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let replaced = scatter_nd_reference(&base, &sc_idx, &upd, ScatterReduction::None).unwrap();
+        assert_eq!(
+            replaced.f32_values().unwrap(),
+            vec![1., 2., 3., 0., 0., 0., 4., 5., 6.]
+        );
+        let added = scatter_nd_reference(&replaced, &sc_idx, &upd, ScatterReduction::Add).unwrap();
+        assert_eq!(
+            added.f32_values().unwrap(),
+            vec![2., 4., 6., 0., 0., 0., 8., 10., 12.]
+        );
+        // Depth 2 on rank-3 data with a negative index.
+        let cube = Tensor::from_f32(
+            vec![2, 2, 2],
+            &(0..8).map(|i| i as f32).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let ci = Tensor::from_i64(vec![1, 2], &[1, -1]).unwrap();
+        let cu = Tensor::from_f32(vec![1, 2], &[9.0, 8.0]).unwrap();
+        let cs = scatter_nd_reference(&cube, &ci, &cu, ScatterReduction::None).unwrap();
+        assert_eq!(cs.f32_values().unwrap(), vec![0., 1., 2., 3., 4., 5., 9., 8.]);
+        // Updates with the wrong element count are refused.
+        assert!(scatter_nd_reference(
+            &base,
+            &sc_idx,
+            &Tensor::from_f32(vec![2, 2], &[0.0; 4]).unwrap(),
+            ScatterReduction::None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn constant_of_shape_and_integer_elementwise_ops() {
+        let shape_t = Tensor::from_i64(vec![3], &[2, 3, 2]).unwrap();
+        let ints = constant_of_shape_reference(&shape_t, Some(7.0), DType::Int64).unwrap();
+        assert_eq!(ints.shape, vec![2, 3, 2]);
+        assert!(ints.i64_values().unwrap().iter().all(|&v| v == 7));
+        let zeros = constant_of_shape_reference(&shape_t, None, DType::Fp32).unwrap();
+        assert!(zeros.f32_values().unwrap().iter().all(|&v| v == 0.0));
+        // Negative extents are illegal.
+        assert!(constant_of_shape_reference(
+            &Tensor::from_i64(vec![1], &[-1]).unwrap(),
+            None,
+            DType::Fp32
+        )
+        .is_err());
+
+        let a = Tensor::from_i64(vec![2, 3], &[1, 2, 3, 4, 5, 6]).unwrap();
+        let b = Tensor::from_i64(vec![3], &[10, 20, 30]).unwrap();
+        let sum = int_elementwise_reference(IntBinaryOp::Add, &a, &b).unwrap();
+        assert_eq!(sum.shape, vec![2, 3]);
+        assert_eq!(sum.i64_values().unwrap(), vec![11, 22, 33, 14, 25, 36]);
+        let prod = int_elementwise_reference(IntBinaryOp::Mul, &b, &b).unwrap();
+        assert_eq!(prod.i64_values().unwrap(), vec![100, 400, 900]);
+        let quot = int_elementwise_reference(IntBinaryOp::Div, &a, &b).unwrap();
+        assert_eq!(quot.i64_values().unwrap(), vec![0, 0, 0, 0, 0, 0]);
+        let rem = int_elementwise_reference(
+            IntBinaryOp::Mod,
+            &b,
+            &Tensor::from_i64(vec![1], &[7]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rem.i64_values().unwrap(), vec![3, 6, 2]);
+        // Division by zero is an explicit refusal, not a panic or wrap.
+        assert!(int_elementwise_reference(
+            IntBinaryOp::Div,
+            &b,
+            &Tensor::from_i64(vec![1], &[0]).unwrap()
+        )
+        .is_err());
+        // Int32 stays Int32; float operands are rejected.
+        let small = int_elementwise_reference(
+            IntBinaryOp::Add,
+            &Tensor::from_i32(vec![1], &[4]).unwrap(),
+            &Tensor::from_i32(vec![1], &[5]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(small.dtype, DType::Int32);
+        assert_eq!(small.i64_values().unwrap(), vec![9]);
+        assert!(int_elementwise_reference(
+            IntBinaryOp::Add,
+            &Tensor::from_f32(vec![1], &[1.0]).unwrap(),
+            &Tensor::from_i32(vec![1], &[5]).unwrap()
+        )
+        .is_err());
+        // Cast round-trips index math.
+        let casted =
+            cast_reference(&Tensor::from_i32(vec![2], &[3, -4]).unwrap(), DType::Int64).unwrap();
+        assert_eq!(casted.dtype, DType::Int64);
+        assert_eq!(casted.i64_values().unwrap(), vec![3, -4]);
+    }
+
+    #[test]
+    fn dynamic_shape_inference_tracks_static_and_unknown_extents() {
+        let data = DynShape(vec![Dim::Dynamic, Dim::Static(3), Dim::Static(4)]);
+        assert_eq!(data.as_static(), None);
+        assert_eq!(data.to_optional(), vec![None, Some(3), Some(4)]);
+        // The Shape output length is known even when the extents are not.
+        let shape_out = infer_shape_op_dyn(&data, None, None).unwrap();
+        assert_eq!(shape_out.as_static(), Some(vec![3]));
+        // Gather inserts the indices dims between the data prefix and suffix.
+        let idx = DynShape(vec![Dim::Dynamic, Dim::Static(2)]);
+        let gathered = infer_gather_dyn(&data, &idx, 1).unwrap();
+        assert_eq!(
+            gathered.0,
+            vec![Dim::Dynamic, Dim::Dynamic, Dim::Static(2), Dim::Static(4)]
+        );
+        // ScatterND keeps the data shape and validates the index depth.
+        let updates = DynShape(vec![Dim::Dynamic, Dim::Static(2), Dim::Static(4)]);
+        let scattered =
+            infer_scatter_nd_dyn(&data, &DynShape(vec![Dim::Dynamic, Dim::Static(1)]), &updates)
+                .unwrap();
+        assert_eq!(scattered, data);
+        assert!(
+            infer_scatter_nd_dyn(&data, &DynShape(vec![Dim::Static(9)]), &updates).is_err()
+        );
+        // ConstantOfShape resolves fully from constant values.
+        let filled =
+            infer_constant_of_shape_dyn(&Tensor::from_i64(vec![2], &[2, 5]).unwrap()).unwrap();
+        assert_eq!(filled.as_static(), Some(vec![2, 5]));
+        // Broadcast keeps a known extent when the other operand is unknown.
+        let elem = infer_int_elementwise_dyn(
+            &DynShape(vec![Dim::Dynamic, Dim::Static(1)]),
+            &DynShape(vec![Dim::Dynamic, Dim::Static(4)]),
+        )
+        .unwrap();
+        assert_eq!(elem.0, vec![Dim::Dynamic, Dim::Static(4)]);
+        // Resolution fills unknowns and checks the static dims.
+        assert_eq!(data.resolve(&[8, 3, 4]).unwrap(), vec![8, 3, 4]);
+        assert!(data.resolve(&[8, 2, 4]).is_err());
+        assert!(data.resolve(&[8, 3]).is_err());
+    }
+
+    #[test]
+    fn constant_folding_matches_unfolded_execution() {
+        let mut g = Graph::new();
+        let c = g.add_constant(
+            TensorBuffer::from_f32(
+                TensorShape::new(1, 1, 2, 2),
+                &[0.5, -1.5, 2.0, -0.25],
+            )
+            .unwrap(),
+        );
+        let relu = g.fresh_id();
+        g.add_node(Node::new(OpKind::Relu, vec![c], relu, "relu"));
+        let silu = g.fresh_id();
+        g.add_node(Node::new(OpKind::SiLU, vec![relu], silu, "silu"));
+        let two = g.add_constant(
+            TensorBuffer::from_f32(TensorShape::new(1, 1, 2, 2), &[2.0; 4]).unwrap(),
+        );
+        let sum = g.fresh_id();
+        g.add_node(Node::new(OpKind::Add, vec![silu, two], sum, "add"));
+        g.set_outputs(vec![sum]);
+
+        let before = execute_graph(&g, &HashMap::new()).unwrap();
+        let mut folded = g.clone();
+        let report = fold_constants(&mut folded).unwrap();
+        assert_eq!(report.folded_nodes.len(), 3);
+        assert_eq!(report.constants_produced, 3);
+        assert!(folded.nodes.is_empty());
+
+        // The declared output id still resolves, with identical values.
+        let after = execute_graph(&folded, &HashMap::new()).unwrap();
+        let diff = max_abs_diff(&before.outputs[0], &after.outputs[0]).unwrap();
+        assert!(diff < 1e-6, "folded diff {diff}");
+        // Idempotent: nothing new to fold.
+        assert_eq!(fold_constants(&mut folded).unwrap().folded_nodes.len(), 0);
+    }
+
+    #[test]
+    fn constant_folding_leaves_runtime_dependent_nodes() {
+        let mut g = Graph::new();
+        let x = g.fresh_id();
+        g.declare_runtime_input(x);
+        let c = g.add_constant(
+            TensorBuffer::from_f32(
+                TensorShape::new(1, 1, 2, 2),
+                &[1.0, -2.0, 3.0, -4.0],
+            )
+            .unwrap(),
+        );
+        let relu = g.fresh_id();
+        g.add_node(Node::new(OpKind::Relu, vec![c], relu, "relu_const"));
+        let sum = g.fresh_id();
+        g.add_node(Node::new(OpKind::Add, vec![relu, x], sum, "add_runtime"));
+        g.set_outputs(vec![sum]);
+
+        let mut folded = g.clone();
+        let report = fold_constants(&mut folded).unwrap();
+        assert_eq!(report.folded_nodes.len(), 1);
+        assert_eq!(folded.nodes.len(), 1);
+        assert_eq!(folded.nodes[0].op.name(), "Add");
+
+        let xv =
+            TensorBuffer::from_f32(TensorShape::new(1, 1, 2, 2), &[0.5; 4]).unwrap();
+        let inputs = HashMap::from([(x, xv)]);
+        let before = execute_graph(&g, &inputs).unwrap();
+        let after = execute_graph(&folded, &inputs).unwrap();
+        assert_eq!(
+            max_abs_diff(&before.outputs[0], &after.outputs[0]).unwrap(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn infer_shapes_dynamic_follows_runtime_extents() {
+        let mut g = Graph::new();
+        let x = g.fresh_id();
+        g.declare_runtime_input(x);
+        let up = g.fresh_id();
+        g.add_node(Node::new(
+            OpKind::ResizeBilinear {
+                scale_h: 2.0,
+                scale_w: 2.0,
+                align_corners: false,
+            },
+            vec![x],
+            up,
+            "up",
+        ));
+        g.set_outputs(vec![up]);
+
+        let s1 = infer_shapes_dynamic(&g, &HashMap::from([(x, TensorShape::new(1, 2, 3, 5))]))
+            .unwrap();
+        assert_eq!(s1[&up], TensorShape::new(1, 2, 6, 10));
+        let s2 = infer_shapes_dynamic(&g, &HashMap::from([(x, TensorShape::new(2, 4, 4, 4))]))
+            .unwrap();
+        assert_eq!(s2[&up], TensorShape::new(2, 4, 8, 8));
+        // A runtime input without a shape is an explicit error.
+        assert!(infer_shapes_dynamic(&g, &HashMap::new()).is_err());
     }
 }

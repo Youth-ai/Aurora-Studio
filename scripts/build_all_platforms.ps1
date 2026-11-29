@@ -28,8 +28,30 @@
       3. builds a ready target with cargo, or stops with a BLOCKED status whose
          reason and next command are printed, not guessed;
 
-      4. copies the produced artifact into <OutDir>/<target>/ and writes
+      4. builds the companion deliverables that ship with a desktop target in
+         the same pass:
+
+           aurora-hardware-registry   the aurora-engine report collector that
+                                      serves the read-only Dot AutoTune export.
+                                      Desktop targets only; mobile and OHOS
+                                      targets receive it from a host build, so
+                                      the companion is reported NOT_APPLICABLE
+                                      there instead of being faked;
+           aurora-performance-contracts  the AAPE contract vocabulary
+                                      (crates/perf-contracts). Compiled for the
+                                      target so its "Compiled" evidence is real
+                                      for this triple, not inferred;
+
+      5. writes <OutDir>/<target>/aape/aape-slot.json: a reserved drop-in slot
+         for Dot AAPE data. The file names the contract version and the expected
+         inputs. This script never invents an envelope or a measurement;
+
+      6. copies the produced artifact into <OutDir>/<target>/ and writes
          BUILD-INFO.txt plus build-report.json / build-report.txt.
+
+    The hardware registry is a desktop-side server. On android-arm64, ios and
+    harmonyos the script reports NOT_APPLICABLE with the reason; it neither
+    cross-builds a host binary for those targets nor emits a placeholder.
 
     Status vocabulary:
 
@@ -223,6 +245,26 @@ function Get-WorkspaceVersion {
     return 'unknown'
 }
 
+function Get-ContractInfo {
+    # The AAPE vocabulary lives in a workspace crate. Read the wire version from
+    # the source of truth instead of hard-coding it here.
+    $crateDir = Join-Path $script:Repo 'crates/perf-contracts'
+    $libPath = Join-Path $crateDir 'src/lib.rs'
+    $tomlPath = Join-Path $crateDir 'Cargo.toml'
+    $present = (Test-Path -LiteralPath $libPath) -and (Test-Path -LiteralPath $tomlPath)
+    $version = 'unknown'
+    if (Test-Path -LiteralPath $libPath) {
+        $text = Get-Content -LiteralPath $libPath -Raw
+        $match = [regex]::Match($text, 'CONTRACT_VERSION\s*:\s*&str\s*=\s*"([^"]+)"')
+        if ($match.Success) { $version = $match.Groups[1].Value }
+    }
+    return [pscustomobject]@{
+        Present = $present
+        Version = $version
+        CrateDir = 'crates/perf-contracts'
+    }
+}
+
 function Get-GitRevision {
     $git = Find-Executable 'git'
     if (-not $git) { return 'unknown (no git on PATH)' }
@@ -241,6 +283,7 @@ function Get-GitRevision {
 
 $script:GitRev = Get-GitRevision
 $script:WorkspaceVersion = Get-WorkspaceVersion
+$script:ContractInfo = Get-ContractInfo
 
 $script:Rustup = Find-Executable 'rustup'
 $script:RustTargets = @()
@@ -571,16 +614,29 @@ function Invoke-NativeBuild {
         [string]$FilePath,
         [string[]]$Arguments,
         [string]$LogPath,
-        [string]$What
+        [string]$What,
+        [string]$WorkingDirectory = ''
     )
     if (-not $FilePath) { throw "$What cannot run: the executable was not found" }
+
+    # cargo resolves Cargo.toml from the current directory, and this script is
+    # often launched from elsewhere, so run every native build from the
+    # workspace root unless the caller asked for a different directory.
+    if (-not $WorkingDirectory) { $WorkingDirectory = $script:Repo }
     $previous = $ErrorActionPreference
+    $location = Get-Location
+    $changed = $false
     try {
+        if ($WorkingDirectory -and ($location.Path -ne $WorkingDirectory)) {
+            Push-Location -LiteralPath $WorkingDirectory
+            $changed = $true
+        }
         $ErrorActionPreference = 'Continue'
         & $FilePath @Arguments 2>&1 | Tee-Object -FilePath $LogPath
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previous
+        if ($changed) { Pop-Location }
     }
     if ($code -ne 0) { throw "$What failed with exit code $code (log: $LogPath)" }
 }
@@ -607,6 +663,194 @@ function Get-TargetArtifacts {
         Found = $found
         FoundNames = @($found | ForEach-Object { Split-Path -Leaf $_ })
     }
+}
+
+# ---------------------------------------------------------------------------
+# Companion deliverables
+#
+# Companions ship with the primary build but are not the primary artifact:
+#
+#   aurora-performance-contracts  AAPE vocabulary (crates/perf-contracts).
+#                                 Built for every cargo target as an rlib; it
+#                                 has no executable and nothing is copied into
+#                                 the publish directory.
+#   aurora-hardware-registry      aurora-engine report collector. Desktop only;
+#                                 copied next to the application binary.
+#
+# A companion that does not apply is reported NOT_APPLICABLE with its reason.
+# No placeholder binary is ever produced for it.
+# ---------------------------------------------------------------------------
+function Get-CompanionSpecs {
+    param($Definition)
+
+    $specs = New-Object System.Collections.Generic.List[object]
+
+    $contractsApplies = $script:ContractInfo.Present -and $Definition.Kind -ne 'ohos'
+    $contractsReason = ''
+    if (-not $script:ContractInfo.Present) {
+        $contractsReason = 'crates/perf-contracts is not present in this checkout'
+    } elseif ($Definition.Kind -eq 'ohos') {
+        $contractsReason = 'the OHOS pipeline is delegated to scripts/build_ohos_native.ps1, which owns its own cargo and toolchain environment; this orchestrator does not build the contracts crate for OHOS'
+    }
+    $specs.Add([pscustomobject]@{
+        Id = 'aurora-performance-contracts'
+        Kind = 'contracts'
+        Package = 'aurora-performance-contracts'
+        Bin = ''
+        Artifact = 'libaurora_performance_contracts.rlib'
+        Applies = $contractsApplies
+        Reason = $contractsReason
+        Description = 'AAPE contract vocabulary compiled for this target; no runtime artifact is shipped.'
+    })
+
+    $registryApplies = $Definition.Kind -eq 'desktop'
+    $specs.Add([pscustomobject]@{
+        Id = 'aurora-hardware-registry'
+        Kind = 'registry'
+        Package = 'aurora-engine'
+        Bin = 'aurora-hardware-registry'
+        Artifact = $(if ($Definition.Platform -eq 'windows') { 'aurora-hardware-registry.exe' } else { 'aurora-hardware-registry' })
+        Applies = $registryApplies
+        Reason = $(if ($registryApplies) { '' } else { 'the hardware registry is a desktop-side report collector; mobile and OHOS targets do not ship it' })
+        Description = 'Performance-report collector; serves the read-only Dot AutoTune export.'
+    })
+
+    return $specs
+}
+
+function Get-CompanionArguments {
+    param($Definition, $Companion)
+    if ($Companion.Kind -eq 'registry') {
+        $arguments = @('build', '-p', $Companion.Package, '--bin', $Companion.Bin)
+    } else {
+        $arguments = @('build', '-p', $Companion.Package)
+    }
+    $arguments += @('--release', '--locked', '--target', $Definition.Triple, '--message-format=short')
+    if ($Jobs -gt 0) { $arguments += @('-j', "$Jobs") }
+    return $arguments
+}
+
+function Get-CompanionPlan {
+    param($Definition, [string]$State)
+    $results = New-Object System.Collections.Generic.List[object]
+    foreach ($companion in (Get-CompanionSpecs $Definition)) {
+        if (-not $companion.Applies) {
+            $results.Add([pscustomobject]@{
+                id = $companion.Id; kind = $companion.Kind; status = 'NOT_APPLICABLE'
+                detail = $companion.Reason; command = ''
+                artifact = ''; sha256 = ''; log = ''; copied = $false
+            })
+        } else {
+            $results.Add([pscustomobject]@{
+                id = $companion.Id; kind = $companion.Kind; status = $State
+                detail = $companion.Description
+                command = ('cargo ' + ((Get-CompanionArguments $Definition $companion) -join ' '))
+                artifact = ''; sha256 = ''; log = ''; copied = $false
+            })
+        }
+    }
+    return $results
+}
+
+function Invoke-CompanionBuilds {
+    param($Definition, [string]$TargetOut, [string]$Base)
+
+    $results = New-Object System.Collections.Generic.List[object]
+    foreach ($companion in (Get-CompanionSpecs $Definition)) {
+        if (-not $companion.Applies) {
+            Write-Host ("   {0,-30} {1,-14} {2}" -f $companion.Id, 'NOT_APPLICABLE', $companion.Reason)
+            $results.Add([pscustomobject]@{
+                id = $companion.Id; kind = $companion.Kind; status = 'NOT_APPLICABLE'
+                detail = $companion.Reason; command = ''
+                artifact = ''; sha256 = ''; log = ''; copied = $false
+            })
+            continue
+        }
+
+        $arguments = Get-CompanionArguments $Definition $companion
+        $command = 'cargo ' + ($arguments -join ' ')
+        $log = Join-Path $TargetOut ("companion-" + $companion.Id + ".log")
+        $artifact = ''
+        $hash = ''
+        $copied = $false
+        $status = 'FAILED'
+        $detail = ''
+        try {
+            $cargo = Find-Executable 'cargo'
+            Invoke-NativeBuild -FilePath $cargo -Arguments $arguments -LogPath $log -What ("cargo build (" + $companion.Id + ")")
+
+            $candidate = Join-Path $Base $companion.Artifact
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $hash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant()
+                $artifact = $companion.Artifact
+                if ($companion.Kind -eq 'registry') {
+                    Copy-Item -LiteralPath $candidate -Destination (Join-Path $TargetOut $companion.Artifact) -Force
+                    $copied = $true
+                    $detail = $companion.Artifact
+                } else {
+                    $detail = 'rlib compiled for ' + $Definition.Triple + ' (not copied)'
+                }
+            } elseif ($companion.Kind -eq 'registry') {
+                throw ("{0} reported success but the artifact is missing: {1}" -f $companion.Id, $candidate)
+            } else {
+                $detail = 'compiled for ' + $Definition.Triple + ' (cargo placed no top-level rlib; the build log is authoritative)'
+            }
+            $status = 'BUILT'
+        } catch {
+            $status = 'FAILED'
+            $detail = $_.Exception.Message
+        }
+
+        Write-Host ("   {0,-30} {1,-14} {2}" -f $companion.Id, $status, $detail)
+        $results.Add([pscustomobject]@{
+            id = $companion.Id; kind = $companion.Kind; status = $status
+            detail = $detail; command = $command
+            artifact = $artifact; sha256 = $hash; log = $log; copied = $copied
+        })
+    }
+    return $results
+}
+
+function Write-AapeSlot {
+    param($Definition, [string]$TargetOut)
+
+    $slotDir = Join-Path $TargetOut 'aape'
+    New-Item -ItemType Directory -Force -Path $slotDir | Out-Null
+
+    $slot = [ordered]@{
+        schema = 'aurora-studio-aape-slot/1'
+        status = 'reserved'
+        implementationIncluded = $false
+        target = $Definition.Id
+        targetTriple = $Definition.Triple
+        contractCrate = 'aurora-performance-contracts'
+        contractVersion = $script:ContractInfo.Version
+        contractSource = 'crates/perf-contracts/src/lib.rs'
+        expectedDropIn = @(
+            'hardware-capabilities.json',
+            'runtime-pressure.json',
+            'resource-budget.json',
+            'workload.json',
+            'execution-policy.json',
+            'dispatch-receipts/'
+        )
+        consumers = @(
+            'aurora_engine::resource_governor',
+            'aurora_portrait::platform_runtime',
+            'Dot AutoTune'
+        )
+        notProvided = @(
+            'Dot tuning profile',
+            'measured hardware capabilities',
+            'runtime pressure samples',
+            'dispatch receipts'
+        )
+        note = 'Reserved drop-in slot for Dot AAPE data. This build script does not invent envelopes, measurements or receipts; a missing file means no producer has run for this target yet.'
+    }
+    $utf8 = New-Object 'System.Text.UTF8Encoding' -ArgumentList $false
+    $path = Join-Path $slotDir 'aape-slot.json'
+    [System.IO.File]::WriteAllText($path, (($slot | ConvertTo-Json -Depth 6) + "`n"), $utf8)
+    return $path
 }
 
 # ---------------------------------------------------------------------------
@@ -662,18 +906,32 @@ foreach ($targetId in $selected) {
     $logPath = Join-Path $targetOut 'build.log'
     $command = Get-CommandDisplay -Definition $definition -TargetOut $targetOut
     Write-Host ("   {0,-20} {1,-8} {2}" -f 'command', 'PLAN', $command)
+    $companionPlanState = if ($missing.Count -gt 0) { 'SKIP' } else { 'PLAN' }
+    foreach ($companion in (Get-CompanionSpecs $definition)) {
+        if ($companion.Applies) {
+            $companionCommand = 'cargo ' + ((Get-CompanionArguments $definition $companion) -join ' ')
+            Write-Host ("   {0,-20} {1,-8} {2}" -f ($companion.Id + ' (companion)'), $companionPlanState, $companionCommand)
+        } else {
+            Write-Host ("   {0,-20} {1,-8} {2}" -f ($companion.Id + ' (companion)'), 'N/A', $companion.Reason)
+        }
+    }
+    $aapePlanState = if ($missing.Count -gt 0) { 'SKIP' } else { 'PLAN' }
+    Write-Host ("   {0,-20} {1,-8} {2}" -f 'aape slot', $aapePlanState, ('aape/aape-slot.json reserved drop-in (contract {0}; no Dot data is invented)' -f $script:ContractInfo.Version))
 
     $status = 'BLOCKED'
     $failure = ''
     $artifacts = @()
     $reason = ''
+    $companions = @()
 
     if ($missing.Count -gt 0) {
         $status = 'BLOCKED'
         $reason = (($missing | ForEach-Object { "$($_.Name): $($_.Detail)" }) -join '; ')
+        $companions = @(Get-CompanionPlan -Definition $definition -State 'SKIPPED')
         Write-Host ("   {0,-20} {1,-8} {2}" -f 'result', $status, $reason)
     } elseif ($DryRun) {
         $status = 'WOULD_BUILD'
+        $companions = @(Get-CompanionPlan -Definition $definition -State 'WOULD_BUILD')
         Write-Host ("   {0,-20} {1,-8} {2}" -f 'result', $status, 'all required checks passed; nothing executed')
     } else {
         New-Item -ItemType Directory -Force -Path $targetOut | Out-Null
@@ -700,14 +958,35 @@ foreach ($targetId in $selected) {
                 $artifacts += $leaf
             }
 
+            # Companions run only after the primary artifact exists, so a failed
+            # companion cannot hide a failed primary build.
+            $companionBase = Join-Path $script:TargetRoot (Join-Path $definition.Triple 'release')
+            $companions = @(Invoke-CompanionBuilds -Definition $definition -TargetOut $targetOut -Base $companionBase)
+            foreach ($companion in $companions) {
+                if ($companion.copied) { $artifacts += $companion.artifact }
+            }
+            $failedCompanions = @($companions | Where-Object { $_.status -eq 'FAILED' })
+
+            $aapeSlotPath = Write-AapeSlot -Definition $definition -TargetOut $targetOut
+
+            $companionLines = @(
+                foreach ($companion in $companions) {
+                    "  {0}  {1}  {2}" -f $companion.id, $companion.status, $companion.detail
+                }
+            )
+
             $info = @(
                 ("target        : {0} ({1})" -f $definition.Id, $definition.Triple)
                 ("status        : BUILT (compilation only; no runtime verification)")
                 ("built at      : {0}" -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
                 ("git revision  : {0}" -f $script:GitRev)
                 ("workspace ver : {0}" -f $script:WorkspaceVersion)
+                ("aape contract : {0} (crates/perf-contracts)" -f $script:ContractInfo.Version)
+                ("aape slot     : aape/aape-slot.json (reserved; no Dot data provided)")
                 ("command       : {0}" -f $command)
                 ("artifact base : {0}" -f $found.Base)
+                ("companions    :")
+                $companionLines
                 ("checksums     :")
                 ($hashLines | ForEach-Object { "  $_" })
                 ("warnings      : {0}" -f $(if ($warnings.Count -gt 0) { (($warnings | ForEach-Object { $_.Name }) -join ', ') } else { 'none' }))
@@ -716,11 +995,20 @@ foreach ($targetId in $selected) {
             $utf8 = New-Object 'System.Text.UTF8Encoding' -ArgumentList $false
             [System.IO.File]::WriteAllText($infoPath, (($info -join "`n") + "`n"), $utf8)
 
-            $status = 'BUILT'
-            Write-Host ("   {0,-20} {1,-8} {2}" -f 'result', $status, ("{0} artifact(s): {1}" -f $artifacts.Count, ($artifacts -join ', ')))
+            if ($failedCompanions.Count -gt 0) {
+                $status = 'FAILED'
+                $failure = ("primary artifact built, but companion build(s) failed: {0}" -f (($failedCompanions | ForEach-Object { $_.id }) -join ', '))
+                Write-Host ("   {0,-20} {1,-8} {2}" -f 'result', $status, $failure)
+            } else {
+                $status = 'BUILT'
+                Write-Host ("   {0,-20} {1,-8} {2}" -f 'result', $status, ("{0} artifact(s): {1}" -f $artifacts.Count, ($artifacts -join ', ')))
+            }
         } catch {
             $status = 'FAILED'
             $failure = $_.Exception.Message
+            if ($companions.Count -eq 0) {
+                $companions = @(Get-CompanionPlan -Definition $definition -State 'SKIPPED')
+            }
             Write-Host ("   {0,-20} {1,-8} {2}" -f 'result', $status, $failure)
         }
     }
@@ -738,6 +1026,13 @@ foreach ($targetId in $selected) {
         failure = $failure
         artifacts = @($artifacts)
         log = $(if ($DryRun) { '' } else { $logPath })
+        companions = @($companions)
+        aape = [ordered]@{
+            contractCrate = 'aurora-performance-contracts'
+            contractVersion = $script:ContractInfo.Version
+            slot = 'aape/aape-slot.json'
+            status = 'reserved'
+        }
         checks = @($checks)
         warnings = @($warnings | ForEach-Object { "$($_.Name): $($_.Detail)" })
     })
@@ -770,17 +1065,27 @@ if ($DryRun) {
         host = [ordered]@{ os = $script:HostOs; arch = $script:HostArch }
         version = $script:WorkspaceVersion
         gitRevision = $script:GitRev
-        targets = @($results)
+        aape = [ordered]@{
+            contractCrate = 'aurora-performance-contracts'
+            contractVersion = $script:ContractInfo.Version
+            contractPresent = $script:ContractInfo.Present
+            contractSource = 'crates/perf-contracts/src/lib.rs'
+            slotSchema = 'aurora-studio-aape-slot/1'
+            slotStatus = 'reserved'
+            note = 'Per-target aape/aape-slot.json is a reserved drop-in. No Dot envelope or measurement is fabricated here.'
+        }
+        targets = $results.ToArray()
         evidence = 'Compilation only. No binary was launched; no device, parity or performance result is claimed.'
     }
     $jsonPath = Join-Path $OutDir 'build-report.json'
-    [System.IO.File]::WriteAllText($jsonPath, (($report | ConvertTo-Json -Depth 10) + "`n"), $utf8)
+    [System.IO.File]::WriteAllText($jsonPath, (($report | ConvertTo-Json -Depth 12) + "`n"), $utf8)
 
     $textLines = @(
         'Aurora Studio - cross-platform build report'
         ("host      : {0} {1}" -f $script:HostOs, $script:HostArch)
         ("version   : {0}" -f $script:WorkspaceVersion)
         ("git       : {0}" -f $script:GitRev)
+        ("aape      : {0} ({1})" -f $script:ContractInfo.Version, 'crates/perf-contracts')
         ("generated : {0}" -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
         ''
     )
@@ -789,11 +1094,16 @@ if ($DryRun) {
         if ($result.reason) { $textLines += ("  blocked: {0}" -f $result.reason) }
         if ($result.failure) { $textLines += ("  failed : {0}" -f $result.failure) }
         $textLines += ("  command: {0}" -f $result.command)
+        foreach ($companion in $result.companions) {
+            $textLines += ("  companion: {0} = {1}" -f $companion.id, $companion.status)
+        }
         if ($result.artifacts.Count -gt 0) { $textLines += ("  files  : {0}" -f ($result.artifacts -join ', ')) }
         if ($result.log) { $textLines += ("  log    : {0}" -f $result.log) }
         $textLines += ''
     }
     $textLines += 'A BUILT status proves compilation only; no runtime, device, parity or performance claim is made.'
+    $textLines += 'Companions marked NOT_APPLICABLE are not built for that target; no stub is produced.'
+    $textLines += 'aape/aape-slot.json is a reserved drop-in: its contents are not evidence that Dot data exists.'
     $textPath = Join-Path $OutDir 'build-report.txt'
     [System.IO.File]::WriteAllText($textPath, (($textLines -join "`n") + "`n"), $utf8)
 

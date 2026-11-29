@@ -13,7 +13,9 @@ use std::ffi::c_void;
 use crate::cuda::CudaError;
 #[cfg(windows)]
 use crate::cuda::Nvidia;
-use crate::native_infer::graph::{CoordTransformMode, NearestMode, ResizeMode};
+use crate::native_infer::graph::{
+    ConvTransposeAttrs, CoordTransformMode, NearestMode, ResizeAttrs, ResizeMode,
+};
 use crate::Refusal;
 
 pub const PTX: &str = include_str!("../../native/cuda/infer_spatial_tensor.ptx");
@@ -70,6 +72,564 @@ impl ResizeKernelMode {
             _ => Err(CudaError::Refused(Refusal::NotImplemented(0))),
         }
     }
+}
+
+// ============================================================================
+// Portable attribute validation and CPU reference kernels
+// ============================================================================
+//
+// The CUDA entry points above lower a fixed set of kernel ids; everything below
+// is plain Rust and compiles on every host. It is the correctness oracle for
+// the device path (the `#[cfg(all(test, windows))]` suite compares both) and it
+// lets a host without a driver still validate ONNX attributes and produce
+// reference pixels for the full operator matrix.
+
+/// ONNX `Resize` output extent for one axis: `floor(in_dim * scale)`.
+///
+/// A non-finite or non-positive scale is refused, and a rounded-to-zero extent
+/// is rejected because ONNX sizes must be positive.
+pub fn resize_out_dim(in_dim: usize, scale: f64) -> Result<usize, CudaError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(CudaError::Refused(Refusal::ValueOutOfRange("resize_scale")));
+    }
+    if in_dim == 0 {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch("resize_in_spatial")));
+    }
+    let scaled = (in_dim as f64 * scale).floor();
+    if !scaled.is_finite() || scaled < 1.0 || scaled > usize::MAX as f64 {
+        return Err(CudaError::Refused(Refusal::ValueOutOfRange("resize_out_dim")));
+    }
+    Ok(scaled as usize)
+}
+
+/// ONNX `Resize` output `(h, w)` for the given source extents and scales.
+pub fn resize_out_dims(
+    in_h: usize,
+    in_w: usize,
+    scale_h: f64,
+    scale_w: f64,
+) -> Result<(usize, usize), CudaError> {
+    Ok((resize_out_dim(in_h, scale_h)?, resize_out_dim(in_w, scale_w)?))
+}
+
+/// Rejects `Resize` attributes that cannot produce a well-defined output.
+///
+/// Every enum combination is legal ONNX, but a non-finite `cubic_coeff_a`
+/// would make the cubic weights NaN, so it is refused here before any pixel is
+/// touched.
+pub fn validate_resize_attrs(attrs: &ResizeAttrs) -> Result<(), CudaError> {
+    if !attrs.cubic_coeff_a.is_finite() {
+        return Err(CudaError::Refused(Refusal::ValueOutOfRange(
+            "resize_cubic_coeff_a",
+        )));
+    }
+    Ok(())
+}
+
+/// True when the checked-in `resize_nchw_f32` PTX image can execute this
+/// combination. The CPU reference below covers the full matrix; the device
+/// kernel only understands the four modes it was compiled with.
+pub fn resize_gpu_supported(
+    mode: ResizeMode,
+    coord_mode: CoordTransformMode,
+    nearest_mode: NearestMode,
+) -> bool {
+    ResizeKernelMode::from_attrs(mode, coord_mode, nearest_mode).is_ok()
+}
+
+/// ONNX source-coordinate mapping for one output index.
+fn resize_source_coord(
+    coord_mode: CoordTransformMode,
+    out_idx: usize,
+    out_dim: usize,
+    in_dim: usize,
+) -> f64 {
+    let scale = out_dim as f64 / in_dim as f64;
+    let x = out_idx as f64;
+    match coord_mode {
+        CoordTransformMode::HalfPixel => (x + 0.5) / scale - 0.5,
+        CoordTransformMode::PytorchHalfPixel => {
+            if out_dim > 1 {
+                (x + 0.5) / scale - 0.5
+            } else {
+                0.0
+            }
+        }
+        CoordTransformMode::AlignCorners => {
+            if out_dim > 1 {
+                x * (in_dim - 1) as f64 / (out_dim - 1) as f64
+            } else {
+                0.0
+            }
+        }
+        CoordTransformMode::Asymmetric => x / scale,
+        CoordTransformMode::TfHalfPixelForNn => (x + 0.5) / scale,
+    }
+}
+
+/// ONNX `nearest_mode` rounding of a (possibly fractional) source coordinate.
+fn apply_nearest_mode(x: f64, mode: NearestMode) -> isize {
+    match mode {
+        NearestMode::Floor => x.floor() as isize,
+        NearestMode::Ceil => x.ceil() as isize,
+        NearestMode::RoundPreferFloor => (x - 0.5).ceil() as isize,
+        NearestMode::RoundPreferCeil => (x + 0.5).floor() as isize,
+    }
+}
+
+#[inline]
+fn clamp_index(index: isize, dim: usize) -> usize {
+    index.clamp(0, dim.saturating_sub(1) as isize) as usize
+}
+
+/// Cubic-convolution weight `W(t)` used by ONNX `Resize` (`mode=cubic`).
+fn cubic_weight(t: f64, a: f64) -> f64 {
+    let x = t.abs();
+    if x <= 1.0 {
+        ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0
+    } else if x < 2.0 {
+        a * x * x * x - 5.0 * a * x * x + 8.0 * a * x - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sample_linear(plane: &[f32], in_h: usize, in_w: usize, fy: f64, fx: f64) -> f32 {
+    let fy = fy.clamp(0.0, (in_h - 1) as f64);
+    let fx = fx.clamp(0.0, (in_w - 1) as f64);
+    let y0 = fy.floor() as usize;
+    let x0 = fx.floor() as usize;
+    let y1 = (y0 + 1).min(in_h - 1);
+    let x1 = (x0 + 1).min(in_w - 1);
+    let wy = (fy - y0 as f64) as f32;
+    let wx = (fx - x0 as f64) as f32;
+    let v00 = plane[y0 * in_w + x0];
+    let v01 = plane[y0 * in_w + x1];
+    let v10 = plane[y1 * in_w + x0];
+    let v11 = plane[y1 * in_w + x1];
+    let top = v00 + wx * (v01 - v00);
+    let bot = v10 + wx * (v11 - v10);
+    top + wy * (bot - top)
+}
+
+#[inline]
+fn sample_cubic(plane: &[f32], in_h: usize, in_w: usize, fy: f64, fx: f64, a: f64) -> f32 {
+    let fy = fy.clamp(0.0, (in_h - 1) as f64);
+    let fx = fx.clamp(0.0, (in_w - 1) as f64);
+    let y0 = fy.floor() as isize;
+    let x0 = fx.floor() as isize;
+    let mut acc = 0.0f64;
+    for dy in -1isize..=2 {
+        let yy = clamp_index(y0 + dy, in_h);
+        let wy = cubic_weight(fy - (y0 + dy) as f64, a);
+        if wy == 0.0 {
+            continue;
+        }
+        for dx in -1isize..=2 {
+            let xx = clamp_index(x0 + dx, in_w);
+            let wx = cubic_weight(fx - (x0 + dx) as f64, a);
+            acc += wy * wx * plane[yy * in_w + xx] as f64;
+        }
+    }
+    acc as f32
+}
+
+/// Full CPU reference for ONNX 2D `Resize` on NCHW data.
+///
+/// Supports `mode ∈ {nearest, linear, cubic}` with every coordinate
+/// transformation (`half_pixel`, `pytorch_half_pixel`, `align_corners`,
+/// `asymmetric`, `tf_half_pixel_for_nn`). The CUDA kernel covers a subset; this
+/// is the oracle it is compared against and the fallback for the rest.
+#[allow(clippy::too_many_arguments)]
+pub fn resize_nchw_cpu(
+    input: &[f32],
+    n: usize,
+    c: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+    mode: ResizeMode,
+    coord_mode: CoordTransformMode,
+    nearest_mode: NearestMode,
+    cubic_coeff_a: f32,
+) -> Result<Vec<f32>, CudaError> {
+    if in_h == 0 || in_w == 0 {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch("resize_in_spatial")));
+    }
+    if out_h == 0 || out_w == 0 {
+        return Err(CudaError::Refused(Refusal::ValueOutOfRange("resize_out_spatial")));
+    }
+    if !cubic_coeff_a.is_finite() {
+        return Err(CudaError::Refused(Refusal::ValueOutOfRange(
+            "resize_cubic_coeff_a",
+        )));
+    }
+    let plane_in = in_h
+        .checked_mul(in_w)
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("resize_in_plane")))?;
+    let plane_out = out_h
+        .checked_mul(out_w)
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("resize_out_plane")))?;
+    let planes = n
+        .checked_mul(c)
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("resize_planes")))?;
+    let expected_in = planes
+        .checked_mul(plane_in)
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("resize_input_len")))?;
+    if input.len() != expected_in {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch("resize_input_len")));
+    }
+    let total_out = planes
+        .checked_mul(plane_out)
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("resize_output_len")))?;
+    let mut out = vec![0.0f32; total_out];
+    let a = cubic_coeff_a as f64;
+
+    for nc in 0..planes {
+        let plane = &input[nc * plane_in..(nc + 1) * plane_in];
+        let dst = &mut out[nc * plane_out..(nc + 1) * plane_out];
+        for oh in 0..out_h {
+            let fy = resize_source_coord(coord_mode, oh, out_h, in_h);
+            for ow in 0..out_w {
+                let fx = resize_source_coord(coord_mode, ow, out_w, in_w);
+                dst[oh * out_w + ow] = match mode {
+                    ResizeMode::Nearest => {
+                        let iy = clamp_index(apply_nearest_mode(fy, nearest_mode), in_h);
+                        let ix = clamp_index(apply_nearest_mode(fx, nearest_mode), in_w);
+                        plane[iy * in_w + ix]
+                    }
+                    ResizeMode::Linear => sample_linear(plane, in_h, in_w, fy, fx),
+                    ResizeMode::Cubic => sample_cubic(plane, in_h, in_w, fy, fx, a),
+                };
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolves a possibly-negative axis against `rank`, returning an explicit
+/// refusal when it falls outside `[-rank, rank)`.
+pub fn normalize_axis(axis: i64, rank: usize, label: &'static str) -> Result<usize, CudaError> {
+    if rank == 0 {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch(label)));
+    }
+    let norm = if axis < 0 { axis + rank as i64 } else { axis };
+    if norm < 0 || norm >= rank as i64 {
+        return Err(CudaError::Refused(Refusal::ValueOutOfRange(label)));
+    }
+    Ok(norm as usize)
+}
+
+/// Resolves a possibly-negative gather/scatter index, refusing out-of-range
+/// values instead of wrapping them silently.
+pub fn normalize_index(index: i64, dim: usize, label: &'static str) -> Result<usize, CudaError> {
+    if dim == 0 {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch(label)));
+    }
+    let norm = if index < 0 { index + dim as i64 } else { index };
+    if norm < 0 || norm >= dim as i64 {
+        return Err(CudaError::Refused(Refusal::ValueOutOfRange(label)));
+    }
+    Ok(norm as usize)
+}
+
+/// Concrete NCHW geometry for ONNX `ConvTranspose` (2D, rank 4).
+///
+/// `pads` follows ONNX order `[top, left, bottom, right]`; `group` divides both
+/// the input and output channel counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvTransposeGeom {
+    pub n: usize,
+    pub c_in: usize,
+    pub h_in: usize,
+    pub w_in: usize,
+    pub c_out: usize,
+    pub kh: usize,
+    pub kw: usize,
+    pub sh: usize,
+    pub sw: usize,
+    pub dh: usize,
+    pub dw: usize,
+    pub pad_t: usize,
+    pub pad_b: usize,
+    pub pad_l: usize,
+    pub pad_r: usize,
+    pub out_pad_h: usize,
+    pub out_pad_w: usize,
+    pub group: usize,
+    pub out_h: usize,
+    pub out_w: usize,
+}
+
+impl ConvTransposeGeom {
+    /// ONNX output extent for one axis:
+    /// `(in - 1) * stride - pad_begin - pad_end + dilation * (kernel - 1) + 1 + output_padding`.
+    pub fn out_dim(
+        in_dim: usize,
+        kernel: usize,
+        stride: usize,
+        pad_begin: usize,
+        pad_end: usize,
+        dilation: usize,
+        output_padding: usize,
+    ) -> Result<usize, CudaError> {
+        if in_dim == 0 || kernel == 0 || stride == 0 || dilation == 0 {
+            return Err(CudaError::Refused(Refusal::ValueOutOfRange(
+                "conv_transpose_dim",
+            )));
+        }
+        // ONNX requires output_padding < max(stride, dilation); a larger value
+        // would let a padded cell wrap back onto a real input tap.
+        if output_padding >= stride.max(dilation) {
+            return Err(CudaError::Refused(Refusal::ValueOutOfRange(
+                "conv_transpose_output_padding",
+            )));
+        }
+        let raw = (in_dim - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(output_padding))
+            .and_then(|v| v.checked_add(dilation.checked_mul(kernel - 1)?))
+            .and_then(|v| v.checked_add(1))
+            .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("conv_transpose_dim")))?;
+        let pad_sum = pad_begin
+            .checked_add(pad_end)
+            .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("conv_transpose_pad")))?;
+        let out = raw.checked_sub(pad_sum).ok_or(CudaError::Refused(
+            Refusal::ShapeMismatch("conv_transpose_pad_exceeds"),
+        ))?;
+        if out == 0 {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                "conv_transpose_empty_output",
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Validates `ConvTranspose` attributes against NCHW input/weight shapes.
+    pub fn from_shapes(
+        x_shape: &[usize],
+        w_shape: &[usize],
+        attrs: &ConvTransposeAttrs,
+    ) -> Result<Self, CudaError> {
+        if x_shape.len() != 4 || w_shape.len() != 4 {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                "conv_transpose_rank",
+            )));
+        }
+        let (n, c_in, h_in, w_in) = (x_shape[0], x_shape[1], x_shape[2], x_shape[3]);
+        let group = attrs.group;
+        if group == 0 || c_in == 0 || h_in == 0 || w_in == 0 {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                "conv_transpose_input",
+            )));
+        }
+        if c_in % group != 0 || w_shape[1] == 0 {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                "conv_transpose_group",
+            )));
+        }
+        let c_out = w_shape[1]
+            .checked_mul(group)
+            .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("conv_transpose_cout")))?;
+        if w_shape[0] != c_in || c_out % group != 0 {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                "conv_transpose_weight",
+            )));
+        }
+        let (kh, kw) = match &attrs.kernel_shape {
+            None => (w_shape[2], w_shape[3]),
+            Some(k) => {
+                if k.len() != 2 {
+                    return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                        "conv_transpose_kernel_rank",
+                    )));
+                }
+                (k[0], k[1])
+            }
+        };
+        if kh == 0 || kw == 0 || kh != w_shape[2] || kw != w_shape[3] {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                "conv_transpose_kernel",
+            )));
+        }
+        let (sh, sw) = pair_attr(&attrs.strides, 1, "conv_transpose_strides")?;
+        let (dh, dw) = pair_attr(&attrs.dilations, 1, "conv_transpose_dilations")?;
+        if sh == 0 || sw == 0 || dh == 0 || dw == 0 {
+            return Err(CudaError::Refused(Refusal::ValueOutOfRange(
+                "conv_transpose_stride_dilation",
+            )));
+        }
+        let (pad_t, pad_l, pad_b, pad_r) = pad4_attr(&attrs.pads)?;
+        let (out_pad_h, out_pad_w) =
+            pair_attr(&attrs.output_padding, 0, "conv_transpose_output_padding")?;
+
+        let out_h = Self::out_dim(h_in, kh, sh, pad_t, pad_b, dh, out_pad_h)?;
+        let out_w = Self::out_dim(w_in, kw, sw, pad_l, pad_r, dw, out_pad_w)?;
+        Ok(Self {
+            n,
+            c_in,
+            h_in,
+            w_in,
+            c_out,
+            kh,
+            kw,
+            sh,
+            sw,
+            dh,
+            dw,
+            pad_t,
+            pad_b,
+            pad_l,
+            pad_r,
+            out_pad_h,
+            out_pad_w,
+            group,
+            out_h,
+            out_w,
+        })
+    }
+
+    /// `[n, c_out, out_h, out_w]`.
+    pub fn out_shape(&self) -> [usize; 4] {
+        [self.n, self.c_out, self.out_h, self.out_w]
+    }
+}
+
+/// Reads a 2-axis attribute, accepting zero, one (broadcast) or two entries.
+fn pair_attr(
+    values: &[usize],
+    default: usize,
+    label: &'static str,
+) -> Result<(usize, usize), CudaError> {
+    match values.len() {
+        0 => Ok((default, default)),
+        1 => Ok((values[0], values[0])),
+        2 => Ok((values[0], values[1])),
+        _ => Err(CudaError::Refused(Refusal::ShapeMismatch(label))),
+    }
+}
+
+/// Reads ONNX `pads` in `[top, left, bottom, right]` order.
+fn pad4_attr(values: &[usize]) -> Result<(usize, usize, usize, usize), CudaError> {
+    match values.len() {
+        0 => Ok((0, 0, 0, 0)),
+        4 => Ok((values[0], values[1], values[2], values[3])),
+        _ => Err(CudaError::Refused(Refusal::ShapeMismatch("conv_transpose_pads"))),
+    }
+}
+
+/// Full CPU reference for ONNX `ConvTranspose` on NCHW data.
+///
+/// `weight` has shape `[c_in, c_out/group, kh, kw]`; inputs scatter onto the
+/// output grid at `oh = ih*stride + kh*dilation - pad_top`, which is the
+/// definition the CUDA gather kernel computes from the other direction.
+pub fn conv_transpose2d_nchw_cpu(
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    geom: &ConvTransposeGeom,
+) -> Result<Vec<f32>, CudaError> {
+    let ConvTransposeGeom {
+        n,
+        c_in,
+        h_in,
+        w_in,
+        c_out,
+        kh,
+        kw,
+        sh,
+        sw,
+        dh,
+        dw,
+        pad_t,
+        pad_l,
+        out_h,
+        out_w,
+        group,
+        ..
+    } = *geom;
+    let cin_per_group = c_in / group;
+    let cout_per_group = c_out / group;
+    let in_len = n
+        .checked_mul(c_in)
+        .and_then(|v| v.checked_mul(h_in))
+        .and_then(|v| v.checked_mul(w_in))
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("conv_transpose_input_len")))?;
+    if input.len() != in_len {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch(
+            "conv_transpose_input_len",
+        )));
+    }
+    let w_len = c_in
+        .checked_mul(cout_per_group)
+        .and_then(|v| v.checked_mul(kh))
+        .and_then(|v| v.checked_mul(kw))
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("conv_transpose_weight_len")))?;
+    if weight.len() != w_len {
+        return Err(CudaError::Refused(Refusal::ShapeMismatch(
+            "conv_transpose_weight_len",
+        )));
+    }
+    if let Some(b) = bias {
+        if b.len() != c_out {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                "conv_transpose_bias_len",
+            )));
+        }
+    }
+    let out_len = n
+        .checked_mul(c_out)
+        .and_then(|v| v.checked_mul(out_h))
+        .and_then(|v| v.checked_mul(out_w))
+        .ok_or(CudaError::Refused(Refusal::ValueOutOfRange("conv_transpose_output_len")))?;
+    let mut out = vec![0.0f32; out_len];
+    if let Some(b) = bias {
+        for ni in 0..n {
+            for co in 0..c_out {
+                let base = (ni * c_out + co) * out_h * out_w;
+                for slot in &mut out[base..base + out_h * out_w] {
+                    *slot = b[co];
+                }
+            }
+        }
+    }
+
+    for ni in 0..n {
+        for ci in 0..c_in {
+            let co_base = (ci / cin_per_group) * cout_per_group;
+            for ih in 0..h_in {
+                let oh_base = ih as isize * sh as isize - pad_t as isize;
+                for iw in 0..w_in {
+                    let xv = input[((ni * c_in + ci) * h_in + ih) * w_in + iw];
+                    if xv == 0.0 {
+                        continue;
+                    }
+                    let ow_base = iw as isize * sw as isize - pad_l as isize;
+                    for cl in 0..cout_per_group {
+                        let co = co_base + cl;
+                        for ki in 0..kh {
+                            let oh = oh_base + ki as isize * dh as isize;
+                            if oh < 0 || oh >= out_h as isize {
+                                continue;
+                            }
+                            for kj in 0..kw {
+                                let ow = ow_base + kj as isize * dw as isize;
+                                if ow < 0 || ow >= out_w as isize {
+                                    continue;
+                                }
+                                let wv = weight[((ci * cout_per_group + cl) * kh + ki) * kw + kj];
+                                out[((ni * c_out + co) * out_h + oh as usize) * out_w + ow as usize] +=
+                                    xv * wv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Computes ONNX 2D pooling output spatial size for `ceil_mode = false / true`.
@@ -1891,5 +2451,435 @@ mod tests {
         let mut raw_tl = vec![0u8; exp_tl.len() * 4];
         nv.download_buffer(&d_tl_out, &mut raw_tl).unwrap();
         assert_close(&bytes_to_f32(&raw_tl), &exp_tl, 1e-5, "tile_nd");
+    }
+}
+
+// ============================================================================
+// Portable CPU reference tests (no CUDA device required, run on every host)
+// ============================================================================
+
+#[cfg(test)]
+mod cpu_reference_tests {
+    use super::*;
+
+    fn ramp(len: usize, offset: f32) -> Vec<f32> {
+        (0..len).map(|i| i as f32 + offset).collect()
+    }
+
+    fn assert_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
+        assert_eq!(got.len(), want.len(), "{tag}: length");
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (g - w).abs() < tol,
+                "{tag}: idx {i} got {g} want {w} (diff {})",
+                (g - w).abs()
+            );
+        }
+    }
+
+    /// Independent source-coordinate oracle (does not call the private helper).
+    fn coord_indep(coord: CoordTransformMode, i: usize, out_dim: usize, in_dim: usize) -> f64 {
+        let scale = out_dim as f64 / in_dim as f64;
+        let x = i as f64;
+        match coord {
+            CoordTransformMode::HalfPixel => (x + 0.5) / scale - 0.5,
+            CoordTransformMode::PytorchHalfPixel => {
+                if out_dim > 1 {
+                    (x + 0.5) / scale - 0.5
+                } else {
+                    0.0
+                }
+            }
+            CoordTransformMode::AlignCorners => {
+                if out_dim > 1 {
+                    x * (in_dim - 1) as f64 / (out_dim - 1) as f64
+                } else {
+                    0.0
+                }
+            }
+            CoordTransformMode::Asymmetric => x / scale,
+            CoordTransformMode::TfHalfPixelForNn => (x + 0.5) / scale,
+        }
+    }
+
+    fn ref_linear(
+        input: &[f32],
+        n: usize,
+        c: usize,
+        ih: usize,
+        iw: usize,
+        oh: usize,
+        ow: usize,
+        coord: CoordTransformMode,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; n * c * oh * ow];
+        for nc in 0..n * c {
+            let p = &input[nc * ih * iw..(nc + 1) * ih * iw];
+            for y in 0..oh {
+                for x in 0..ow {
+                    let fy = coord_indep(coord, y, oh, ih).clamp(0.0, (ih - 1) as f64);
+                    let fx = coord_indep(coord, x, ow, iw).clamp(0.0, (iw - 1) as f64);
+                    let y0 = fy.floor() as usize;
+                    let x0 = fx.floor() as usize;
+                    let y1 = (y0 + 1).min(ih - 1);
+                    let x1 = (x0 + 1).min(iw - 1);
+                    let wy = fy - y0 as f64;
+                    let wx = fx - x0 as f64;
+                    let top = p[y0 * iw + x0] as f64 * (1.0 - wx) + p[y0 * iw + x1] as f64 * wx;
+                    let bot = p[y1 * iw + x0] as f64 * (1.0 - wx) + p[y1 * iw + x1] as f64 * wx;
+                    out[(nc * oh + y) * ow + x] = (top * (1.0 - wy) + bot * wy) as f32;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn resize_out_dim_floors_and_rejects_bad_scales() {
+        assert_eq!(resize_out_dim(3, 2.0).unwrap(), 6);
+        assert_eq!(resize_out_dim(3, 1.5).unwrap(), 4);
+        assert_eq!(resize_out_dim(5, 0.5).unwrap(), 2);
+        assert!(resize_out_dim(2, 0.0).is_err());
+        assert!(resize_out_dim(2, -1.0).is_err());
+        assert!(resize_out_dim(2, f64::NAN).is_err());
+        // floor(1 * 0.5) == 0 → refused.
+        assert!(resize_out_dim(1, 0.5).is_err());
+        assert_eq!(resize_out_dims(4, 5, 2.0, 2.0).unwrap(), (8, 10));
+    }
+
+    #[test]
+    fn resize_identity_when_extent_is_unchanged() {
+        // 1 x 2 planes of 3 x 5 (odd height, odd width).
+        let (n, c, h, w) = (1, 2, 3, 5);
+        let input = ramp(n * c * h * w, -3.0);
+        for mode in [ResizeMode::Linear, ResizeMode::Cubic, ResizeMode::Nearest] {
+            for coord in [
+                CoordTransformMode::HalfPixel,
+                CoordTransformMode::AlignCorners,
+                CoordTransformMode::Asymmetric,
+            ] {
+                let got = resize_nchw_cpu(
+                    &input, n, c, h, w, h, w, mode, coord, NearestMode::Floor, -0.75,
+                )
+                .unwrap();
+                assert_close(&got, &input, 1e-5, &format!("identity {mode:?}/{coord:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn resize_linear_matches_independent_oracle_odd_even() {
+        // Source 3x4 → 5x7 is odd on both output axes; 4x6 → 7x3 is mixed.
+        for (ih, iw, oh, ow) in [(3, 4, 5, 7), (4, 6, 7, 3), (2, 2, 3, 3)] {
+            let input = ramp(ih * iw, 0.25);
+            for coord in [
+                CoordTransformMode::HalfPixel,
+                CoordTransformMode::AlignCorners,
+                CoordTransformMode::Asymmetric,
+                CoordTransformMode::TfHalfPixelForNn,
+                CoordTransformMode::PytorchHalfPixel,
+            ] {
+                let got = resize_nchw_cpu(
+                    &input, 1, 1, ih, iw, oh, ow, ResizeMode::Linear, coord, NearestMode::Floor,
+                    0.0,
+                )
+                .unwrap();
+                let want = ref_linear(&input, 1, 1, ih, iw, oh, ow, coord);
+                // The reference accumulates in f64; f32 weights differ by a few ULP.
+                assert_close(&got, &want, 1e-4, &format!("linear {ih}x{iw}->{oh}x{ow} {coord:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn resize_nearest_rounding_modes_are_distinct() {
+        // asymmetric scale 6/4 = 1.5: output coords 0, 1.5, 3, 4.5.
+        let input = vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0];
+        let run = |mode| {
+            resize_nchw_cpu(
+                &input, 1, 1, 1, 6, 1, 4, ResizeMode::Nearest, CoordTransformMode::Asymmetric,
+                mode, 0.0,
+            )
+            .unwrap()
+        };
+        assert_eq!(run(NearestMode::Floor), vec![0.0, 10.0, 30.0, 40.0]);
+        assert_eq!(run(NearestMode::Ceil), vec![0.0, 20.0, 30.0, 50.0]);
+        assert_eq!(run(NearestMode::RoundPreferFloor), vec![0.0, 10.0, 30.0, 40.0]);
+        assert_eq!(run(NearestMode::RoundPreferCeil), vec![0.0, 20.0, 30.0, 50.0]);
+    }
+
+    #[test]
+    fn resize_tf_half_pixel_nearest_matches_formula() {
+        // (x + 0.5) * in/out, floored, clamped.
+        let input = ramp(1 * 1 * 2 * 3, 0.0);
+        let got = resize_nchw_cpu(
+            &input, 1, 1, 2, 3, 4, 5, ResizeMode::Nearest,
+            CoordTransformMode::TfHalfPixelForNn, NearestMode::Floor, -0.75,
+        )
+        .unwrap();
+        let mut want = vec![0.0f32; 4 * 5];
+        for y in 0..4 {
+            for x in 0..5 {
+                let iy = (((y as f64 + 0.5) * 2.0 / 4.0).floor() as isize).clamp(0, 1) as usize;
+                let ix = (((x as f64 + 0.5) * 3.0 / 5.0).floor() as isize).clamp(0, 2) as usize;
+                want[y * 5 + x] = input[iy * 3 + ix];
+            }
+        }
+        assert_close(&got, &want, 1e-6, "tf_half_pixel_nearest");
+    }
+
+    #[test]
+    fn resize_cubic_preserves_constant_field_and_identity() {
+        let input = vec![2.5f32; 3 * 4];
+        let got = resize_nchw_cpu(
+            &input, 1, 1, 3, 4, 7, 9, ResizeMode::Cubic, CoordTransformMode::HalfPixel,
+            NearestMode::Floor, -0.75,
+        )
+        .unwrap();
+        assert!(got.iter().all(|&v| (v - 2.5).abs() < 1e-4), "cubic constant field");
+        // Odd/even identity is exact because every integer tap carries zero weight.
+        let ramp_in = ramp(5 * 4, -1.0);
+        let id = resize_nchw_cpu(
+            &ramp_in, 1, 1, 5, 4, 5, 4, ResizeMode::Cubic, CoordTransformMode::HalfPixel,
+            NearestMode::Floor, -0.75,
+        )
+        .unwrap();
+        assert_close(&id, &ramp_in, 1e-5, "cubic identity");
+    }
+
+    #[test]
+    fn resize_refuses_illegal_attributes() {
+        let input = vec![1.0f32; 4];
+        assert!(resize_nchw_cpu(
+            &input, 1, 1, 0, 2, 2, 2, ResizeMode::Linear, CoordTransformMode::HalfPixel,
+            NearestMode::Floor, 0.0,
+        )
+        .is_err());
+        assert!(resize_nchw_cpu(
+            &input, 1, 1, 2, 2, 0, 2, ResizeMode::Linear, CoordTransformMode::HalfPixel,
+            NearestMode::Floor, 0.0,
+        )
+        .is_err());
+        assert!(resize_nchw_cpu(
+            &input, 1, 1, 2, 2, 4, 4, ResizeMode::Cubic, CoordTransformMode::HalfPixel,
+            NearestMode::Floor, f32::NAN,
+        )
+        .is_err());
+        // Wrong input length is a shape error, not a silent truncation.
+        assert!(resize_nchw_cpu(
+            &input, 1, 1, 3, 2, 6, 4, ResizeMode::Nearest, CoordTransformMode::Asymmetric,
+            NearestMode::Floor, 0.0,
+        )
+        .is_err());
+        let attrs = ResizeAttrs {
+            mode: ResizeMode::Cubic,
+            coord_mode: CoordTransformMode::HalfPixel,
+            nearest_mode: NearestMode::Floor,
+            cubic_coeff_a: -0.75,
+        };
+        assert!(validate_resize_attrs(&attrs).is_ok());
+        assert!(!resize_gpu_supported(
+            ResizeMode::Cubic,
+            CoordTransformMode::HalfPixel,
+            NearestMode::Floor
+        ));
+        assert!(resize_gpu_supported(
+            ResizeMode::Linear,
+            CoordTransformMode::HalfPixel,
+            NearestMode::Floor
+        ));
+    }
+
+    fn attrs(
+        strides: &[usize],
+        pads: &[usize],
+        dilations: &[usize],
+        group: usize,
+        output_padding: &[usize],
+        kernel: Option<&[usize]>,
+    ) -> ConvTransposeAttrs {
+        ConvTransposeAttrs {
+            kernel_shape: kernel.map(|k| k.to_vec()),
+            strides: strides.to_vec(),
+            pads: pads.to_vec(),
+            dilations: dilations.to_vec(),
+            group,
+            output_padding: output_padding.to_vec(),
+        }
+    }
+
+    #[test]
+    fn conv_transpose_out_dim_formula_and_bounds() {
+        // k=2 s=2 p=0 on 2x2 → 4x4.
+        assert_eq!(ConvTransposeGeom::out_dim(2, 2, 2, 0, 0, 1, 0).unwrap(), 4);
+        // Odd input/size: k=3 s=2 d=1 on 3 → (3-1)*2 + 2 + 1 = 7.
+        assert_eq!(ConvTransposeGeom::out_dim(3, 3, 2, 0, 0, 1, 0).unwrap(), 7);
+        // Dilation counts: k=2 d=3 on 2 → 1*1 + 0 + 3 + 1 = 5.
+        assert_eq!(ConvTransposeGeom::out_dim(2, 2, 1, 0, 0, 3, 0).unwrap(), 5);
+        // Pads subtract, output_padding adds: (3-1)*2 + 1 + (3-1) + 1 - 2 = 6.
+        assert_eq!(ConvTransposeGeom::out_dim(3, 3, 2, 1, 1, 1, 1).unwrap(), 6);
+        // output_padding must be < max(stride, dilation).
+        assert!(ConvTransposeGeom::out_dim(2, 2, 2, 0, 0, 1, 2).is_err());
+        assert!(ConvTransposeGeom::out_dim(2, 2, 1, 0, 0, 3, 3).is_err());
+        assert!(ConvTransposeGeom::out_dim(2, 2, 1, 5, 5, 1, 0).is_err());
+        assert!(ConvTransposeGeom::out_dim(0, 2, 1, 0, 0, 1, 0).is_err());
+    }
+
+    #[test]
+    fn conv_transpose_geometry_rejects_illegal_attributes() {
+        let x = [1usize, 2, 4, 4];
+        let w = [2usize, 1, 3, 3];
+        assert!(ConvTransposeGeom::from_shapes(&x, &w, &attrs(&[2, 2], &[0; 4], &[1, 1], 1, &[0, 0], None)).is_ok());
+        // group must divide Cin.
+        assert!(ConvTransposeGeom::from_shapes(&x, &w, &attrs(&[1, 1], &[0; 4], &[1, 1], 3, &[0, 0], None)).is_err());
+        // weight[0] must equal Cin.
+        let bad_w = [3usize, 1, 3, 3];
+        assert!(ConvTransposeGeom::from_shapes(&x, &bad_w, &attrs(&[1, 1], &[0; 4], &[1, 1], 1, &[0, 0], None)).is_err());
+        // kernel_shape must agree with the weight tensor.
+        assert!(ConvTransposeGeom::from_shapes(&x, &w, &attrs(&[1, 1], &[0; 4], &[1, 1], 1, &[0, 0], Some(&[2, 2]))).is_err());
+        // output_padding out of range.
+        assert!(ConvTransposeGeom::from_shapes(&x, &w, &attrs(&[2, 2], &[0; 4], &[1, 1], 1, &[2, 0], None)).is_err());
+        // pads consume the whole output.
+        assert!(ConvTransposeGeom::from_shapes(&x, &w, &attrs(&[1, 1], &[8, 8, 8, 8], &[1, 1], 1, &[0, 0], None)).is_err());
+        // rank must be 4.
+        assert!(ConvTransposeGeom::from_shapes(&[2usize, 4], &w, &attrs(&[1, 1], &[0; 4], &[1, 1], 1, &[0, 0], None)).is_err());
+    }
+
+    #[test]
+    fn conv_transpose_1x1_matches_channel_mix() {
+        let g = ConvTransposeGeom::from_shapes(
+            &[1, 2, 2, 2],
+            &[2, 1, 1, 1],
+            &attrs(&[1, 1], &[0; 4], &[1, 1], 1, &[0, 0], None),
+        )
+        .unwrap();
+        let x = [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let w = [2.0, 0.5]; // [Cin=2, Cout/group=1, 1, 1]
+        let got = conv_transpose2d_nchw_cpu(&x, &w, Some(&[0.25]), &g).unwrap();
+        let mut want = vec![0.0f32; 4];
+        for i in 0..4 {
+            want[i] = x[i] * 2.0 + x[4 + i] * 0.5 + 0.25;
+        }
+        assert_close(&got, &want, 1e-6, "convt 1x1");
+    }
+
+    #[test]
+    fn conv_transpose_stride_two_doubles_spatial() {
+        // k=2 s=2 p=0, weight all ones → exact 2x nearest upsample of each plane.
+        let g = ConvTransposeGeom::from_shapes(
+            &[1, 1, 2, 3],
+            &[1, 1, 2, 2],
+            &attrs(&[2, 2], &[0; 4], &[1, 1], 1, &[0, 0], None),
+        )
+        .unwrap();
+        assert_eq!((g.out_h, g.out_w), (4, 6));
+        let x = ramp(6, 0.0);
+        let got = conv_transpose2d_nchw_cpu(&x, &[1.0; 4], None, &g).unwrap();
+        let mut want = vec![0.0f32; 4 * 6];
+        for y in 0..4 {
+            for xx in 0..6 {
+                want[y * 6 + xx] = x[(y / 2) * 3 + xx / 2];
+            }
+        }
+        assert_close(&got, &want, 1e-6, "convt stride2");
+    }
+
+    #[test]
+    fn conv_transpose_grouped_channels_do_not_mix() {
+        // group=2 with Cin=Cout=2, one weight per channel.
+        let g = ConvTransposeGeom::from_shapes(
+            &[1, 2, 1, 1],
+            &[2, 1, 1, 1],
+            &attrs(&[1, 1], &[0; 4], &[1, 1], 2, &[0, 0], None),
+        )
+        .unwrap();
+        let x = [3.0, 7.0];
+        let w = [2.0, 5.0];
+        let got = conv_transpose2d_nchw_cpu(&x, &w, None, &g).unwrap();
+        assert_eq!(got, vec![6.0, 35.0]);
+    }
+
+    #[test]
+    fn conv_transpose_output_padding_only_extends_with_zeros() {
+        let g = ConvTransposeGeom::from_shapes(
+            &[1, 1, 2, 2],
+            &[1, 1, 2, 2],
+            &attrs(&[2, 2], &[0; 4], &[1, 1], 1, &[1, 1], None),
+        )
+        .unwrap();
+        assert_eq!((g.out_h, g.out_w), (5, 5));
+        let x = ramp(4, 0.0);
+        let got = conv_transpose2d_nchw_cpu(&x, &[1.0; 4], None, &g).unwrap();
+        // The appended last row/column never receives a tap.
+        for ow in 0..5 {
+            assert_eq!(got[4 * 5 + ow], 0.0, "bottom padding row");
+        }
+        for oh in 0..5 {
+            assert_eq!(got[oh * 5 + 4], 0.0, "right padding column");
+        }
+    }
+
+    #[test]
+    fn conv_transpose_matches_independent_gather_reference() {
+        // Groups + dilation + asymmetric padding + output_padding, odd sizes.
+        let x_shape = [2usize, 4, 3, 5];
+        let w_shape = [4usize, 2, 2, 3]; // Cin=4, Cout=8, group=2
+        let a = attrs(&[2, 3], &[1, 2, 1, 1], &[2, 1], 2, &[1, 0], None);
+        let g = ConvTransposeGeom::from_shapes(&x_shape, &w_shape, &a).unwrap();
+        let x = ramp(x_shape.iter().product(), -1.5);
+        let w: Vec<f32> = (0..w_shape.iter().product())
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
+            .collect();
+        let got = conv_transpose2d_nchw_cpu(&x, &w, None, &g).unwrap();
+        let want = ref_conv_transpose_gather(&x, &w, &g);
+        // Scatter and gather accumulate in different orders; compare at f32 ULP scale.
+        assert_close(&got, &want, 1e-3, "convt gather cross-check");
+    }
+
+    /// Gather-side ConvTranspose definition, independent of the scatter kernel.
+    fn ref_conv_transpose_gather(x: &[f32], w: &[f32], g: &ConvTransposeGeom) -> Vec<f32> {
+        let cpg = g.c_out / g.group;
+        let cinpg = g.c_in / g.group;
+        let mut out = vec![0.0f32; g.n * g.c_out * g.out_h * g.out_w];
+        for n in 0..g.n {
+            for co in 0..g.c_out {
+                let grp = co / cpg;
+                for oh in 0..g.out_h {
+                    for ow in 0..g.out_w {
+                        let mut acc = 0.0f64;
+                        for ci in grp * cinpg..(grp + 1) * cinpg {
+                            for ki in 0..g.kh {
+                                let ih_num =
+                                    oh as isize + g.pad_t as isize - ki as isize * g.dh as isize;
+                                if ih_num < 0 || (ih_num as usize) % g.sh != 0 {
+                                    continue;
+                                }
+                                let ih = ih_num as usize / g.sh;
+                                if ih >= g.h_in {
+                                    continue;
+                                }
+                                for kj in 0..g.kw {
+                                    let iw_num =
+                                        ow as isize + g.pad_l as isize - kj as isize * g.dw as isize;
+                                    if iw_num < 0 || (iw_num as usize) % g.sw != 0 {
+                                        continue;
+                                    }
+                                    let iw = iw_num as usize / g.sw;
+                                    if iw >= g.w_in {
+                                        continue;
+                                    }
+                                    let xv = x[((n * g.c_in + ci) * g.h_in + ih) * g.w_in + iw];
+                                    let wv =
+                                        w[((ci * cpg + (co - grp * cpg)) * g.kh + ki) * g.kw + kj];
+                                    acc += xv as f64 * wv as f64;
+                                }
+                            }
+                        }
+                        out[((n * g.c_out + co) * g.out_h + oh) * g.out_w + ow] = acc as f32;
+                    }
+                }
+            }
+        }
+        out
     }
 }
