@@ -2399,6 +2399,9 @@ impl<'a> ImportService<'a> {
                 collect(path, path, 0, &mut found)?;
                 files.extend(found.into_iter().map(|(_, path)| path));
             } else if path.is_file() && supports_photo_path(path) {
+                if is_cop(path) && crate::jxl::resolve_original(path).is_some() {
+                    continue;
+                }
                 files.push(path.clone());
             }
         }
@@ -2763,7 +2766,10 @@ impl<'a> LibraryService<'a> {
         } else if let Ok(rd) = std::fs::read_dir(&folder) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file() && supports_photo_path(&p) {
+                if p.is_file()
+                    && supports_photo_path(&p)
+                    && !(is_cop(&p) && crate::jxl::resolve_original(&p).is_some())
+                {
                     let rel = p
                         .strip_prefix(&engine.root)
                         .unwrap_or(&p)

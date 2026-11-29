@@ -3842,12 +3842,18 @@ fn collect(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf
         let path = entry.path();
         if path.is_dir() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name == "portrait-output"
-                || (name == "Output" && path.join(".aurora-export-dir").is_file()) {
+            if name.starts_with('.')
+                || name == "portrait-output"
+                || name.eq_ignore_ascii_case("CaptureOne")
+                || (name == "Output" && path.join(".aurora-export-dir").is_file())
+            {
                 continue;
             }
             collect(root, &path, depth + 1, out)?;
         } else if path.is_file() && supports_photo_path(&path) {
+            if is_cop(&path) && crate::jxl::resolve_original(&path).is_some() {
+                continue;
+            }
             let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
             out.push((rel, path));
         }
@@ -6069,6 +6075,36 @@ mod tests {
             assert!(supports_photo_path(Path::new(&format!("shot.{ext}"))), "{ext}");
         }
         assert!(!supports_photo_path(Path::new("notes.txt")));
+    }
+
+    #[test]
+    fn cop_files_with_originals_and_capture_one_dirs_are_skipped_by_scan() {
+        let dir = std::env::temp_dir().join(format!("aurora-cop-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("CaptureOne").join("Cache").join("Proxies")).unwrap();
+
+        // 原片与同目录/CaptureOne 代理 .cop 共存时，不应把 .cop 当成独立照片扫入
+        image::RgbaImage::from_pixel(16, 12, image::Rgba([80, 120, 160, 255]))
+            .save(dir.join("DSC_7444.png"))
+            .unwrap();
+        std::fs::write(dir.join("DSC_7444.png.cop"), b"not-a-photo").unwrap();
+        std::fs::write(
+            dir.join("CaptureOne").join("Cache").join("Proxies").join("orphan.NEF.cop"),
+            b"proxy-in-c1-dir",
+        )
+        .unwrap();
+
+        let engine = FileEngine::open(&dir).unwrap();
+        let names: Vec<_> = engine
+            .images()
+            .into_iter()
+            .map(|img| img.file_name)
+            .collect();
+        assert_eq!(names, vec!["DSC_7444.png"]);
+
+        let diff = engine.library().synchronize_diff(&dir, false).unwrap();
+        assert!(diff.new_on_disk.is_empty(), "{:?}", diff.new_on_disk);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
