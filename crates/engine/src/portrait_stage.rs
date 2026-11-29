@@ -12179,7 +12179,8 @@ mod cuda_router {
                     source: current,
                     masks_r: [mask, mask, mask],
                     extra_masks_r: [&extra, &extra, &extra],
-                    native_percent: (degree * 100.0).clamp(0.0, 100.0),
+                    native_percent:
+                        aurora_portrait::vendor_slot_binding::gloss_native_percent(degree),
                 };
                 Some(run::<router::Gloss>(&input))
             }
@@ -13292,7 +13293,7 @@ fn try_cuda_effect(
     };
     match pf {
         8069 => {
-            let ui = ((degree - 0.5) * 200.0).clamp(-100.0, 100.0);
+            let ui = aurora_portrait::vendor_slot_binding::texture_ui(degree);
             let extra = vec![255u8; mask.len()];
             let gpu = match aurora_portrait::cuda_skin_models::SkinModels::open() {
                 Ok(gpu) => gpu,
@@ -13313,7 +13314,7 @@ fn try_cuda_effect(
                 &blur,
                 mask,
                 (0, 0, current.width, current.height),
-                degree.clamp(0.0, 1.0),
+                aurora_portrait::vendor_slot_binding::clarity_degree(degree),
                 0.0,
                 4.68,
             ))

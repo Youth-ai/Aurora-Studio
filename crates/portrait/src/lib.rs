@@ -26,6 +26,7 @@ pub mod effect_descriptor;
 /// Vendor-derived effective effect order (R11) and the 29 collapse-group guards.
 pub mod effect_order;
 pub mod vendor_slots;
+pub mod vendor_slot_binding;
 pub mod kernels;
 pub mod native_infer_graph;
 pub mod model_sha256;

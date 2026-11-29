@@ -82,10 +82,9 @@ fn check(
 
 /// `(pass index, degree)` in the CPU's fixed order.
 fn passes(native_percent: f32) -> [(u32, f32); 3] {
-    let normalized = native_percent / 100.0;
-    let positive = (2.0 * normalized - 1.0).max(0.0);
-    let negative = (1.0 - 2.0 * normalized).max(0.0);
-    [(0, positive), (1, positive), (2, negative)]
+    let [positive1, positive2, negative] =
+        crate::vendor_slot_binding::gloss_pass_degrees(native_percent);
+    [(0, positive1), (1, positive2), (2, negative)]
 }
 
 #[cfg(windows)]

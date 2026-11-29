@@ -108,27 +108,14 @@ pub fn gloss_apply(
         }
     }
 
-    let normalized = native_percent / 100.0;
-    let positive = (2.0 * normalized - 1.0).max(0.0);
-    let negative = (1.0 - 2.0 * normalized).max(0.0);
+    let [positive1, positive2, negative] =
+        crate::vendor_slot_binding::gloss_pass_degrees(native_percent);
 
     let mut out = source.clone();
-    gloss_pass(&mut out, masks_r[0], extra_masks_r[0], GLOSS_LUTS[0], positive);
-    gloss_pass(&mut out, masks_r[1], extra_masks_r[1], GLOSS_LUTS[1], positive);
+    gloss_pass(&mut out, masks_r[0], extra_masks_r[0], GLOSS_LUTS[0], positive1);
+    gloss_pass(&mut out, masks_r[1], extra_masks_r[1], GLOSS_LUTS[1], positive2);
     gloss_pass(&mut out, masks_r[2], extra_masks_r[2], GLOSS_LUTS[2], negative);
     Ok(out)
-}
-
-fn remap_piecewise(x: f32, e0: f32, e1: f32, e2: f32) -> f32 {
-    if x <= 0.0 {
-        e0
-    } else if x < 0.5 {
-        e0 + (x / 0.5) * (e1 - e0)
-    } else if x <= 1.0 {
-        e1 + ((x - 0.5) / 0.5) * (e2 - e1)
-    } else {
-        e2
-    }
 }
 
 fn sample_bilinear(rgba: &[u8], width: usize, height: usize, u: f32, v: f32) -> [f32; 4] {
@@ -269,15 +256,17 @@ pub fn texture_surface_blur(
     }
 
     let normalized = (ui + 100.0) / 200.0;
-    let degree = remap_piecewise(normalized, 0.49, 0.0, 0.0);
+    let degree = crate::vendor_slot_binding::texture_surface_blur_degree(normalized);
     let width = source.width as usize;
     let height = source.height as usize;
-    let hk = 10.45 / 255.0;
+    let hk = crate::vendor_slot_binding::TEXTURE_SURFACE_THRESHOLD / 255.0;
 
-    let surface_h = surface_pass(&source.pixels, width, height, 4.93 / width as f32, 0.0, hk);
-    let surface_v = surface_pass(&surface_h, width, height, 0.0, 4.93 / height as f32, hk);
-    let gauss_h = gauss_pass(&surface_v, width, height, 1.45 / width as f32, 0.0);
-    let layer = gauss_pass(&gauss_h, width, height, 0.0, 1.45 / height as f32);
+    let radius = crate::vendor_slot_binding::TEXTURE_SURFACE_RADIUS;
+    let gauss = crate::vendor_slot_binding::TEXTURE_GAUSS_OFFSET;
+    let surface_h = surface_pass(&source.pixels, width, height, radius / width as f32, 0.0, hk);
+    let surface_v = surface_pass(&surface_h, width, height, 0.0, radius / height as f32, hk);
+    let gauss_h = gauss_pass(&surface_v, width, height, gauss / width as f32, 0.0);
+    let layer = gauss_pass(&gauss_h, width, height, 0.0, gauss / height as f32);
 
     let mut out = source.clone();
     for (index, px) in out.pixels.chunks_exact_mut(4).enumerate() {

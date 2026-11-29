@@ -15,9 +15,9 @@ pub const GAUSS_KERNEL: &str = "pf8069_gauss_kernel";
 pub const BLEND_KERNEL: &str = "pf8069_blend_kernel";
 pub const CLARITY_KERNEL: &str = "pf8070_clarity_kernel";
 pub const MISS_GATE: f32 = 0.01;
-pub const SURFACE_SCALE: f32 = 4.93;
-pub const GAUSS_SCALE: f32 = 1.45;
-pub const SURFACE_THRESHOLD: f32 = 10.45;
+pub const SURFACE_SCALE: f32 = crate::vendor_slot_binding::TEXTURE_SURFACE_RADIUS;
+pub const GAUSS_SCALE: f32 = crate::vendor_slot_binding::TEXTURE_GAUSS_OFFSET;
+pub const SURFACE_THRESHOLD: f32 = crate::vendor_slot_binding::TEXTURE_SURFACE_THRESHOLD;
 
 const BLOCK: u32 = 16;
 const PTX: &str = include_str!("../native/cuda/skin_models_8069_8070.ptx");
@@ -75,18 +75,6 @@ fn as_bytes<T>(value: &T) -> &[u8] {
 
 fn grid(width: u32, height: u32) -> (u32, u32) {
     (width.div_ceil(BLOCK).max(1), height.div_ceil(BLOCK).max(1))
-}
-
-fn remap_piecewise(x: f32, e0: f32, e1: f32, e2: f32) -> f32 {
-    if x <= 0.0 {
-        e0
-    } else if x < 0.5 {
-        e0 + (x / 0.5) * (e1 - e0)
-    } else if x <= 1.0 {
-        e1 + ((x - 0.5) / 0.5) * (e2 - e1)
-    } else {
-        e2
-    }
 }
 
 fn check_texture(
@@ -181,7 +169,9 @@ impl SkinModels {
             return Ok((source.clone(), Vec::new()));
         }
 
-        let degree = remap_piecewise((ui + 100.0) / 200.0, 0.49, 0.0, 0.0);
+        let degree = crate::vendor_slot_binding::texture_surface_blur_degree(
+            (ui + 100.0) / 200.0,
+        );
         let surface = [
             FilterUniforms {
                 width: source.width,

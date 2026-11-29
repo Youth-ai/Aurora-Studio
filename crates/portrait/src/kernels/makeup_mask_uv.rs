@@ -48,10 +48,7 @@ pub fn color_mask_profile(pf: u32) -> Result<ColorMaskProfile, Refusal> {
         mask_channel,
         mix_color,
         // The decoded preset corpus agrees on FilterType for these six PFs.
-        filter_type: crate::vendor_slots::vendor_slots(pf)
-            .and_then(|slots| slots.filter_type)
-            .and_then(|filter_type| u32::try_from(filter_type).ok())
-            .unwrap_or(11),
+        filter_type: crate::vendor_slot_binding::filter_type(pf).unwrap_or(11),
         roi: MakeupRoiRect {
             x,
             y,
