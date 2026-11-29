@@ -483,7 +483,7 @@ impl PortraitCapabilityCache {
 
     /// 记录预览帧代数，**不再据此淘汰结论**。
     ///
-    /// 以前「非全绿 + 新帧」就丢缓存，结果 149 行里只要有 `StoredOnly` 就永远
+    /// 以前「非全绿 + 新帧」就丢缓存，结果 150 行里只要有 `StoredOnly` 就永远
     /// 非全绿，每一代都清空、每代都重探。真正该让证据失效的只有：换图（按图
     /// 缓存天然隔离）、资料/引擎身份变化（[`Self::note_revision`]）、显式刷新
     /// （[`Self::invalidate`]），以及输入指纹变化（[`Self::status`] 比较）。
@@ -710,7 +710,7 @@ impl AppState {
     /// 预览新帧装上后调用：只记录代数，不淘汰任何已证结论。
     ///
     /// 同帧输入的产出由输入指纹与显式刷新负责失效；按代清空会让「某行 StoredOnly
-    /// 导致非全绿」的图每帧重探，149 行永远换不来稳定结论。
+    /// 导致非全绿」的图每帧重探，150 行永远换不来稳定结论。
     pub(crate) fn note_portrait_frame(&mut self, image: ImageId, frame: u64) {
         if self
             .portrait_caps

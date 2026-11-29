@@ -2,8 +2,8 @@
 //!
 //! 数据来源是 `03_algorithms/reports/PORTRAIT-CAPABILITY-REGISTRY-20261124.tsv`
 //! 的逐字节副本 `docs/frontend-contract/portrait-capability-registry-20261124.tsv`
-//! （SHA256 `d64580e1feb1dd9536e7beabe6b81a5dc077fe067bd3c7634af3d6d9bee4a386`，
-//! 81363 字节）。`crates/portrait/assets/portrait/` 下的副本必须与它逐字节相同；
+//! （SHA256 `a3be73bcaaa2053f8370b921e66cd68ef7e27650fabd07b02e4e916898278a78`，
+//! 82485 字节）。`crates/portrait/assets/portrait/` 下的副本必须与它逐字节相同；
 //! 测试同时比对两份内嵌副本，并在仓库内可定位时比对 canonical 文件。
 //! 登记不等于可用：七级证据相互独立，低级证据不能推出高级证据，`未验证` 永远不是通过。
 //!
@@ -21,9 +21,9 @@ pub const UNVERIFIED: &str = "未验证";
 /// 嵌入的能力表；重新同步时必须与本目录下的 TSV 完全一致。
 pub const REGISTRY: &str = include_str!("../../../docs/frontend-contract/portrait-capability-registry-20261124.tsv");
 pub const REGISTRY_SOURCE: &str = "03_algorithms/reports/PORTRAIT-CAPABILITY-REGISTRY-20261124.tsv";
-pub const REGISTRY_SHA256: &str = "7b9bbdf480e29b71a7ec6893315ab66dd35916e657b65c823b607b1859123f48";
+pub const REGISTRY_SHA256: &str = "a3be73bcaaa2053f8370b921e66cd68ef7e27650fabd07b02e4e916898278a78";
 /// 字节数；随文件同步变化的快速哨兵，防止副本与 SHA 记录脱节。
-const REGISTRY_BYTES: usize = 81372;
+const REGISTRY_BYTES: usize = 82485;
 
 /// 七级证据，顺序与能力表一致。索引 4 是 ev5（应用主预览接入）。
 pub const LEVELS: [&str; 7] = [
@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn effects_are_unique_and_counted() {
-        assert_eq!(all().count(), 147);
+        assert_eq!(all().count(), 148);
         assert_eq!(all().filter(|e| e.preview_connected()).count(), 8);
         assert_eq!(all().filter(|e| e.has(VENDOR_PARITY)).count(), 0);
         assert_eq!(all().filter(|e| e.has(REAL_PHOTO)).count(), 0);

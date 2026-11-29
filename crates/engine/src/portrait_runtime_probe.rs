@@ -1300,7 +1300,7 @@ pub(crate) fn assemble_for(
         }
     }
 
-    // All 147 effects now have live same-frame producers wired in `mock/process.rs`.
+    // All 148 effects now have live same-frame producers wired in `mock/process.rs`.
     // Keep row-level verdict overrides active above without blanket-refusing
     // PF30059 / PF90033 / PF30187 / PF30190.
 

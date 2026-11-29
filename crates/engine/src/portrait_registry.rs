@@ -18,8 +18,8 @@
 //! # Coverage
 //!
 //! [`WIRED_EFFECT_DESCRIPTORS`] carries every effect row of
-//! `capability-registry-20261124.tsv` (147 unique primary PFs) plus the two
-//! teeth sub-controls `PF109` (brightness) and `PF110` (de-yellow), for 149
+//! `capability-registry-20261124.tsv` (148 unique primary PFs) plus the two
+//! teeth sub-controls `PF109` (brightness) and `PF110` (de-yellow), for 150
 //! descriptors in total. `PF109`/`PF110` own no dispatcher route of their own;
 //! the engine resolves them into the `PF108` whitening pipeline through
 //! `portrait_stage::pf108_family` (a child-only document runs PF108 at full
@@ -995,8 +995,8 @@ macro_rules! desc {
 
 /// Canonical registry of every portrait effect in the capability table.
 ///
-/// 147 unique primary PFs from `capability-registry-20261124.tsv` plus the
-/// `PF109`/`PF110` teeth sub-controls (149 descriptors).
+/// 148 unique primary PFs from `capability-registry-20261124.tsv` plus the
+/// `PF109`/`PF110` teeth sub-controls (150 descriptors).
 /// Use [`EffectDescriptor::effective_static_support`] to check product dispatch.
 ///
 /// Rows the capability table never had are kept in
@@ -1046,9 +1046,10 @@ pub const WIRED_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     desc!(90089, Skin, "Blemish", "Body blemishes (child)", "宝宝去瑕疵", ParamRange::normalized_01(0.0), DEPS_BODY_BLEMISH, StaticSupport::cpu_wired(false)),
     desc!(90118, Skin, "Lips", "Lip line", "唇纹修整", ParamRange::normalized_01(0.0), DEPS_LIP_LINE, StaticSupport::cpu_wired(false)),
 
-    // ── Face geometry (46) ───────────────────────────────────────────
+    // ── Face geometry (47) ───────────────────────────────────────────
     desc!(202, FaceGeometry, "Face single", "Hairline", "发际线", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(232, FaceGeometry, "Face single", "Skull top enhance", "高颅顶", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
+    desc!(205, FaceGeometry, "Face single", "Chin length", "下巴长度", ParamRange::normalized_01(0.5), DEPS_FACE_PART, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(242, FaceGeometry, "Face pairs", "Sharp chin (L)", "尖下巴（左）", ParamRange::signed_percent(0.0), DEPS_FACE_PART, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(243, FaceGeometry, "Face pairs", "Sharp chin (R)", "尖下巴（右）", ParamRange::signed_percent(0.0), DEPS_FACE_PART, StaticSupport::cpu_and_cuda_wired(false)),
     desc!(247, FaceGeometry, "Face pairs", "V-face (L)", "V 脸（左）", ParamRange::normalized_range(-1.0, 1.0, 0.0), DEPS_LANDMARKS, StaticSupport::cpu_and_cuda_wired(false)),
@@ -1600,7 +1601,7 @@ mod tests {
     #[test]
     fn registry_covers_the_official_effect_pf_set_plus_the_teeth_sub_controls() {
         let official = official_effect_pfs();
-        assert_eq!(official.len(), 147, "capability table effect rows changed");
+        assert_eq!(official.len(), 148, "capability table effect rows changed");
 
         let registry: BTreeSet<u32> = descriptors().iter().map(|desc| desc.id.pf).collect();
         let mut expected = official;
@@ -1610,7 +1611,7 @@ mod tests {
             registry, expected,
             "registry and official effect PF sets diverged (both directions checked)"
         );
-        assert_eq!(descriptors().len(), 149);
+        assert_eq!(descriptors().len(), 150);
         assert_eq!(registry.len(), descriptors().len());
     }
 
@@ -1982,12 +1983,14 @@ mod tests {
                 assert_eq!(desc.range.max, 100.0, "PF{}", desc.id.pf);
             } else {
                 assert_eq!(desc.range.unit, ParamUnit::Normalized01, "PF{}", desc.id.pf);
-                // Slim V2's producer explicitly rejects negatives; the remaining
-                // normalized face controls are bidirectional.
-                let minimum = if matches!(desc.id.pf, 8025 | 8026) { 0.0 } else { -1.0 };
+                // Slim V2's producer explicitly rejects negatives, and PF205 is
+                // the vendor 0..1 slider whose neutral point is 0.5; the
+                // remaining normalized face controls are bidirectional around 0.
+                let minimum = if matches!(desc.id.pf, 8025 | 8026 | 205) { 0.0 } else { -1.0 };
                 assert_eq!(desc.range.min, minimum, "PF{}", desc.id.pf);
                 assert_eq!(desc.range.max, 1.0, "PF{}", desc.id.pf);
-                assert_eq!(desc.range.default, 0.0, "PF{}", desc.id.pf);
+                let neutral = if desc.id.pf == 205 { 0.5 } else { 0.0 };
+                assert_eq!(desc.range.default, neutral, "PF{}", desc.id.pf);
             }
         }
 
@@ -2206,7 +2209,7 @@ mod tests {
 
         let snapshot = capability_snapshot(&partial_ctx);
         assert_eq!(snapshot.schema, SNAPSHOT_SCHEMA);
-        assert_eq!(snapshot.total_effects, 149);
+        assert_eq!(snapshot.total_effects, 150);
         assert_eq!(snapshot.effects.len(), descriptors().len());
         assert_eq!(
             snapshot.by_pf(30210).unwrap().range.unit,
@@ -2221,8 +2224,8 @@ mod tests {
         );
 
         let face_geom = snapshot.by_category(EffectCategory::FaceGeometry);
-        assert_eq!(face_geom.len(), 46);
-        // Fourteen additionally need geometry coefficient tables (all 46 now have dispatcher routes).
+        assert_eq!(face_geom.len(), 47);
+        // Fourteen additionally need geometry coefficient tables (all 47 now have dispatcher routes).
         assert_eq!(face_geom.len() - face_geom.iter().filter(|e| e.availability.is_available()).count(), 14);
 
         let plump = snapshot.by_category(EffectCategory::FacePlump);

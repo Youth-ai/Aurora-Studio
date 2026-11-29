@@ -792,18 +792,18 @@ mod tests {
     #[test]
     fn builder_merges_engine_wired_and_documented_sources() {
         let view = capability_snapshot_for_tests(EngineCapabilities::default(), Vec::new(), &[]);
-        assert_eq!(view.portrait_rows().count(), 147, "evidence registry rows");
+        assert_eq!(view.portrait_rows().count(), 148, "evidence registry rows");
         assert_eq!(view.documented_rows().count(), DOCUMENTED_STATUSES.len());
         assert_eq!(view.engine_rows().count(), 6);
-        assert_eq!(view.len(), 147 + DOCUMENTED_STATUSES.len() + 6);
+        assert_eq!(view.len(), 148 + DOCUMENTED_STATUSES.len() + 6);
 
         let view = capability_snapshot_for_tests(
             EngineCapabilities::default(),
             vec![portrait_capability(8068)],
             WIRED_SYNTHETIC,
         );
-        // 147 registry rows plus PF109/PF110, which only the wired list knows.
-        assert_eq!(view.portrait_rows().count(), 149);
+        // 148 registry rows plus PF109/PF110, which only the wired list knows.
+        assert_eq!(view.portrait_rows().count(), 150);
         assert!(view.get_by_pf(8068).expect("wired PF8068").runtime.available);
         let teeth = view.get_by_pf(109).expect("wired PF109");
         assert_eq!(teeth.static_state, StaticState::Compiled);

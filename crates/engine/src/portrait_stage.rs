@@ -4828,9 +4828,9 @@ pub fn bridged_effects() -> Vec<u32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FaceMeshGroup {
-    left: u32,
-    right: u32,
+pub(crate) struct FaceMeshGroup {
+    pub(crate) left: u32,
+    pub(crate) right: u32,
 }
 
 impl FaceMeshGroup {
@@ -4839,7 +4839,7 @@ impl FaceMeshGroup {
     }
 }
 
-fn face_mesh_group(pf: u32) -> Option<FaceMeshGroup> {
+pub(crate) fn face_mesh_group(pf: u32) -> Option<FaceMeshGroup> {
     match pf {
         30092 | 30093 => Some(FaceMeshGroup {
             left: 30092,
@@ -4856,6 +4856,14 @@ fn face_mesh_group(pf: u32) -> Option<FaceMeshGroup> {
         242 | 243 => Some(FaceMeshGroup {
             left: 242,
             right: 243,
+        }),
+        // PF205 is one slider that drives two Type1015 parts (shrink below 50,
+        // stretch above); both parts share the same control, so the group's
+        // right member is the PF itself and `radial_group_parts` reads
+        // `controls[0]` once.
+        205 => Some(FaceMeshGroup {
+            left: 205,
+            right: 205,
         }),
         8023 | 8024 => Some(FaceMeshGroup {
             left: 8023,
@@ -4888,7 +4896,9 @@ pub(crate) fn face_part_table_ready(pf: u32) -> Option<bool> {
     static FOREHEAD: OnceLock<bool> = OnceLock::new();
     static WIDTH: OnceLock<bool> = OnceLock::new();
     Some(match face_mesh_group(pf)?.left {
-        242 | 8023 | 8027 | 8029 => *SHAPE.get_or_init(|| builtin_face_reshape_parts().is_ok()),
+        205 | 242 | 8023 | 8027 | 8029 => {
+            *SHAPE.get_or_init(|| builtin_face_reshape_parts().is_ok())
+        }
         30080 | 30082 => *FOREHEAD.get_or_init(|| builtin_forehead_parts().is_ok()),
         30092 => *WIDTH.get_or_init(|| builtin_face_width_parts().is_ok()),
         8050 => true,
@@ -5087,13 +5097,30 @@ fn rasterize_radial_warps(source: &Image, parts: &[&face_geometry::PartGeometry]
 /// (`8050` eye scale, `30080`/`30082` forehead) keep their own writeback: the eye
 /// scale is an exact per-pixel inverse map and the forehead rows rasterise per
 /// part, so folding them into the composed grid would change their maths.
-fn radial_mesh_group(group: FaceMeshGroup) -> bool {
+pub(crate) fn radial_mesh_group(group: FaceMeshGroup) -> bool {
     !matches!(group.left, 8050 | 30080 | 30082)
+}
+
+/// True when a mesh group's stored controls mean "no effect". The paired rows
+/// store `-100..=100` with 0 neutral; PF205 stores the vendor 0..1 slider whose
+/// neutral point is 0.5, so 0 is full shrink and must not be skipped.
+pub(crate) fn face_mesh_controls_neutral(group: FaceMeshGroup, controls: [f32; 2]) -> bool {
+    if group.left == 205 {
+        controls == [0.5; 2]
+    } else {
+        controls == [0.0; 2]
+    }
+}
+
+/// PF205 stores the vendor `RenderParamRanges` unit (0..1, neutral 0.5); the
+/// recovered Type1015 kernel takes the vendor slider value 0..100.
+pub(crate) fn chin_length_ui(control: f32) -> f32 {
+    control * 100.0
 }
 
 /// Landmark-only geometry of one radial / face-width mesh group. No image is
 /// read here, which is what lets the pass compose several groups in one pass.
-fn radial_group_parts(
+pub(crate) fn radial_group_parts(
     source: &Image,
     slim: &SlimProducerInputs,
     group: FaceMeshGroup,
@@ -5106,7 +5133,7 @@ fn radial_group_parts(
             Refusal::ValueOutOfRange("face width producer scale")
         }
     })?;
-    if matches!(group.left, 242 | 8023 | 8027 | 8029) {
+    if matches!(group.left, 205 | 242 | 8023 | 8027 | 8029) {
         let owned_parts = builtin_face_reshape_parts()?;
         let arrays: Vec<_> = owned_parts
             .iter()
@@ -5117,6 +5144,21 @@ fn radial_group_parts(
             })
             .collect();
         let vendor = face_geometry::VendorParts { parts: &arrays };
+        if group.left == 205 {
+            let (contour, center) = type1015_landmarks(&slim.points194)?;
+            let parts = face_geometry::chin_length_parts(
+                &contour,
+                center,
+                &vendor,
+                chin_length_ui(controls[0]),
+                source.width,
+                source.height,
+            )?;
+            return Ok(parts
+                .into_iter()
+                .filter(|part| part.warp.is_some())
+                .collect());
+        }
         let geometry = if group.left == 8029 {
             let points = points414.map(|[x, y]| face_geometry::Point::new(x, y));
             face_geometry::temple(
@@ -5235,7 +5277,7 @@ fn radial_batch_parts(
         {
             return Err(Refusal::ValueOutOfRange("face mesh UI"));
         }
-        if controls == [0.0; 2] {
+        if face_mesh_controls_neutral(group, controls) {
             continue;
         }
         let group_parts = radial_group_parts(source, slim, group, controls)?;
@@ -5324,7 +5366,9 @@ pub(crate) mod face_flush {
         Some(match pf {
             // FacialRefine (`Effects[2]`): the mesh-group family and the
             // FacialRefine half of `pair()`.
-            242 | 243 | 8023 | 8024 | 8027 | 8028 | 8029 | 8030 => VendorFacePass::FacialRefine,
+            205 | 242 | 243 | 8023 | 8024 | 8027 | 8028 | 8029 | 8030 => {
+                VendorFacePass::FacialRefine
+            }
             8050 | 8051 | 30080 | 30081 | 30082 | 30083 | 30092 | 30093 => {
                 VendorFacePass::FacialRefine
             }
@@ -5385,7 +5429,7 @@ mod face_flush_tests {
     #[test]
     fn every_routed_face_row_has_one_vendor_pass() {
         let mut routed = Vec::new();
-        for pf in [242u32, 243, 8023, 8024, 8027, 8028, 8029, 8030, 8050, 8051,
+        for pf in [242u32, 243, 205, 8023, 8024, 8027, 8028, 8029, 8030, 8050, 8051,
                    30080, 30081, 30082, 30083, 30092, 30093, 202, 232, 30073, 30079,
                    44124, 48019, 49221, 41922, 8001, 8002, 8005, 8006, 8009, 8010,
                    8011, 8012, 8013, 8014, 8015, 8016, 8017, 8018, 8019, 8020, 8021,
@@ -5401,7 +5445,7 @@ mod face_flush_tests {
             );
             routed.push(pf);
         }
-        assert_eq!(routed.len(), 47, "face family row count changed");
+        assert_eq!(routed.len(), 48, "face family row count changed");
     }
 
     /// R26 §2.4: no `pair()` straddles two `Effects[]` entries. The mesh groups
@@ -5850,7 +5894,7 @@ fn apply_eye_overall_size(
     }
 }
 
-fn apply_face_mesh_group(
+pub(crate) fn apply_face_mesh_group(
     source: &Image,
     landmark_frame_digest: Option<[u8; 32]>,
     region: NormRect,
@@ -5865,7 +5909,7 @@ fn apply_face_mesh_group(
     {
         return face_mesh_refused(Refusal::ValueOutOfRange("face mesh UI"), None);
     }
-    if controls == [0.0; 2] {
+    if face_mesh_controls_neutral(group, controls) {
         return FaceMeshStageResult {
             image: None,
             backend: PortraitBackend::Skipped,
@@ -7195,7 +7239,8 @@ fn apply_portrait_effects_impl(
                         Err(_) => radial_batch.disabled = true,
                     }
                 }
-                let contributed = controls != [0.0; 2] && radial_batch.groups.contains(&group.left);
+                let contributed = !face_mesh_controls_neutral(group, controls)
+                    && radial_batch.groups.contains(&group.left);
                 if !radial_batch.disabled && contributed {
                     if radial_batch.result.is_none() {
                         let refs: Vec<&face_geometry::PartGeometry> =
@@ -13687,6 +13732,75 @@ fn apply_skin_radiance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pf205_routes_one_control_through_the_facial_refine_radial_group() {
+        let group = face_mesh_group(205).expect("PF205 mesh group");
+        assert_eq!((group.left, group.right), (205, 205));
+        assert!(radial_mesh_group(group));
+        assert_eq!(
+            face_flush::vendor_pass_key(205),
+            Some(face_flush::VendorFacePass::FacialRefine)
+        );
+        assert!(supports_effect(205));
+        assert!(is_bridged_effect(205));
+        assert!(effect_reprojects_frame(205));
+        assert!(face_part_table_ready(205).is_some());
+    }
+
+    #[test]
+    fn pf205_store_unit_maps_to_the_kernel_slider_and_dual_curves() {
+        // Vendor `RenderParamRanges` are 0..1 with neutral 0.5; the recovered
+        // Type1015 kernel indexes the same 0..100 slider the vendor UI writes.
+        assert_eq!(chin_length_ui(0.0), 0.0);
+        assert_eq!(chin_length_ui(0.5), 50.0);
+        assert_eq!(chin_length_ui(1.0), 100.0);
+        assert_eq!(
+            face_geometry::chin_length_degrees(chin_length_ui(0.25)).unwrap(),
+            [-0.5, 0.0]
+        );
+        assert_eq!(
+            face_geometry::chin_length_degrees(chin_length_ui(0.5)).unwrap(),
+            [0.0, 0.0]
+        );
+        assert_eq!(
+            face_geometry::chin_length_degrees(chin_length_ui(0.75)).unwrap(),
+            [0.0, 0.5]
+        );
+    }
+
+    #[test]
+    fn pf205_same_frame_gate_rejects_foreign_or_stale_tickets() {
+        let (source, slim) = crate::portrait_slim_stage::tests::fixture();
+        let group = face_mesh_group(205).expect("PF205 mesh group");
+        let digest = sha256_32(&source.pixels);
+        assert_eq!(slim.source_sha256, digest, "fixture must carry this frame");
+        let controls = [75.0, 75.0];
+        let refusal = |digest, job, slim| {
+            apply_face_mesh_group(
+                &source,
+                digest,
+                NormRect::FULL,
+                job,
+                slim,
+                group,
+                controls,
+            )
+            .refusal
+        };
+        assert_eq!(
+            refusal(Some(digest), Some(99u64), Some(&slim)),
+            Some(Refusal::ValueOutOfRange("PF8025/PF8026 job ticket"))
+        );
+        assert_eq!(
+            refusal(Some([0u8; 32]), Some(slim.job_id), Some(&slim)),
+            Some(Refusal::ValueOutOfRange("face mesh frame digest"))
+        );
+        assert_eq!(
+            refusal(Some(digest), Some(slim.job_id), None),
+            Some(Refusal::MissingInput("same-job face mesh"))
+        );
+    }
 
     #[test]
     fn pf30013_uses_the_provider_row_only_when_one_is_attached() {

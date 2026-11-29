@@ -846,7 +846,7 @@ impl AppState {
             self.preview_state.sampled_color = None;
             self.preview_state.picker_point = None;
             cx.emit(StateEvent::CurrentChanged);
-            // 等待首帧解码完成后由人像面板自动按帧探测，避免未解码前抢跑缓存 0/147。
+            // 等待首帧解码完成后由人像面板自动按帧探测，避免未解码前抢跑缓存 0/148。
             self.request_render(RenderQuality::Final, cx);
         }
         cx.notify();

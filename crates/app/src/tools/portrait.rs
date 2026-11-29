@@ -17,7 +17,7 @@
 //! The tab opens on the controls the renderer uses ("Live"): one panel per
 //! capability category (skin, face reshape, plumpness, expression, teeth, eyes,
 //! makeup + total makeup, hair, body/hands/feet), listing every descriptor the
-//! registry knows. The parameter catalogue ("All") lists all 147 registered main
+//! registry knows. The parameter catalogue ("All") lists all 148 registered main
 //! effects grouped into the main categories plus the long tail, keeps the
 //! contract parameters that have no registry row, and counts the two teeth
 //! sub-controls (PF109/PF110) once under PF108 instead of as extra main items.
@@ -221,6 +221,7 @@ const WIRED_FACE_GEOMETRY_EFFECTS: &[(&str, &str, &str)] = &[
 const WIRED_FACE_SINGLE_EFFECTS: &[(&str, &str, &str)] = &[
     ("pc:202", "Hairline", "发际线"),
     ("pc:232", "Skull top enhance", "高颅顶"),
+    ("pc:205", "Chin length", "下巴长度"),
     ("pc:8033", "Smile mouth corner", "微笑嘴角"),
 ];
 
@@ -237,7 +238,7 @@ const WIRED_PLUMP_EFFECTS: &[(&str, &str, &str)] = &[
     ("pc:30207", "Mouth corner lift", "嘴角上扬"),
 ];
 
-/// 牙齿子控：同一效果的亮白/去黄，不单独计入 147 个主项。
+/// 牙齿子控：同一效果的亮白/去黄，不单独计入 148 个主项。
 const TEETH_SUB_CONTROLS: [(u32, &[u32]); 1] = [(108, &[109, 110])];
 
 /// 长尾分类：已登记、但基本没有渲染接线的分组。
@@ -269,7 +270,7 @@ fn group_of(pf: u32) -> &'static str {
     BANDS[band].id
 }
 
-/// 某分组里的 147 个主项之一；子控单独走 [`sub_items_in`]。
+/// 某分组里的 148 个主项之一；子控单独走 [`sub_items_in`]。
 ///
 /// 事实源是能力描述符表（`registry`），不是证据表：证据表是 332 条历史登记，
 /// 既可能缺新加的描述符，也会把只登记过、没有描述符的 id 混进来。这里按 registry
@@ -587,7 +588,7 @@ fn effect_row_with(state: &Entity<AppState>, pf: u32, own_reason: bool, cx: &App
         .into_any_element()
 }
 
-/// 挂在主项下的子控（牙齿 PF109/PF110）：缩进、不单独计入 147 个主项。
+/// 挂在主项下的子控（牙齿 PF109/PF110）：缩进、不单独计入 148 个主项。
 fn sub_control_row(state: &Entity<AppState>, pf: u32, cx: &App) -> AnyElement {
     let p = pal(cx).clone();
     v_flex()
@@ -621,8 +622,8 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
         s.engine.param_metadata().iter().filter(|m| RETOUCH_GROUPS.iter().any(|(g, ..)| m.group == *g)).map(|m| m.key).collect();
     let stored_total = retouch.len() + BANDS.iter().map(|b| b.params().filter(|p| !is_registered_pf(p.id) && !is_wired_key(&p.store_key())).count()).sum::<usize>();
     let stored_set = s.adj().extra.keys().filter(|k| !is_wired_key(k) && (k.starts_with("pc:") || retouch.contains(&k.as_str()))).count();
-    // 真实分母是 147 个主项：引擎描述符里去掉牙齿子控 PF109/PF110。
-    // 149（含两个子控）和 332（证据表历史登记）都不是这个面板的分母。
+    // 真实分母是 148 个主项：引擎描述符里去掉牙齿子控 PF109/PF110。
+    // 150（含两个子控）和 332（证据表历史登记）都不是这个面板的分母。
     let caps = s
         .portrait_caps
         .snapshot(s.library.current, s.capability_key())
@@ -760,7 +761,7 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
     for (group, id, en, zh) in RETOUCH_GROUPS {
         stored = stored.panel(id, retouch_panel(state, group, id, t(en, zh), &query, cx));
     }
-    // 「全部」：14 个主项/长尾分组，合起来正好是 147 个已登记主项；
+    // 「全部」：14 个主项/长尾分组，合起来正好是 148 个已登记主项；
     // PF109/PF110 挂在 PF108 下面，不重复计入。
     for band in BANDS.iter() {
         stored = stored.panel(band.id, group_panel(state, band, &query, cx));
@@ -1303,7 +1304,7 @@ struct GroupRows {
     set: usize,
 }
 
-/// 「全部」里的一个分组，按 147 个已登记主项来列：
+/// 「全部」里的一个分组，按 148 个已登记主项来列：
 ///
 /// * 主项（含挂在 PF108 下的 PF109/PF110 子控，不重复计数）；
 /// * 该段里没有登记进能力表的契约参数，仍然用原来的参数目录控件；
@@ -1451,7 +1452,7 @@ fn all_groups_cover_every_registered_effect_exactly_once() {
         seen.extend(main_items_in(band.id));
     }
     let registered: Vec<u32> = evidence::all().map(|effect| effect.pf).collect();
-    assert_eq!(registered.len(), 147, "the capability table has 147 kind=effect rows");
+    assert_eq!(registered.len(), 148, "the capability table has 148 kind=effect rows");
     assert_eq!(seen.len(), registered.len(), "every main item is listed exactly once");
     let mut sorted = seen.clone();
     sorted.sort_unstable();
@@ -1460,7 +1461,7 @@ fn all_groups_cover_every_registered_effect_exactly_once() {
     for pf in &registered {
         assert!(sorted.contains(pf), "PF{pf} is registered but no group lists it");
     }
-    // 子控不属于 147 个主项。
+    // 子控不属于 148 个主项。
     for (_, subs) in TEETH_SUB_CONTROLS {
         for sub in subs {
             assert!(!registered.contains(sub), "PF{sub} must not be counted as a main item");
@@ -1495,7 +1496,7 @@ fn every_live_category_lists_all_its_descriptors_once() {
         }
         total += listed.len();
     }
-    // 「实时」列出全部描述符：147 个主项 + PF108 下挂的 2 个子控。
+    // 「实时」列出全部描述符：148 个主项 + PF108 下挂的 2 个子控。
     let sub_rows: usize = TEETH_SUB_CONTROLS.iter().map(|(_, subs)| subs.len()).sum();
     assert_eq!(
         total + sub_rows,
@@ -1504,8 +1505,8 @@ fn every_live_category_lists_all_its_descriptors_once() {
     );
     assert_eq!(
         aurora_engine::portrait_registry::WIRED_EFFECT_DESCRIPTORS.len(),
-        149,
-        "capability descriptors = 147 main effects + 2 teeth sub controls"
+        150,
+        "capability descriptors = 148 main effects + 2 teeth sub controls"
     );
 }
 

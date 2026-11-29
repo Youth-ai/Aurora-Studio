@@ -300,6 +300,13 @@ const CHIN_INPUTS: &[&str] = &[
     "effect.json parts 17..20 parameter+factor",
     "image width/height",
 ];
+const CHIN_LENGTH_INPUTS: &[&str] = &[
+    "33 face+0x368 points",
+    "face+0x1B0 center",
+    "ui 0..100 (store 0..1, neutral 50)",
+    "effect.json parts 21/22 parameter+factor",
+    "image width/height",
+];
 const WIDTH_INPUTS: &[&str] = &[
     "414 face+0x924 points",
     "ui -100..100",
@@ -348,6 +355,13 @@ pub const META: &[EffectMeta] = &[
         label: "Sharp chin",
         access: Access::Cpu,
         inputs: CHIN_INPUTS,
+    },
+    EffectMeta {
+        pf: 205,
+        key: "chinLength",
+        label: "Chin length",
+        access: Access::Cpu,
+        inputs: CHIN_LENGTH_INPUTS,
     },
     EffectMeta {
         pf: 8023,
@@ -1127,7 +1141,9 @@ pub fn chin_length_parts(
     for (index, part) in [21u8, 22u8].into_iter().enumerate() {
         let arrays = vendor
             .get(part)
-            .ok_or(Refusal::MissingInput("effect.json chin length parts 21/22"))?;
+            .ok_or(Refusal::MissingInput(
+                "face-reshape parts 21/22 (private-assets/portrait/face-reshape/parts.f32le)",
+            ))?;
         parts.push(build_type1015(
             points, center, arrays, part, 205, degrees[index], width, height,
         )?);
@@ -1680,11 +1696,11 @@ mod tests {
 
     #[test]
     fn meta_registers_only_callable_cpu_pf() {
-        assert_eq!(META.len(), 20);
+        assert_eq!(META.len(), 21);
         let mut pfs: Vec<u32> = META.iter().map(|row| row.pf).collect();
         pfs.sort_unstable();
         pfs.dedup();
-        assert_eq!(pfs.len(), 20);
+        assert_eq!(pfs.len(), 21);
         assert!(META.iter().all(|row| row.access == Access::Cpu));
         assert!(META.iter().all(|row| !row.inputs.is_empty()));
     }
@@ -2098,6 +2114,42 @@ mod tests {
         assert_eq!(
             chin_length_parts(&points, p(0.0, 0.0), &vendor, 101.0, 100, 100).unwrap_err(),
             Refusal::ValueOutOfRange("chin_length_ui")
+        );
+    }
+
+    #[test]
+    fn pf205_refuses_a_table_without_parts_21_22() {
+        let points = uniform_points(33);
+        let factors = [1.0f32; 33];
+        let rows = [[0.0f32; 33], [0.0f32; 33], [0.0f32; 33], [0.0f32; 33]];
+        let parts = [
+            PartArrays {
+                part: 17,
+                parameters: &rows[0],
+                factors: &factors,
+            },
+            PartArrays {
+                part: 18,
+                parameters: &rows[1],
+                factors: &factors,
+            },
+            PartArrays {
+                part: 19,
+                parameters: &rows[2],
+                factors: &factors,
+            },
+            PartArrays {
+                part: 20,
+                parameters: &rows[3],
+                factors: &factors,
+            },
+        ];
+        assert_eq!(
+            chin_length_parts(&points, p(0.0, 0.0), &VendorParts { parts: &parts }, 75.0, 100, 100)
+                .unwrap_err(),
+            Refusal::MissingInput(
+                "face-reshape parts 21/22 (private-assets/portrait/face-reshape/parts.f32le)"
+            )
         );
     }
 
