@@ -30,14 +30,11 @@ fn group(cx: &App) -> gpui_kit::Div {
 fn stage_switcher(current: Stage, cx: &App) -> impl IntoElement + use<> {
     let shortcut = if cfg!(target_os = "macos") { "⌘⌥" } else { "Ctrl+Alt+" };
     group(cx).children(Stage::ALL.iter().enumerate().map(|(i, &stage)| {
-        // Full-size targets: the stage is the first thing the eye and hand look for.
-        Button::new(format!("stage-{}", stage.id()))
-            .large()
-            .ghost()
-            .icon(stage.icon())
-            .selected(stage == current)
-            .tooltip(format!("{} ({shortcut}{})", stage.label(), i + 1))
-            .on_click(move |_, window, cx| window.dispatch_action(Box::new(actions::SetStage(i as u8)), cx))
+        // Same look and size as every other toolbar button; the active stage is highlighted.
+        IconBtn::new(format!("stage-{}", stage.id()), stage.icon(), stage.label())
+            .shortcut(format!("{shortcut}{}", i + 1))
+            .active(stage == current)
+            .on_click(move |window, cx| window.dispatch_action(Box::new(actions::SetStage(i as u8)), cx))
     }))
 }
 
