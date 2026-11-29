@@ -17,13 +17,11 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
         .panel("histogram", exposure::histogram_panel(state, cx))
         .panel("scopes", exposure::scopes_panel(state, cx))
         // Nodes & Masks act as C1-style adjustment layers inside the grading tab.
-        .panel("nodes", layers::node_panel(state, window, cx));
+        .panel("nodes", layers::node_panel(state, false, window, cx));
+    // The mask panel carries its own limits (luma, color) and brush settings,
+    // so the grading tools follow right after it.
     if let Some(l) = &layer {
-        stack = stack
-            .panel("mask", layers::mask_panel(state, l, cx))
-            .panel("luma", layers::luma_panel(state, l, cx))
-            .panel("mask-color", layers::color_range_panel(state, l, cx))
-            .panel("brush", layers::brush_panel(state, cx));
+        stack = stack.panel("mask", layers::mask_panel(state, l, cx));
     }
     // Capture One's Adjust order: color balance of the shot first (white
     // balance), then tone, then color, then local contrast. Base

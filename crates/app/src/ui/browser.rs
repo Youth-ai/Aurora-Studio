@@ -1,6 +1,7 @@
 //! The image browser: filmstrip, grid and list, with sorting, filtering and search.
 //! Every mode virtualizes, so catalogs of any size scroll at full frame rate.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
@@ -13,12 +14,13 @@ use gpui_kit::component::{
     v_flex, v_virtual_list,
 };
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ObjectFit, ParentElement, Render,
-    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Window, div,
+    AppContext as _, ClickEvent, Context, DispatchPhase, Entity, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Window, div,
     img, point, prelude::FluentBuilder as _, px, size,
 };
 use aurora_engine::{ColorTag, ImageId, ImageInfo};
 
+use super::marquee::{GridGeom, Rect, rect_between};
 use crate::i18n::t;
 use crate::state::{AppState, BrowserMode, SortKey};
 use crate::theme::{hex, hexa, pal};
@@ -63,6 +65,22 @@ impl BrowserSnapshot {
     }
 }
 
+/// A rectangle dragged across empty grid space; every cell it touches is
+/// selected. Shift or Ctrl (Cmd on macOS) adds to what was selected before.
+struct Marquee {
+    /// Where the drag started, in grid content space.
+    start: (f32, f32),
+    /// The pointer in the window; the grid may scroll under it.
+    pointer: Point<Pixels>,
+    /// The selection before the drag.
+    base: BTreeSet<ImageId>,
+    additive: bool,
+    /// Past a few pixels of travel; until then it is a click.
+    moved: bool,
+    /// When the grid last scrolled under it, so the speed is per second.
+    scrolled_at: Option<std::time::Instant>,
+}
+
 pub struct Browser {
     state: Entity<AppState>,
     search: Entity<InputState>,
@@ -75,6 +93,12 @@ pub struct Browser {
     zoom_anchor: bool,
     /// Cells sliding along their rows after the column count changed.
     reflow: super::grid_reflow::Reflow,
+    /// The grid as last laid out, for drag-to-select.
+    grid: GridGeom,
+    /// Top-left of the browser body in the window.
+    body_origin: (f32, f32),
+    /// A drag-to-select in progress.
+    marquee: Option<Marquee>,
     last_snapshot: Option<BrowserSnapshot>,
     _subs: Vec<Subscription>,
 }
@@ -109,6 +133,32 @@ fn grid_fill(width: f32, height: f32, aspect: f32) -> f32 {
     side.max(GRID_MIN)
 }
 
+/// Space above the grid's first row and below its last.
+const GRID_PAD_Y: f32 = 8.0;
+
+/// Which rows a column change leaves in place on screen. A zoom centers the
+/// current image's row, unless the scroll can't go that far and stops at an
+/// end; anything else keeps the scroll position, so rows keep their place
+/// from the top, or from the bottom when the grid is scrolled to its end.
+fn grid_pin(row_heights: &[f32], current: Option<(usize, ImageId)>, zoom: bool, view_h: f32, scrolled: f32) -> super::grid_reflow::Pin {
+    use super::grid_reflow::Pin;
+    let content: f32 = row_heights.iter().sum::<f32>() + 2.0 * GRID_PAD_Y;
+    let max = (content - view_h).max(0.0);
+    let at = match current {
+        Some((row, id)) if zoom => {
+            let top = GRID_PAD_Y + row_heights[..row.min(row_heights.len())].iter().sum::<f32>();
+            let h = row_heights.get(row).copied().unwrap_or(0.0);
+            let at = (top + h / 2.0 - view_h / 2.0).clamp(0.0, max);
+            if at > 0.5 && at < max - 0.5 {
+                return Pin::Image(id);
+            }
+            at
+        }
+        _ => scrolled.clamp(0.0, max),
+    };
+    if max > 0.5 && at >= max - 0.5 { Pin::Bottom } else { Pin::Top }
+}
+
 /// One Ctrl+wheel step: the cell grows or shrinks by a ratio, so each notch
 /// feels the same at any size.
 fn zoomed(size: f32, wheel_px: f32, fill: f32) -> f32 {
@@ -121,6 +171,95 @@ pub fn wheel_zoom(size: f32, wheel_px: f32, min: f32, max: f32) -> f32 {
 }
 
 impl Browser {
+    /// A window position in grid content space.
+    fn to_content(&self, p: Point<Pixels>) -> (f32, f32) {
+        let off = self.scroll.offset();
+        (f32::from(p.x) - self.body_origin.0 - f32::from(off.x), f32::from(p.y) - self.body_origin.1 - GRID_PAD_Y - f32::from(off.y))
+    }
+
+    /// The dragged rectangle, in content space, once it is a drag.
+    fn marquee_rect(&self) -> Option<Rect> {
+        let m = self.marquee.as_ref().filter(|m| m.moved)?;
+        Some(rect_between(m.start, self.to_content(m.pointer)))
+    }
+
+    /// A press on the grid: on empty space it starts a drag-to-select; on a
+    /// cell the cell takes it (click, or drag to a collection).
+    fn marquee_begin(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        let p = self.to_content(e.position);
+        if e.click_count > 1 || self.grid.hit(p).is_some() {
+            return;
+        }
+        let m = e.modifiers;
+        let base = self.state.read(cx).library.selection.clone();
+        self.marquee = Some(Marquee { start: p, pointer: e.position, base, additive: m.shift || m.control || m.platform, moved: false, scrolled_at: None });
+    }
+
+    fn marquee_drag(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let end = self.to_content(pointer);
+        let grid = &self.grid;
+        let Some(m) = self.marquee.as_mut() else { return };
+        m.pointer = pointer;
+        if !m.moved && (end.0 - m.start.0).abs().max((end.1 - m.start.1).abs()) < 4.0 {
+            return;
+        }
+        m.moved = true;
+        let mut sel = if m.additive { m.base.clone() } else { BTreeSet::new() };
+        sel.extend(grid.within(rect_between(m.start, end)));
+        self.state.update(cx, |s, cx| s.set_selection(sel, cx));
+        cx.notify();
+    }
+
+    /// Ends a drag-to-select. A plain click on empty space keeps only the
+    /// current image; a drag that left the current image out makes the first
+    /// selected image current, without scrolling to it.
+    fn marquee_end(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.marquee.take() else { return };
+        if !m.moved {
+            if !m.additive {
+                self.state.update(cx, |s, cx| s.set_selection(BTreeSet::new(), cx));
+            }
+            return;
+        }
+        let next = {
+            let s = self.state.read(cx);
+            let left_out = s.library.current.is_none_or(|c| !s.library.selection.contains(&c));
+            left_out.then(|| self.grid.ids.iter().copied().find(|id| s.library.selection.contains(id))).flatten()
+        };
+        if let Some(id) = next {
+            self.shown_current = Some(id);
+            self.state.update(cx, |s, cx| s.set_current(id, cx));
+        }
+        cx.notify();
+    }
+
+    /// While a drag-to-select is held above or below the grid, scrolls it
+    /// toward the pointer, faster the farther out the pointer is.
+    fn marquee_autoscroll(&mut self, cx: &mut Context<Self>) {
+        let (top, bottom) = (self.body_origin.1, self.body_origin.1 + self.height);
+        let Some(m) = self.marquee.as_mut().filter(|m| m.moved) else { return };
+        let (pointer, y) = (m.pointer, f32::from(m.pointer.y));
+        let past = if y < top { (y - top).max(-120.0) } else if y > bottom { (y - bottom).min(120.0) } else { 0.0 };
+        let now = std::time::Instant::now();
+        let dt = m.scrolled_at.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+        m.scrolled_at = (past != 0.0).then_some(now);
+        if past == 0.0 {
+            return;
+        }
+        // 15 px/s for every pixel past the edge: a slow creep near it, a page a second far out.
+        let step = past * 15.0 * dt;
+        let content = self.grid.row_heights.iter().sum::<f32>() + 2.0 * GRID_PAD_Y;
+        let min = -(content - self.height).max(0.0);
+        let off = self.scroll.offset();
+        let next = (f32::from(off.y) - step).clamp(min, 0.0);
+        if (next - f32::from(off.y)).abs() < 0.01 {
+            return;
+        }
+        self.scroll.set_offset(point(off.x, px(next)));
+        self.marquee_drag(pointer, cx);
+        cx.notify();
+    }
+
     /// The largest grid cell: the current photo filling the grid on its own.
     fn fill(&self, cx: &gpui_kit::App) -> f32 {
         let s = self.state.read(cx);
@@ -169,6 +308,9 @@ impl Browser {
             shown_current: None,
             zoom_anchor: false,
             reflow: Default::default(),
+            grid: GridGeom::default(),
+            body_origin: (0.0, 0.0),
+            marquee: None,
             last_snapshot: Some(initial_snap),
             _subs: subs,
         }
@@ -299,34 +441,65 @@ fn ghost_cell(image: std::sync::Arc<gpui_kit::RenderImage>, name: SharedString, 
 
 /// The size of an image fitted into a `side` x `side` slot at its own aspect ratio.
 fn fit(data: &gpui_kit::RenderImage, side: f32) -> (f32, f32) {
+    fit_in(data, side, side)
+}
+
+/// The size of an image fitted into a `max_w` x `max_h` slot at its own aspect ratio.
+fn fit_in(data: &gpui_kit::RenderImage, max_w: f32, max_h: f32) -> (f32, f32) {
     let size = data.size(0);
     let (w, h) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
-    let k = (side / w).min(side / h);
+    let k = (max_w / w).min(max_h / h);
     (w * k, h * k)
 }
 
+/// Filmstrip frames share one height and take their width from the photo;
+/// a panorama is cut down to this many heights wide, a tall frame up to the floor.
+const STRIP_ASPECT: (f32, f32) = (0.5, 2.4);
+/// Assumed for a photo whose size is not known yet (the common 3:2 frame).
+/// How strongly a cell in a multiple selection is tinted with the accent:
+/// enough to tell at a glance which frames a batch command will touch.
+const SELECTED_FILL: f32 = 0.28;
+const STRIP_DEFAULT_ASPECT: f32 = 1.5;
+
+/// Width of a filmstrip cell whose photo is `photo_h` tall: the thumbnail's
+/// aspect once it is decoded, the catalog's until then.
+fn strip_cell_w(photo_h: f32, thumb: Option<&gpui_kit::RenderImage>, info: Option<&ImageInfo>) -> f32 {
+    let aspect = thumb
+        .map(|t| {
+            let size = t.size(0);
+            size.width.0.max(1) as f32 / size.height.0.max(1) as f32
+        })
+        .or_else(|| info.filter(|i| i.width > 0 && i.height > 0).map(|i| i.aspect()))
+        .unwrap_or(STRIP_DEFAULT_ASPECT);
+    photo_h * aspect.clamp(STRIP_ASPECT.0, STRIP_ASPECT.1) + 8.0
+}
+
+/// One thumbnail cell, `box_w` x `box_h` around its photo (4 px padding each side).
 fn cell(
     state: &Entity<AppState>,
     info: &ImageInfo,
-    box_size: f32,
+    box_w: f32,
+    box_h: f32,
     with_name: bool,
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) -> impl IntoElement + use<> {
     let p = pal(cx).clone();
-    let (current, selected) = {
+    let (current, selected, multi) = {
         let s = state.read(cx);
-        (s.library.current == Some(info.id), s.library.is_selected(info.id))
+        (s.library.current == Some(info.id), s.library.is_selected(info.id), s.library.selection.len() > 1)
     };
-    // Selection answers a click, so it eases in rather than switching.
+    // Selection answers a click, so it eases in rather than switching. With
+    // several images selected, every one of them, the current one included,
+    // carries the accent outline; the current one adds its white frame.
     let key = format!("thumb-{}", info.id.0);
-    let sel_t = crate::motion::toggle(crate::motion::key(&key, "sel"), selected && !current, crate::motion::QUICK, window, cx);
+    let sel_t = crate::motion::toggle(crate::motion::key(&key, "sel"), selected && multi, crate::motion::QUICK, window, cx);
     let cur_t = crate::motion::toggle(crate::motion::key(&key, "cur"), current, crate::motion::QUICK, window, cx);
     let s = state.read(cx);
     let id = info.id;
     // Past the thumbnail's own resolution, the current image shows its
     // full preview instead, so a grid zoomed to one photo stays sharp.
-    let big = box_size * window.scale_factor() > 380.0;
+    let big = box_w.max(box_h) * window.scale_factor() > 380.0;
     let thumb = s
         .preview_state
         .preview
@@ -338,8 +511,13 @@ fn cell(
     let thumb_failed = thumb.is_none() && s.thumb_failed.contains(&id);
     // A landscape photo gets a shorter cell rather than empty space in a square
     // one, so the cell's highlight and the name hug the picture.
-    let fit_size = thumb.as_ref().map(|t| fit(t, box_size - 8.0));
-    let slot_h = fit_size.map_or(box_size - 8.0, |(_, h)| h);
+    // The filmstrip's frames all take the strip's height: its cell is already
+    // as wide as the photo, and a panorama past `STRIP_ASPECT` loses its ends.
+    let strip = !with_name;
+    let fit_size = thumb.as_ref().map(|t| if strip { (box_w - 8.0, box_h - 8.0) } else { fit_in(t, box_w - 8.0, box_h - 8.0) });
+    let slot_h = fit_size.map_or(box_h - 8.0, |(_, h)| h);
+    // Until the thumbnail arrives, a well the size of the slot holds its place.
+    let well = (box_w.min(box_h * 1.5) * 0.7, box_h * 0.7);
     let eyes_closed = s.eyes.get(&id).map(|r| r.closed).filter(|n| *n > 0);
     let edited = info.has_adjustments;
     let offline = crate::state::files::is_offline(&info.path);
@@ -365,13 +543,15 @@ fn cell(
             let ids = d.0.clone();
             st_drop.update(cx, |s, cx| s.move_images(ids, Some(id), cx))
         })
-        .when(member, |d| d.border_1().border_color(p.divider))
-        .w(px(box_size))
-        .p(px(4.0))
+        .w(px(box_w))
+        // A 1px border inside the 4px inset, so outlining a cell never moves its photo.
+        .p(px(3.0))
+        .border_1()
+        .border_color((if member { p.divider } else { gpui_kit::transparent_black() }).blend(accent.opacity(sel_t)))
         .gap_1()
         .rounded(px(6.0))
         .cursor_pointer()
-        .bg(p.accent_soft.opacity(p.accent_soft.a * sel_t).blend(p.pressed.opacity(p.pressed.a * cur_t)))
+        .bg(p.pressed.opacity(p.pressed.a * cur_t).blend(accent.opacity(SELECTED_FILL * sel_t)))
         .hover(|d| d.bg(p.hover))
         .on_drag(crate::ui::collections::DraggedImages(dragged), {
             let st = state.clone();
@@ -414,16 +594,17 @@ fn cell(
                                 img(img_data)
                                     .w(px(fit_size.map_or(0.0, |(w, _)| w)))
                                     .h(px(slot_h))
-                                    .object_fit(ObjectFit::Contain)
+                                    .object_fit(if strip { ObjectFit::Cover } else { ObjectFit::Contain })
                                     .rounded(px(2.0))
                                     .border_1()
-                                    .border_color(hexa(0x000000, 0.6).blend(gpui_kit::white().opacity(cur_t))),
+                                    .border_color(hexa(0x000000, 0.6).blend(accent.opacity(sel_t)).blend(gpui_kit::white().opacity(cur_t))),
                             ),
                         0.0,
                     )
                     .into_any_element(),
                     None if thumb_failed => v_flex()
-                        .size(px(box_size * 0.7))
+                        .w(px(well.0))
+                        .h(px(well.1))
                         .rounded(px(3.0))
                         .bg(p.well)
                         .items_center()
@@ -433,7 +614,7 @@ fn cell(
                         .child(Icon::new(IconName::TriangleAlert).small())
                         .child(div().text_xs().text_color(p.text_subtle).child(t("Cannot read", "无法读取")))
                         .into_any_element(),
-                    None => div().size(px(box_size * 0.7)).rounded(px(3.0)).bg(p.well).into_any_element(),
+                    None => div().w(px(well.0)).h(px(well.1)).rounded(px(3.0)).bg(p.well).into_any_element(),
                 })
                 .when_some(eyes_closed, |d, n| {
                     d.child(
@@ -544,7 +725,7 @@ fn cell(
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_size(px(10.0))
-                .text_color(if current { p.text } else { p.text_muted })
+                .text_color(if current || (selected && multi) { p.text } else { p.text_muted })
                 .child(name);
             if with_name {
                 // Grid: the rating line keeps its height so rows stay even, the name under it.
@@ -754,6 +935,22 @@ mod tests {
     }
 
     #[test]
+    fn a_column_change_holds_the_rows_the_scroll_keeps_in_place() {
+        use crate::ui::grid_reflow::Pin;
+        let rows = vec![100.0; 20];
+        let id = aurora_engine::ImageId(7);
+        // Zooming near the top: the current row can't be centered, rows stay from the top.
+        assert_eq!(super::grid_pin(&rows, Some((1, id)), true, 600.0, 0.0), Pin::Top);
+        assert_eq!(super::grid_pin(&rows, Some((10, id)), true, 600.0, 0.0), Pin::Image(id));
+        assert_eq!(super::grid_pin(&rows, Some((19, id)), true, 600.0, 0.0), Pin::Bottom);
+        // Everything fits: always the top.
+        assert_eq!(super::grid_pin(&rows[..3], Some((2, id)), true, 600.0, 0.0), Pin::Top);
+        // Not zooming (a resize): the scroll position decides.
+        assert_eq!(super::grid_pin(&rows, Some((10, id)), false, 600.0, 500.0), Pin::Top);
+        assert_eq!(super::grid_pin(&rows, Some((10, id)), false, 600.0, 1416.0), Pin::Bottom);
+    }
+
+    #[test]
     fn grid_zoom_steps_by_ratio_and_stops_at_one_photo() {
         let fill = super::grid_fill(1200.0, 700.0, 1.0);
         assert_eq!(fill, 700.0 - super::CELL_PAD_H - 16.0);
@@ -769,6 +966,36 @@ mod tests {
         assert!((down - 200.0).abs() < 0.01, "{down}");
         assert_eq!(super::zoomed(600.0, 10_000.0, fill), fill);
         assert_eq!(super::zoomed(100.0, -10_000.0, fill), super::GRID_MIN);
+    }
+
+    #[test]
+    fn filmstrip_frames_share_a_height_and_take_their_width_from_the_photo() {
+        use aurora_engine::{ColorTag, Exif, FileKind, ImageId, ImageInfo, Iptc};
+        let info = |width, height| ImageInfo {
+            id: ImageId(1),
+            path: "a.jpg".into(),
+            file_name: "a.jpg".into(),
+            kind: FileKind::Jpeg,
+            width,
+            height,
+            file_size: 0,
+            exif: Exif::default(),
+            iptc: Iptc::default(),
+            keywords: Vec::new(),
+            rating: 0,
+            color_tag: ColorTag::None,
+            variant: 1,
+            has_adjustments: false,
+            trashed: false,
+            heif: None,
+        };
+        let w = |i: Option<&ImageInfo>| super::strip_cell_w(100.0, None, i);
+        let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() < 1e-3, "{what}: {got} != {want}");
+        near(w(Some(&info(6000, 4000))), 150.0 + 8.0, "3:2 landscape");
+        near(w(Some(&info(4000, 6000))), 100.0 * 2.0 / 3.0 + 8.0, "2:3 portrait");
+        near(w(Some(&info(12000, 2000))), 240.0 + 8.0, "a panorama is cut down");
+        near(w(Some(&info(0, 0))), 150.0 + 8.0, "unknown size: 3:2");
+        near(w(None), 150.0 + 8.0, "no info");
     }
 }
 
@@ -789,29 +1016,41 @@ impl Render for Browser {
             let this = this.clone();
             move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _: &mut Window, cx: &mut gpui_kit::App| {
                 let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let origin = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                 let b = this.read(cx);
-                if (b.width - w).abs() > 1.0 || (b.height - h).abs() > 1.0 {
+                let resized = (b.width - w).abs() > 1.0 || (b.height - h).abs() > 1.0;
+                if resized || b.body_origin != origin {
                     this.update(cx, |b, cx| {
-                        b.width = w;
-                        b.height = h;
-                        cx.notify();
+                        b.body_origin = origin;
+                        if resized {
+                            b.width = w;
+                            b.height = h;
+                            cx.notify();
+                        }
                     });
                 }
             }
         };
-        let _ = window;
+        if mode != BrowserMode::Grid {
+            self.marquee = None;
+        }
 
         let body = match mode {
             BrowserMode::Filmstrip | BrowserMode::Hidden => {
+                // Every frame is as tall as the strip allows; its width follows the photo.
                 let box_size = (height - 58.0).max(60.0);
-                let sizes = Rc::new(vec![size(px(box_size + 4.0), px(box_size)); count]);
+                let widths: Rc<Vec<f32>> = {
+                    let s = self.state.read(cx);
+                    Rc::new(ids.iter().map(|id| strip_cell_w(box_size - 8.0, s.preview_state.thumbs.get(id).map(|t| &**t), s.info(*id))).collect())
+                };
+                let sizes = Rc::new(widths.iter().map(|w| size(px(w + 4.0), px(box_size))).collect::<Vec<_>>());
                 let ids = ids.clone();
                 h_virtual_list(this.clone(), "filmstrip", sizes, move |b, range, window, cx| {
                     range
                         .filter_map(|i| {
                             let id = ids[i];
                             let info = b.state.read(cx).info(id)?.clone();
-                            Some(div().px(px(2.0)).child(cell(&b.state, &info, box_size, false, window, cx)))
+                            Some(div().px(px(2.0)).child(cell(&b.state, &info, widths[i], box_size, false, window, cx)))
                         })
                         .collect()
                 })
@@ -829,9 +1068,11 @@ impl Render for Browser {
                 let per_row = grid_columns(self.width, thumb);
                 // Each row is as tall as its tallest photo, so a row of landscape
                 // frames is not spaced out like a row of portraits.
-                let row_heights = {
+                let (row_heights, cell_heights) = {
                     let s = self.state.read(cx);
-                    grid_row_heights(&ids, per_row, thumb, |id| s.preview_state.thumbs.get(&id).map(|t| fit(t, thumb - 8.0).1))
+                    let photo_h = |id: ImageId| s.preview_state.thumbs.get(&id).map(|t| fit(t, thumb - 8.0).1);
+                    let cells = ids.iter().map(|id| photo_h(*id).unwrap_or(thumb - 8.0) + 8.0 + CELL_PAD_H).collect::<Vec<_>>();
+                    (grid_row_heights(&ids, per_row, thumb, photo_h), cells)
                 };
                 // Center the block of columns; the space left over sits on both
                 // sides, and glides when a column comes or goes.
@@ -840,13 +1081,29 @@ impl Render for Browser {
                 // Keep the current image in view: centered while a zoom settles,
                 // and scrolled to (only if off screen) when it changes.
                 let current = self.state.read(cx).library.current;
+                let row_of = current.and_then(|c| ids.iter().position(|i| *i == c)).map(|i| i / per_row);
                 // A new column count slides cells along their rows; see `grid_reflow`.
-                self.reflow.update(&ids, per_row, current, std::time::Instant::now());
+                let pin = grid_pin(&row_heights, row_of.zip(current), self.zoom_anchor, self.height, -f32::from(self.scroll.offset().y));
+                self.reflow.update(&ids, per_row, pin, std::time::Instant::now());
                 if self.reflow.active() {
                     window.request_animation_frame();
                 }
                 let pitch = thumb + CELL_PAD_W;
-                let row_of = current.and_then(|c| ids.iter().position(|i| *i == c)).map(|i| i / per_row);
+                self.grid = GridGeom {
+                    ids: ids.clone(),
+                    per_row,
+                    inset,
+                    pitch,
+                    cell_w: thumb,
+                    row_tops: row_heights.iter().scan(0.0, |y, h| Some(std::mem::replace(y, *y + h))).collect(),
+                    row_heights: row_heights.clone(),
+                    row_bottom: CELL_BOTTOM,
+                    cell_heights,
+                };
+                // Held past the grid's edge, a drag-to-select keeps scrolling.
+                if self.marquee.as_ref().is_some_and(|m| m.moved) {
+                    cx.on_next_frame(window, |this, _, cx| this.marquee_autoscroll(cx));
+                }
                 if let Some(row) = row_of {
                     if self.zoom_anchor {
                         self.scroll.scroll_to_item(row, gpui_kit::ScrollStrategy::Center);
@@ -877,7 +1134,7 @@ impl Render for Browser {
                                 .children((start..end).filter_map(|i| {
                                     let info = b.state.read(cx).info(ids[i])?.clone();
                                     let shift = b.reflow.offset(info.id, now) * pitch;
-                                    Some(div().relative().left(px(shift)).child(cell(&b.state, &info, thumb, true, window, cx)))
+                                    Some(div().relative().left(px(shift)).child(cell(&b.state, &info, thumb, thumb, true, window, cx)))
                                 }))
                                 // Cells pushed out of this row slide off its end.
                                 .children(b.reflow.ghosts_in(r, now).filter_map(|(id, col, opacity)| {
@@ -890,7 +1147,7 @@ impl Render for Browser {
                         .collect()
                 })
                 .track_scroll(&self.scroll)
-                .py_2()
+                .py(px(GRID_PAD_Y))
                 .size_full()
                 .into_any_element()
             }
@@ -907,6 +1164,13 @@ impl Render for Browser {
         };
 
         let filmstrip = mode == BrowserMode::Filmstrip;
+        // The drag-to-select rectangle in the body's space, kept inside it.
+        let marquee_box = self.marquee_rect().map(|r| {
+            let off = self.scroll.offset();
+            let dy = GRID_PAD_Y + f32::from(off.y);
+            let (top, bottom) = ((r.1 + dy).max(-1.0), (r.3 + dy).min(self.height + 1.0));
+            (r.0 + f32::from(off.x), top, r.2 - r.0, (bottom - top).max(0.0))
+        });
         use gpui_kit::base::ElementExt as _;
         v_flex()
             .size_full()
@@ -949,10 +1213,28 @@ impl Render for Browser {
                         let fill = self.fill(cx);
                         let (st, this) = (self.state.clone(), cx.entity());
                         let (st_pinch, this_pinch) = (self.state.clone(), cx.entity());
-                        d.child(
+                        let this_drag = cx.entity();
+                        d.on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| this.marquee_begin(e, cx)))
+                        .child(
                             gpui_kit::canvas(
                                 |_, _, _| {},
                                 move |bounds, _, window, _| {
+                                    // A drag-to-select follows the pointer anywhere in the
+                                    // window and ends wherever the button comes up.
+                                    let this_up = this_drag.clone();
+                                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                                        if phase != DispatchPhase::Bubble || this_drag.read(cx).marquee.is_none() {
+                                            return;
+                                        }
+                                        this_drag.update(cx, |b, cx| {
+                                            if e.pressed_button == Some(MouseButton::Left) { b.marquee_drag(e.position, cx) } else { b.marquee_end(cx) }
+                                        });
+                                    });
+                                    window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                                        if phase == DispatchPhase::Bubble && e.button == MouseButton::Left && this_up.read(cx).marquee.is_some() {
+                                            this_up.update(cx, |b, cx| b.marquee_end(cx));
+                                        }
+                                    });
                                     let (st, this) = (st.clone(), this.clone());
                                     window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
                                         if phase != gpui_kit::DispatchPhase::Capture || !bounds.contains(&e.position) || !e.modifiers.secondary(cx) {
@@ -983,6 +1265,20 @@ impl Render for Browser {
                                 cx.notify();
                             });
                         })
+                    })
+                    .when_some(marquee_box, |d, (x, y, w, h)| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top(px(y))
+                                .w(px(w))
+                                .h(px(h))
+                                .rounded(px(2.0))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.9))
+                                .bg(p.accent.opacity(0.12)),
+                        )
                     })
                     .when(count == 0, |d| {
                         let st = self.state.clone();

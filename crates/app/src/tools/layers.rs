@@ -12,7 +12,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement, SharedString,
+    AnyElement, App, AppContext as _, Entity, Focusable as _, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use aurora_engine::*;
@@ -44,9 +44,123 @@ pub(crate) fn rename(state: &Entity<AppState>, id: u64, current: String, window:
     });
 }
 
-/// The node editor (or a note when it is docked under the viewer) and the
-/// selected node's switch, name and key opacity.
-pub(crate) fn node_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+/// One row of the layer list: the node's switch and number, its name with
+/// the symbols of its mask, and under them the tools it grades.
+fn layer_row(state: &Entity<AppState>, layer: &Layer, number: Option<usize>, selected: bool, cx: &App) -> AnyElement {
+    let p = pal(cx).clone();
+    let id = layer.id;
+    let marks = super::node_summary::mask_marks(&layer.mask);
+    let mask_line = super::node_summary::mask_line(&layer.mask);
+    let effect = super::node_summary::effect_line(layer);
+    let tip = format!("{}\n{}: {mask_line}\n{}: {effect}", layer.name, t("Mask", "蒙版"), t("Adjusts", "调整"));
+    let (st_eye, st_pick, name) = (state.clone(), state.clone(), layer.name.clone());
+    let live = number.is_some();
+    h_flex()
+        .id(SharedString::from(format!("layer-row-{id}")))
+        .h(px(38.0))
+        .pl(px(6.0))
+        .pr_2()
+        .gap_1p5()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .border_l_2()
+        .border_color(if selected { p.accent } else { gpui_kit::transparent_black() })
+        .when(selected, |d| d.bg(p.accent_soft))
+        .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
+        .child(
+            IconBtn::new(SharedString::from(format!("layer-on-{id}")), if layer.enabled { IconName::Power } else { IconName::PowerOff }, t("Enable / disable node", "启用 / 停用节点"))
+                .active(layer.enabled)
+                .size(20.0)
+                .on_click(move |_, cx| st_eye.update(cx, |s, cx| s.toggle_node(id, cx))),
+        )
+        .child(
+            div()
+                .w(px(16.0))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(if selected { p.accent } else { p.text_subtle })
+                .child(number.map(|i| format!("{i:02}")).unwrap_or_else(|| "—".into())),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.0))
+                .when(!layer.enabled || !live, |d| d.opacity(0.5))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.text).child(layer.name.clone()))
+                        .children(marks.iter().take(3).map(|m| Icon::new(m.icon).xsmall().text_color(if m.subtract { p.danger } else { p.text_muted })))
+                        .when(layer.mask.invert, |d| d.child(Icon::new(IconName::Contrast).xsmall().text_color(p.text_muted)))
+                        .when(layer.opacity < 99.5, |d| d.child(div().text_size(px(10.0)).text_color(p.text_subtle).child(format!("{:.0}%", layer.opacity)))),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(10.0))
+                        .text_color(p.text_subtle)
+                        .child(if live { effect } else { t("Not connected", "未连接").to_string() }),
+                ),
+        )
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .on_click(move |e, window, cx| {
+            if e.click_count() >= 2 {
+                rename(&st_pick, id, name.clone(), window, cx);
+            } else {
+                st_pick.update(cx, |s, cx| s.select_node(id, cx));
+            }
+        })
+        .into_any_element()
+}
+
+/// The base row on top of the list: the global grade every node works on.
+fn base_row(state: &Entity<AppState>, selected: bool, cx: &App) -> AnyElement {
+    let p = pal(cx).clone();
+    let st = state.clone();
+    h_flex()
+        .id("layer-row-base")
+        .h(px(30.0))
+        .pl(px(6.0))
+        .pr_2()
+        .gap_1p5()
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .border_l_2()
+        .border_color(if selected { p.accent } else { gpui_kit::transparent_black() })
+        .when(selected, |d| d.bg(p.accent_soft))
+        .when(!selected, |d| d.hover(|s| s.bg(p.hover)))
+        .child(div().w(px(20.0)).flex().justify_center().child(Icon::new(IconName::LogIn).xsmall().text_color(p.text_muted)))
+        .child(div().text_xs().text_color(p.text).child(t("Base", "基础")))
+        .child(div().text_size(px(10.0)).text_color(p.text_subtle).child(t("global grading", "全局调色")))
+        .on_click(move |_, _, cx| st.update(cx, |s, cx| s.select_node(aurora_engine::NodeGraph::INPUT, cx)))
+        .into_any_element()
+}
+
+/// The nodes as a list, in the order they apply; nodes not wired to the output
+/// follow, marked. The graph itself opens under the viewer.
+fn layer_list(state: &Entity<AppState>, cx: &App) -> AnyElement {
+    let s = state.read(cx);
+    let graph = s.node_graph();
+    let sel = s.selected_node();
+    let order = graph.render_order();
+    let layers = s.adj().layers.clone();
+    let mut rows = vec![base_row(state, sel == aurora_engine::NodeGraph::INPUT, cx)];
+    for (i, lid) in order.iter().enumerate() {
+        if let Some(l) = layers.iter().find(|l| l.id == *lid) {
+            rows.push(layer_row(state, l, Some(i + 1), sel == l.id, cx));
+        }
+    }
+    for l in layers.iter().filter(|l| !order.contains(&l.id)) {
+        rows.push(layer_row(state, l, None, sel == l.id, cx));
+    }
+    v_flex().px_2().gap_0p5().children(rows).into_any_element()
+}
+
+/// The nodes panel. In the sidebar it lists the nodes, each saying what it
+/// does; the graph opens under the viewer from the toolbar. Floated, where it
+/// has room of its own, it shows the graph.
+pub(crate) fn node_panel(state: &Entity<AppState>, floating: bool, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
     let s = state.read(cx);
     let p = pal(cx).clone();
     let docked = s.prefs.view.node_dock;
@@ -55,93 +169,32 @@ pub(crate) fn node_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut
     let graph = s.node_graph();
     let kind = graph.node(sel).map(|n| n.kind);
     let layer = s.active_layer_ref().cloned();
-    let number = graph.render_order().iter().position(|i| Some(*i) == layer.as_ref().map(|l| l.id)).map(|i| i + 1);
-    let editor = if docked {
-        h_flex()
-            .mx_2()
-            .h(px(36.0))
-            .px_3()
-            .gap_2()
-            .rounded(px(5.0))
-            .bg(p.well)
-            .text_xs()
-            .text_color(p.text_muted)
-            .child(Icon::new(IconName::PanelBottom).xsmall())
-            .child(t("The node editor is docked under the viewer", "节点编辑器已停靠在查看器下方"))
-            .into_any_element()
-    } else {
+    let body = if floating {
         div().px_2().child(super::nodes::editor(state, "node-editor", 220.0, window, cx)).into_any_element()
+    } else {
+        layer_list(state, cx)
     };
     let note = |text: &'static str| div().px_3().pt_2().text_xs().text_color(p.text_subtle).child(text).into_any_element();
     let selected = match (kind, layer) {
         (Some(NodeKind::Layer), Some(l)) => {
             let id = l.id;
-            let st_eye = state.clone();
-            let st_name = state.clone();
-            let name = l.name.clone();
-            v_flex()
-                .pt_2()
-                .child(
-                    h_flex()
-                        .px_2()
-                        .gap_2()
-                        .child(
-                            IconBtn::new(SharedString::from(format!("node-on-{id}")), if l.enabled { IconName::Power } else { IconName::PowerOff }, t("Enable / disable node", "启用 / 停用节点"))
-                                .shortcut("Ctrl+Shift+E")
-                                .active(l.enabled)
-                                .size(22.0)
-                                .on_click(move |_, cx| st_eye.update(cx, |s, cx| s.toggle_node(id, cx))),
-                        )
-                        .child(div().text_xs().text_color(p.accent).child(number.map(|i| format!("{i:02}")).unwrap_or_else(|| "—".into())))
-                        .child(
-                            div()
-                                .id("node-name")
-                                .flex_1()
-                                .text_xs()
-                                .text_color(p.text)
-                                .truncate()
-                                .cursor_pointer()
-                                .child(l.name.clone())
-                                .on_click(move |_, window, cx| rename(&st_name, id, name.clone(), window, cx)),
-                        )
-                        .child(div().text_xs().text_color(p.text_subtle).child(match l.kind {
-                            LayerKind::Adjustment => t("Corrector", "校正器"),
-                            LayerKind::Heal => t("Heal", "修复"),
-                            LayerKind::Clone => t("Clone", "仿制"),
-                            LayerKind::Fill => t("Fill", "填色"),
-                        })),
-                )
-                .when(number.is_none(), |d| d.child(note(t("Not connected: this node does not change the image.", "未连接：此节点不影响图像。"))))
-                .child(div().h(px(4.0)))
-                .child(param_c1(state, format!("layer-opacity-{id}"), "LayerOpacity", layer_field!(id, opacity), cx))
-                .into_any_element()
+            v_flex().pt_1().child(param_c1(state, format!("layer-opacity-{id}"), "LayerOpacity", layer_field!(id, opacity), cx)).into_any_element()
         }
         (Some(NodeKind::Parallel), _) => note(t("Parallel mixer: blends branches that grade the same image.", "并行混合器：混合对同一图像调色的各分支。")),
         (Some(NodeKind::LayerMixer), _) => note(t("Layer mixer: stacks its inputs, the lowest on top.", "图层混合器：叠加各输入，越靠下的越在上层。")),
         (Some(NodeKind::Output), _) => note(t("Output: what reaches it is the image.", "输出：到达这里的就是最终图像。")),
-        _ => note(t("Base: the global grading adjustments. Select a node to grade it locally.", "基础：全局调色。选中一个节点（图层）即可进行局部调色。")),
+        _ if count == 0 => note(t("Add a node to grade part of the image.", "添加一个节点，即可对画面局部调色。")),
+        _ => div().into_any_element(),
     };
     ToolPanel::new(state, "nodes", t("Layers (Nodes)", "图层（节点）"))
         .status(crate::contract::NODE_GRAPH)
         .badge(format!("{count}"))
         .child(super::nodes::toolbar(state, docked, cx))
-        .child(editor)
+        .child(body)
         .child(selected)
 }
 
-fn ai_name(k: AiMaskKind) -> &'static str {
-    match k {
-        AiMaskKind::Subject => t("Subject", "主体"),
-        AiMaskKind::Background => t("Background", "背景"),
-        AiMaskKind::Sky => t("Sky", "天空"),
-        AiMaskKind::Person => t("Person", "人物"),
-        AiMaskKind::Skin => t("Skin", "皮肤"),
-        AiMaskKind::Hair => t("Hair", "头发"),
-        AiMaskKind::Clothing => t("Clothing", "服装"),
-        AiMaskKind::Eyes => t("Eyes", "眼睛"),
-        AiMaskKind::Lips => t("Lips", "嘴唇"),
-    }
-}
+use super::node_summary::ai_name;
 
 pub(crate) fn mask_panel(state: &Entity<AppState>, layer: &Layer, cx: &App) -> impl IntoElement + use<> {
     let s = state.read(cx);
@@ -279,7 +332,7 @@ pub(crate) fn mask_panel(state: &Entity<AppState>, layer: &Layer, cx: &App) -> i
 
     ToolPanel::new(state, "mask", t("Mask", "蒙版"))
         .status(crate::contract::LOCAL_ADJUSTMENTS)
-        .modified(!mask.shapes.is_empty() || mask.invert)
+        .modified(!mask.shapes.is_empty() || mask.invert || mask.luma_range.is_some() || mask.color_range.is_some())
         .child(
             h_flex()
                 .px_2()
@@ -308,18 +361,53 @@ pub(crate) fn mask_panel(state: &Entity<AppState>, layer: &Layer, cx: &App) -> i
                         }),
                 ),
         )
+        // The brush's own settings show only while a brush is in hand.
+        .when(matches!(cursor, CursorTool::Brush | CursorTool::Eraser), |d| d.child(brush_settings(state, cx)))
         .child(ai_row)
         .children(shapes)
         .child(div().h(px(4.0)))
         .child(param(state, format!("mask-feather-{id}"), t("Feather", "羽化"), layer_field!(id, mask.feather), 0.0, 1000.0, cx).unit(" px"))
         .child(param(state, format!("mask-refine-{id}"), t("Refine Edge", "精修边缘"), layer_field!(id, mask.refine), 0.0, 100.0, cx))
         .child(param(state, format!("mask-density-{id}"), t("Density", "密度"), layer_field!(id, mask.density), 0.0, 100.0, cx).default_value(100.0).unit("%"))
+        .child(refine_row(state, &mask, id, cx))
+        .when(mask.luma_range.is_some(), |d| d.child(luma_fields(state, layer, cx)))
+        .when(mask.color_range.is_some(), |d| d.child(color_range_fields(state, layer, cx)))
 }
 
-pub(crate) fn luma_panel(state: &Entity<AppState>, layer: &Layer, cx: &App) -> impl IntoElement + use<> {
+/// Limits on the mask, as switches: each one, once on, opens its sliders below.
+fn refine_row(state: &Entity<AppState>, mask: &Mask, id: u64, cx: &App) -> impl IntoElement + use<> {
+    let p = pal(cx).clone();
+    let chip = |key: &'static str, icon: IconName, label: &'static str, on: bool, f: fn(&mut Mask, bool)| {
+        let st = state.clone();
+        h_flex()
+            .id(SharedString::from(format!("mask-limit-{key}-{id}")))
+            .h(px(22.0))
+            .px_2()
+            .gap_1()
+            .rounded(px(11.0))
+            .border_1()
+            .text_xs()
+            .cursor_pointer()
+            .when(on, |d| d.bg(p.accent_soft).border_color(p.accent).text_color(p.accent))
+            .when(!on, |d| d.border_color(p.edge).text_color(p.text_muted).hover(|s| s.bg(p.hover).text_color(p.text)))
+            .child(Icon::new(icon).xsmall())
+            .child(label)
+            .on_click(move |_, _, cx| st.update(cx, |s, cx| s.edit_layer(label, id, false, |l| f(&mut l.mask, !on), cx)))
+    };
+    h_flex()
+        .px_3()
+        .pt_2()
+        .pb_1()
+        .gap_1()
+        .child(div().w(px(52.0)).text_xs().text_color(p.text_subtle).child(t("Limit", "细化")))
+        .child(chip("luma", IconName::SunMedium, t("Luma Range", "亮度范围"), mask.luma_range.is_some(), |m, on| m.luma_range = on.then(LumaRange::default)))
+        .child(chip("color", IconName::Pipette, t("Color Range", "颜色范围"), mask.color_range.is_some(), |m, on| m.color_range = on.then(ColorRange::default)))
+}
+
+/// The luma range's sliders, shown in the mask panel while the limit is on.
+fn luma_fields(state: &Entity<AppState>, layer: &Layer, cx: &App) -> impl IntoElement + use<> {
     let id = layer.id;
     let range = layer.mask.luma_range;
-    let st = state.clone();
     let field = |label: &'static str, key: &'static str, get: fn(&LumaRange) -> f32, set: fn(&mut LumaRange, f32)| {
         let binding = crate::state::Binding::new(
             move |a: &AdjustmentSet| a.layers.iter().find(|l| l.id == id).and_then(|l| l.mask.luma_range).map(|r| get(&r) * 255.0).unwrap_or_default(),
@@ -331,23 +419,20 @@ pub(crate) fn luma_panel(state: &Entity<AppState>, layer: &Layer, cx: &App) -> i
         );
         param(state, format!("luma-{key}-{id}"), label, binding, 0.0, 255.0, cx).disabled(range.is_none())
     };
-    ToolPanel::new(state, "luma", t("Luma Range", "亮度范围"))
-        .modified(range.is_some())
-        .child(switch_row(format!("luma-on-{id}"), t("Restrict mask to luma range", "按亮度范围限制蒙版"), range.is_some(), move |v, _, cx| {
-            st.update(cx, |s, cx| s.edit_layer(t("Luma range", "亮度范围"), id, false, |l| l.mask.luma_range = v.then(LumaRange::default), cx))
-        }, cx))
+    v_flex()
+        .child(sub_head(IconName::SunMedium, t("Luma Range", "亮度范围"), cx))
         .child(field(t("Shadow Falloff", "阴影衰减"), "lo", |r| r.low_outer, |r, v| r.low_outer = v.min(r.low_inner)))
         .child(field(t("Shadows", "阴影"), "li", |r| r.low_inner, |r, v| r.low_inner = v.clamp(r.low_outer, r.high_inner)))
         .child(field(t("Highlights", "高光"), "hi", |r| r.high_inner, |r, v| r.high_inner = v.clamp(r.low_inner, r.high_outer)))
         .child(field(t("Highlight Falloff", "高光衰减"), "ho", |r| r.high_outer, |r, v| r.high_outer = v.max(r.high_inner)))
 }
 
-/// Restricts the mask to a hue band, as Capture One's color range masks do.
-pub(crate) fn color_range_panel(state: &Entity<AppState>, layer: &Layer, cx: &App) -> impl IntoElement + use<> {
+/// Restricts the mask to a hue band, as Capture One's color range masks do;
+/// shown in the mask panel while the limit is on.
+fn color_range_fields(state: &Entity<AppState>, layer: &Layer, cx: &App) -> impl IntoElement + use<> {
     let id = layer.id;
     let range = layer.mask.color_range.clone();
     let off = range.is_none();
-    let st = state.clone();
     let field = |label: &'static str, key: &'static str, min: f32, max: f32, get: fn(&ColorRange) -> f32, set: fn(&mut ColorRange, f32)| {
         let binding = crate::state::Binding::new(
             move |a: &AdjustmentSet| a.layers.iter().find(|l| l.id == id).and_then(|l| l.mask.color_range.as_ref()).map(get).unwrap_or_default(),
@@ -359,11 +444,8 @@ pub(crate) fn color_range_panel(state: &Entity<AppState>, layer: &Layer, cx: &Ap
         );
         param(state, format!("mcr-{key}-{id}"), label, binding, min, max, cx).disabled(off)
     };
-    ToolPanel::new(state, "mask-color", t("Color Range", "颜色范围"))
-        .modified(range.is_some())
-        .child(switch_row(format!("mcr-on-{id}"), t("Restrict mask to a color range", "按颜色范围限制蒙版"), range.is_some(), move |v, _, cx| {
-            st.update(cx, |s, cx| s.edit_layer(t("Color range", "颜色范围"), id, false, |l| l.mask.color_range = v.then(ColorRange::default), cx))
-        }, cx))
+    v_flex()
+        .child(sub_head(IconName::Pipette, t("Color Range", "颜色范围"), cx))
         .when_some(range, |d, r| d.child(div().px_3().pb_1().child(crate::tools::color::hue_range_bar(&r, cx))))
         .child(field(t("Center", "中心"), "hue", 0.0, 360.0, |r| r.hue, |r, v| r.hue = v).unit("°").track(Track::Gradient(crate::tools::color::hue_stops())))
         .child(field(t("Range", "范围"), "w", 5.0, 180.0, |r| r.width, |r, v| r.width = v).unit("°").default_value(40.0))
@@ -371,7 +453,15 @@ pub(crate) fn color_range_panel(state: &Entity<AppState>, layer: &Layer, cx: &Ap
         .child(field(t("Min. Saturation", "最低饱和度"), "ms", 0.0, 1.0, |r| r.min_saturation, |r, v| r.min_saturation = v).decimals(2))
 }
 
-pub(crate) fn brush_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
+/// A small heading inside the mask panel for the sliders of one limit.
+fn sub_head(icon: IconName, label: &'static str, cx: &App) -> impl IntoElement + use<> {
+    let p = pal(cx).clone();
+    h_flex().px_3().pt_2().pb_0p5().gap_1().text_xs().text_color(p.text_muted).child(Icon::new(icon).xsmall()).child(label)
+}
+
+/// Brush size, hardness, opacity and flow, shown under the mask tools while
+/// the brush or the eraser is in hand.
+fn brush_settings(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
     let pr = state.read(cx).prefs.panels.clone();
     let slider = |id: &'static str, label: &'static str, value: f32, min: f32, max: f32, default: f32, unit: &'static str, f: fn(&mut crate::state::PanelPrefs, f32)| {
         let st = state.clone();
@@ -383,7 +473,8 @@ pub(crate) fn brush_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElemen
         })
     };
     let st = state.clone();
-    ToolPanel::new(state, "brush", t("Brush Settings", "画笔设置"))
+    v_flex()
+        .pb_1()
         .child(slider("brush-size", t("Size", "大小"), pr.brush_size * 100.0, 0.5, 40.0, 5.0, "%", |p, v| p.brush_size = v / 100.0).decimals(1))
         .child(slider("brush-hard", t("Hardness", "硬度"), pr.brush_hardness, 0.0, 100.0, 50.0, "", |p, v| p.brush_hardness = v))
         .child(slider("brush-opacity", t("Opacity", "不透明度"), pr.brush_opacity, 1.0, 100.0, 100.0, "%", |p, v| p.brush_opacity = v))

@@ -46,7 +46,7 @@ pub use editor::{Edit, EditorState};
 pub use settings::*;
 pub use settings_state::SettingsState;
 pub use stage::Stage;
-pub use source::Source;
+pub use source::{LibraryOrigin, LibraryType, Source};
 pub use arrange::{Arrangement, Stack};
 pub use speed::{SpeedEdit, SpeedParam};
 pub use cull::Cull;
@@ -98,7 +98,7 @@ mod grid_step_tests {
 }
 
 pub mod open {
-    pub use super::source::{create_catalog, create_session, demo, display_name, is_catalog, open, requests};
+    pub use super::source::{classify, classify_cached, create_catalog, create_session, demo, display_name, open, requests};
 }
 
 use crate::i18n::t;
@@ -609,6 +609,9 @@ pub struct AppState {
     pub thumb_failed: HashSet<ImageId>,
     /// What this window has open.
     pub source: Source,
+    /// Whether `source` is a catalog, session or folder, read once when the
+    /// window opens; see [`Self::library_type`].
+    library_kind: Option<(LibraryType, LibraryOrigin)>,
     /// The welcome screen covers the demo images until one is opened or the
     /// user chooses to look at the demo.
     pub welcome: bool,
@@ -754,8 +757,10 @@ impl AppState {
             cull: None,
             prev_cursor: CursorTool::Select,
             cursor_changed: std::time::Instant::now(),
+            library_kind: None,
         };
         let layout = this.prefs.settings.workspace.clone();
+        this.library_kind = this.read_library_type();
         this.load_layout(&layout);
         this.load_arrangement();
         this.prefs.view.viewer_gray = this.prefs.settings.viewer_gray;
@@ -970,6 +975,18 @@ impl AppState {
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.library.selection = self.visible_images().iter().map(|i| i.id).collect();
         cx.notify();
+    }
+
+    /// Replaces the selection, as a drag across the grid does. An empty one
+    /// falls back to the current image, so batch actions always have a target.
+    pub fn set_selection(&mut self, mut ids: std::collections::BTreeSet<ImageId>, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            ids.extend(self.library.current);
+        }
+        if self.library.selection != ids {
+            self.library.selection = ids;
+            cx.notify();
+        }
     }
 
     pub fn set_rating(&mut self, rating: i8, cx: &mut Context<Self>) {

@@ -253,8 +253,16 @@ impl Workspace {
         state.read(cx).workspace_list().into_iter().map(|w| w.name).collect()
     }
 
+    /// "Session · D:/Shoots/Wedding": the menu says what each recent item is.
     fn recent_names(state: &Entity<AppState>, cx: &App) -> Vec<String> {
-        state.read(cx).prefs.settings.recent.iter().map(|p| p.display().to_string()).collect()
+        state
+            .read(cx)
+            .prefs
+            .settings
+            .recent
+            .iter()
+            .map(|p| format!("{} · {}", crate::state::open::classify(p).0.label(), p.display()))
+            .collect()
     }
 
     fn with_state(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppState, &mut Context<AppState>)) {
@@ -278,17 +286,54 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            let _ = this.update(cx, |this, cx| this.spawn_window(path, !folder, cx));
+            let _ = this.update(cx, |this, cx| this.spawn_window(path, cx));
+        })
+        .detach();
+    }
+
+    /// Asks for a folder, makes it an Aurora Session (Capture · Selects ·
+    /// Output · Trash) or Catalog, and opens it in a new window.
+    fn create_library(&mut self, session: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.read(cx).source == Source::Demo {
+            super::welcome::prompt_and_create(self.state.clone(), session, window.window_handle(), cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(if session { t("Choose Session Folder", "选择会话文件夹") } else { t("Choose Catalog Folder", "选择目录文件夹") }.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let target = path.clone();
+            // Only the library's database and folders are made here; the new
+            // window scans the photos with its own engine.
+            let made = cx
+                .background_spawn(async move {
+                    if session {
+                        aurora_engine::AuroraDb::create_session(&target, None).map(drop)
+                    } else {
+                        aurora_engine::AuroraDb::create_catalog(&target, None).map(drop)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match made {
+                Ok(()) => this.spawn_window(path, cx),
+                Err(e) => this.with_state(cx, |s, cx| s.notify(format!("{}: {e}", t("Cannot create", "无法创建")), cx)),
+            });
         })
         .detach();
     }
 
     /// Opens `path` in a new Aurora process, so each catalog keeps its own engine.
-    fn spawn_window(&mut self, path: std::path::PathBuf, catalog: bool, cx: &mut Context<Self>) {
+    fn spawn_window(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         let spawned = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(&path).spawn());
+        let foreign = crate::state::open::classify(&path).1 != crate::state::LibraryOrigin::Aurora;
         self.state.update(cx, |s, cx| match spawned {
             Ok(_) => {
-                let note = if catalog { format!(" · {}", crate::contract::C1_CATALOG.note().unwrap_or_default()) } else { String::new() };
+                let note = if foreign { format!(" · {}", crate::contract::C1_CATALOG.note().unwrap_or_default()) } else { String::new() };
                 s.prefs.settings.remember(&path);
                 s.notify(format!("{} {}{note}", t("Opening", "正在打开"), path.display()), cx)
             }
@@ -314,12 +359,14 @@ impl Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_in_new_window(true, window, cx)))
             .on_action(cx.listener(|this, _: &OpenCatalog, window, cx| this.open_in_new_window(false, window, cx)))
+            .on_action(cx.listener(|this, _: &NewSession, window, cx| this.create_library(true, window, cx)))
+            .on_action(cx.listener(|this, _: &NewCatalog, window, cx| this.create_library(false, window, cx)))
             .on_action(cx.listener(|this, a: &OpenRecent, window, cx| {
                 let Some(path) = this.state.read(cx).prefs.settings.recent.get(a.0).cloned() else { return };
                 if this.state.read(cx).source == Source::Demo {
                     super::welcome::open_path(this.state.clone(), path, window.window_handle(), cx);
                 } else {
-                    this.spawn_window(path, false, cx);
+                    this.spawn_window(path, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| super::prefs::open_shortcuts(&this.state, window, cx)))
@@ -337,10 +384,7 @@ impl Workspace {
         if self.state.read(cx).importing {
             return el;
         }
-        el.on_action(cx.listener(|this, _: &NewSession, _, cx| {
-                this.with_state(cx, |s, cx| s.notify(crate::contract::SESSIONS.note().unwrap_or_default(), cx))
-            }))
-            .on_action(cx.listener(|this, _: &SyncXmp, _, cx| {
+        el.on_action(cx.listener(|this, _: &SyncXmp, _, cx| {
                 this.with_state(cx, |s, cx| s.notify(crate::contract::SESSIONS.note().unwrap_or_default(), cx))
             }))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.with_state(cx, |s, cx| s.undo(cx))))

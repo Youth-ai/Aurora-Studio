@@ -7,7 +7,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
@@ -78,7 +78,8 @@ impl Shape {
     fn of(g: &NodeGraph, n: &GraphNode, c: [f32; 2]) -> Self {
         let inputs = g.input_count(n.id);
         let (w, h) = match n.kind {
-            NodeKind::Layer => (78.0, 44.0),
+            // Small: the number and the mask's symbols; the name sits under it.
+            NodeKind::Layer => (58.0, 30.0),
             NodeKind::Input | NodeKind::Output => (54.0, 26.0),
             NodeKind::Parallel | NodeKind::LayerMixer => (28.0, (inputs as f32 * PORT_GAP + 4.0).max(30.0)),
         };
@@ -350,41 +351,67 @@ fn node_body(
                 LayerKind::Clone => IconName::Stamp,
                 LayerKind::Fill => IconName::PaintBucket,
             };
-            let masked = !layer.mask.shapes.is_empty();
+            let marks = super::node_summary::mask_marks(&layer.mask);
             let graded = layer.adjustments != Default::default();
+            let tip = format!(
+                "{}\n{}: {}\n{}: {}",
+                layer.name,
+                t("Mask", "蒙版"),
+                super::node_summary::mask_line(&layer.mask),
+                t("Adjusts", "调整"),
+                super::node_summary::effect_line(&layer)
+            );
             let _ = g;
-            base.rounded(px(6.0))
-                .overflow_hidden()
-                .when(!layer.enabled || !live, |d| d.opacity(0.45))
+            let dim = !layer.enabled || !live;
+            let fg = if selected { p.accent } else { p.text_muted };
+            base.id(SharedString::from(format!("node-layer-{}", n.id)))
+                .rounded(px(6.0))
+                .when(dim, |d| d.opacity(0.45))
                 .when(!live, |d| d.border_color(p.text_subtle))
                 .child(
                     // The grade strip: lit once the node changes the image.
-                    div().absolute().top_0().left_0().right_0().h(px(3.0)).bg(if graded && layer.enabled { p.accent } else { p.well }),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(4.0))
+                        .right(px(4.0))
+                        .h(px(2.0))
+                        .rounded_b(px(1.0))
+                        .bg(if graded && layer.enabled { p.accent } else { p.well }),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .size_full()
-                        .pt(px(4.0))
-                        .px(px(6.0))
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .gap(px(1.0))
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(if selected { p.accent } else { p.text_muted })
-                                .child(number.map(|i| format!("{:02}", i)).unwrap_or_else(|| "—".into()))
-                                .child(div().flex_1())
-                                .when(masked, |d| d.child(Icon::new(if layer.mask.invert { IconName::CircleDashed } else { IconName::CircleDot }).xsmall()))
-                                .when(!layer.enabled, |d| d.child(Icon::new(IconName::PowerOff).xsmall()))
-                                .child(Icon::new(icon).xsmall()),
-                        )
-                        .when(xf.zoom > 0.6, |d| {
-                            d.child(div().text_xs().text_color(if layer.enabled { p.text } else { p.text_subtle }).truncate().child(layer.name.clone()))
-                        }),
+                        .px(px(5.0))
+                        .gap(px(3.0))
+                        .text_xs()
+                        .text_color(fg)
+                        .child(number.map(|i| format!("{:02}", i)).unwrap_or_else(|| "—".into()))
+                        .child(div().flex_1())
+                        // What the mask selects: a person, the sky, a brush… Two
+                        // symbols at most; a retouch node shows its tool instead.
+                        .when(layer.kind != LayerKind::Adjustment || marks.is_empty(), |d| d.child(Icon::new(icon).xsmall()))
+                        .when(layer.kind == LayerKind::Adjustment, |d| {
+                            d.children(marks.iter().take(2).map(|m| Icon::new(m.icon).xsmall().text_color(if m.subtract { p.danger } else { fg })))
+                        })
+                        .when(!layer.enabled, |d| d.child(Icon::new(IconName::PowerOff).xsmall())),
                 )
+                .when(xf.zoom > 0.6, |d| {
+                    // The name under the node, clear of the wires that meet its sides.
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(h + 2.0))
+                            .left(px(-12.0))
+                            .w(px(w + 24.0))
+                            .text_center()
+                            .truncate()
+                            .text_size(px(10.0))
+                            .text_color(if selected { p.text } else { p.text_subtle })
+                            .child(layer.name.clone()),
+                    )
+                })
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .into_any_element()
         }
     }
@@ -676,11 +703,14 @@ pub fn toolbar(state: &Entity<AppState>, docked: bool, cx: &App) -> impl IntoEle
         .child(kinds)
         .child(div().flex_1())
         .child(
+            // The graph opens wide under the viewer; the panel keeps the list.
             Button::new("node-dock")
                 .xsmall()
                 .ghost()
-                .icon(Icon::new(if docked { IconName::PanelBottom } else { IconName::Maximize }))
-                .tooltip(if docked { t("Back to the Nodes tab (Ctrl+Shift+N)", "放回节点页（Ctrl+Shift+N）") } else { t("Dock under the viewer (Ctrl+Shift+N)", "停靠到查看器下方（Ctrl+Shift+N）") })
+                .selected(docked)
+                .icon(Icon::new(IconName::Workflow))
+                .label(t("Graph", "节点图"))
+                .tooltip(if docked { t("Close the node graph (Ctrl+Shift+N)", "收起节点图（Ctrl+Shift+N）") } else { t("Open the node graph under the viewer (Ctrl+Shift+N)", "在查看器下方展开节点图（Ctrl+Shift+N）") })
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(actions::ToggleNodeDock), cx)),
         )
         .text_color(p.text_muted)

@@ -16,7 +16,7 @@ use aurora_engine::*;
 
 use crate::i18n::t;
 use crate::motion;
-use crate::state::{AppState, CollNode};
+use crate::state::{AppState, CollNode, LibraryOrigin, LibraryType};
 use crate::ui::collections::{DraggedImages, rename, smart_rules};
 use crate::theme::{hex, pal};
 use crate::widgets::*;
@@ -230,6 +230,11 @@ fn collections_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App
         matches!(c.kind, CollectionKind::AllImages | CollectionKind::RecentImports | CollectionKind::RecentCaptures | CollectionKind::Trash)
     };
     let section = |label: &'static str| div().px_3().pt_2().pb_1().text_xs().text_color(p.text_subtle).child(label);
+    let builtin_title = match state.read(cx).library_type().map(|(k, _)| k) {
+        Some(LibraryType::Session) => t("Session Collections", "会话集合"),
+        Some(LibraryType::Folder) => t("Folder Collections", "文件夹集合"),
+        _ => t("Catalog Collections", "目录集合"),
+    };
     let catalog: Vec<AnyElement> = roots.iter().filter(|c| is_catalog(c)).map(|c| node(state, c, 0, window, cx)).collect();
     let user: Vec<AnyElement> = roots.iter().filter(|c| !is_catalog(c) && c.kind != CollectionKind::Folder).map(|c| node(state, c, 0, window, cx)).collect();
     let folders: Vec<AnyElement> = roots.iter().filter(|c| c.kind == CollectionKind::Folder).map(|c| node(state, c, 0, window, cx)).collect();
@@ -264,7 +269,7 @@ fn collections_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App
             window.dispatch_action(Box::new(crate::actions::Import), cx)
         }))
         .child(div().px_2().pb_1().child(switcher))
-        .child(section(t("Catalog Collections", "目录集合")))
+        .child(section(builtin_title))
         .children(catalog)
         .child(h_flex().pr_2().child(div().flex_1().child(section(t("User Collections", "用户集合")))).child(new_menu))
         .children(user)
@@ -273,54 +278,139 @@ fn collections_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App
         .children(folders)
 }
 
-/// Row at the top of the Library panel: current library plus a menu to open another.
+/// The colour that tells the three kinds of library apart wherever they are listed.
+pub(crate) fn library_tint(kind: LibraryType, cx: &App) -> gpui_kit::Hsla {
+    let p = pal(cx);
+    match kind {
+        LibraryType::Catalog => p.accent,
+        LibraryType::Session => p.success,
+        LibraryType::Folder => p.text_muted,
+    }
+}
+
+/// A small tag naming the library's kind: "Session", "Catalog · Capture One".
+pub(crate) fn library_chip(kind: LibraryType, origin: LibraryOrigin, cx: &App) -> impl IntoElement + use<> {
+    let tint = library_tint(kind, cx);
+    let label = match origin.note() {
+        Some(app) => format!("{} · {app}", kind.label()),
+        None => kind.label().to_string(),
+    };
+    h_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .px_1p5()
+        .h(px(18.0))
+        .rounded(px(4.0))
+        .bg(tint.opacity(0.16))
+        .text_size(px(10.0))
+        .text_color(tint)
+        .child(Icon::new(kind.icon()).size(px(11.0)))
+        .child(label)
+}
+
+/// Top of the Library panel: what is open (its kind, name and place) and a
+/// menu that lists the recent catalogs, sessions and folders apart, with the
+/// commands to make or open each kind.
 fn library_switcher(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
     let p = pal(cx).clone();
     let s = state.read(cx);
     let current = s.source.path().map(|p| p.to_path_buf());
+    let kind = s.library_type();
     let (name, parent): (String, String) = match &current {
-        Some(path) => (
-            crate::state::open::display_name(path),
-            path.parent().map(|d| d.display().to_string()).unwrap_or_default(),
-        ),
-        None => (t("Demo", "演示").to_string(), String::new()),
+        Some(path) => (crate::state::open::display_name(path), path.parent().map(|d| d.display().to_string()).unwrap_or_default()),
+        None => (t("Demo images", "演示图像").to_string(), t("Generated examples, nothing on disk", "程序生成的示例，不在磁盘上").to_string()),
     };
-    let icon = if matches!(s.source, crate::state::Source::Catalog(_)) { IconName::Library } else { IconName::FolderOpen };
     let recent: Vec<(usize, std::path::PathBuf)> =
-        s.prefs.settings.recent.iter().cloned().enumerate().filter(|(_, r)| Some(r) != current.as_ref()).take(10).collect();
+        s.prefs.settings.recent.iter().cloned().enumerate().filter(|(_, r)| Some(r) != current.as_ref()).take(12).collect();
+    let (tile_icon, tint) = match kind {
+        Some((k, _)) => (k.icon(), library_tint(k, cx)),
+        None => (IconName::Sparkles, p.text_subtle),
+    };
     Button::new("library-switch")
         .ghost()
         .w_full()
-        .h(px(28.0))
-        .tooltip(t("Switch library — opens in a new window", "切换图库（在新窗口中打开）"))
+        .h(px(40.0))
+        .tooltip(t("Switch catalog, session or folder · opens in a new window", "切换目录、会话或文件夹（在新窗口中打开）"))
         .child(
             h_flex()
                 .w_full()
                 .gap_2()
                 .items_center()
-                .child(Icon::new(icon).small().text_color(p.text_subtle))
-                .child(div().text_sm().text_color(p.text).child(name))
-                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(p.text_subtle).child(parent))
+                .child(div().size(px(26.0)).flex_shrink_0().rounded(px(6.0)).bg(tint.opacity(0.16)).flex().items_center().justify_center().child(Icon::new(tile_icon).small().text_color(tint)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_start()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().text_color(p.text).child(name))
+                                .when_some(kind, |d, (k, o)| d.child(library_chip(k, o, cx))),
+                        )
+                        .child(div().w_full().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(p.text_subtle).child(parent)),
+                )
                 .child(Icon::new(IconName::ChevronDown).xsmall().text_color(p.text_subtle)),
         )
-        .dropdown_menu(move |mut menu, _, _| {
-            if !recent.is_empty() {
-                menu = menu.label(t("Recent", "最近打开"));
-                for (i, path) in &recent {
-                    let i = *i;
-                    let label = crate::state::open::display_name(path);
+        .dropdown_menu(move |mut menu, _, cx| {
+            menu = menu.min_w(px(300.0)).max_h(px(520.0)).scrollable(true);
+            // Read each recent item's kind when the menu opens, not every frame.
+            let typed: Vec<(usize, std::path::PathBuf, LibraryType, LibraryOrigin)> =
+                recent.iter().map(|(i, path)| { let (k, o) = crate::state::open::classify(path); (*i, path.clone(), k, o) }).collect();
+            let p = pal(cx).clone();
+            for kind in LibraryType::ALL {
+                let rows: Vec<_> = typed.iter().filter(|(.., k, _)| *k == kind).cloned().collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                menu = menu.label(match kind {
+                    LibraryType::Catalog => t("Recent catalogs", "最近的目录"),
+                    LibraryType::Session => t("Recent sessions", "最近的会话"),
+                    LibraryType::Folder => t("Recent folders", "最近的文件夹"),
+                });
+                for (i, path, k, origin) in rows {
                     let exists = path.exists();
-                    menu = menu.item(PopupMenuItem::new(label).disabled(!exists).on_click(move |_, window, cx| {
-                        window.dispatch_action(Box::new(crate::actions::OpenRecent(i)), cx)
-                    }));
+                    let name = crate::state::open::display_name(&path);
+                    let place = if exists { path.parent().map(|d| d.display().to_string()).unwrap_or_default() } else { t("Not found", "已不存在").to_string() };
+                    let (text, subtle, tint) = (p.text, p.text_subtle, library_tint(k, cx));
+                    let note = origin.note();
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            h_flex()
+                                .gap_2()
+                                .py_0p5()
+                                .child(Icon::new(k.icon()).small().text_color(if exists { tint } else { subtle }))
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .child(div().text_sm().text_color(if exists { text } else { subtle }).child(name.clone()))
+                                                .when_some(note, |d, n| d.child(div().text_size(px(10.0)).text_color(subtle).child(n))),
+                                        )
+                                        .child(div().max_w(px(260.0)).overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(subtle).child(place.clone())),
+                                )
+                        })
+                        .disabled(!exists)
+                        .on_click(move |_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenRecent(i)), cx)),
+                    );
                 }
                 menu = menu.separator();
             }
-            menu.item(PopupMenuItem::new(t("Open Folder…", "打开文件夹…")).on_click(|_, window, cx| {
-                window.dispatch_action(Box::new(crate::actions::OpenFolder), cx)
+            menu.item(PopupMenuItem::new(t("New Catalog…", "新建目录…")).icon(Icon::new(IconName::Database)).on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::NewCatalog), cx)
             }))
-            .item(PopupMenuItem::new(t("Open Capture One Catalog…", "打开 Capture One 目录…")).on_click(|_, window, cx| {
+            .item(PopupMenuItem::new(t("New Session…", "新建会话…")).icon(Icon::new(IconName::Film)).on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::NewSession), cx)
+            }))
+            .separator()
+            .item(PopupMenuItem::new(t("Open Catalog or Session…", "打开目录或会话…")).icon(Icon::new(IconName::Library)).on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(crate::actions::OpenCatalog), cx)
+            }))
+            .item(PopupMenuItem::new(t("Open Folder…", "打开文件夹…")).icon(Icon::new(IconName::FolderOpen)).on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::actions::OpenFolder), cx)
             }))
         })
         .into_any_element()
@@ -425,19 +515,26 @@ fn catalog_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<>
     let edited = s.library.images.iter().filter(|i| i.has_adjustments).count();
     let bytes: u64 = s.library.images.iter().map(|i| i.file_size).sum();
     let picked = s.library.images.iter().filter(|i| i.rating >= 4).count();
-    let profile = s.engine.library_profile();
-    let mode_label = match profile.as_ref().map(|pr| pr.kind) {
-        Some(LibraryKind::Session) => t("Session", "会话"),
-        Some(LibraryKind::Catalog) => t("Catalog", "图库目录"),
-        Some(LibraryKind::Folder) => t("Folder", "文件夹"),
-        None => t("Not saved", "未保存"),
+    let kind = s.library_type();
+    let mode_label = match kind {
+        Some((k, o)) => match o.note() {
+            Some(app) => format!("{} · {app}", k.label()),
+            None => k.label().to_string(),
+        },
+        None => t("Demo, not saved", "演示，不保存").to_string(),
     };
-    let is_session = profile.as_ref().is_some_and(|pr| pr.kind == LibraryKind::Session);
+    let is_session = kind.is_some_and(|(k, o)| k == LibraryType::Session && o == LibraryOrigin::Aurora);
+    let title = match kind.map(|(k, _)| k) {
+        Some(LibraryType::Session) => t("Session Info", "会话信息"),
+        Some(LibraryType::Folder) => t("Folder Info", "文件夹信息"),
+        _ => t("Catalog Info", "目录信息"),
+    };
     let has_selection = !s.library.selection.is_empty();
     let (st_selects, st_trash) = (state.clone(), state.clone());
     let line = |k: &'static str, v: String| h_flex().px_3().h(px(20.0)).text_xs().child(div().flex_1().text_color(p.text_subtle).child(k)).child(div().text_color(p.text_muted).child(v));
-    ToolPanel::new(state, "catalog", t("Catalog", "目录"))
-        .child(line(t("Type", "类型"), mode_label.to_string()))
+    ToolPanel::new(state, "catalog", title)
+        .child(line(t("Type", "类型"), mode_label))
+        .when_some(kind, |panel, (k, _)| panel.child(div().px_3().pb_1().text_xs().text_color(p.text_disabled).child(k.hint())))
         .child(line(t("Collection", "当前集合"), s.library.active_collection_name.to_string()))
         .child(line(t("Images", "图像"), format!("{total}")))
         .child(line(t("Edited", "已编辑"), format!("{edited}")))
