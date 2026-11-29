@@ -546,43 +546,64 @@ CANDIDATE_COUNT=0
 CANDIDATE_COUNT_KNOWN=0
 if [ -n "$CANDIDATES_SOURCE" ]; then
     [ -f "$CANDIDATES_SOURCE" ] || fail "--candidates-source not found: $CANDIDATES_SOURCE"
-    if grep -q '^[[:space:]]*\[' "$CANDIDATES_SOURCE" || grep -q '"candidates"' "$CANDIDATES_SOURCE"; then
-        CANDIDATE_STATE='included'
-        # 'command -v python3' is not enough: on Windows the Microsoft Store
-        # app-execution alias satisfies it but exits non-zero, so a plain
-        # '|| printf 0' would silently turn a real export into 0 records.
-        # Only accept a plain non-negative integer from a Python that actually
-        # ran; otherwise report the count as unknown rather than inventing 0.
-        candidate_python=''
-        for candidate in python3 python; do
-            if command -v "$candidate" >/dev/null 2>&1 \
-                && "$candidate" -c 'import sys' >/dev/null 2>&1; then
-                candidate_python="$candidate"
-                break
-            fi
-        done
-        if [ -n "$candidate_python" ]; then
-            candidate_value="$("$candidate_python" - "$CANDIDATES_SOURCE" <<'PY' 2>/dev/null || printf ''
+    CANDIDATE_STATE='included'
+    # 'command -v python3' is not enough: on Windows the Microsoft Store
+    # app-execution alias satisfies it but exits non-zero, so a plain
+    # '|| printf 0' would silently turn a real export into 0 records.
+    # Only accept a plain non-negative integer from a Python that actually
+    # ran; otherwise report the count as unknown rather than inventing 0.
+    candidate_python=''
+    for candidate in python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1 \
+            && "$candidate" -c 'import sys' >/dev/null 2>&1; then
+            candidate_python="$candidate"
+            break
+        fi
+    done
+    if [ -n "$candidate_python" ]; then
+        # The Python probe is the single source of truth for both shape and
+        # count, so the old grep pre-filter is gone: it rejected a valid export
+        # that starts with a UTF-8 BOM and accepted files whose 'candidates'
+        # token appeared in a comment or a string. Exit codes mirror the
+        # PowerShell script: 0 = counted, 3 = a 'candidates' key that is not a
+        # list (count unknown), 4 = unreadable or invalid JSON, 5 = neither an
+        # array nor an object with a 'candidates' key.
+        candidate_out="$("$candidate_python" - "$CANDIDATES_SOURCE" <<'PY' 2>/dev/null
 import json, sys
-with open(sys.argv[1], 'r', encoding='utf-8') as handle:
-    data = json.load(handle)
-items = data if isinstance(data, list) else data.get('candidates')
-# A missing or non-list 'candidates' value is not an empty registry: print
-# nothing so the shell reports the count as unknown instead of inventing 0.
+# utf-8-sig accepts a byte-order mark as well as plain UTF-8, matching the
+# PowerShell reader, so a BOM does not turn a real export into 'unknown'.
+try:
+    with open(sys.argv[1], 'r', encoding='utf-8-sig') as handle:
+        data = json.load(handle)
+except (OSError, ValueError):
+    raise SystemExit(4)
+if isinstance(data, list):
+    print(len(data))
+    raise SystemExit(0)
+if not isinstance(data, dict) or 'candidates' not in data:
+    raise SystemExit(5)
+items = data['candidates']
+# A non-list 'candidates' value is not an empty registry. Say so explicitly
+# instead of inventing 0 records.
 if not isinstance(items, list):
-    raise SystemExit(2)
+    raise SystemExit(3)
 print(len(items))
 PY
-)"
-            case "$candidate_value" in
-                ''|*[!0-9]*) warn 'the candidate export could not be parsed: the record count is reported as unknown' ;;
-                *) CANDIDATE_COUNT="$candidate_value"; CANDIDATE_COUNT_KNOWN=1 ;;
-            esac
-        else
-            warn 'no working Python interpreter was found: the candidate record count is reported as unknown'
-        fi
+)" && candidate_rc=0 || candidate_rc=$?
+        # The exit code is checked before the digits so a broken export is never
+        # mistaken for a number and never read as 0 records.
+        case "$candidate_rc" in
+            0) case "$candidate_out" in
+                   ''|*[!0-9]*) warn 'the candidate export could not be parsed: the record count is reported as unknown' ;;
+                   *) CANDIDATE_COUNT="$candidate_out"; CANDIDATE_COUNT_KNOWN=1 ;;
+               esac ;;
+            3) warn 'the candidate export has no candidates array: the record count is reported as unknown' ;;
+            4) fail "--candidates-source is not valid JSON: $CANDIDATES_SOURCE" ;;
+            5) fail "--candidates-source must be a JSON array or an object with a 'candidates' array: $CANDIDATES_SOURCE" ;;
+            *) warn 'the candidate export could not be read: the record count is reported as unknown' ;;
+        esac
     else
-        fail "--candidates-source must be a JSON array or an object with a 'candidates' array: $CANDIDATES_SOURCE"
+        warn 'no working Python interpreter was found: the candidate record count is reported as unknown'
     fi
 fi
 
@@ -820,7 +841,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     done
     printf '\n'
     if [ "$CANDIDATE_STATE" = included ] && [ "$CANDIDATE_COUNT_KNOWN" -eq 0 ]; then
-        printf '  candidates/             INCLUDED  record count unknown (no working Python) from %s\n' "$CANDIDATES_SOURCE"
+        printf '  candidates/             INCLUDED  record count unknown (see the warning above) from %s\n' "$CANDIDATES_SOURCE"
     elif [ "$CANDIDATE_STATE" = included ]; then
         printf '  candidates/             INCLUDED  %s candidate record(s) from %s\n' "$CANDIDATE_COUNT" "$CANDIDATES_SOURCE"
     else

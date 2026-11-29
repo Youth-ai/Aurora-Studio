@@ -1007,6 +1007,7 @@ if ($DotAapeSource) {
 
 $candidateParsed = $null
 $candidateCount = 0
+$candidateCountKnown = $true
 $candidateState = 'reserved'
 if ($CandidatesSource) {
     if (-not (Test-Path -LiteralPath $CandidatesSource -PathType Leaf)) {
@@ -1020,12 +1021,22 @@ if ($CandidatesSource) {
     if ($candidateParsed -is [System.Array]) {
         $candidateCount = @($candidateParsed).Count
     } elseif ($candidateParsed.PSObject.Properties.Name -contains 'candidates') {
-        $candidateCount = @($candidateParsed.candidates).Count
+        # A non-array value such as 5, null, "x" or a JSON object is not an empty
+        # registry, and '@(...).Count' would happily report any of them as 1. The
+        # count is unknown in that case: report null rather than invent a number.
+        $candidateValue = $candidateParsed.candidates
+        if ($candidateValue -is [System.Array]) {
+            $candidateCount = @($candidateValue).Count
+        } else {
+            $candidateCountKnown = $false
+            Write-Warning 'the candidate export has no candidates array: the record count is reported as unknown'
+        }
     } else {
         throw "-CandidatesSource must be a JSON array or an object with a 'candidates' array"
     }
     $candidateState = 'included'
 }
+$candidateCountLabel = if ($candidateCountKnown) { "$candidateCount record(s)" } else { 'record count unknown' }
 
 # Generate and hash every asset in memory, even for a dry run, so the dry run
 # exercises the same deterministic byte path as a real packaging run.
@@ -1080,7 +1091,7 @@ if ($DryRun) {
     }
     Write-Host ''
     if ($candidateState -eq 'included') {
-        Write-Host ("  candidates/             INCLUDED  {0} candidate record(s) from {1}" -f $candidateCount, $CandidatesSource)
+        Write-Host ("  candidates/             INCLUDED  {0} from {1}" -f $candidateCountLabel, $CandidatesSource)
     } else {
         Write-Host '  candidates/             RESERVED  no export supplied; pass -CandidatesSource <json>'
     }
@@ -1501,7 +1512,7 @@ $manifest = [ordered]@{
     }
     candidates = [ordered]@{
         status = $candidateState
-        count = $candidateCount
+        count = $(if ($candidateCountKnown) { $candidateCount } else { $null })
         file = $candidateManifestPath
     }
     components = $components.ToArray() + $toolComponents.ToArray()
@@ -1539,7 +1550,7 @@ Write-Host ("  target      : {0} ({1})" -f $Target, $definition.Triple)
 Write-Host ("  version     : {0}" -f $Version)
 Write-Host ("  git         : {0} (dirty files: {1})" -f $gitInfo.Sha, $gitInfo.Dirty)
 Write-Host ("  files       : {0} (SHA256SUMS.txt covers the manifest too)" -f $fileCount)
-Write-Host ("  candidates  : {0} ({1} record(s))" -f $candidateState, $candidateCount)
+Write-Host ("  candidates  : {0} ({1})" -f $candidateState, $candidateCountLabel)
 Write-Host '  autotune    : reserved slot'
 Write-Host ("  dot-aape    : {0} (contract {1})" -f $dotAapeState, $contractFacts.Version)
 Write-Host ("  kernels     : {0} checked-in source(s) hashed" -f $kernelHashes.Count)
