@@ -1,0 +1,10 @@
+[package]
+name = "aurora-performance-contracts"
+description = "Aurora Studio's AAPE performance contracts: hardware capability, runtime pressure, resource budget, workload, execution policy and dispatch receipts. Dependency-light so engine, portrait, app and Dot share one vocabulary."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

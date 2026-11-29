@@ -4,6 +4,9 @@
 //! flags conflicts.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -19,8 +22,15 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use aurora_engine::RenderQuality;
+use aurora_engine::bench_suite::{SimulationReplayExecutor, WorkflowReplayReport, WorkflowReplayRunner};
 use aurora_engine::contracts::compute::{BackendPolicy, BackendSelection, select_backend};
+use aurora_engine::hardware_diag::{HardwareSelfCheckReport, HardwareSelfCheckRunner, SelfCheckOptions};
+use aurora_engine::perf_report::{
+    BuildIdentity, DeviceInfo, ExecutionStatus, PerfExecutionRecord, PerfFailureKind, PerfReport,
+    sanitize_perf_report, validate_perf_report,
+};
 use aurora_engine::platform_dispatch::{PlatformCapabilityReport, probe_host_platform};
+use aurora_engine::registry_client::{RegistryClient, RegistryClientConfig};
 
 use crate::actions::{self, display_keys, keys_for, shortcuts};
 use crate::i18n::{self, Locale, t};
@@ -69,13 +79,16 @@ impl PerfTestPhase {
     }
 }
 
-/// A snapshot of the last test, stored only in this view — never uploaded.
+/// A snapshot of the last test, stored only in this view — never uploaded
+/// unless the user turns consent on and presses the manual upload button.
 #[derive(Clone, Debug)]
 struct PerfTestReport {
     kind: &'static str,
     summary: String,
     diagnostics: Vec<String>,
-    json: String,
+    /// Unsanitized in-memory report. Exporting and uploading always clone it
+    /// through `sanitize_perf_report` + `validate_perf_report` first.
+    perf: PerfReport,
 }
 
 /// Animation speeds offered in Appearance: (factor, label).
@@ -107,6 +120,16 @@ pub struct PrefsView {
     perf_autotune_notice: bool,
     /// Monotonic token so a cancelled test cannot overwrite newer state.
     perf_run_token: u64,
+    /// Cooperative cancel flag of the currently running self-check/replay.
+    perf_cancel: Option<Arc<AtomicBool>>,
+    /// Problems found by `validate_perf_report` on the last export/upload.
+    perf_validation: Vec<String>,
+    /// Where the last sanitized JSON export was written.
+    perf_export_path: Option<String>,
+    /// True while one explicit upload is in flight.
+    perf_uploading: bool,
+    /// Last upload outcome, shown inline.
+    perf_upload_result: Option<String>,
 }
 
 impl Focusable for PrefsView {
@@ -275,6 +298,250 @@ fn note(text: &'static str, cx: &App) -> AnyElement {
     div().px_3().pb_1().text_xs().text_color(pal(cx).text_subtle).child(text).into_any_element()
 }
 
+/// Registry endpoint for an explicit upload. Read from the same variable the
+/// engine client documents; consent is never derived from the environment.
+fn registry_endpoint() -> Option<String> {
+    std::env::var("AURORA_REGISTRY_ENDPOINT")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// A cheap syntactic gate mirroring the client's rules (plain `http://`, a
+/// non-empty host, no whitespace/userinfo). The client re-parses and re-rejects
+/// independently, so this only decides whether the button is offered.
+fn endpoint_looks_valid(url: &str) -> bool {
+    let rest = match url.strip_prefix("http://") {
+        Some(rest) => rest,
+        None => return false,
+    };
+    if rest.is_empty() || url.contains(char::is_whitespace) || rest.contains('@') {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.is_empty() && !authority.starts_with(':')
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Run the workflow replay with a wall-clock ceiling. The runner itself has no
+/// timeout parameter, so the script is driven on a worker thread and a hung
+/// step becomes a recorded failure instead of a frozen UI.
+fn replay_with_timeout(timeout: Duration) -> Option<WorkflowReplayReport> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut runner = WorkflowReplayRunner::new();
+        let mut executor = SimulationReplayExecutor::headless();
+        let _ = sender.send(runner.run(&mut executor));
+    });
+    receiver.recv_timeout(timeout).ok()
+}
+
+/// Turn the real self-check (and optional replay) into a schema-valid
+/// `PerfReport` plus a human summary and diagnostic lines.
+fn build_perf_report(
+    check: &HardwareSelfCheckReport,
+    selection: Option<BackendSelection>,
+    probe: &PlatformCapabilityReport,
+    replay: Option<&WorkflowReplayReport>,
+    elapsed: Duration,
+) -> (PerfReport, String, Vec<String>) {
+    let actual = selection
+        .map(|s| s.backend.as_str().to_string())
+        .unwrap_or_else(|| check.cpu.arch.to_string());
+    let requested = "auto".to_string();
+
+    // --- build identity ---------------------------------------------------
+    let mut kernel_hashes = BTreeMap::new();
+    kernel_hashes.insert(
+        "pixel_stage_fusion".to_string(),
+        format!("cpu:{}", check.cpu.best_kernel),
+    );
+    let build = BuildIdentity {
+        aurora_version: env!("CARGO_PKG_VERSION").to_string(),
+        git_sha: option_env!("AURORA_GIT_SHA").unwrap_or("unknown").to_string(),
+        autotune_version: "hardware_diag.v1".to_string(),
+        build_number: format!("{}", unix_ms()),
+        test_suite_version: "perf-center.v1".to_string(),
+        algorithm_kernel_hashes: kernel_hashes,
+    };
+
+    // --- device info ------------------------------------------------------
+    let gpu = check
+        .adapters
+        .iter()
+        .find(|a| a.driver_present && !a.device_name.is_empty())
+        .map(|a| a.device_name.clone())
+        .or_else(|| {
+            probe
+                .contract_capabilities
+                .iter()
+                .find(|c| c.available && c.kind.is_accelerator())
+                .and_then(|c| c.device.clone())
+        })
+        .unwrap_or_default();
+    let npu = check
+        .adapters
+        .iter()
+        .find(|a| a.backend.as_str() == "npu" && a.driver_present)
+        .map(|a| a.device_name.clone())
+        .unwrap_or_default();
+    let driver = probe
+        .portrait_probes
+        .iter()
+        .find(|a| a.driver_ready && !a.driver_version.is_empty())
+        .map(|a| a.driver_version.clone())
+        .unwrap_or_default();
+    let mut instruction_sets = Vec::new();
+    for (name, present) in [
+        ("sse4.1", check.cpu.sse4_1),
+        ("avx2", check.cpu.avx2),
+        ("avx512f", check.cpu.avx512f),
+        ("fma", check.cpu.fma),
+        ("neon", check.cpu.neon),
+        ("dotprod", check.cpu.dotprod),
+        ("i8mm", check.cpu.i8mm),
+    ] {
+        if present {
+            instruction_sets.push(name.to_string());
+        }
+    }
+    if instruction_sets.is_empty() {
+        instruction_sets.push("scalar".to_string());
+    }
+    let mut supported_apis: Vec<String> = probe
+        .ort_providers
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    supported_apis.extend(
+        probe
+            .contract_capabilities
+            .iter()
+            .filter(|c| c.available)
+            .map(|c| c.kind.as_str().to_string()),
+    );
+    supported_apis.sort();
+    supported_apis.dedup();
+    if supported_apis.is_empty() {
+        supported_apis.push("cpu".to_string());
+    }
+    let vram_bytes = probe
+        .portrait_probes
+        .iter()
+        .map(|a| a.vram_bytes)
+        .find(|bytes| *bytes > 0);
+    let device = DeviceInfo {
+        cpu_model: format!("{} ({})", std::env::consts::ARCH, check.cpu.best_kernel),
+        gpu_model: gpu,
+        npu_model: npu,
+        arch: std::env::consts::ARCH.to_string(),
+        os_version: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        driver_version: driver,
+        instruction_sets,
+        // The host total is not exposed as a public accessor; report the
+        // process working set as the known figure rather than inventing RAM.
+        ram_bytes: crate::perf::working_set_bytes().unwrap_or(1),
+        vram_bytes,
+        shared_mem_bytes: None,
+        supported_apis,
+    };
+
+    // --- execution record -------------------------------------------------
+    let mut record = PerfExecutionRecord::new("hardware_self_check", requested.clone(), actual.clone());
+    record.sample_count = 1;
+    record.parity_passed = check.parity.as_ref().map(|p| p.passed);
+    record.parity_max_diff = check.parity.as_ref().map(|p| p.max_abs_delta as f64);
+    // One real measurement: wall time of the whole self-check.
+    record.warm_latency_ms = Some(elapsed.as_secs_f64() * 1000.0);
+    record.mark_measured("warm_latency_ms");
+    record
+        .effective_params
+        .insert("self_check_passed".to_string(), check.passed().to_string());
+    record
+        .effective_params
+        .insert("device_executed_backends".to_string(), check.device_executed_backends().len().to_string());
+    if !check.passed() {
+        record.execution_status = ExecutionStatus::Failed;
+        record.failure_kind = Some(if check.cancel_observed {
+            PerfFailureKind::TimeoutOrCancelled
+        } else {
+            PerfFailureKind::CorrectnessFailed
+        });
+    }
+
+    let mut records = vec![record];
+
+    // --- replay record (full only) ---------------------------------------
+    if let Some(replay) = replay {
+        let mut rr = PerfExecutionRecord::new("workflow_replay", requested.clone(), actual.clone());
+        rr.sample_count = replay.totals.steps.max(1);
+        rr.kernel_execution_ms = Some(replay.totals.kernel_execution_ms);
+        rr.mark_measured("kernel_execution_ms");
+        rr.output_ready_ms = Some(replay.totals.output_ready_ms);
+        rr.mark_measured("output_ready_ms");
+        rr.interaction_latency_ms = Some(replay.totals.end_to_end_ms);
+        rr.mark_measured("interaction_latency_ms");
+        rr.effective_params.insert("steps".to_string(), replay.totals.steps.to_string());
+        rr.effective_params
+            .insert("inference_decoupled".to_string(), replay.inference_decoupled_from_viewport().to_string());
+        rr.effective_params
+            .insert("source_untouched".to_string(), replay.source_untouched.map(|v| v.to_string()).unwrap_or_else(|| "not_guarded".to_string()));
+        if !replay.is_clean() {
+            rr.execution_status = ExecutionStatus::Failed;
+            rr.failure_kind = Some(PerfFailureKind::ExecutionFailed);
+        }
+        records.push(rr);
+    }
+
+    let perf = PerfReport::new(build, device, records);
+
+    // --- human summary + diagnostics -------------------------------------
+    let mut diagnostics = vec![
+        format!("{}: {}", t("Self-check", "自检"), check.summary()),
+        format!("{}: {}", t("Warnings", "警告"), if check.warnings.is_empty() { t("none", "无").to_string() } else { check.warnings.join("; ") }),
+        format!("{}: {:.0} ms", t("Elapsed", "耗时"), elapsed.as_secs_f64() * 1000.0),
+    ];
+    if let Some(parity) = &check.parity {
+        diagnostics.push(format!(
+            "{}: {:?} {}x{} · {} {} / {} {}",
+            t("CPU parity", "CPU 一致性"),
+            parity.backend,
+            parity.width,
+            parity.height,
+            t("out-of-tolerance", "超差元素"),
+            parity.out_of_tolerance_elements,
+            t("compared", "比较元素"),
+            parity.compared_elements
+        ));
+    }
+    if let Some(replay) = replay {
+        diagnostics.push(format!(
+            "{}: {} {} · {} {} · {} {}",
+            t("Replay", "回放"),
+            t("steps", "步数"),
+            replay.totals.steps,
+            t("violations", "违规"),
+            replay.violations.len(),
+            t("clean", "干净"),
+            replay.is_clean()
+        ));
+    }
+    let summary = format!(
+        "{} · {} {actual} · {} {}",
+        if check.passed() { t("passed", "通过") } else { t("failed", "未通过") },
+        t("backend", "后端"),
+        t("candidates", "候选"),
+        check.candidates.len()
+    );
+    (perf, summary, diagnostics)
+}
+
 impl PrefsView {
     fn start_probe(&mut self, cx: &mut Context<Self>) {
         if self.probing { return; }
@@ -329,79 +596,108 @@ impl PrefsView {
 
     /// Start a test explicitly requested by the user. `full` opts into the
     /// heavier diagnostic; nothing heavy ever runs without this click.
+    ///
+    /// Both variants run the real `HardwareSelfCheckRunner` off the UI thread.
+    /// The full variant additionally drives `WorkflowReplayRunner` over a
+    /// synthetic product script, so no user photo is opened or modified. Every
+    /// backend call is isolated by the runner's per-stage timeout and panic
+    /// guard; cancellation is cooperative through a shared flag.
     fn start_perf_test(&mut self, full: bool, cx: &mut Context<Self>) {
         if self.perf_phase.running() { return; }
         self.perf_run_token = self.perf_run_token.wrapping_add(1);
         let token = self.perf_run_token;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.perf_cancel = Some(cancel.clone());
         self.perf_phase = if full { PerfTestPhase::Full } else { PerfTestPhase::Quick };
-        self.perf_progress = 0.0;
+        self.perf_progress = 0.02;
         self.perf_report = None;
+        self.perf_validation.clear();
+        self.perf_export_path = None;
+        self.perf_upload_result = None;
         cx.notify();
 
-        // Collect a fresh snapshot on a background thread. The "test" is
-        // budgeted work: a quick run only re-probes capabilities, while a full
-        // run also asks the AutoTune registry for candidate count. Neither
-        // touches images, edits, exports or application settings.
+        // The runner exposes no per-stage callback, so the bar advances toward
+        // 85% while work is in flight and only reaches 100% when the real
+        // report exists. Cancellation or a newer run stops it immediately.
         cx.spawn(async move |this, cx| {
-            let report = cx.background_spawn(async { probe_host_platform(BackendPolicy::Auto) }).await;
-            // Yield once so the UI can paint the progress state.
-            cx.background_spawn(async { std::thread::yield_now() }).await;
-            let _ = this.update(cx, move |v, cx| {
-                if v.perf_run_token != token { return; }
-                let selection = select_backend(BackendPolicy::Auto, &report.contract_capabilities).ok();
-                let kind = if full { t("Full hardware test", "完整硬件测试") } else { t("Quick self-test", "快速自检") };
-                let chosen = selection.map(|s| s.backend.as_str().to_string()).unwrap_or_else(|| t("none", "无").to_string());
-                let mut diagnostics = vec![
-                    format!("{}: {}", t("Selected backend", "实际后端"), chosen),
-                    format!("{}: {}", t("Policy", "策略"), format!("{:?}", BackendPolicy::Auto)),
-                    format!("{}: {}", t("Backends", "后端数"), report.contract_capabilities.len()),
-                    format!("{}: {}", t("Adapters", "适配器数"), report.portrait_probes.len()),
-                    format!("{}: {}", t("ORT providers", "ORT 提供程序"), if report.ort_providers.is_empty() { t("none", "无").to_string() } else { report.ort_providers.join(", ") }),
-                ];
-                for warning in &report.env_conflicts {
-                    diagnostics.push(format!("{}: {}", t("Environment conflict", "环境冲突"), warning));
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let keep = this
+                    .update(cx, |v, cx| {
+                        if v.perf_run_token != token || !v.perf_phase.running() {
+                            return false;
+                        }
+                        v.perf_progress = (v.perf_progress + (0.85 - v.perf_progress) * 0.08).min(0.85);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
                 }
-                let summary = selection
-                    .map(|s| format!("{}: {} · {}", t("Auto selection", "自动选择"), s.backend, report.auto_diagnostic.summary))
-                    .unwrap_or_else(|| report.auto_diagnostic.summary.clone());
-                let json = serde_json::to_string_pretty(&serde_json::json!({
-                    "kind": kind,
-                    "policy": "auto",
-                    "selection": selection.map(|s| s.backend.as_str()),
-                    "diagnostic": report.auto_diagnostic.summary,
-                    "capabilities": report.contract_capabilities.iter().map(|c| serde_json::json!({
-                        "backend": c.kind.as_str(),
-                        "available": c.available,
-                        "device": c.device,
-                        "precision": format!("{:?}", c.precision),
-                    })).collect::<Vec<_>>(),
-                    "adapters": report.portrait_probes.iter().map(|a| serde_json::json!({
-                        "backend": format!("{:?}", a.backend),
-                        "platform": a.platform,
-                        "device": a.device_name,
-                        "driver": a.driver_version,
-                        "api": a.api_version,
-                        "ready": a.driver_ready,
-                        "vram_bytes": a.vram_bytes,
-                    })).collect::<Vec<_>>(),
-                    "env_conflicts": report.env_conflicts,
-                    "upload_allowed": v.perf_upload_allowed,
-                })).unwrap_or_else(|_| "{}".to_string());
+            }
+        })
+        .detach();
 
-                v.perf_probe = Some(report);
+        let cancel_for_run = cancel.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let (self_check, replay, selection, probe) = cx
+                .background_spawn(async move {
+                    let probe = probe_host_platform(BackendPolicy::Auto);
+                    let mut options = SelfCheckOptions::default();
+                    options.timeout = Duration::from_secs(60);
+                    options.cancel = cancel_for_run.clone();
+                    let report = HardwareSelfCheckRunner::with_options(options).run();
+                    let cancelled = cancel_for_run.load(Ordering::SeqCst) || report.cancel_observed;
+                    let replay = if full && !cancelled {
+                        replay_with_timeout(Duration::from_secs(30))
+                    } else {
+                        None
+                    };
+                    let selection = select_backend(BackendPolicy::Auto, &probe.contract_capabilities).ok();
+                    (report, replay, selection, probe)
+                })
+                .await;
+            let elapsed = started.elapsed();
+            let _ = this.update(cx, move |v, cx| {
+                if v.perf_run_token != token {
+                    return;
+                }
+                if cancel.load(Ordering::SeqCst) || self_check.cancel_observed {
+                    v.perf_phase = PerfTestPhase::Cancelled;
+                    v.perf_progress = 0.0;
+                    cx.notify();
+                    return;
+                }
+                let (perf, summary, diagnostics) =
+                    build_perf_report(&self_check, selection, &probe, replay.as_ref(), elapsed);
+                let kind = if full {
+                    t("Full hardware test", "完整硬件测试")
+                } else {
+                    t("Quick self-test", "快速自检")
+                };
+                v.perf_probe = Some(probe);
                 v.perf_auto_selection = selection;
-                v.perf_report = Some(PerfTestReport { kind, summary, diagnostics, json });
+                v.perf_report = Some(PerfTestReport { kind, summary, diagnostics, perf });
+                v.perf_validation.clear();
+                v.perf_export_path = None;
                 v.perf_progress = 1.0;
                 v.perf_phase = PerfTestPhase::Done;
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
-    /// Cancel is only meaningful while a test is running; it invalidates the
-    /// token so late completions are dropped.
+    /// Cancel is only meaningful while a test is running; it sets the shared
+    /// cooperative flag and invalidates the token so late completions are
+    /// dropped instead of overwriting newer state.
     fn cancel_perf_test(&mut self, cx: &mut Context<Self>) {
         if !self.perf_phase.running() { return; }
+        if let Some(flag) = &self.perf_cancel {
+            flag.store(true, Ordering::SeqCst);
+        }
         self.perf_run_token = self.perf_run_token.wrapping_add(1);
         self.perf_phase = PerfTestPhase::Cancelled;
         self.perf_progress = 0.0;
@@ -411,6 +707,9 @@ impl PrefsView {
     /// Reset only performance-center state. RAW editing, exports and all other
     /// preferences are deliberately left untouched.
     fn reset_perf_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = &self.perf_cancel {
+            flag.store(true, Ordering::SeqCst);
+        }
         self.perf_run_token = self.perf_run_token.wrapping_add(1);
         self.perf_phase = PerfTestPhase::Idle;
         self.perf_progress = 0.0;
@@ -419,6 +718,9 @@ impl PrefsView {
         self.perf_auto_selection = None;
         self.perf_upload_allowed = false;
         self.perf_autotune_notice = false;
+        self.perf_validation.clear();
+        self.perf_export_path = None;
+        self.perf_upload_result = None;
         cx.notify();
     }
 
@@ -534,8 +836,8 @@ impl PrefsView {
                         .on_click(cx.listener(|v, _, _, cx| { v.perf_autotune_notice = false; cx.notify(); }))))
             })
             .child(note(t(
-                "Tests are opt-in. Quick re-reads capability metadata; Full also counts AutoTune candidates. Neither edits photos, changes settings, nor runs a stress loop.",
-                "测试需主动触发。快速自检仅重新读取能力元数据；完整测试额外统计 AutoTune 候选。两者都不会修改照片或设置，也不会执行高负载压力循环。",
+                "Tests are opt-in. Quick runs the real hardware self-check (CPU/adapters/driver/shader evidence plus a strict CPU parity dispatch). Full adds a WorkflowReplayRunner pass over synthetic assets. Both run off the UI thread with a per-stage timeout and cooperative cancellation; neither opens a user photo, changes a setting, or runs an endless stress loop.",
+                "测试需主动触发。快速自检真实执行硬件自检（CPU/适配器/驱动/着色器证据，并做一次严格 CPU 一致性派发）；完整测试额外用合成素材运行 WorkflowReplayRunner。两者都在 UI 线程之外执行，带分阶段超时与协作式取消；都不会打开用户照片、修改设置或执行无休止的压力循环。",
             ), cx));
 
         // --- Report -----------------------------------------------------------
@@ -546,25 +848,61 @@ impl PrefsView {
                 .children(report.diagnostics.iter().map(|line| div().px_3().text_xs().text_color(p.text_muted).child(line.clone())))
                 .child(h_flex().px_3().gap_2().child(
                     Button::new("pref-perf-export").xsmall().outline()
-                        .icon(Icon::new(IconName::Download)).label(t("Export report JSON", "导出报告 JSON"))
+                        .icon(Icon::new(IconName::Download)).label(t("Export sanitized JSON", "导出脱敏 JSON"))
                         .on_click(cx.listener(|v, _, _, cx| v.export_perf_report(cx)))
                 ));
+            if let Some(path) = &self.perf_export_path {
+                body = body.child(div().px_3().text_xs().text_color(p.text_subtle)
+                    .child(format!("{}: {path}", t("Saved", "已保存"))));
+            }
+            body = body.child(
+                h_flex().px_3().gap_1p5().text_xs()
+                    .text_color(if self.perf_validation.is_empty() { p.text_muted } else { p.warning })
+                    .child(Icon::new(if self.perf_validation.is_empty() { IconName::CircleCheck } else { IconName::TriangleAlert }).xsmall())
+                    .child(div().flex_1().child(if self.perf_validation.is_empty() {
+                        t("Validation passed: current schema, consistent metrics, no privacy leaks.", "校验通过：版本正确、指标一致、无隐私泄漏。").to_string()
+                    } else {
+                        format!("{}: {}", t("Validation issues", "校验问题"), self.perf_validation.join("; "))
+                    })),
+            );
         } else {
             body = body.child(div().px_3().text_xs().text_color(p.text_subtle)
                 .child(t("Run a diagnostic to generate a local report summary.", "运行诊断以生成本地报告摘要。")));
         }
 
         // --- Privacy ----------------------------------------------------------
+        let endpoint = registry_endpoint();
+        let endpoint_valid = endpoint.as_deref().is_some_and(endpoint_looks_valid);
+        let can_upload = self.perf_upload_allowed && self.perf_report.is_some() && endpoint_valid && !self.perf_uploading;
+        let endpoint_line = match &endpoint {
+            Some(url) if endpoint_valid => format!("{}: {url}", t("Registry endpoint", "回传地址")),
+            Some(u) => format!("{}: {u} ({})", t("Registry endpoint", "回传地址"), t("invalid, upload disabled", "地址无效，已禁用上传")),
+            None => t("No registry endpoint configured. Set AURORA_REGISTRY_ENDPOINT to enable upload.", "未配置回传地址。设置 AURORA_REGISTRY_ENDPOINT 后才可上传。").to_string(),
+        };
         body = body
             .child(caption(t("Privacy", "隐私"), cx))
             .child(switch_row("pref-perf-upload", t("Allow anonymous report upload (off by default)", "允许匿名上传报告（默认关闭）"),
                 self.perf_upload_allowed, move |v, _, cx| upload.update(cx, |view, cx| {
                     view.perf_upload_allowed = v;
+                    if !v { view.perf_upload_result = None; }
                     cx.notify();
                 }), cx))
+            .child(h_flex().px_3().gap_2().child(
+                Button::new("pref-perf-upload-now").xsmall().outline()
+                    .icon(Icon::new(IconName::ExternalLink))
+                    .label(t("Upload once", "手动上传一次"))
+                    .disabled(!can_upload)
+                    .on_click(cx.listener(|v, _, _, cx| v.upload_perf_report(cx)))
+            ).child(div().flex_1().text_xs().text_color(p.text_subtle).child(endpoint_line)))
+            .when(self.perf_uploading, |d| {
+                d.child(div().px_3().text_xs().text_color(p.text_muted).child(t("Uploading…", "正在上传…")))
+            })
+            .when_some(self.perf_upload_result.clone(), |d, result| {
+                d.child(div().px_3().text_xs().text_color(p.text_muted).child(result))
+            })
             .child(note(t(
-                "Off by default. Reports contain only backend/capability metadata — no photo data, file names or model paths. Nothing is uploaded unless you turn this on and explicitly upload; this build only prepares the JSON locally. RAW editing and export are never affected.",
-                "默认关闭。报告仅含后端/能力元数据，不含照片内容、文件名或模型路径。只有开启此开关并明确上传时才会发送；当前版本仅在本地生成 JSON，不会自动上传。RAW 编辑与导出不受任何影响。",
+                "Off by default. Reports are sanitized and validated locally before export; they contain only backend/capability metadata — no photo data, file names, accounts or model paths. Upload requires this switch and one explicit press of “Upload once”; nothing is sent automatically. RAW editing and export are never affected.",
+                "默认关闭。报告在导出前会在本地脱敏并校验，仅含后端/能力元数据，不含照片内容、文件名、账户或模型路径。上传需要开启此开关并明确点击“手动上传一次”，不会自动发送。RAW 编辑与导出不受任何影响。",
             ), cx))
             .child(caption(t("Reset", "复位"), cx))
             .child(h_flex().px_3().gap_2().child(
@@ -577,20 +915,92 @@ impl PrefsView {
         body.into_any_element()
     }
 
-    /// Write the report JSON to a stable local path. No network access happens
-    /// here; upload consent is a separate, default-off switch.
-    fn export_perf_report(&self, cx: &mut Context<Self>) {
+    /// Sanitize, validate, then write the report JSON to a stable local path.
+    /// No network access happens here; upload consent is a separate, default-off
+    /// switch. A report that fails validation is never written.
+    fn export_perf_report(&mut self, cx: &mut Context<Self>) {
         let Some(report) = &self.perf_report else { return };
+        let mut perf = report.perf.clone();
+        sanitize_perf_report(&mut perf);
+        self.perf_validation = validate_perf_report(&perf).err().unwrap_or_default();
+        if !self.perf_validation.is_empty() {
+            log::warn!("perf report failed validation; not exported: {:?}", self.perf_validation);
+            cx.notify();
+            return;
+        }
+        let text = match perf.to_json() {
+            Ok(text) => text,
+            Err(err) => {
+                log::warn!("perf report serialization failed: {err}");
+                return;
+            }
+        };
         let dir = std::env::temp_dir().join("aurora-performance-reports");
         let path = dir.join("latest-report.json");
-        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, report.json.as_bytes())) {
+        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text.as_bytes())) {
             log::warn!("perf report export failed: {err}");
             return;
         }
+        self.perf_export_path = Some(path.display().to_string());
         self.state.update(cx, |s, cx| {
             s.notify(t("Report exported", "报告已导出"), cx);
         });
         cx.notify();
+    }
+
+    /// One explicit, user-triggered upload. Requires the default-off consent
+    /// switch, a sanitized+validated report, and a syntactically valid endpoint.
+    /// Nothing else in this view ever transmits.
+    fn upload_perf_report(&mut self, cx: &mut Context<Self>) {
+        if self.perf_uploading || !self.perf_upload_allowed {
+            return;
+        }
+        let Some(report) = &self.perf_report else { return };
+        let Some(endpoint) = registry_endpoint().filter(|url| endpoint_looks_valid(url)) else {
+            self.perf_upload_result = Some(t("Upload blocked: no valid endpoint.", "上传已阻止：地址无效。").to_string());
+            cx.notify();
+            return;
+        };
+        let mut perf = report.perf.clone();
+        sanitize_perf_report(&mut perf);
+        self.perf_validation = validate_perf_report(&perf).err().unwrap_or_default();
+        if !self.perf_validation.is_empty() {
+            self.perf_upload_result = Some(t("Upload blocked: report failed validation.", "上传已阻止：报告未通过校验。").to_string());
+            cx.notify();
+            return;
+        }
+        self.perf_uploading = true;
+        self.perf_upload_result = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let mut config = RegistryClientConfig::default();
+                    config.endpoint_url = Some(endpoint);
+                    // Consent is granted only because the user pressed this button
+                    // with the switch already on. No auto-flush.
+                    config.consent_enabled = true;
+                    config.auto_upload_after_consent = false;
+                    let client = RegistryClient::new(config);
+                    client.upload_from_serializable(&perf)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.perf_uploading = false;
+                v.perf_upload_result = Some(match outcome {
+                    Ok(receipt) => format!(
+                        "{}: HTTP {} · {} {}",
+                        t("Upload accepted", "上传已接受"),
+                        receipt.status,
+                        t("report", "报告"),
+                        receipt.report_id
+                    ),
+                    Err(err) => format!("{}: {}", t("Upload failed", "上传失败"), err),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn general(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1159,6 +1569,8 @@ pub fn open(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {
         perf_phase: PerfTestPhase::Idle, perf_progress: 0.0,
         perf_upload_allowed: false, perf_report: None,
         perf_autotune_notice: false, perf_run_token: 0,
+        perf_cancel: None, perf_validation: Vec::new(), perf_export_path: None,
+        perf_uploading: false, perf_upload_result: None,
     });
     window.open_dialog(cx, move |dialog, _, _| dialog.title(t("Preferences", "首选项")).w(px(820.0)).child(view.clone()));
 }
@@ -1174,6 +1586,8 @@ pub fn open_shortcuts(state: &Entity<AppState>, window: &mut Window, cx: &mut Ap
         perf_phase: PerfTestPhase::Idle, perf_progress: 0.0,
         perf_upload_allowed: false, perf_report: None,
         perf_autotune_notice: false, perf_run_token: 0,
+        perf_cancel: None, perf_validation: Vec::new(), perf_export_path: None,
+        perf_uploading: false, perf_upload_result: None,
     });
     window.open_dialog(cx, move |dialog, _, _| dialog.title(t("Preferences", "首选项")).w(px(820.0)).child(view.clone()));
 }

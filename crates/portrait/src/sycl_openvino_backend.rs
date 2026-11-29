@@ -40,8 +40,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::autotune::{CandidateSpec, ExecutionMode, ParamBound, VerificationStatus};
 use crate::compute_backend::{
-    BufferId, BufferPoolStats, BufferUsage, ComputeBackend, ComputeError, ExecutionReceipt,
-    PipelineCacheStats, PipelineHandle, PipelineKey, PixelStageFusion,
+    BufferId, BufferPoolStats, BufferUsage, ChainDispatchReceipt, ChainDispatchStep,
+    ComputeBackend, ComputeError, DeviceBufferHandle, DeviceGeneration, DeviceResourceOwner,
+    ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey, PixelStageFusion,
+    ResidentResourceRegistry,
 };
 use crate::cuda_backend::{encode_stages, fusion_uniforms, FusionUniforms, MAX_FUSED_STAGES};
 use crate::device::{Backend, DeviceProbe, Precision};
@@ -133,23 +135,28 @@ pub const REQUIRED_ZE_SYMBOLS: &[&str] = &[
     "zeEventHostSynchronize",
 ];
 
-// `ze_structure_type_t`. These are ABI constants from the public
-// `level_zero/ze_api.h`; a loader built from a different header revision
-// surfaces as a typed refusal from the failing `ze*` call, never as a fake
-// success.
-const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: u32 = 0x2;
-const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC: u32 = 0x5;
-const ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC: u32 = 0x7;
-const ZE_STRUCTURE_TYPE_EVENT_POOL_DESC: u32 = 0x8;
-const ZE_STRUCTURE_TYPE_CONTEXT_DESC: u32 = 0xb;
-const ZE_STRUCTURE_TYPE_MODULE_DESC: u32 = 0xc;
-const ZE_STRUCTURE_TYPE_KERNEL_DESC: u32 = 0xf;
-const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: u32 = 0x11;
+// `ze_structure_type_t` values from the public `ze_api.h`. These are stable
+// across Level Zero 1.17 … master; a loader built from a different header
+// revision surfaces as a typed refusal from the failing `ze*` call, never as a
+// fake success. `zeDeviceGetProperties` advertises the versioned
+// `ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2` (0x00020006) so the driver fills
+// the current layout rather than the deprecated pre-1.17 one (0x3).
+const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: u32 = 0x0002_0006;
+const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC: u32 = 0xe;
+const ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC: u32 = 0xf;
+const ZE_STRUCTURE_TYPE_EVENT_POOL_DESC: u32 = 0x10;
+const ZE_STRUCTURE_TYPE_EVENT_DESC: u32 = 0x11;
+const ZE_STRUCTURE_TYPE_CONTEXT_DESC: u32 = 0xd;
+const ZE_STRUCTURE_TYPE_MODULE_DESC: u32 = 0x1b;
+const ZE_STRUCTURE_TYPE_KERNEL_DESC: u32 = 0x1d;
+const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: u32 = 0x15;
 
-/// `ZE_EVENT_POOL_FLAG_HOST_VISIBLE`: the host may wait on the event.
+/// `ZE_EVENT_POOL_FLAG_HOST_VISIBLE = ZE_BIT(0)`: the host may wait on the
+/// event.
 const ZE_EVENT_POOL_FLAG_HOST_VISIBLE: u32 = 0x1;
-/// `ZE_EVENT_SCOPE_FLAG_HOST`: the signal is visible after host completion.
-const ZE_EVENT_SCOPE_FLAG_HOST: u32 = 0x1;
+/// `ZE_EVENT_SCOPE_FLAG_HOST = ZE_BIT(2)`: the signal is visible after host
+/// completion.
+const ZE_EVENT_SCOPE_FLAG_HOST: u32 = 0x4;
 
 /// Command-queue group ordinal used for compute. Ordinal 0 is the compute
 /// group on Intel GPUs; a device that exposes no compute group at ordinal 0
@@ -245,9 +252,12 @@ struct ZeEventPoolDesc {
     count: u32,
 }
 
-/// `ze_event_desc_t` has no `stype`/`pNext` in the core ABI.
+/// `ze_event_desc_t`. Like every descriptor it begins with `stype`/`pNext`
+/// before the event index and scope flags.
 #[repr(C)]
 struct ZeEventDesc {
+    stype: u32,
+    p_next: *const c_void,
     index: u32,
     signal: u32,
     wait: u32,
@@ -270,7 +280,7 @@ const _: () = {
     assert!(std::mem::size_of::<ZeCommandQueueDesc>() == 40);
     assert!(std::mem::size_of::<ZeCommandListDesc>() == 24);
     assert!(std::mem::size_of::<ZeEventPoolDesc>() == 24);
-    assert!(std::mem::size_of::<ZeEventDesc>() == 12);
+    assert!(std::mem::size_of::<ZeEventDesc>() == 32);
     assert!(std::mem::size_of::<ZeGroupCount>() == 12);
     assert!(std::mem::size_of::<ZeKernelDesc>() == 32);
     assert!(std::mem::size_of::<ZeModuleDesc>() == 56);
@@ -371,14 +381,41 @@ struct ZeApi {
     set_group_size: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32>,
 }
 
-/// OpenVINO C API surface used by target validation.
-#[allow(dead_code)]
+/// Every `ov_*` entry point the OpenVINO target validator resolves. OpenVINO
+/// C API 2.x renamed the whole surface from the legacy 1.x `ie_*` names; a
+/// runtime that only exports `ie_*` is refused rather than silently driving a
+/// different ABI.
+pub const REQUIRED_OV_SYMBOLS: &[&str] = &[
+    "ov_core_create",
+    "ov_core_free",
+    "ov_core_get_available_devices",
+    "ov_available_devices_free",
+];
+
+/// `ov_available_devices_t`: `{ char** devices; size_t size; }`.
+#[repr(C)]
+struct OvAvailableDevices {
+    devices: *mut *mut c_char,
+    size: usize,
+}
+
+// The layout must match the public `ov_core.h` on the 64-bit targets this
+// project ships.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<OvAvailableDevices>() == 16);
+};
+
+/// OpenVINO C API 2.x surface used by target validation. Every entry point
+/// returns `ov_status_e` (0 = success); `ov_core_free` and
+/// `ov_available_devices_free` are the only `void` returns.
 #[derive(Clone, Copy)]
 struct OvApi {
-    create: unsafe extern "C" fn(*mut *mut c_void),
-    free: unsafe extern "C" fn(*mut c_void),
-    get_available_devices: unsafe extern "C" fn(*mut c_void, *mut c_char) -> i32,
-    get_property: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_char) -> i32,
+    core_create: unsafe extern "C" fn(*mut *mut c_void) -> i32,
+    core_free: unsafe extern "C" fn(*mut c_void),
+    core_get_available_devices:
+        unsafe extern "C" fn(*const c_void, *mut OvAvailableDevices) -> i32,
+    available_devices_free: unsafe extern "C" fn(*mut OvAvailableDevices),
 }
 
 #[cfg(windows)]
@@ -528,23 +565,23 @@ fn ze_api() -> Result<ZeApi, ComputeError> {
     })
 }
 
-/// Resolves the OpenVINO C API entry points used by target validation.
+/// Resolves the OpenVINO C API 2.x entry points used by target validation.
 fn ov_api() -> Result<OvApi, ComputeError> {
     let library = loader::Library::open(OPENVINO_LIBRARY)
         .ok_or(ComputeError::BackendUnavailable(OV_UNAVAILABLE))?;
     macro_rules! sym {
         ($name:literal) => {{
             let address = library.symbol($name).ok_or(ComputeError::BackendUnavailable(
-                concat!("OpenVINO symbol missing: ", $name),
+                concat!("OpenVINO C API 2.x symbol missing: ", $name),
             ))?;
             unsafe { std::mem::transmute::<*mut c_void, _>(address) }
         }};
     }
     Ok(OvApi {
-        create: sym!("ie_create"),
-        free: sym!("ie_free"),
-        get_available_devices: sym!("ie_get_available_devices"),
-        get_property: sym!("ie_get_property"),
+        core_create: sym!("ov_core_create"),
+        core_free: sym!("ov_core_free"),
+        core_get_available_devices: sym!("ov_core_get_available_devices"),
+        available_devices_free: sym!("ov_available_devices_free"),
     })
 }
 
@@ -1337,6 +1374,8 @@ struct ZeEvent {
 impl ZeEvent {
     fn create(api: ZeApi, pool: *mut c_void) -> Result<Self, ComputeError> {
         let desc = ZeEventDesc {
+            stype: ZE_STRUCTURE_TYPE_EVENT_DESC,
+            p_next: std::ptr::null(),
             index: 0,
             signal: ZE_EVENT_SCOPE_FLAG_HOST,
             wait: 0,
@@ -1394,6 +1433,45 @@ pub fn encode_fusion(
 fn launch_work_size(width: u32, height: u32, vector_load: u32) -> (u32, u32, u32) {
     let span = vector_load.max(1);
     (width.div_ceil(span).max(1), height.max(1), 1)
+}
+
+/// Chooses a `ze_group_count_t` for one image. A driver-proposed group size is
+/// only an optimisation; the kernel is bounds-checked. `ze_group_count_t` is a
+/// *group* count, so it is derived from the chosen group size.
+unsafe fn chain_group_count(
+    api: ZeApi,
+    kernel: *mut c_void,
+    width: u32,
+    height: u32,
+) -> ZeGroupCount {
+    let (work_x, work_y, _) = launch_work_size(width, height, SYCL_VECTOR_LOAD);
+    let (mut group_x, mut group_y) = (work_x, work_y);
+    if let Some(set) = api.set_group_size {
+        let (mut sx, mut sy, mut sz) = (1u32, 1u32, 1u32);
+        if let Some(suggest) = api.suggest_group_size {
+            let status = unsafe {
+                (suggest)(kernel, work_x, work_y, 1, &mut sx, &mut sy, &mut sz)
+            };
+            // Only the x/y group size feeds the group count; z is forced to
+            // one below, so a driver proposal for it is ignored.
+            if status != 0 || sx == 0 || sy == 0 || sz == 0 {
+                sx = 1;
+                sy = 1;
+            }
+        }
+        unsafe {
+            // Force a 2D launch: a z group size above one would make several
+            // work-items write the same pixel.
+            let _ = (set)(kernel, sx, sy, 1);
+        }
+        group_x = work_x.div_ceil(sx).max(1);
+        group_y = work_y.div_ceil(sy).max(1);
+    }
+    ZeGroupCount {
+        x: group_x,
+        y: group_y,
+        z: 1,
+    }
 }
 
 /// `zeKernelSetArgumentValue` for one pointer-sized kernel argument.
@@ -1471,6 +1549,172 @@ unsafe fn append_copy(
     Ok(())
 }
 
+/// Executes a whole resident chain in one Level Zero submission.
+///
+/// The chain is seeded from the first stage's host staging buffer (a single
+/// H2D copy), then every stage reads the device buffer the previous stage wrote
+/// — only the two ping-pong image slots and one LUT slot are allocated, so no
+/// intermediate ever crosses the bus. The final destination is copied back into
+/// this backend's host staging buffer for the *next* stage's source or for a
+/// later [`ComputeBackend::download_buffer`]; the caller records that readback
+/// honestly in the receipt.
+///
+/// Every Level Zero object is RAII, so any `?` frees the device memory, the
+/// queue, the list and the event without a manual unwind.
+unsafe fn run_chain(
+    api: ZeApi,
+    context: *mut c_void,
+    device: *mut c_void,
+    kernel: *mut c_void,
+    pool: &mut ZeDevicePool,
+    steps: &[ChainDispatchStep],
+    plan: &ChainPlan,
+    source_seed: &[u8],
+) -> Result<Vec<u8>, ComputeError> {
+    let max_image = plan.max_image_bytes.max(1);
+    // Encode every stage once, up front: the uniform blocks and LUT blobs are
+    // referenced by host pointers in the command list, so they must outlive the
+    // submission and are therefore kept in this scope until the event wait has
+    // drained. Encoding in the loop would drop the blob before it is copied.
+    let mut encodings = Vec::with_capacity(steps.len());
+    let mut max_lut = 4usize;
+    for step in steps {
+        let encoding = encode_fusion(step.width, step.height, &step.fusion)?;
+        max_lut = max_lut.max(encoding.lut_blob.len());
+        encodings.push(encoding);
+    }
+    // Every stage copies into the one shared LUT slot; pad each blob up to the
+    // slot size so a shorter LUT never leaves another stage's tail visible. The
+    // kernel only reads offsets inside its own blob.
+    let lut_staging: Vec<Vec<u8>> = encodings
+        .iter()
+        .map(|encoding| {
+            let mut padded = encoding.lut_blob.clone();
+            padded.resize(max_lut, 0);
+            padded
+        })
+        .collect();
+
+    let mut seed = source_seed.to_vec();
+    seed.resize(max_image, 0);
+
+    // Slot 0 is the source; slots 1 and 2 alternate as stage outputs so stage
+    // `n + 1` reads exactly the slot stage `n` wrote.
+    let source = pool.acquire(api, context, device, max_image)?;
+    let out_a = pool.acquire(api, context, device, max_image)?;
+    let out_b = pool.acquire(api, context, device, max_image)?;
+    let lut = pool.acquire(api, context, device, max_lut)?;
+
+    let queue = ZeCommandQueue::create(api, context, device)?;
+    let list = ZeCommandList::create(api, context, device)?;
+    let (_event_pool, event) = {
+        let event_pool = ZeEventPool::create(api, context, device)?;
+        let event = ZeEvent::create(api, event_pool.handle)?;
+        (event_pool, event)
+    };
+
+    unsafe {
+        append_copy(
+            api,
+            list.handle,
+            source.ptr,
+            seed.as_ptr() as *const c_void,
+            seed.len(),
+            std::ptr::null_mut(),
+        )?;
+
+        let mut last_output = source.ptr;
+        for (index, step) in steps.iter().enumerate() {
+            let encoding = &encodings[index];
+            let lut_blob = &lut_staging[index];
+            append_copy(
+                api,
+                list.handle,
+                lut.ptr,
+                lut_blob.as_ptr() as *const c_void,
+                lut_blob.len(),
+                std::ptr::null_mut(),
+            )?;
+            let source_ptr = if index == 0 {
+                source.ptr
+            } else if index % 2 == 1 {
+                out_a.ptr
+            } else {
+                out_b.ptr
+            };
+            let output_ptr = if index % 2 == 0 { out_a.ptr } else { out_b.ptr };
+            set_kernel_pointer(api, kernel, 0, source_ptr)?;
+            set_kernel_pointer(api, kernel, 1, lut.ptr)?;
+            set_kernel_pointer(api, kernel, 2, output_ptr)?;
+            set_kernel_uniforms(api, kernel, 3, &encoding.uniforms)?;
+            let group = chain_group_count(api, kernel, step.width, step.height);
+            if (api.command_list_append_launch_kernel)(
+                list.handle,
+                kernel,
+                &group,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return Err(ComputeError::BackendUnavailable(
+                    "zeCommandListAppendLaunchKernel failed",
+                ));
+            }
+            last_output = output_ptr;
+        }
+
+        // The final readback copy signals the host-visible event, so one wait
+        // covers the seed, every stage and the destination read.
+        let final_bytes = steps
+            .last()
+            .map(|step| (step.width as usize) * (step.height as usize) * 4)
+            .unwrap_or(0);
+        let mut output = vec![0u8; final_bytes];
+        if final_bytes > 0 {
+            append_copy(
+                api,
+                list.handle,
+                output.as_mut_ptr() as *mut c_void,
+                last_output as *const c_void,
+                final_bytes,
+                event.handle,
+            )?;
+        }
+        if (api.command_list_close)(list.handle) != 0 {
+            return Err(ComputeError::BackendUnavailable(
+                "zeCommandListClose failed",
+            ));
+        }
+        let mut lists = [list.handle];
+        if (api.command_queue_execute)(
+            queue.handle,
+            1,
+            lists.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Err(ComputeError::BackendUnavailable(
+                "zeCommandQueueExecuteCommandLists failed",
+            ));
+        }
+        if (api.event_host_synchronize)(event.handle, u64::MAX) != 0 {
+            // Drain before the RAII guards destroy the queue/list.
+            let _ = (api.command_queue_synchronize)(queue.handle, u64::MAX);
+            return Err(ComputeError::BackendUnavailable(
+                "zeEventHostSynchronize failed",
+            ));
+        }
+
+        // Success: keep the four allocations for the next chain.
+        pool.recycle(source);
+        pool.recycle(out_a);
+        pool.recycle(out_b);
+        pool.recycle(lut);
+        Ok(output)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Module discovery and ABI attestation
 // ---------------------------------------------------------------------------
@@ -1545,53 +1789,59 @@ pub fn probe_level_zero() -> Result<IntelCapabilities, ComputeError> {
 
 /// Validate an OpenVINO target against the runtime's real device list.
 /// A requested NPU that is absent is refused; CPU is never reported as NPU.
+///
+/// Uses the OpenVINO C API 2.x surface: `ov_core_create`,
+/// `ov_core_get_available_devices` (which fills an `ov_available_devices_t`
+/// array of NUL-terminated names) and the matching free entry points. A runtime
+/// that only exports the legacy 1.x `ie_*` surface is refused at symbol
+/// resolution.
 pub fn validate_openvino_target(
     target: OpenVinoDeviceTarget,
 ) -> Result<OpenVinoExecutionReceipt, ComputeError> {
     let api = ov_api()?;
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let _ = api;
-    let mut core: *mut std::ffi::c_void = std::ptr::null_mut();
-    #[cfg(any(windows, target_os = "linux"))]
+    let mut core: *mut c_void = std::ptr::null_mut();
+    if unsafe { (api.core_create)(&mut core) } != 0 || core.is_null() {
+        return Err(ComputeError::BackendUnavailable("ov_core_create failed"));
+    }
+
+    let mut devices = OvAvailableDevices {
+        devices: std::ptr::null_mut(),
+        size: 0,
+    };
+    let status = unsafe { (api.core_get_available_devices)(core, &mut devices) };
+    let mut available: Vec<String> = Vec::new();
+    if status == 0 && !devices.devices.is_null() {
+        for index in 0..devices.size {
+            let name = as_str(unsafe { *devices.devices.add(index) })
+                .trim()
+                .to_ascii_uppercase();
+            if !name.is_empty() {
+                available.push(name);
+            }
+        }
+    }
     unsafe {
-        (api.create)(&mut core);
-        if core.is_null() {
-            return Err(ComputeError::BackendUnavailable("ie_create failed"));
-        }
-        // `ie:get_available_devices` returns a comma-separated NUL-terminated
-        // device string. A small fixed buffer is enough for CPU/GPU/NPU.
-        let mut buffer = [0 as c_char; 256];
-        let status = (api.get_available_devices)(core, buffer.as_mut_ptr());
-        let devices = as_str(buffer.as_ptr());
-        (api.free)(core);
-        if status != 0 || devices.is_empty() {
-            return Err(ComputeError::BackendUnavailable(
-                "OpenVINO reported no available devices",
-            ));
-        }
-        let available: Vec<String> = devices
-            .split(',')
-            .map(|part| part.trim().to_ascii_uppercase())
-            .filter(|part| !part.is_empty())
-            .collect();
-        let requested = target.as_str();
-        let actual = available
-            .iter()
-            .find(|device| {
-                *device == requested
-                    || (target == OpenVinoDeviceTarget::Gpu && device.starts_with("GPU"))
-            })
-            .cloned()
-            .ok_or(ComputeError::BackendUnavailable(
-                "OpenVINO target device is not available",
-            ))?;
-        OpenVinoExecutionReceipt::from_actual(target, &actual, ExecutionMode::Strict)
+        (api.available_devices_free)(&mut devices);
+        (api.core_free)(core);
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = core;
-        Err(ComputeError::BackendUnavailable(OV_UNAVAILABLE))
+    if status != 0 || available.is_empty() {
+        return Err(ComputeError::BackendUnavailable(
+            "OpenVINO reported no available devices",
+        ));
     }
+
+    let requested = target.as_str();
+    let actual = available
+        .iter()
+        .find(|device| {
+            *device == requested
+                || (target == OpenVinoDeviceTarget::Gpu && device.starts_with("GPU"))
+        })
+        .cloned()
+        .ok_or(ComputeError::BackendUnavailable(
+            "OpenVINO target device is not available",
+        ))?;
+    OpenVinoExecutionReceipt::from_actual(target, &actual, ExecutionMode::Strict)
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,6 +1863,133 @@ struct BufferEntry {
     usage: BufferUsage,
 }
 
+/// Result of validating a resident chain before any device command is issued.
+struct ChainPlan {
+    /// Resident lease ids retained for the whole chain; the caller must release
+    /// them once the final device fence completes (or on failure).
+    pinned: Vec<u64>,
+    fused_stages: usize,
+    pixel_count: usize,
+    bytes_read: u64,
+    bytes_written: u64,
+    /// Largest RGBA8 image slot any stage reads or writes.
+    max_image_bytes: usize,
+}
+
+/// Validates an entire chain against this backend's buffers and the resident
+/// registry before anything is dispatched, so a partially invalid chain can
+/// never leave a half-written intermediate behind.
+///
+/// On success every lease in `step.pinned` is retained and returned in
+/// [`ChainPlan::pinned`]. On failure the pins this call acquired are released
+/// again before the error is returned.
+fn plan_chain(
+    steps: &[ChainDispatchStep],
+    active: &HashMap<BufferId, BufferEntry>,
+    owner: DeviceResourceOwner,
+    generation: DeviceGeneration,
+    resident: &mut ResidentResourceRegistry,
+) -> Result<ChainPlan, ComputeError> {
+    if steps.is_empty() {
+        return Err(ComputeError::EmptyPipeline);
+    }
+    let mut plan = ChainPlan {
+        pinned: Vec::new(),
+        fused_stages: 0,
+        pixel_count: 0,
+        bytes_read: 0,
+        bytes_written: 0,
+        max_image_bytes: 0,
+    };
+    let mut pinned: Vec<u64> = Vec::new();
+    let attempt: Result<(), ComputeError> = (|| {
+        for (index, step) in steps.iter().enumerate() {
+            if step.width == 0 || step.height == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "chain dispatch dimensions must be non-zero",
+                ));
+            }
+            if step.fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            if index > 0 && steps[index - 1].dst.id != step.src.id {
+                return Err(ComputeError::InvalidParameter(
+                    "chain stage source is not the previous stage destination",
+                ));
+            }
+            // Retain only the leases this chain has not already pinned, so two
+            // stages sharing one lease add exactly one holder and the single
+            // release at the end balances it.
+            let new_pins: Vec<u64> = step
+                .pinned
+                .iter()
+                .copied()
+                .filter(|id| !pinned.contains(id))
+                .collect();
+            resident.retain(&new_pins)?;
+            pinned.extend(new_pins);
+            for (handle, writable) in [(step.src, false), (step.dst, true)] {
+                if handle.owner != owner {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain buffer handle belongs to another device",
+                    ));
+                }
+                if handle.generation != generation {
+                    return Err(ComputeError::StaleSubmission(format!(
+                        "chain buffer {} belongs to an older device generation",
+                        handle.id.0
+                    )));
+                }
+                let entry = active
+                    .get(&handle.id)
+                    .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                let expected = (step.width as usize)
+                    .checked_mul(step.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or(ComputeError::InvalidParameter(
+                        "chain dispatch byte length overflow",
+                    ))?;
+                if entry.data.len() != expected || handle.byte_len != expected {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected,
+                        actual: entry.data.len(),
+                    });
+                }
+                if writable && !entry.usage.is_writable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain destination buffer is not writable",
+                    ));
+                }
+                if !writable && !entry.usage.is_readable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain source buffer is not readable",
+                    ));
+                }
+            }
+            let pixels = (step.width as usize) * (step.height as usize);
+            plan.pixel_count = plan.pixel_count.saturating_add(pixels);
+            plan.fused_stages = plan.fused_stages.saturating_add(step.fusion.len());
+            plan.bytes_read = plan.bytes_read.saturating_add((pixels * 4) as u64);
+            plan.bytes_written = plan.bytes_written.saturating_add((pixels * 4) as u64);
+            plan.max_image_bytes = plan
+                .max_image_bytes
+                .max(step.src.byte_len)
+                .max(step.dst.byte_len);
+        }
+        Ok(())
+    })();
+    match attempt {
+        Ok(()) => {
+            plan.pinned = pinned;
+            Ok(plan)
+        }
+        Err(err) => {
+            resident.release_holders_stale_ok(&pinned);
+            Err(err)
+        }
+    }
+}
+
 /// SYCL / Level Zero implementation of [`ComputeBackend`].
 ///
 /// Construction is inert. A real kernel binary must be supplied by the caller
@@ -1632,6 +2009,11 @@ pub struct SyclComputeBackend {
     hits: u64,
     misses: u64,
     device_pool: ZeDevicePool,
+    /// Device context generation stamped into every handle this backend issues.
+    generation: DeviceGeneration,
+    /// Lease registry keeping pinned LUT/mask/intermediate resources alive for
+    /// the duration of a resident chain.
+    resident: ResidentResourceRegistry,
 }
 
 impl Default for SyclComputeBackend {
@@ -1655,6 +2037,8 @@ impl SyclComputeBackend {
             hits: 0,
             misses: 0,
             device_pool: ZeDevicePool::new(),
+            generation: DeviceGeneration::INITIAL,
+            resident: ResidentResourceRegistry::new(),
         }
     }
 
@@ -1735,6 +2119,51 @@ impl SyclComputeBackend {
     pub fn trim_pool(&mut self) {
         self.free_pool.clear();
         self.device_pool.trim();
+    }
+
+    /// Resource owner stamped into every handle this backend accepts.
+    pub fn owner(&self) -> DeviceResourceOwner {
+        DeviceResourceOwner::new(Backend::Sycl, 0)
+    }
+
+    /// Current device context generation. Bumped by
+    /// [`ComputeBackend::rebuild_after_device_loss`] so stale handles are
+    /// rejected instead of being replayed against a dead context.
+    pub fn generation(&self) -> DeviceGeneration {
+        self.generation
+    }
+
+    /// Self-describing handle for a buffer in this backend's staging pool.
+    pub fn buffer_handle(&self, id: BufferId) -> Option<DeviceBufferHandle> {
+        self.active.get(&id).map(|entry| DeviceBufferHandle {
+            id,
+            owner: self.owner(),
+            byte_len: entry.data.len(),
+            usage: entry.usage,
+            generation: self.generation,
+        })
+    }
+
+    /// Read-only view of the resident chain-resource lease registry.
+    pub fn resident_registry(&self) -> &ResidentResourceRegistry {
+        &self.resident
+    }
+
+    /// Mutable view used to register LUT/mask/intermediate leases before a
+    /// chain references them.
+    pub fn resident_registry_mut(&mut self) -> &mut ResidentResourceRegistry {
+        &mut self.resident
+    }
+
+    /// Drops idle host staging buffers and idle device allocations, then
+    /// removes zero-holder resident leases. Work still in flight is never
+    /// disturbed. Returns the number of leases + buffers released.
+    pub fn reclaim_memory(&mut self) -> usize {
+        let leases = self.resident.reclaim_idle().len();
+        let host_buffers = self.free_pool.len();
+        let device_buffers = self.device_pool.stats().pooled_buffers;
+        self.trim_pool();
+        leases + host_buffers + device_buffers
     }
 
     fn unavailable(&self) -> ComputeError {
@@ -2130,6 +2559,118 @@ impl ComputeBackend for SyclComputeBackend {
             cached_pipelines: self.pipeline_cache.len(),
         }
     }
+
+    /// Submit a chain of fused stages over already-resident device buffers.
+    ///
+    /// Without a real Level Zero context or a compiled module this is a typed
+    /// [`ComputeError::BackendUnavailable`] refusal in *every* execution mode;
+    /// the adapter never runs the CPU reference and labels it SYCL. With a real
+    /// device the whole chain is one submission: only the two ping-pong image
+    /// slots and one LUT slot stay on the device, so no intermediate crosses the
+    /// bus. The final destination is read back into the staging buffer, and the
+    /// receipt reports that readback honestly rather than claiming a residency
+    /// it did not achieve.
+    fn dispatch_chain_buffer(
+        &mut self,
+        steps: &[ChainDispatchStep],
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        // An empty chain is a caller error independent of device state, so it
+        // is reported before the runtime is consulted (as CUDA and CPU do).
+        if steps.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        if !matches!(self.state, SyclState::Ready { .. }) {
+            return Err(self.unavailable());
+        }
+        let module = self.ensure_module()?;
+        let _dispatch_guard = module.dispatch_lock.lock().map_err(|_| {
+            ComputeError::BackendUnavailable("Level Zero kernel dispatch lock is poisoned")
+        })?;
+        let (api, context, device) = match &self.state {
+            SyclState::Ready { context, .. } => (context.api, context.context, context.device),
+            SyclState::Unavailable(reason) => {
+                return Err(ComputeError::BackendUnavailable(reason))
+            }
+        };
+        let owner = self.owner();
+        let plan = plan_chain(
+            steps,
+            &self.active,
+            owner,
+            self.generation,
+            &mut self.resident,
+        )?;
+
+        // Seed the device source slot from the first stage's staging buffer.
+        let seed = match self.active.get(&steps[0].src.id) {
+            Some(entry) => entry.data.clone(),
+            None => {
+                self.resident.release_holders_stale_ok(&plan.pinned);
+                return Err(ComputeError::BufferNotFound(steps[0].src.id));
+            }
+        };
+
+        let output = unsafe {
+            run_chain(
+                api,
+                context,
+                device,
+                module.kernel,
+                &mut self.device_pool,
+                steps,
+                &plan,
+                &seed,
+            )
+        };
+        // The single submission has fully completed (the event wait drained
+        // it), so every pin acquired for this chain can be released now.
+        self.resident.release_holders_stale_ok(&plan.pinned);
+        let output = output?;
+
+        let last = steps.last().expect("chain is non-empty");
+        let last_entry = self
+            .active
+            .get_mut(&last.dst.id)
+            .ok_or(ComputeError::BufferNotFound(last.dst.id))?;
+        if last_entry.data.len() == output.len() {
+            last_entry.data.copy_from_slice(&output);
+        }
+
+        Ok(ChainDispatchReceipt {
+            backend: Backend::Sycl,
+            owner,
+            chain_len: steps.len(),
+            stages: steps.len(),
+            fused_stages: plan.fused_stages,
+            pixel_count: plan.pixel_count,
+            memory_passes: steps.len(),
+            bytes_read: plan.bytes_read,
+            bytes_written: plan.bytes_written,
+            // The chain kept every intermediate on the device; only the final
+            // destination was read back, and that is reported truthfully.
+            d2h_bytes: output.len() as u64,
+            readbacks: output.len() as u64,
+            token: None,
+            fallback_reason: None,
+        })
+    }
+
+    /// Rebuild after device loss: bump the generation so every outstanding
+    /// handle is rejected as stale, drop the staging pool, the device pool and
+    /// the compiled-pipeline cache, and invalidate all resident leases.
+    fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        self.generation.0 += 1;
+        self.active.clear();
+        self.pipeline_cache.clear();
+        self.trim_pool();
+        let _ = self.resident.on_device_lost();
+        // The loaded module belongs to the process-wide cache, not this
+        // instance; the next dispatch re-resolves it against the new context.
+        if let SyclState::Ready { module, .. } = &mut self.state {
+            *module = None;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2270,14 +2811,58 @@ mod tests {
     fn level_zero_and_openvino_symbols_are_resolved_by_name() {
         // These names are the exact exported C ABI symbols; keeping them as
         // literals avoids an SDK/import library at build time.
-        let ov_symbols = [
-            "ie_create",
-            "ie_free",
-            "ie_get_available_devices",
-            "ie_get_property",
-        ];
-        assert!(ov_symbols.iter().all(|name| name.starts_with("ie_")));
+        assert_eq!(REQUIRED_OV_SYMBOLS.len(), 4);
+        let unique: std::collections::HashSet<_> = REQUIRED_OV_SYMBOLS.iter().collect();
+        assert_eq!(unique.len(), REQUIRED_OV_SYMBOLS.len());
+        for name in REQUIRED_OV_SYMBOLS {
+            assert!(
+                name.starts_with("ov_"),
+                "OpenVINO C API 2.x symbols are ov_*: {name}"
+            );
+            assert!(!name.starts_with("ie_"), "legacy 1.x symbol leaked: {name}");
+        }
+        for required in [
+            "ov_core_create",
+            "ov_core_free",
+            "ov_core_get_available_devices",
+            "ov_available_devices_free",
+        ] {
+            assert!(
+                REQUIRED_OV_SYMBOLS.contains(&required),
+                "missing OpenVINO C API 2.x symbol: {required}"
+            );
+        }
         assert!(REQUIRED_ZE_SYMBOLS.contains(&"zeInit"));
+    }
+
+    #[test]
+    fn level_zero_structure_types_and_event_desc_match_the_public_abi() {
+        // Values from `ze_structure_type_t` in the public `ze_api.h`.
+        assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, 0x0002_0006);
+        assert_eq!(ZE_STRUCTURE_TYPE_CONTEXT_DESC, 0xd);
+        assert_eq!(ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, 0xe);
+        assert_eq!(ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, 0xf);
+        assert_eq!(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, 0x10);
+        assert_eq!(ZE_STRUCTURE_TYPE_EVENT_DESC, 0x11);
+        assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, 0x15);
+        assert_eq!(ZE_STRUCTURE_TYPE_MODULE_DESC, 0x1b);
+        assert_eq!(ZE_STRUCTURE_TYPE_KERNEL_DESC, 0x1d);
+        // `ZE_EVENT_POOL_FLAG_HOST_VISIBLE = ZE_BIT(0)`;
+        // `ZE_EVENT_SCOPE_FLAG_HOST = ZE_BIT(2)`.
+        assert_eq!(ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 0x1);
+        assert_eq!(ZE_EVENT_SCOPE_FLAG_HOST, 0x4);
+        // `ze_event_desc_t` begins with `stype`/`pNext` like every descriptor;
+        // the three trailing `uint32_t` fields pad the struct out to 32 bytes.
+        assert_eq!(std::mem::size_of::<ZeEventDesc>(), 32);
+        let desc = ZeEventDesc {
+            stype: ZE_STRUCTURE_TYPE_EVENT_DESC,
+            p_next: std::ptr::null(),
+            index: 0,
+            signal: ZE_EVENT_SCOPE_FLAG_HOST,
+            wait: 0,
+        };
+        assert_eq!(desc.stype, 0x11);
+        assert_eq!(desc.signal, 0x4);
     }
 
     #[test]
@@ -2559,5 +3144,300 @@ mod tests {
         assert!(SyclComputeBackend::new()
             .with_module(b"// OpenCL C source is not a module".to_vec())
             .is_err());
+    }
+
+    // ---- Resident chain: typed refusals and generation checks ---------------
+
+    fn chain_buffers() -> (DeviceResourceOwner, DeviceGeneration) {
+        (DeviceResourceOwner::new(Backend::Sycl, 0), DeviceGeneration::INITIAL)
+    }
+
+    fn handle(
+        id: u64,
+        owner: DeviceResourceOwner,
+        generation: DeviceGeneration,
+        byte_len: usize,
+        usage: BufferUsage,
+    ) -> DeviceBufferHandle {
+        DeviceBufferHandle {
+            id: BufferId(id),
+            owner,
+            byte_len,
+            usage,
+            generation,
+        }
+    }
+
+    fn active_with(entries: &[(u64, usize, BufferUsage)]) -> HashMap<BufferId, BufferEntry> {
+        entries
+            .iter()
+            .map(|(id, len, usage)| {
+                (
+                    BufferId(*id),
+                    BufferEntry {
+                        data: vec![0u8; *len],
+                        usage: *usage,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chain_dispatch_refuses_without_a_device_in_every_mode() {
+        let (owner, generation) = chain_buffers();
+        let step = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        );
+        // `new()` is inert, so dispatch must return the typed refusal rather
+        // than running a CPU reference and labelling it SYCL. The backend has
+        // no fallback mode: every dispatch is held to the strict contract.
+        let mut backend = SyclComputeBackend::new();
+        assert_eq!(
+            backend.dispatch_chain_buffer(&[step.clone()]).err(),
+            Some(ComputeError::BackendUnavailable(SYCL_KERNEL_UNAVAILABLE))
+        );
+        // An empty chain is the typed empty-pipeline error, checked before the
+        // runtime and never a fabricated success.
+        assert_eq!(
+            backend.dispatch_chain_buffer(&[]).err(),
+            Some(ComputeError::EmptyPipeline)
+        );
+        // A module image without a real Level Zero module is still refused:
+        // the driver state is checked before the module is consulted.
+        let mut with_module = SyclComputeBackend::new()
+            .with_module(spirv_stub())
+            .expect("binary module accepted");
+        assert_eq!(
+            with_module.dispatch_chain_buffer(&[step]).err(),
+            Some(ComputeError::BackendUnavailable(SYCL_KERNEL_UNAVAILABLE))
+        );
+    }
+
+    #[test]
+    fn plan_chain_validates_owner_generation_and_sizes_before_dispatch() {
+        let (owner, generation) = chain_buffers();
+        let active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageWrite),
+        ]);
+        let mut resident = ResidentResourceRegistry::new();
+
+        // Happy path: one resident stage over two valid buffers.
+        let good = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        );
+        let plan = plan_chain(&[good], &active, owner, generation, &mut resident).unwrap();
+        assert_eq!(plan.pixel_count, 16);
+        assert_eq!(plan.bytes_read, 64);
+        assert_eq!(plan.max_image_bytes, 64);
+        assert!(plan.pinned.is_empty());
+
+        // Another device's handle is refused.
+        let foreign = ChainDispatchStep::new(
+            handle(
+                1,
+                DeviceResourceOwner::new(Backend::Sycl, 1),
+                generation,
+                4 * 4 * 4,
+                BufferUsage::StorageRead,
+            ),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        );
+        assert_eq!(
+            plan_chain(&[foreign], &active, owner, generation, &mut resident).err(),
+            Some(ComputeError::InvalidParameter(
+                "chain buffer handle belongs to another device"
+            ))
+        );
+
+        // A handle from an older generation is a stale submission.
+        let stale = ChainDispatchStep::new(
+            handle(1, owner, DeviceGeneration(0), 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        );
+        assert!(matches!(
+            plan_chain(&[stale], &active, owner, generation, &mut resident),
+            Err(ComputeError::StaleSubmission(_))
+        ));
+
+        // A byte-length mismatch is reported, not silently truncated.
+        let wrong_size = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            5,
+            4,
+            ordered_chain(),
+        );
+        assert!(matches!(
+            plan_chain(&[wrong_size], &active, owner, generation, &mut resident),
+            Err(ComputeError::BufferSizeMismatch { .. })
+        ));
+
+        // A read-only destination is refused.
+        let read_only_active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageRead),
+        ]);
+        let read_only_dst = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            4,
+            4,
+            ordered_chain(),
+        );
+        assert_eq!(
+            plan_chain(
+                &[read_only_dst],
+                &read_only_active,
+                owner,
+                generation,
+                &mut resident
+            )
+            .err(),
+            Some(ComputeError::InvalidParameter(
+                "chain destination buffer is not writable"
+            ))
+        );
+
+        // An unknown buffer id is a typed BufferNotFound.
+        let missing = ChainDispatchStep::new(
+            handle(9, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        );
+        assert_eq!(
+            plan_chain(&[missing], &active, owner, generation, &mut resident).err(),
+            Some(ComputeError::BufferNotFound(BufferId(9)))
+        );
+    }
+
+    #[test]
+    fn plan_chain_retains_pins_and_releases_them_on_failure() {
+        use crate::compute_backend::ResidentKind;
+        let (owner, generation) = chain_buffers();
+        let active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageWrite),
+        ]);
+        let mut resident = ResidentResourceRegistry::new();
+        let lease = resident.register(ResidentKind::Lut, owner, 1024);
+
+        // Success retains the lease for the chain's lifetime.
+        let good = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        )
+        .with_pinned(vec![lease]);
+        let plan = plan_chain(&[good], &active, owner, generation, &mut resident).unwrap();
+        assert_eq!(plan.pinned, vec![lease]);
+        assert!(!resident.can_reclaim(lease), "pin holds the lease");
+        resident.release_holders_stale_ok(&plan.pinned);
+        assert!(resident.can_reclaim(lease), "pin released");
+
+        // A failing chain releases the pins it acquired.
+        let failing = ChainDispatchStep::new(
+            handle(1, owner, DeviceGeneration(0), 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        )
+        .with_pinned(vec![lease]);
+        assert!(plan_chain(&[failing], &active, owner, generation, &mut resident).is_err());
+        assert!(
+            resident.can_reclaim(lease),
+            "failed chain must not leave a dangling pin"
+        );
+
+        // An unknown lease id is a typed ResourceNotResident error.
+        let unknown_pin = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        )
+        .with_pinned(vec![9999]);
+        assert!(matches!(
+            plan_chain(&[unknown_pin], &active, owner, generation, &mut resident),
+            Err(ComputeError::ResourceNotResident(_))
+        ));
+    }
+
+    #[test]
+    fn plan_chain_pins_a_shared_lease_once_across_stages() {
+        use crate::compute_backend::ResidentKind;
+        let (owner, generation) = chain_buffers();
+        // Two chained stages: stage 1 writes buffer 2, stage 2 reads buffer 2
+        // and writes buffer 3, so the chain is contiguous.
+        let active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageReadWrite),
+            (3, 4 * 4 * 4, BufferUsage::StorageWrite),
+        ]);
+        let mut resident = ResidentResourceRegistry::new();
+        let lease = resident.register(ResidentKind::Lut, owner, 1024);
+
+        // Both stages pin the same LUT lease; the chain must retain it once so
+        // a single release fully balances the holder count.
+        let first = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageReadWrite),
+            4,
+            4,
+            ordered_chain(),
+        )
+        .with_pinned(vec![lease]);
+        let second = ChainDispatchStep::new(
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageReadWrite),
+            handle(3, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            ordered_chain(),
+        )
+        .with_pinned(vec![lease]);
+        let plan =
+            plan_chain(&[first, second], &active, owner, generation, &mut resident).unwrap();
+        assert_eq!(plan.pinned, vec![lease], "one pin per distinct lease");
+        resident.release_holders_stale_ok(&plan.pinned);
+        assert!(
+            resident.can_reclaim(lease),
+            "a shared pin must not leak a holder"
+        );
+    }
+
+    #[test]
+    fn generation_reclaim_and_device_loss_are_explicit_without_a_device() {
+        let mut backend = SyclComputeBackend::new();
+        assert_eq!(backend.generation(), DeviceGeneration::INITIAL);
+        assert_eq!(backend.owner(), DeviceResourceOwner::new(Backend::Sycl, 0));
+        // No device: nothing to reclaim and nothing resident.
+        assert_eq!(backend.reclaim_memory(), 0);
+        assert_eq!(backend.resident_registry().lease_count(), 0);
+        // Device loss bumps the generation even while unavailable, so a handle
+        // issued before the event can never be replayed.
+        backend.rebuild_after_device_loss().unwrap();
+        assert_eq!(backend.generation(), DeviceGeneration(2));
+        assert_eq!(backend.resident_registry().generation(), DeviceGeneration(2));
     }
 }

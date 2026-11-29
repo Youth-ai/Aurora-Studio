@@ -51,8 +51,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::autotune::{CandidateSpec, ExecutionMode, ParamBound, VerificationStatus};
 use crate::compute_backend::{
-    BufferId, BufferPoolStats, BufferUsage, ComputeBackend, ComputeError, ExecutionReceipt,
-    PipelineCacheStats, PipelineHandle, PipelineKey, PixelStageFusion,
+    BufferId, BufferPoolStats, BufferUsage, ChainDispatchReceipt, ChainDispatchStep,
+    ComputeBackend, ComputeError, DeviceBufferHandle, DeviceGeneration, DeviceResourceOwner,
+    ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey, PixelStageFusion,
+    ResidentResourceRegistry,
 };
 use crate::cuda_backend::{encode_stages, fusion_uniforms, FusionUniforms, MAX_FUSED_STAGES};
 use crate::device::{Backend, DeviceProbe, Precision};
@@ -1218,6 +1220,11 @@ pub struct HipComputeBackend {
     misses: u64,
     last_mode: ExecutionMode,
     device_pool: HipBufferPool,
+    /// Device context generation stamped into every handle this backend issues.
+    generation: DeviceGeneration,
+    /// Lease registry keeping pinned LUT/mask/intermediate resources alive for
+    /// the duration of a resident chain.
+    resident: ResidentResourceRegistry,
 }
 
 impl Default for HipComputeBackend {
@@ -1242,6 +1249,8 @@ impl HipComputeBackend {
             misses: 0,
             last_mode: ExecutionMode::Strict,
             device_pool: HipBufferPool::new(),
+            generation: DeviceGeneration::INITIAL,
+            resident: ResidentResourceRegistry::new(),
         }
     }
 
@@ -1342,6 +1351,51 @@ impl HipComputeBackend {
     pub fn trim_pool(&mut self) {
         self.free_pool.clear();
         self.device_pool.trim();
+    }
+
+    /// Resource owner stamped into every handle this backend accepts.
+    pub fn owner(&self) -> DeviceResourceOwner {
+        DeviceResourceOwner::new(Backend::Hip, 0)
+    }
+
+    /// Current device context generation. Bumped by
+    /// [`ComputeBackend::rebuild_after_device_loss`] so stale handles are
+    /// rejected instead of being replayed against a dead context.
+    pub fn generation(&self) -> DeviceGeneration {
+        self.generation
+    }
+
+    /// Self-describing handle for a buffer in this backend's staging pool.
+    pub fn buffer_handle(&self, id: BufferId) -> Option<DeviceBufferHandle> {
+        self.active.get(&id).map(|entry| DeviceBufferHandle {
+            id,
+            owner: self.owner(),
+            byte_len: entry.data.len(),
+            usage: entry.usage,
+            generation: self.generation,
+        })
+    }
+
+    /// Read-only view of the resident chain-resource lease registry.
+    pub fn resident_registry(&self) -> &ResidentResourceRegistry {
+        &self.resident
+    }
+
+    /// Mutable view used to register LUT/mask/intermediate leases before a
+    /// chain references them.
+    pub fn resident_registry_mut(&mut self) -> &mut ResidentResourceRegistry {
+        &mut self.resident
+    }
+
+    /// Drops idle host staging buffers and idle device allocations, then
+    /// removes zero-holder resident leases. Work still in flight is never
+    /// disturbed. Returns the number of leases + buffers released.
+    pub fn reclaim_memory(&mut self) -> usize {
+        let leases = self.resident.reclaim_idle().len();
+        let host_buffers = self.free_pool.len();
+        let device_buffers = self.device_pool.stats().pooled_buffers;
+        self.trim_pool();
+        leases + host_buffers + device_buffers
     }
 }
 
@@ -1586,6 +1640,129 @@ impl ComputeBackend for HipComputeBackend {
             cached_pipelines: self.pipeline_cache.len(),
         }
     }
+
+    /// Submit a chain of fused stages over already-resident device buffers.
+    ///
+    /// Without a real HIP runtime and a loaded module this is a typed
+    /// [`ComputeError::BackendUnavailable`] refusal in *every* execution mode;
+    /// the adapter never runs the CPU reference and labels it HIP. With a real
+    /// device the whole chain runs on one stream: only the two ping-pong image
+    /// slots and one LUT slot stay on the device, so no intermediate crosses the
+    /// bus. The final destination is read back into the staging buffer, and the
+    /// receipt reports that readback honestly rather than claiming a residency
+    /// it did not achieve.
+    fn dispatch_chain_buffer(
+        &mut self,
+        steps: &[ChainDispatchStep],
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        // An empty chain is a caller error independent of device state, so it
+        // is reported before the runtime is consulted (as CUDA and CPU do).
+        if steps.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        let (api, function, stream_ptr, wave, budget, device_max_threads) = match &self.state {
+            HipState::Ready {
+                runtime,
+                module,
+                stream,
+            } => (
+                runtime.api,
+                module.function,
+                stream.ptr,
+                runtime.info.wave(),
+                runtime.budget,
+                runtime.info.max_threads_per_block,
+            ),
+            HipState::Unavailable(reason) => {
+                return Err(ComputeError::BackendUnavailable(*reason))
+            }
+        };
+        let owner = self.owner();
+        let plan = plan_chain(
+            steps,
+            &self.active,
+            owner,
+            self.generation,
+            &mut self.resident,
+        )?;
+
+        // Seed the device source slot from the first stage's staging buffer.
+        let seed = match self.active.get(&steps[0].src.id) {
+            Some(entry) => entry.data.clone(),
+            None => {
+                self.resident.release_holders_stale_ok(&plan.pinned);
+                return Err(ComputeError::BufferNotFound(steps[0].src.id));
+            }
+        };
+        let last = steps.last().expect("chain is non-empty");
+        let final_bytes = (last.width as usize) * (last.height as usize) * 4;
+        let mut output = vec![0u8; final_bytes];
+
+        let result = unsafe {
+            run_chain(
+                api,
+                function,
+                stream_ptr,
+                &mut self.device_pool,
+                steps,
+                &plan,
+                &seed,
+                wave,
+                budget,
+                device_max_threads,
+                &mut output,
+            )
+        };
+        // The single stream fence has drained every stage, so every pin
+        // acquired for this chain can be released now.
+        self.resident.release_holders_stale_ok(&plan.pinned);
+        result?;
+
+        let last_entry = self
+            .active
+            .get_mut(&last.dst.id)
+            .ok_or(ComputeError::BufferNotFound(last.dst.id))?;
+        if last_entry.data.len() == output.len() {
+            last_entry.data.copy_from_slice(&output);
+        }
+
+        Ok(ChainDispatchReceipt {
+            backend: Backend::Hip,
+            owner,
+            chain_len: steps.len(),
+            stages: steps.len(),
+            fused_stages: plan.fused_stages,
+            pixel_count: plan.pixel_count,
+            memory_passes: steps.len(),
+            bytes_read: plan.bytes_read,
+            bytes_written: plan.bytes_written,
+            // Every intermediate stayed on the device; only the final
+            // destination was read back, reported truthfully.
+            d2h_bytes: output.len() as u64,
+            readbacks: output.len() as u64,
+            token: None,
+            fallback_reason: None,
+        })
+    }
+
+    /// Rebuild after device loss: bump the generation so every outstanding
+    /// handle is rejected as stale, drop the staging pool, the device pool and
+    /// the compiled-pipeline cache, and invalidate all resident leases.
+    fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        self.generation.0 += 1;
+        self.active.clear();
+        self.pipeline_cache.clear();
+        self.trim_pool();
+        let _ = self.resident.on_device_lost();
+        // The module belongs to the process-wide runtime cache; the per-instance
+        // stream is tied to the lost context, so it is replaced with a fresh one
+        // before the next dispatch can use it.
+        if let HipState::Ready { runtime, stream, .. } = &mut self.state {
+            let api = runtime.api;
+            *stream = HipStream::create(api)?;
+        }
+        Ok(())
+    }
 }
 
 /// Executes one fused pass on an already-open device, using caller-supplied
@@ -1689,6 +1866,253 @@ unsafe fn copy_host_to_device(
     };
     if code != 0 {
         return Err(ComputeError::BackendUnavailable("hipMemcpy H2D failed"));
+    }
+    Ok(())
+}
+
+/// Result of validating a resident chain before any device command is issued.
+struct ChainPlan {
+    /// Resident lease ids retained for the whole chain; the caller must release
+    /// them once the final stream fence completes (or on failure).
+    pinned: Vec<u64>,
+    fused_stages: usize,
+    pixel_count: usize,
+    bytes_read: u64,
+    bytes_written: u64,
+    /// Largest RGBA8 image slot any stage reads or writes.
+    max_image_bytes: usize,
+}
+
+/// Validates an entire chain against this backend's staging buffers and the
+/// resident registry before anything is dispatched, so a partially invalid
+/// chain can never leave a half-written intermediate behind.
+///
+/// On success every lease in `step.pinned` is retained and returned in
+/// [`ChainPlan::pinned`]. On failure the pins this call acquired are released
+/// again before the error is returned.
+fn plan_chain(
+    steps: &[ChainDispatchStep],
+    active: &HashMap<BufferId, BufferEntry>,
+    owner: DeviceResourceOwner,
+    generation: DeviceGeneration,
+    resident: &mut ResidentResourceRegistry,
+) -> Result<ChainPlan, ComputeError> {
+    if steps.is_empty() {
+        return Err(ComputeError::EmptyPipeline);
+    }
+    let mut plan = ChainPlan {
+        pinned: Vec::new(),
+        fused_stages: 0,
+        pixel_count: 0,
+        bytes_read: 0,
+        bytes_written: 0,
+        max_image_bytes: 0,
+    };
+    let mut pinned: Vec<u64> = Vec::new();
+    let attempt: Result<(), ComputeError> = (|| {
+        for (index, step) in steps.iter().enumerate() {
+            if step.width == 0 || step.height == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "chain dispatch dimensions must be non-zero",
+                ));
+            }
+            if step.fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            if index > 0 && steps[index - 1].dst.id != step.src.id {
+                return Err(ComputeError::InvalidParameter(
+                    "chain stage source is not the previous stage destination",
+                ));
+            }
+            // Retain only the leases this chain has not already pinned, so two
+            // stages sharing one lease add exactly one holder and the single
+            // release at the end balances it.
+            let new_pins: Vec<u64> = step
+                .pinned
+                .iter()
+                .copied()
+                .filter(|id| !pinned.contains(id))
+                .collect();
+            resident.retain(&new_pins)?;
+            pinned.extend(new_pins);
+            for (handle, writable) in [(step.src, false), (step.dst, true)] {
+                if handle.owner != owner {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain buffer handle belongs to another device",
+                    ));
+                }
+                if handle.generation != generation {
+                    return Err(ComputeError::StaleSubmission(format!(
+                        "chain buffer {} belongs to an older device generation",
+                        handle.id.0
+                    )));
+                }
+                let entry = active
+                    .get(&handle.id)
+                    .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                let expected = (step.width as usize)
+                    .checked_mul(step.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or(ComputeError::InvalidParameter(
+                        "chain dispatch byte length overflow",
+                    ))?;
+                if entry.data.len() != expected || handle.byte_len != expected {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected,
+                        actual: entry.data.len(),
+                    });
+                }
+                if writable && !entry.usage.is_writable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain destination buffer is not writable",
+                    ));
+                }
+                if !writable && !entry.usage.is_readable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain source buffer is not readable",
+                    ));
+                }
+            }
+            let pixels = (step.width as usize) * (step.height as usize);
+            plan.pixel_count = plan.pixel_count.saturating_add(pixels);
+            plan.fused_stages = plan.fused_stages.saturating_add(step.fusion.len());
+            plan.bytes_read = plan.bytes_read.saturating_add((pixels * 4) as u64);
+            plan.bytes_written = plan.bytes_written.saturating_add((pixels * 4) as u64);
+            plan.max_image_bytes = plan
+                .max_image_bytes
+                .max(step.src.byte_len)
+                .max(step.dst.byte_len);
+        }
+        Ok(())
+    })();
+    match attempt {
+        Ok(()) => {
+            plan.pinned = pinned;
+            Ok(plan)
+        }
+        Err(err) => {
+            resident.release_holders_stale_ok(&pinned);
+            Err(err)
+        }
+    }
+}
+
+/// Executes a whole resident chain on one HIP stream.
+///
+/// The chain is seeded from the first stage's host staging buffer (a single
+/// H2D copy), then every stage reads the device buffer the previous stage wrote
+/// — only the two ping-pong image slots and one LUT slot are allocated, so no
+/// intermediate crosses the bus. The final destination is read back into the
+/// caller's buffer, and the caller records that readback honestly.
+///
+/// Every device allocation is RAII, so any `?` frees it without a manual unwind.
+unsafe fn run_chain(
+    api: HipApi,
+    function: *mut c_void,
+    stream: *mut c_void,
+    pool: &mut HipBufferPool,
+    steps: &[ChainDispatchStep],
+    plan: &ChainPlan,
+    source_seed: &[u8],
+    wave: WaveSize,
+    budget: HipBudget,
+    device_max_threads: u32,
+    output: &mut [u8],
+) -> Result<(), ComputeError> {
+    let max_image = plan.max_image_bytes.max(1);
+    let mut max_lut = 4usize;
+    let mut encodings = Vec::with_capacity(steps.len());
+    for step in steps {
+        let encoding = encode_fusion(step.width, step.height, &step.fusion)?;
+        max_lut = max_lut.max(encoding.lut_blob.len());
+        encodings.push(encoding);
+    }
+
+    let mut seed = source_seed.to_vec();
+    seed.resize(max_image, 0);
+
+    // Slot 0 is the source; slots 1 and 2 alternate as stage outputs so stage
+    // `n + 1` reads exactly the slot stage `n` wrote.
+    let source = pool.acquire(api, max_image)?;
+    let out_a = pool.acquire(api, max_image)?;
+    let out_b = pool.acquire(api, max_image)?;
+    let lut = pool.acquire(api, max_lut)?;
+
+    unsafe {
+        copy_host_to_device(api, &source, seed.as_ptr(), seed.len())?;
+
+        let mut last_output = source.ptr;
+        for (index, (step, encoding)) in steps.iter().zip(encodings.iter()).enumerate() {
+            // Pad a shorter LUT blob up to the shared slot size with zeros; the
+            // kernel only reads offsets inside the real blob.
+            let mut padded_lut = encoding.lut_blob.clone();
+            padded_lut.resize(max_lut, 0);
+            copy_host_to_device(api, &lut, padded_lut.as_ptr(), padded_lut.len())?;
+
+            let source_ptr = if index == 0 {
+                source.ptr
+            } else if index % 2 == 1 {
+                out_a.ptr
+            } else {
+                out_b.ptr
+            };
+            let output_ptr = if index % 2 == 0 { out_a.ptr } else { out_b.ptr };
+            let geometry =
+                launch_geometry(step.width, step.height, wave, budget, device_max_threads)?;
+
+            // Argument order mirrors `pixel_fusion_kernel`: src, lut, dst,
+            // uniforms (by value, 336 bytes).
+            let mut src_arg = source_ptr;
+            let mut lut_arg = lut.ptr;
+            let mut dst_arg = output_ptr;
+            let mut args: [*mut c_void; 4] = [
+                &mut src_arg as *mut *mut c_void as *mut c_void,
+                &mut lut_arg as *mut *mut c_void as *mut c_void,
+                &mut dst_arg as *mut *mut c_void as *mut c_void,
+                &encoding.uniforms as *const FusionUniforms as *mut c_void,
+            ];
+            let status = (api.launch)(
+                function,
+                geometry.grid.0,
+                geometry.grid.1,
+                geometry.grid.2,
+                geometry.block.0,
+                geometry.block.1,
+                geometry.block.2,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if status != 0 {
+                return Err(ComputeError::BackendUnavailable(
+                    "hipModuleLaunchKernel failed",
+                ));
+            }
+            last_output = output_ptr;
+        }
+
+        if (api.stream_synchronize)(stream) != 0 {
+            return Err(ComputeError::BackendUnavailable(
+                "hipStreamSynchronize failed",
+            ));
+        }
+        if !output.is_empty()
+            && (api.memcpy)(
+                output.as_mut_ptr() as *mut c_void,
+                last_output,
+                output.len(),
+                HIP_MEMCPY_DEVICE_TO_HOST,
+            ) != 0
+        {
+            return Err(ComputeError::BackendUnavailable("hipMemcpy D2H failed"));
+        }
+
+        // Success: keep the four allocations for the next chain.
+        pool.recycle(source);
+        pool.recycle(out_a);
+        pool.recycle(out_b);
+        pool.recycle(lut);
     }
     Ok(())
 }
@@ -1907,6 +2331,303 @@ mod tests {
             Some(ComputeError::BackendUnavailable(HIP_UNAVAILABLE))
         );
         assert_eq!(fallback.pool_stats().active_buffers, 0);
+    }
+
+    // ---- Resident chain: typed refusals and generation checks ---------------
+
+    fn chain_buffers() -> (DeviceResourceOwner, DeviceGeneration) {
+        (DeviceResourceOwner::new(Backend::Hip, 0), DeviceGeneration::INITIAL)
+    }
+
+    fn handle(
+        id: u64,
+        owner: DeviceResourceOwner,
+        generation: DeviceGeneration,
+        byte_len: usize,
+        usage: BufferUsage,
+    ) -> DeviceBufferHandle {
+        DeviceBufferHandle {
+            id: BufferId(id),
+            owner,
+            byte_len,
+            usage,
+            generation,
+        }
+    }
+
+    fn active_with(
+        entries: &[(u64, usize, BufferUsage)],
+    ) -> HashMap<BufferId, BufferEntry> {
+        entries
+            .iter()
+            .map(|(id, len, usage)| {
+                (
+                    BufferId(*id),
+                    BufferEntry {
+                        data: vec![0u8; *len],
+                        usage: *usage,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chain_dispatch_refuses_without_a_device_in_every_mode() {
+        let (owner, generation) = chain_buffers();
+        let step = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        );
+        // Strict and AutoFallback both refuse: this adapter never runs the CPU
+        // reference and labels it HIP.
+        for mode in [ExecutionMode::Strict, ExecutionMode::AutoFallback] {
+            let mut backend = HipComputeBackend::new().with_mode(mode);
+            assert_eq!(
+                backend.dispatch_chain_buffer(&[step.clone()]).err(),
+                Some(ComputeError::BackendUnavailable(HIP_UNAVAILABLE))
+            );
+            // An empty chain is the typed empty-pipeline error, checked before
+            // the runtime and never a fabricated success.
+            assert_eq!(
+                backend.dispatch_chain_buffer(&[]).err(),
+                Some(ComputeError::EmptyPipeline)
+            );
+        }
+    }
+
+    #[test]
+    fn plan_chain_validates_owner_generation_and_sizes_before_dispatch() {
+        let (owner, generation) = chain_buffers();
+        let active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageWrite),
+        ]);
+        let mut resident = ResidentResourceRegistry::new();
+
+        // Happy path: one resident stage over two valid buffers.
+        let good = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        );
+        let plan = plan_chain(&[good], &active, owner, generation, &mut resident).unwrap();
+        assert_eq!(plan.pixel_count, 16);
+        assert_eq!(plan.bytes_read, 64);
+        assert_eq!(plan.max_image_bytes, 64);
+        assert!(plan.pinned.is_empty());
+
+        // Another device's handle is refused.
+        let foreign = ChainDispatchStep::new(
+            handle(
+                1,
+                DeviceResourceOwner::new(Backend::Hip, 1),
+                generation,
+                4 * 4 * 4,
+                BufferUsage::StorageRead,
+            ),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        );
+        assert_eq!(
+            plan_chain(&[foreign], &active, owner, generation, &mut resident).err(),
+            Some(ComputeError::InvalidParameter(
+                "chain buffer handle belongs to another device"
+            ))
+        );
+
+        // A handle from an older generation is a stale submission.
+        let stale = ChainDispatchStep::new(
+            handle(1, owner, DeviceGeneration(0), 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        );
+        assert!(matches!(
+            plan_chain(&[stale], &active, owner, generation, &mut resident),
+            Err(ComputeError::StaleSubmission(_))
+        ));
+
+        // A byte-length mismatch is reported, not silently truncated.
+        let wrong_size = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            5,
+            4,
+            portrait_chain(),
+        );
+        assert!(matches!(
+            plan_chain(&[wrong_size], &active, owner, generation, &mut resident),
+            Err(ComputeError::BufferSizeMismatch { .. })
+        ));
+
+        // A read-only destination is refused: the usage flag comes from the
+        // live buffer entry, so the map itself carries a read-only slot.
+        let read_only_active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageRead),
+        ]);
+        let read_only_dst = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            4,
+            4,
+            portrait_chain(),
+        );
+        assert_eq!(
+            plan_chain(
+                &[read_only_dst],
+                &read_only_active,
+                owner,
+                generation,
+                &mut resident
+            )
+            .err(),
+            Some(ComputeError::InvalidParameter(
+                "chain destination buffer is not writable"
+            ))
+        );
+
+        // An unknown buffer id is a typed BufferNotFound.
+        let missing = ChainDispatchStep::new(
+            handle(9, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        );
+        assert_eq!(
+            plan_chain(&[missing], &active, owner, generation, &mut resident).err(),
+            Some(ComputeError::BufferNotFound(BufferId(9)))
+        );
+    }
+
+    #[test]
+    fn plan_chain_retains_pins_and_releases_them_on_failure() {
+        use crate::compute_backend::ResidentKind;
+        let (owner, generation) = chain_buffers();
+        let active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageWrite),
+        ]);
+        let mut resident = ResidentResourceRegistry::new();
+        let lease = resident.register(ResidentKind::Lut, owner, 1024);
+
+        // Success retains the lease for the chain's lifetime.
+        let good = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        )
+        .with_pinned(vec![lease]);
+        let plan = plan_chain(&[good], &active, owner, generation, &mut resident).unwrap();
+        assert_eq!(plan.pinned, vec![lease]);
+        assert!(!resident.can_reclaim(lease), "pin holds the lease");
+        resident.release_holders_stale_ok(&plan.pinned);
+        assert!(resident.can_reclaim(lease), "pin released");
+
+        // A failing chain releases the pins it acquired; a stale-generation
+        // handle after the pin still leaves the lease reclaimable.
+        let failing = ChainDispatchStep::new(
+            handle(1, owner, DeviceGeneration(0), 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        )
+        .with_pinned(vec![lease]);
+        assert!(plan_chain(&[failing], &active, owner, generation, &mut resident).is_err());
+        assert!(
+            resident.can_reclaim(lease),
+            "failed chain must not leave a dangling pin"
+        );
+
+        // An unknown lease id is a typed ResourceNotResident error.
+        let unknown_pin = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        )
+        .with_pinned(vec![9999]);
+        assert!(matches!(
+            plan_chain(&[unknown_pin], &active, owner, generation, &mut resident),
+            Err(ComputeError::ResourceNotResident(_))
+        ));
+    }
+
+    #[test]
+    fn plan_chain_pins_a_shared_lease_once_across_stages() {
+        use crate::compute_backend::ResidentKind;
+        let (owner, generation) = chain_buffers();
+        // Two chained stages: stage 1 writes buffer 2, stage 2 reads buffer 2
+        // and writes buffer 3, so the chain is contiguous.
+        let active = active_with(&[
+            (1, 4 * 4 * 4, BufferUsage::StorageRead),
+            (2, 4 * 4 * 4, BufferUsage::StorageReadWrite),
+            (3, 4 * 4 * 4, BufferUsage::StorageWrite),
+        ]);
+        let mut resident = ResidentResourceRegistry::new();
+        let lease = resident.register(ResidentKind::Lut, owner, 1024);
+
+        // Both stages pin the same LUT lease; the chain must retain it once so
+        // a single release fully balances the holder count.
+        let first = ChainDispatchStep::new(
+            handle(1, owner, generation, 4 * 4 * 4, BufferUsage::StorageRead),
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageReadWrite),
+            4,
+            4,
+            portrait_chain(),
+        )
+        .with_pinned(vec![lease]);
+        let second = ChainDispatchStep::new(
+            handle(2, owner, generation, 4 * 4 * 4, BufferUsage::StorageReadWrite),
+            handle(3, owner, generation, 4 * 4 * 4, BufferUsage::StorageWrite),
+            4,
+            4,
+            portrait_chain(),
+        )
+        .with_pinned(vec![lease]);
+        let plan = plan_chain(
+            &[first, second],
+            &active,
+            owner,
+            generation,
+            &mut resident,
+        )
+        .unwrap();
+        assert_eq!(plan.pinned, vec![lease], "one pin per distinct lease");
+        resident.release_holders_stale_ok(&plan.pinned);
+        assert!(
+            resident.can_reclaim(lease),
+            "a shared pin must not leak a holder"
+        );
+    }
+
+    #[test]
+    fn generation_reclaim_and_device_loss_are_explicit_without_a_device() {
+        let mut backend = HipComputeBackend::new();
+        assert_eq!(backend.generation(), DeviceGeneration::INITIAL);
+        assert_eq!(backend.owner(), DeviceResourceOwner::new(Backend::Hip, 0));
+        // No device: nothing to reclaim and nothing resident.
+        assert_eq!(backend.reclaim_memory(), 0);
+        assert_eq!(backend.resident_registry().lease_count(), 0);
+        // Device loss bumps the generation even while unavailable, so a handle
+        // issued before the event can never be replayed.
+        backend.rebuild_after_device_loss().unwrap();
+        assert_eq!(backend.generation(), DeviceGeneration(2));
+        assert_eq!(backend.resident_registry().generation(), DeviceGeneration(2));
     }
 
     #[test]

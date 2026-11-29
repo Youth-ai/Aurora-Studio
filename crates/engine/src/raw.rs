@@ -6,7 +6,10 @@
 //!
 //! libraw is resolved at run time, so a build without it falls back to the
 //! preview instead of failing. On Windows the DLL and its dependencies are
-//! vendored under `vendor/libraw/bin`, which is added to the search path.
+//! vendored under `vendor/libraw/bin`, which is added to the search path. On
+//! macOS the loader checks the app bundle's `Contents/Frameworks` (the
+//! `@executable_path/../Frameworks` equivalent), then Homebrew's
+//! `/opt/homebrew/lib` and `/usr/local/lib` before the loader's own path.
 
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
@@ -151,6 +154,27 @@ pub fn demosaic_quality() -> i32 {
             quality => quality,
         },
     }
+}
+
+/// Whether the shared libraw library resolved, and why not.
+///
+/// A missing library is not a bad file: every decode then falls back to the
+/// camera's embedded JPEG preview. [`crate::raw::decode_fallback_provenance`]
+/// only says *that* the preview was used, so this is the honest degradation
+/// marker that tells a missing library apart from unsupported compression.
+/// UI callers can map `Missing` onto their own source-status notice without
+/// blaming the camera file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LibRawStatus {
+    /// The library loaded; sensor data is available for supported formats.
+    Available,
+    /// No candidate loaded. `reason` lists every path that was tried.
+    Missing { reason: String },
+}
+
+/// The library status for this process. The load is attempted once and cached.
+pub fn libraw_status() -> LibRawStatus {
+    libraw::status()
 }
 
 /// Decodes the sensor data with libraw when available, else the embedded preview.
@@ -1624,6 +1648,11 @@ mod libraw {
     /// Directories `dlopen` does not search on its own. Homebrew on Apple
     /// silicon installs into `/opt/homebrew/lib`; Intel and source builds use
     /// `/usr/local/lib`. Linux gets the common multi-arch directories.
+    ///
+    /// The app bundle's `Contents/Frameworks` is not a fixed prefix: it is
+    /// derived from `current_exe()` by `bundle_library_dir` and tried first,
+    /// because a shipped app must prefer its own signed copy over a
+    /// user-installed one.
     #[cfg(target_os = "macos")]
     const LIBRARY_PREFIXES: [&str; 2] = ["/opt/homebrew/lib", "/usr/local/lib"];
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -1716,6 +1745,14 @@ mod libraw {
     /// Whether the shared library resolved. Used by the decode-route fingerprint.
     pub(super) fn available() -> bool {
         api().is_some()
+    }
+
+    /// [`available`] with the failure reason kept, for the public status marker.
+    pub(super) fn status() -> super::LibRawStatus {
+        match api_or_error() {
+            Ok(_) => super::LibRawStatus::Available,
+            Err(reason) => super::LibRawStatus::Missing { reason },
+        }
     }
 
     /// The loaded library's version number, or `None` when it is absent.
@@ -1820,28 +1857,79 @@ mod libraw {
     #[cfg(not(target_os = "windows"))]
     fn library_candidates() -> Vec<PathBuf> {
         let override_path = std::env::var_os("AURORA_LIBRAW_LIB").map(PathBuf::from);
-        candidate_paths(override_path.as_deref())
+        #[cfg(target_os = "macos")]
+        let bundle_dir = bundle_library_dir();
+        #[cfg(not(target_os = "macos"))]
+        let bundle_dir = None;
+        candidate_paths_in(override_path.as_deref(), bundle_dir.as_deref())
+    }
+
+    /// `@executable_path/../Frameworks` for a bundled `.app`: the binary lives
+    /// in `Contents/MacOS`, so the dylibs we ship and sign sit one level up in
+    /// `Contents/Frameworks`. `None` outside a bundle-shaped layout, which
+    /// keeps a `cargo run`/`cargo test` process from probing a stray path.
+    #[cfg(target_os = "macos")]
+    fn bundle_library_dir() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let bin_dir = exe.parent()?;
+        let contents = bin_dir.parent()?;
+        let frameworks = contents.join("Frameworks");
+        frameworks.is_dir().then_some(frameworks)
+    }
+
+    /// The platform's own search order, with the bundle directory derived from
+    /// the running executable.
+    #[cfg(not(target_os = "windows"))]
+    pub(super) fn candidate_paths(override_path: Option<&Path>) -> Vec<PathBuf> {
+        #[cfg(target_os = "macos")]
+        let bundle_dir = bundle_library_dir();
+        #[cfg(not(target_os = "macos"))]
+        let bundle_dir = None;
+        candidate_paths_in(override_path, bundle_dir.as_deref())
     }
 
     /// Pure, deterministic and de-duplicated search order: the explicit
-    /// override first, then each known directory crossed with the versioned
-    /// names, then the bare sonames for the platform loader's own path.
-    #[cfg(not(target_os = "windows"))]
-    pub(super) fn candidate_paths(override_path: Option<&Path>) -> Vec<PathBuf> {
+    /// override first, then the app bundle's `Frameworks`, then each known
+    /// directory crossed with the versioned names, then the bare sonames for
+    /// the platform loader's own path.
+    ///
+    /// Names, prefixes and the bundle directory are parameters rather than
+    /// read from the platform or `current_exe()` so the order is testable on
+    /// any host, including the Windows CI machine that cannot `dlopen` a dylib.
+    #[cfg(any(not(target_os = "windows"), test))]
+    pub(super) fn candidate_paths_with(
+        names: &[&str],
+        prefixes: &[&str],
+        override_path: Option<&Path>,
+        bundle_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         if let Some(path) = override_path {
             candidates.push(path.to_path_buf());
         }
-        for prefix in LIBRARY_PREFIXES {
-            for name in POSIX_LIBRARY_NAMES {
+        if let Some(dir) = bundle_dir {
+            for name in names {
+                candidates.push(dir.join(name));
+            }
+        }
+        for prefix in prefixes {
+            for name in names {
                 candidates.push(Path::new(prefix).join(name));
             }
         }
-        for name in POSIX_LIBRARY_NAMES {
+        for name in names {
             candidates.push(PathBuf::from(name));
         }
         let mut seen = std::collections::HashSet::new();
         candidates.into_iter().filter(|path| seen.insert(path.clone())).collect()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub(super) fn candidate_paths_in(
+        override_path: Option<&Path>,
+        bundle_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
+        candidate_paths_with(&POSIX_LIBRARY_NAMES, &LIBRARY_PREFIXES, override_path, bundle_dir)
     }
 
     #[cfg(target_os = "windows")]
@@ -2730,6 +2818,82 @@ mod tests {
         match libraw::version() {
             Some(version) => assert!(version > 0, "unexpected libraw version {version:#x}"),
             None => eprintln!("libraw is not installed on this host; skipping real-library probe"),
+        }
+    }
+
+    /// The macOS search order, exercised on every host. These are the paths the
+    /// gap report asked for: the bundle's `Frameworks` (the
+    /// `@executable_path/../Frameworks` equivalent), then both Homebrew
+    /// prefixes, then the loader's own path.
+    #[test]
+    fn macos_order_prefers_the_bundle_then_homebrew() {
+        let names = ["libraw.25.dylib", "libraw.24.dylib", "libraw.23.dylib", "libraw.dylib"];
+        let prefixes = ["/opt/homebrew/lib", "/usr/local/lib"];
+        let bundle = Path::new("/Applications/Aurora Studio.app/Contents/Frameworks");
+        let override_path = PathBuf::from("/custom/libraw.dylib");
+
+        let candidates = libraw::candidate_paths_with(&names, &prefixes, Some(&override_path), Some(bundle));
+
+        assert_eq!(candidates.first(), Some(&override_path), "override stays first");
+        assert_eq!(candidates.get(1), Some(&bundle.join(names[0])), "{candidates:?}");
+        assert_eq!(
+            candidates.get(1 + names.len()),
+            Some(&Path::new("/opt/homebrew/lib").join(names[0])),
+            "the bundle precedes Homebrew: {candidates:?}"
+        );
+        for wanted in [
+            PathBuf::from("/opt/homebrew/lib/libraw.dylib"),
+            PathBuf::from("/usr/local/lib/libraw.dylib"),
+        ] {
+            assert!(candidates.contains(&wanted), "missing {wanted:?} in {candidates:?}");
+        }
+        assert_eq!(candidates.last(), Some(&PathBuf::from("libraw.dylib")), "{candidates:?}");
+        assert_eq!(
+            candidates.len(),
+            1 + names.len() + prefixes.len() * names.len() + names.len(),
+            "no duplicates: {candidates:?}"
+        );
+    }
+
+    /// No bundle directory means no bundle candidates — a `cargo run` process
+    /// must not probe a path derived from a layout it is not in.
+    #[test]
+    fn candidates_omit_the_bundle_when_there_is_no_bundle() {
+        let names = ["libraw.25.dylib"];
+        let prefixes = ["/opt/homebrew/lib"];
+        let without = libraw::candidate_paths_with(&names, &prefixes, None, None);
+        let with_bundle = libraw::candidate_paths_with(&names, &prefixes, None, Some(Path::new("/bundle")));
+        assert_eq!(with_bundle.len(), without.len() + names.len(), "{with_bundle:?}");
+        assert!(!without.iter().any(|path| path.starts_with("/bundle")));
+        assert_eq!(without, libraw::candidate_paths_with(&names, &prefixes, None, None), "deterministic");
+    }
+
+    /// A duplicate is dropped, whether it comes from the override or the bundle
+    /// directory pointing at the same file as an install prefix.
+    #[test]
+    fn candidate_paths_with_deduplicates_across_sources() {
+        let names = ["libraw.25.dylib"];
+        let prefixes = ["/opt/homebrew/lib", "/usr/local/lib"];
+        let duplicate = PathBuf::from("/opt/homebrew/lib/libraw.25.dylib");
+
+        let candidates = libraw::candidate_paths_with(&names, &prefixes, Some(&duplicate), Some(Path::new("/opt/homebrew/lib")));
+        assert_eq!(candidates.first(), Some(&duplicate));
+        assert_eq!(
+            candidates.iter().filter(|path| **path == duplicate).count(),
+            1,
+            "the override must not repeat: {candidates:?}"
+        );
+    }
+
+    /// The public marker is either "loaded" or "missing with the full search
+    /// list" — never a bare failure the UI cannot explain.
+    #[test]
+    fn libraw_status_is_available_or_explains_the_miss() {
+        match libraw_status() {
+            LibRawStatus::Available => {}
+            LibRawStatus::Missing { reason } => {
+                assert!(!reason.trim().is_empty(), "a missing library must say why");
+            }
         }
     }
 

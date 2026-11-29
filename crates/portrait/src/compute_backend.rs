@@ -1334,7 +1334,7 @@ impl ChainDispatchReceipt {
 ///
 /// Tokens are ordered by their monotonically increasing `id`, not by this
 /// timestamp; the timestamp is informational metadata for telemetry.
-fn process_rel_ns() -> u64 {
+pub(crate) fn process_rel_ns() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START
         .get_or_init(Instant::now)

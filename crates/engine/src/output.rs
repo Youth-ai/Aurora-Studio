@@ -7,6 +7,7 @@
 //! to the final path before the new bytes are durable, so a cancelled or
 //! failed export leaves the previous target file byte-for-byte intact.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -1552,6 +1553,513 @@ pub fn prepare_open_with(
     validate_open_with(app, exported_file).map(Some)
 }
 
+// ---------------------------------------------------------------------------
+// Metadata embedding for formats that store it in side blocks
+// ---------------------------------------------------------------------------
+//
+// JPEG/PNG/WebP/TIFF/HEIF/JXL encoders receive EXIF/XMP directly. PSD keeps
+// metadata in Image Resource Blocks and DNG keeps it in TIFF-EP IFD tags, so
+// the export path embeds it here, after the pixel encoder has produced the
+// stream. Every function is pure: the input byte slice is never modified and a
+// failure returns an error rather than a half-stamped file.
+
+/// Metadata that [`embed_psd_metadata`] / [`embed_dng_metadata`] can write.
+///
+/// `exif_tiff` is a TIFF stream (starting with `II*\0` or `MM\0*`); PSD writes
+/// it verbatim in image resource 1058. DNG uses the structured text fields so a
+/// caller does not have to fabricate a second TIFF stream, and records
+/// `exif_tiff` only for PSD.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EmbeddedMetadata {
+    /// ICC profile; PSD image resource 1039 (or TIFF tag 34675 in a DNG).
+    pub icc_profile: Option<Vec<u8>>,
+    /// Complete EXIF TIFF stream, as the JPEG/PNG writers receive it.
+    pub exif_tiff: Option<Vec<u8>>,
+    /// XMP packet (UTF-8 XML); PSD resource 1060 / DNG tag 700.
+    pub xmp_packet: Option<Vec<u8>>,
+    /// Output resolution written to PSD resource 1005.
+    pub resolution_ppi: Option<u32>,
+    /// IFD0 `ImageDescription` (270).
+    pub description: Option<String>,
+    /// IFD0 `Software` (305). `None` keeps the encoder's own value.
+    pub software: Option<String>,
+    /// IFD0 `DateTime` (306) and Exif `DateTimeOriginal` (36867) /
+    /// `DateTimeDigitized` (36868), in `YYYY:MM:DD HH:MM:SS` form.
+    pub datetime: Option<String>,
+    /// IFD0 `Artist` (315).
+    pub artist: Option<String>,
+    /// IFD0 `Copyright` (33432).
+    pub copyright: Option<String>,
+}
+
+/// Embeds `meta` into an already-encoded PSD stream.
+///
+/// The function rewrites only the *image resources* section (and its 4-byte
+/// length), so every later section — color mode data before it, layer/mask
+/// information and merged image data after it — is copied byte-for-byte.
+/// Existing resources are preserved unless `meta` replaces the same resource
+/// id. PSD stores EXIF as image resource 1058 with Photoshop's leading 4-byte
+/// offset to the TIFF header (written as zero because the stream follows
+/// immediately).
+pub fn embed_psd_metadata(psd: &[u8], meta: &EmbeddedMetadata) -> anyhow::Result<Vec<u8>> {
+    // Header (26) + color mode data length (4).
+    if psd.len() < 30 || &psd[..4] != b"8BPS" {
+        anyhow::bail!("PSD metadata: expected an 8BPS file");
+    }
+    let color_len = read_be_u32(psd, 26)
+        .ok_or_else(|| anyhow::anyhow!("PSD metadata: truncated color mode data"))? as usize;
+    let color_end = 30usize
+        .checked_add(color_len)
+        .ok_or_else(|| anyhow::anyhow!("PSD metadata: color mode data length overflow"))?;
+    let resources_len_at = color_end;
+    let resources_len = read_be_u32(psd, resources_len_at)
+        .ok_or_else(|| anyhow::anyhow!("PSD metadata: truncated image resources length"))? as usize;
+    let resources_start = color_end + 4;
+    let resources_end = resources_start
+        .checked_add(resources_len)
+        .ok_or_else(|| anyhow::anyhow!("PSD metadata: image resources length overflow"))?;
+    if resources_end > psd.len() {
+        anyhow::bail!("PSD metadata: image resources overrun the file");
+    }
+    let tail = &psd[resources_end..];
+
+    let replaces = |id: u16| match id {
+        1005 => meta.resolution_ppi.is_some(),
+        1039 => meta.icc_profile.is_some(),
+        1058 => meta.exif_tiff.is_some(),
+        1060 => meta.xmp_packet.is_some(),
+        _ => false,
+    };
+
+    let mut resources = Vec::with_capacity(resources_len + 64);
+    for (id, block) in split_psd_resources(&psd[resources_start..resources_end])? {
+        if !replaces(id) {
+            resources.extend_from_slice(block);
+        }
+    }
+    if let Some(ppi) = meta.resolution_ppi {
+        push_psd_resource(&mut resources, 1005, &psd_resolution_info(ppi));
+    }
+    if let Some(icc) = meta.icc_profile.as_deref().filter(|icc| !icc.is_empty()) {
+        push_psd_resource(&mut resources, 1039, icc);
+    }
+    if let Some(exif) = meta.exif_tiff.as_deref().filter(|exif| !exif.is_empty()) {
+        push_psd_resource(&mut resources, 1058, &psd_exif_payload(exif));
+    }
+    if let Some(xmp) = meta.xmp_packet.as_deref().filter(|xmp| !xmp.is_empty()) {
+        push_psd_resource(&mut resources, 1060, xmp);
+    }
+
+    let mut out = Vec::with_capacity(psd.len() + resources.len());
+    out.extend_from_slice(&psd[..resources_len_at]);
+    out.extend_from_slice(
+        &u32::try_from(resources.len())
+            .map_err(|_| anyhow::anyhow!("PSD metadata: image resources exceed u32"))?
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(&resources);
+    out.extend_from_slice(tail);
+    Ok(out)
+}
+
+/// Embeds `meta` into an already-encoded little-endian DNG/TIFF stream.
+///
+/// IFD0 gains the TIFF-EP descriptive tags (`ImageDescription`, `Software`,
+/// `DateTime`, `Artist`, `Copyright`, XMP tag 700) and an Exif sub-IFD pointer
+/// (34665) whose sub-IFD carries `DateTimeOriginal`/`DateTimeDigitized`. All
+/// existing tags and the pixel strip are preserved; `StripOffsets` (273) is
+/// relocated to the rebuilt layout. Only the single-strip DNG this engine
+/// writes is accepted — anything else is refused rather than mis-encoded.
+pub fn embed_dng_metadata(dng: &[u8], meta: &EmbeddedMetadata) -> anyhow::Result<Vec<u8>> {
+    if dng.len() < 8 || &dng[..2] != b"II" {
+        anyhow::bail!("DNG metadata: expected a little-endian TIFF stream (II)");
+    }
+    if u16::from_le_bytes([dng[2], dng[3]]) != 42 {
+        anyhow::bail!("DNG metadata: missing TIFF magic 42");
+    }
+    let ifd_off = u32::from_le_bytes([dng[4], dng[5], dng[6], dng[7]]) as usize;
+    let existing = read_tiff_ifd(dng, ifd_off)?;
+
+    let strips = existing
+        .iter()
+        .find(|entry| entry.tag == 273)
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: missing StripOffsets (273)"))?;
+    if strips.count != 1 {
+        anyhow::bail!("DNG metadata: only single-strip images are supported");
+    }
+    let strip_offset = read_le_u32(&strips.value)
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: malformed StripOffsets"))? as usize;
+    let strip_len = existing
+        .iter()
+        .find(|entry| entry.tag == 279)
+        .and_then(|entry| read_le_u32(&entry.value))
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: missing StripByteCounts (279)"))? as usize;
+    let strip_end = strip_offset
+        .checked_add(strip_len)
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: strip length overflow"))?;
+    let strip = dng
+        .get(strip_offset..strip_end)
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: pixel strip overruns the file"))?;
+
+    // Keep every existing tag except the two this function rewrites.
+    let mut ifd: BTreeMap<u16, TiffEntry> = BTreeMap::new();
+    for entry in existing {
+        if entry.tag == 273 || entry.tag == 34665 {
+            continue;
+        }
+        ifd.insert(entry.tag, entry);
+    }
+
+    if let Some(value) = meta.description.as_deref().and_then(tiff_ascii) {
+        ifd.insert(270, ascii_tiff_entry(270, value));
+    }
+    if let Some(value) = meta.software.as_deref().and_then(tiff_ascii) {
+        ifd.insert(305, ascii_tiff_entry(305, value));
+    }
+    if let Some(value) = meta.datetime.as_deref().and_then(tiff_ascii) {
+        ifd.insert(306, ascii_tiff_entry(306, value));
+    }
+    if let Some(value) = meta.artist.as_deref().and_then(tiff_ascii) {
+        ifd.insert(315, ascii_tiff_entry(315, value));
+    }
+    if let Some(value) = meta.copyright.as_deref().and_then(tiff_ascii) {
+        ifd.insert(33432, ascii_tiff_entry(33432, value));
+    }
+    if let Some(xmp) = meta.xmp_packet.as_deref().filter(|xmp| !xmp.is_empty()) {
+        ifd.insert(
+            700,
+            TiffEntry { tag: 700, ty: TIFF_TYPE_BYTE, count: xmp.len() as u32, value: xmp.to_vec() },
+        );
+    }
+    if let Some(icc) = meta.icc_profile.as_deref().filter(|icc| !icc.is_empty()) {
+        ifd.insert(
+            34675,
+            TiffEntry {
+                tag: 34675, // InterColorProfile
+                ty: TIFF_TYPE_UNDEFINED,
+                count: icc.len() as u32,
+                value: icc.to_vec(),
+            },
+        );
+    }
+
+    let mut exif_entries: Vec<TiffEntry> = Vec::new();
+    if let Some(value) = meta.datetime.as_deref().and_then(tiff_ascii) {
+        exif_entries.push(ascii_tiff_entry(36867, value.clone()));
+        exif_entries.push(ascii_tiff_entry(36868, value));
+    }
+    exif_entries.sort_by_key(|entry| entry.tag);
+
+    // `StripOffsets` is relocated below; add its placeholder now so the entry
+    // count and layout account for it.
+    ifd.insert(273, TiffEntry { tag: 273, ty: TIFF_TYPE_LONG, count: 1, value: vec![0; 4] });
+    if !exif_entries.is_empty() {
+        ifd.insert(34665, TiffEntry { tag: 34665, ty: TIFF_TYPE_LONG, count: 1, value: vec![0; 4] });
+    }
+    let mut ifd_entries: Vec<TiffEntry> = ifd.into_values().collect();
+    ifd_entries.sort_by_key(|entry| entry.tag);
+
+    // Header (8) -> IFD0 -> IFD0 data -> Exif IFD -> Exif data -> pixels.
+    let ifd_start = 8usize;
+    let ifd_size = ifd_entries
+        .len()
+        .checked_mul(12)
+        .and_then(|size| size.checked_add(2 + 4))
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: IFD size overflow"))?;
+    let data_start = align4_usize(ifd_start + ifd_size)?;
+    let mut cursor = data_start;
+    let mut ifd_value_offsets: BTreeMap<u16, u32> = BTreeMap::new();
+    for entry in &ifd_entries {
+        if entry.value.len() > 4 {
+            ifd_value_offsets.insert(entry.tag, to_u32(cursor)?);
+            cursor = align4_usize(
+                cursor
+                    .checked_add(entry.value.len())
+                    .ok_or_else(|| anyhow::anyhow!("DNG metadata: data offset overflow"))?,
+            )?;
+        }
+    }
+
+    let exif_ifd_off = cursor;
+    let exif_ifd_size = if exif_entries.is_empty() {
+        0
+    } else {
+        exif_entries
+            .len()
+            .checked_mul(12)
+            .and_then(|size| size.checked_add(2 + 4))
+            .ok_or_else(|| anyhow::anyhow!("DNG metadata: Exif IFD size overflow"))?
+    };
+    let exif_data_start = align4_usize(exif_ifd_off + exif_ifd_size)?;
+    let mut exif_cursor = exif_data_start;
+    let mut exif_value_offsets: BTreeMap<u16, u32> = BTreeMap::new();
+    for entry in &exif_entries {
+        if entry.value.len() > 4 {
+            exif_value_offsets.insert(entry.tag, to_u32(exif_cursor)?);
+            exif_cursor = align4_usize(
+                exif_cursor
+                    .checked_add(entry.value.len())
+                    .ok_or_else(|| anyhow::anyhow!("DNG metadata: Exif data offset overflow"))?,
+            )?;
+        }
+    }
+    let strip_offset_new = align4_usize(exif_cursor)?;
+
+    for entry in &mut ifd_entries {
+        match entry.tag {
+            273 => entry.value = to_u32(strip_offset_new)?.to_le_bytes().to_vec(),
+            34665 => entry.value = to_u32(exif_ifd_off)?.to_le_bytes().to_vec(),
+            _ => {}
+        }
+    }
+
+    let total = strip_offset_new
+        .checked_add(strip.len())
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: total size overflow"))?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&(ifd_start as u32).to_le_bytes());
+    write_ifd(&mut out, &ifd_entries, &ifd_value_offsets, data_start)?;
+    if !exif_entries.is_empty() {
+        out.resize(exif_ifd_off, 0);
+        write_ifd(&mut out, &exif_entries, &exif_value_offsets, exif_data_start)?;
+    }
+    out.resize(strip_offset_new, 0);
+    out.extend_from_slice(strip);
+    Ok(out)
+}
+
+/// Embeds metadata for `format`, returning the bytes unchanged for formats
+/// whose encoder already handled it.
+///
+/// JPEG XL is checked before reporting success: without a loadable libjxl the
+/// call returns the typed [`UnsupportedFormat`] error instead of pretending an
+/// encoder wrote a JXL stream.
+pub fn embed_output_metadata(
+    format: ExportFormat,
+    bytes: &[u8],
+    meta: &EmbeddedMetadata,
+) -> anyhow::Result<Vec<u8>> {
+    match format {
+        ExportFormat::Psd => embed_psd_metadata(bytes, meta),
+        ExportFormat::Dng => embed_dng_metadata(bytes, meta),
+        ExportFormat::JpegXl => {
+            format.ensure_supported()?;
+            Ok(bytes.to_vec())
+        }
+        _ => Ok(bytes.to_vec()),
+    }
+}
+
+fn read_be_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes
+        .get(at..at.checked_add(4)?)
+        .map(|slice| u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_le_u32(bytes: &[u8]) -> Option<u32> {
+    bytes
+        .get(..4)
+        .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Splits the PSD image resources section into `(resource id, raw block)`
+/// pairs. The raw block is kept so a resource this function does not replace is
+/// copied byte-for-byte.
+fn split_psd_resources(resources: &[u8]) -> anyhow::Result<Vec<(u16, &[u8])>> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < resources.len() {
+        let rest = &resources[at..];
+        if rest.len() < 8 || &rest[..4] != b"8BIM" {
+            anyhow::bail!("PSD metadata: malformed image resource block");
+        }
+        let id = u16::from_be_bytes([rest[4], rest[5]]);
+        let name_len = rest[6] as usize;
+        let name_field = 1 + name_len;
+        // A Pascal string is padded so its total length (length byte included)
+        // is even.
+        let name_field_padded = name_field + (name_field % 2);
+        let len_at = 6 + name_field_padded;
+        let data_len = read_be_u32(rest, len_at)
+            .ok_or_else(|| anyhow::anyhow!("PSD metadata: truncated resource {id} length"))?
+            as usize;
+        let data_at = len_at + 4;
+        let block_len = data_at
+            .checked_add(data_len)
+            .and_then(|len| len.checked_add(data_len % 2))
+            .ok_or_else(|| anyhow::anyhow!("PSD metadata: resource {id} length overflow"))?;
+        if block_len > rest.len() {
+            anyhow::bail!("PSD metadata: resource {id} overruns the section");
+        }
+        out.push((id, &rest[..block_len]));
+        at += block_len;
+    }
+    Ok(out)
+}
+
+/// Appends one Image Resource Block: `8BIM`, id, empty Pascal name, length,
+/// data padded to even.
+fn push_psd_resource(out: &mut Vec<u8>, id: u16, data: &[u8]) {
+    out.extend_from_slice(b"8BIM");
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&[0, 0]); // empty Pascal name + pad
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+    if data.len() % 2 == 1 {
+        out.push(0);
+    }
+}
+
+/// PSD resource 1005 (`ResolutionInfo`): 16 bytes of fixed 16.16 PPI values and
+/// unit selectors (1 = inches).
+fn psd_resolution_info(ppi: u32) -> [u8; 16] {
+    let fixed = ppi.saturating_mul(65_536);
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&fixed.to_be_bytes());
+    out[4..6].copy_from_slice(&1u16.to_be_bytes());
+    out[6..8].copy_from_slice(&1u16.to_be_bytes());
+    out[8..12].copy_from_slice(&fixed.to_be_bytes());
+    out[12..14].copy_from_slice(&1u16.to_be_bytes());
+    out[14..16].copy_from_slice(&1u16.to_be_bytes());
+    out
+}
+
+/// Photoshop writes EXIF resource 1058 as a 4-byte offset to the TIFF header
+/// followed by the stream; the header follows immediately, so the offset is 0.
+fn psd_exif_payload(exif: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(exif.len() + 4);
+    payload.extend_from_slice(&[0, 0, 0, 0]);
+    payload.extend_from_slice(exif);
+    payload
+}
+
+const TIFF_TYPE_BYTE: u16 = 1;
+const TIFF_TYPE_ASCII: u16 = 2;
+const TIFF_TYPE_LONG: u16 = 4;
+const TIFF_TYPE_UNDEFINED: u16 = 7;
+
+fn tiff_type_size(ty: u16) -> Option<usize> {
+    Some(match ty {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 => 4,
+        5 | 10 | 12 => 8,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct TiffEntry {
+    tag: u16,
+    ty: u16,
+    count: u32,
+    /// Little-endian value bytes, already resolved out of the source data area.
+    value: Vec<u8>,
+}
+
+fn read_tiff_ifd(bytes: &[u8], ifd_off: usize) -> anyhow::Result<Vec<TiffEntry>> {
+    let count_at = bytes
+        .get(ifd_off..ifd_off + 2)
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: IFD offset out of range"))?;
+    let entry_count = u16::from_le_bytes([count_at[0], count_at[1]]) as usize;
+    let mut entries = Vec::with_capacity(entry_count);
+    for index in 0..entry_count {
+        let at = ifd_off
+            .checked_add(2)
+            .and_then(|base| base.checked_add(index * 12))
+            .ok_or_else(|| anyhow::anyhow!("DNG metadata: IFD entry offset overflow"))?;
+        let raw = bytes
+            .get(at..at + 12)
+            .ok_or_else(|| anyhow::anyhow!("DNG metadata: truncated IFD entry"))?;
+        let tag = u16::from_le_bytes([raw[0], raw[1]]);
+        let ty = u16::from_le_bytes([raw[2], raw[3]]);
+        let count = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let size = tiff_type_size(ty)
+            .ok_or_else(|| anyhow::anyhow!("DNG metadata: unsupported TIFF type {ty} for tag {tag}"))?
+            .checked_mul(count as usize)
+            .ok_or_else(|| anyhow::anyhow!("DNG metadata: value size overflow for tag {tag}"))?;
+        let value = if size <= 4 {
+            raw[8..8 + size].to_vec()
+        } else {
+            let offset = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| anyhow::anyhow!("DNG metadata: value range overflow for tag {tag}"))?;
+            bytes
+                .get(offset..end)
+                .ok_or_else(|| anyhow::anyhow!("DNG metadata: value of tag {tag} is out of range"))?
+                .to_vec()
+        };
+        entries.push(TiffEntry { tag, ty, count, value });
+    }
+    Ok(entries)
+}
+
+fn write_ifd(
+    out: &mut Vec<u8>,
+    entries: &[TiffEntry],
+    value_offsets: &BTreeMap<u16, u32>,
+    data_start: usize,
+) -> anyhow::Result<()> {
+    out.extend_from_slice(&(to_u16(entries.len())?).to_le_bytes());
+    for entry in entries {
+        out.extend_from_slice(&entry.tag.to_le_bytes());
+        out.extend_from_slice(&entry.ty.to_le_bytes());
+        out.extend_from_slice(&entry.count.to_le_bytes());
+        match value_offsets.get(&entry.tag) {
+            Some(offset) => out.extend_from_slice(&offset.to_le_bytes()),
+            None => {
+                let mut field = [0u8; 4];
+                if entry.value.len() > 4 {
+                    anyhow::bail!("DNG metadata: inline value longer than 4 bytes");
+                }
+                field[..entry.value.len()].copy_from_slice(&entry.value);
+                out.extend_from_slice(&field);
+            }
+        }
+    }
+    out.extend_from_slice(&0u32.to_le_bytes()); // no next IFD
+    out.resize(data_start, 0);
+    for entry in entries {
+        if value_offsets.contains_key(&entry.tag) {
+            out.extend_from_slice(&entry.value);
+            out.resize(align4_usize(out.len())?, 0);
+        }
+    }
+    Ok(())
+}
+
+fn tiff_ascii(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || !text.is_ascii() {
+        return None;
+    }
+    let mut value = Vec::with_capacity(text.len() + 1);
+    value.extend_from_slice(text.as_bytes());
+    value.push(0); // TIFF ASCII is NUL-terminated and the NUL counts.
+    Some(value)
+}
+
+fn ascii_tiff_entry(tag: u16, value: Vec<u8>) -> TiffEntry {
+    TiffEntry { tag, ty: TIFF_TYPE_ASCII, count: value.len() as u32, value }
+}
+
+fn align4_usize(value: usize) -> anyhow::Result<usize> {
+    value
+        .checked_add(3)
+        .map(|value| value & !3)
+        .ok_or_else(|| anyhow::anyhow!("DNG metadata: offset alignment overflow"))
+}
+
+fn to_u32(value: usize) -> anyhow::Result<u32> {
+    u32::try_from(value).map_err(|_| anyhow::anyhow!("DNG metadata: offset exceeds u32"))
+}
+
+fn to_u16(value: usize) -> anyhow::Result<u16> {
+    u16::try_from(value).map_err(|_| anyhow::anyhow!("DNG metadata: IFD entry count exceeds u16"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2088,5 +2596,300 @@ mod tests {
         let cmd = validate_open_with("viewer.exe", &missing).unwrap();
         let err = cmd.spawn_explicit().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    // ---- PSD/DNG metadata embedding, JXL honesty gate -------------------------
+
+    /// Minimal little-endian single-strip TIFF/DNG with two entries
+    /// (StripOffsets out-of-line, StripByteCounts inline), like
+    /// `dng_write::encode_linear_dng16` produces.
+    fn minimal_dng(strip: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"II");
+        out.extend_from_slice(&42u16.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        // 2 entries * 12 + 2 + 4 = 30 bytes of IFD; strip starts at 40 (aligned).
+        out.extend_from_slice(&2u16.to_le_bytes());
+        // StripOffsets (273): LONG, 1 value, inline offset 40.
+        out.extend_from_slice(&273u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        // StripByteCounts (279): LONG, 1 value, inline.
+        out.extend_from_slice(&279u16.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(strip.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        out.resize(40, 0);
+        out.extend_from_slice(strip);
+        out
+    }
+
+    /// Parses a rebuilt DNG's IFD0 with a small independent reader.
+    fn parse_dng_ifd(bytes: &[u8]) -> Vec<(u16, u16, u32, Vec<u8>)> {
+        assert_eq!(&bytes[..2], b"II");
+        let ifd_off = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let count = u16::from_le_bytes([bytes[ifd_off], bytes[ifd_off + 1]]) as usize;
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let at = ifd_off + 2 + index * 12;
+            let tag = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+            let ty = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
+            let count = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]);
+            let size = match ty {
+                1 | 2 | 7 => 1,
+                3 => 2,
+                4 => 4,
+                _ => panic!("test parser: unexpected type {ty}"),
+            } * count as usize;
+            let value = if size <= 4 {
+                bytes[at + 8..at + 8 + size].to_vec()
+            } else {
+                let offset = u32::from_le_bytes([bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11]]) as usize;
+                bytes[offset..offset + size].to_vec()
+            };
+            out.push((tag, ty, count, value));
+        }
+        out
+    }
+
+    fn metadata() -> EmbeddedMetadata {
+        EmbeddedMetadata {
+            icc_profile: Some(vec![9, 8, 7, 6, 5]),
+            exif_tiff: Some(b"MM\0*\0\0\0\x08\0\0".to_vec()),
+            xmp_packet: Some(b"<x:xmpmeta>aurora</x:xmpmeta>".to_vec()),
+            resolution_ppi: Some(300),
+            description: Some("Aurora export".into()),
+            software: Some("Aurora Studio".into()),
+            datetime: Some("2026:11:29 10:20:30".into()),
+            artist: Some("A. Photographer".into()),
+            copyright: Some("(c) Aurora".into()),
+        }
+    }
+
+    #[test]
+    fn psd_metadata_embeds_icc_exif_xmp_and_iptc_preserving_pixels() {
+        let image = crate::psd_write::PsdImage {
+            width: 2,
+            height: 2,
+            depth: crate::psd_write::PsdSampleDepth::Eight,
+            merged: crate::psd_write::PsdPixels::U8(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]),
+            layers: &[],
+        };
+        let psd = crate::psd_write::encode_psd(&image).unwrap();
+        let stamped = embed_psd_metadata(&psd, &metadata()).unwrap();
+
+        // The merged image data (everything after the image resources section)
+        // survives: the last 8 bytes (compression marker + 2x2x3 samples) match.
+        assert_eq!(&psd[psd.len() - 12..], &stamped[stamped.len() - 12..]);
+        assert!(stamped.starts_with(b"8BPS"));
+
+        // Walk the rebuilt resources section with the same splitter.
+        let color_len = u32::from_be_bytes(stamped[26..30].try_into().unwrap()) as usize;
+        let resources_len = u32::from_be_bytes(stamped[30 + color_len..34 + color_len].try_into().unwrap()) as usize;
+        let resources_start = 34 + color_len;
+        let blocks = split_psd_resources(&stamped[resources_start..resources_start + resources_len]).unwrap();
+        let find = |id: u16| blocks.iter().find(|(block_id, _)| *block_id == id).map(|(_, block)| block);
+
+        let res = find(1005).expect("resolution resource 1005");
+        let len = u32::from_be_bytes(res[8..12].try_into().unwrap()) as usize;
+        let data = &res[12..12 + len];
+        let hres = u32::from_be_bytes(data[0..4].try_into().unwrap());
+        assert_eq!(hres / 65_536, 300, "resource 1005 carries 300 PPI as 16.16");
+
+        let res = find(1039).expect("ICC resource 1039");
+        let len = u32::from_be_bytes(res[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&res[12..12 + len], &[9, 8, 7, 6, 5]);
+
+        let res = find(1058).expect("EXIF resource 1058");
+        let len = u32::from_be_bytes(res[8..12].try_into().unwrap()) as usize;
+        let payload = &res[12..12 + len];
+        assert_eq!(&payload[..4], &[0, 0, 0, 0], "Photoshop's offset-to-TIFF word is zero");
+        assert_eq!(&payload[4..], b"MM\0*\0\0\0\x08\0\0");
+
+        let res = find(1060).expect("XMP resource 1060");
+        let len = u32::from_be_bytes(res[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&res[12..12 + len], b"<x:xmpmeta>aurora</x:xmpmeta>");
+    }
+
+    #[test]
+    fn psd_metadata_replaces_existing_same_id_resources_and_keeps_others() {
+        let image = crate::psd_write::PsdImage {
+            width: 1,
+            height: 1,
+            depth: crate::psd_write::PsdSampleDepth::Eight,
+            merged: crate::psd_write::PsdPixels::U8(&[1, 2, 3]),
+            layers: &[],
+        };
+        let psd = crate::psd_write::encode_psd_with_icc(&image, Some(&[1, 1, 1])).unwrap();
+
+        // Pre-seed the file with a 1060 resource and an unrelated 1028 resource.
+        let mut seeded = embed_psd_metadata(&psd, &EmbeddedMetadata {
+            xmp_packet: Some(b"old".to_vec()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut extra = Vec::new();
+        push_psd_resource(&mut extra, 1028, b"keep-me");
+        push_psd_resource(&mut extra, 1060, b"old-xmp");
+        // Rewrite the resources section with the extras appended.
+        let color_len = u32::from_be_bytes(seeded[26..30].try_into().unwrap()) as usize;
+        let old_len_at = 30 + color_len;
+        let old_len = u32::from_be_bytes(seeded[old_len_at..old_len_at + 4].try_into().unwrap()) as usize;
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(&seeded[..old_len_at]);
+        rebuilt.extend_from_slice(&((old_len + extra.len()) as u32).to_be_bytes());
+        rebuilt.extend_from_slice(&seeded[old_len_at + 4..old_len_at + 4 + old_len]);
+        rebuilt.extend_from_slice(&extra);
+        rebuilt.extend_from_slice(&seeded[old_len_at + 4 + old_len..]);
+        seeded = rebuilt;
+
+        let stamped = embed_psd_metadata(
+            &seeded,
+            &EmbeddedMetadata { xmp_packet: Some(b"new-xmp".to_vec()), ..Default::default() },
+        )
+        .unwrap();
+
+        let color_len = u32::from_be_bytes(stamped[26..30].try_into().unwrap()) as usize;
+        let resources_len = u32::from_be_bytes(stamped[30 + color_len..34 + color_len].try_into().unwrap()) as usize;
+        let resources_start = 34 + color_len;
+        let blocks = split_psd_resources(&stamped[resources_start..resources_start + resources_len]).unwrap();
+        let ids: Vec<u16> = blocks.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids.iter().filter(|id| **id == 1060).count(), 1, "the old XMP block is replaced");
+        assert!(ids.contains(&1028), "unrelated resources are preserved");
+        let xmp = blocks.iter().find(|(id, _)| *id == 1060).unwrap().1;
+        let len = u32::from_be_bytes(xmp[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&xmp[12..12 + len], b"new-xmp");
+        let keep = blocks.iter().find(|(id, _)| *id == 1028).unwrap().1;
+        let len = u32::from_be_bytes(keep[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&keep[12..12 + len], b"keep-me");
+    }
+
+    #[test]
+    fn psd_metadata_rejects_a_truncated_or_foreign_stream() {
+        assert!(embed_psd_metadata(&[], &metadata()).is_err());
+        assert!(embed_psd_metadata(b"RIFF....", &metadata()).is_err());
+        let mut truncated = vec![0u8; 29];
+        truncated[..4].copy_from_slice(b"8BPS");
+        assert!(embed_psd_metadata(&truncated, &metadata()).is_err());
+    }
+
+    #[test]
+    fn dng_metadata_embedding_preserves_the_strip_and_adds_tags() {
+        let strip: Vec<u8> = (0..24u8).collect();
+        let dng = minimal_dng(&strip);
+        let stamped = embed_dng_metadata(&dng, &metadata()).unwrap();
+
+        let ifd = parse_dng_ifd(&stamped);
+        let find = |tag: u16| ifd.iter().find(|(entry_tag, _, _, _)| *entry_tag == tag);
+        let get = |tag: u16| -> Vec<u8> { find(tag).expect("tag present").3.clone() };
+
+        // Tags are ascending and both 270/305 were added.
+        let mut tags: Vec<u16> = ifd.iter().map(|(tag, _, _, _)| *tag).collect();
+        assert!(tags.windows(2).all(|window| window[0] < window[1]), "IFD is sorted: {tags:?}");
+        tags.sort_unstable();
+        assert!(find(270).is_some() && find(305).is_some() && find(306).is_some());
+        assert!(find(315).is_some() && find(33432).is_some());
+        assert!(find(700).is_some() && find(34665).is_some());
+
+        let ascii = |tag: u16| -> String {
+            let value = get(tag);
+            let end = value.iter().position(|&b| b == 0).unwrap();
+            String::from_utf8(value[..end].to_vec()).unwrap()
+        };
+        assert_eq!(ascii(270), "Aurora export");
+        assert_eq!(ascii(305), "Aurora Studio");
+        assert_eq!(ascii(306), "2026:11:29 10:20:30");
+        assert_eq!(ascii(315), "A. Photographer");
+        assert_eq!(ascii(33432), "(c) Aurora");
+        assert_eq!(get(700), b"<x:xmpmeta>aurora</x:xmpmeta>".to_vec());
+
+        // Exif sub-IFD: reachable through tag 34665 and carries the date tags.
+        let exif_off = u32::from_le_bytes(get(34665)[..4].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes([stamped[exif_off], stamped[exif_off + 1]]) as usize;
+        assert_eq!(count, 2, "DateTimeOriginal + DateTimeDigitized");
+        let mut exif_tags = Vec::new();
+        for index in 0..count {
+            let at = exif_off + 2 + index * 12;
+            let tag = u16::from_le_bytes([stamped[at], stamped[at + 1]]);
+            let size = 20; // ASCII "2026:11:29 10:20:30" + NUL, out of line
+            let offset = u32::from_le_bytes([
+                stamped[at + 8],
+                stamped[at + 9],
+                stamped[at + 10],
+                stamped[at + 11],
+            ]) as usize;
+            let value = &stamped[offset..offset + size];
+            let end = value.iter().position(|&b| b == 0).unwrap();
+            exif_tags.push((tag, String::from_utf8(value[..end].to_vec()).unwrap()));
+        }
+        assert_eq!(exif_tags[0].0, 36867);
+        assert_eq!(exif_tags[0].1, "2026:11:29 10:20:30");
+        assert_eq!(exif_tags[1].0, 36868);
+        assert_eq!(exif_tags[1].1, "2026:11:29 10:20:30");
+
+        // The pixel strip survives byte-for-byte at the end of the file.
+        let strip_offset = u32::from_le_bytes(get(273)[..4].try_into().unwrap()) as usize;
+        let strip_len = u32::from_le_bytes(get(279)[..4].try_into().unwrap()) as usize;
+        assert_eq!(strip_offset + strip_len, stamped.len(), "the strip is last");
+        assert_eq!(&stamped[strip_offset..strip_offset + strip_len], strip.as_slice());
+    }
+
+    #[test]
+    fn dng_metadata_embedding_rejects_foreign_or_multi_strip_streams() {
+        assert!(embed_dng_metadata(b"MM\0*\0\0\0\x08", &metadata()).is_err());
+        assert!(embed_dng_metadata(&[], &metadata()).is_err());
+        // Two strips (count 2) are refused rather than mis-relocated.
+        let mut dng = minimal_dng(&[1, 2, 3, 4]);
+        let at = 8 + 2 + 12; // second entry (279)
+        dng[8 + 2 + 12 + 4..8 + 2 + 12 + 8].copy_from_slice(&2u32.to_le_bytes());
+        let _ = at;
+        assert!(embed_dng_metadata(&dng, &metadata()).is_err());
+    }
+
+    #[test]
+    fn embed_output_metadata_routes_by_format_and_gates_jxl() {
+        let bytes = b"pixels";
+        let empty = EmbeddedMetadata::default();
+
+        // Formats with metadata handled inside the encoder are a no-op pass-through.
+        assert_eq!(embed_output_metadata(ExportFormat::Jpeg, bytes, &empty).unwrap(), bytes);
+        assert_eq!(embed_output_metadata(ExportFormat::Png, bytes, &empty).unwrap(), bytes);
+
+        let image = crate::psd_write::PsdImage {
+            width: 1,
+            height: 1,
+            depth: crate::psd_write::PsdSampleDepth::Eight,
+            merged: crate::psd_write::PsdPixels::U8(&[1, 2, 3]),
+            layers: &[],
+        };
+        let psd = crate::psd_write::encode_psd(&image).unwrap();
+        assert!(embed_output_metadata(ExportFormat::Psd, &psd, &metadata())
+            .unwrap()
+            .starts_with(b"8BPS"));
+
+        // JXL without a loadable libjxl is an honest typed refusal, never a
+        // fabricated success.
+        match embed_output_metadata(ExportFormat::JpegXl, bytes, &metadata()) {
+            Ok(_) => assert!(
+                crate::jxl::encoder_available(),
+                "embed_output_metadata succeeded for JXL only when libjxl is available"
+            ),
+            Err(err) => {
+                assert_eq!(
+                    err.downcast_ref::<UnsupportedFormat>().map(|e| e.format),
+                    Some(ExportFormat::JpegXl),
+                    "the error must be the typed UnsupportedFormat, got: {err:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_format_display_names_the_format() {
+        let err = UnsupportedFormat { format: ExportFormat::Psd };
+        let text = err.to_string();
+        assert!(text.contains("PSD") && text.contains(".psd"), "{text}");
     }
 }

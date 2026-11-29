@@ -486,21 +486,7 @@ impl NodeGraph {
         // without an input node has no marker to test against, so every
         // reached layer counts as connected (the renderer treats it as a
         // chain, as before).
-        let live = match graph.node(Self::INPUT) {
-            Some(_) => {
-                let mut forward = Vec::new();
-                let mut pending = vec![Self::INPUT];
-                while let Some(id) = pending.pop() {
-                    if forward.contains(&id) {
-                        continue;
-                    }
-                    forward.push(id);
-                    pending.extend(graph.links.iter().filter(|l| l.from == id).map(|l| l.to));
-                }
-                order.iter().copied().filter(|id| forward.contains(id)).collect::<Vec<_>>()
-            }
-            None => order.clone(),
-        };
+        let live = graph.input_side(&order);
 
         let layers: Vec<u64> = live.iter().copied().filter(|id| graph.is_layer(*id)).collect();
         let mut pruned: Vec<u64> = graph
@@ -672,6 +658,33 @@ impl NodeGraph {
         self.node(id).is_some_and(|node| node.kind == NodeKind::Layer)
     }
 
+    /// The nodes of `order` that also trace back to the input marker: the only
+    /// ones allowed to reach a pixel. A graph without an input node has no
+    /// marker to test against, so every reached node counts as connected (the
+    /// renderer treats it as a chain, as before).
+    ///
+    /// [`plan`](Self::plan) uses this to prune layers, and
+    /// [`mix_plan`](Self::mix_plan) uses it so a mixer never grades a branch
+    /// the serial paths prune. `order` alone is broader: it also holds nodes
+    /// the output reaches through a feeder that has no input.
+    fn input_side(&self, order: &[u64]) -> Vec<u64> {
+        match self.node(Self::INPUT) {
+            Some(_) => {
+                let mut forward = Vec::new();
+                let mut pending = vec![Self::INPUT];
+                while let Some(id) = pending.pop() {
+                    if forward.contains(&id) {
+                        continue;
+                    }
+                    forward.push(id);
+                    pending.extend(self.links.iter().filter(|l| l.from == id).map(|l| l.to));
+                }
+                order.iter().copied().filter(|id| forward.contains(id)).collect()
+            }
+            None => order.to_vec(),
+        }
+    }
+
     /// The layer nodes on a path from the input to the output, each after
     /// everything that feeds it. This is the UI's ordering helper: it keeps
     /// working on a graph [`plan`](Self::plan) refuses, so numbering and
@@ -786,17 +799,108 @@ pub struct MixPlan {
     pub output: u64,
 }
 
+/// Why a [`MixPlan`] breaks the mixing contract that preview, the colour picker
+/// and export share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MixContractError {
+    /// A step consumes an image that neither the input marker nor an earlier
+    /// step produces, so the three paths would have to invent a value.
+    MissingValue { node: u64, from: u64 },
+    /// Two steps write the same node's image, or a step writes the
+    /// [`NodeGraph::INPUT`] / [`NodeGraph::OUTPUT`] marker.
+    DoubleProduce { node: u64 },
+    /// The plan's output image is never produced.
+    NoOutput { node: u64 },
+}
+
+impl std::fmt::Display for MixContractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingValue { node, from } => {
+                write!(f, "mixer node {node} consumes node {from}, which produces no image")
+            }
+            Self::DoubleProduce { node } => write!(f, "node {node} is produced more than once"),
+            Self::NoOutput { node } => write!(f, "mix plan output {node} is never produced"),
+        }
+    }
+}
+
+impl std::error::Error for MixContractError {}
+
+impl MixPlan {
+    /// Checks the contract every consumer relies on: each step reads only the
+    /// input frame or an image an earlier step produced, no two steps write the
+    /// same node, and the plan's output is produced.
+    ///
+    /// Preview, the colour picker and export all walk one `MixPlan`; this is
+    /// the invariant that lets the colour-only picker (`mix_pixel`) and the
+    /// full-frame render (`apply_mixed`) agree pixel for pixel.
+    /// [`NodeGraph::mix_plan`] validates every plan it builds, so only a
+    /// hand-assembled plan can fail here.
+    pub fn validate(&self) -> Result<(), MixContractError> {
+        fn present(produced: &[u64], id: u64) -> bool {
+            id == NodeGraph::INPUT || produced.contains(&id)
+        }
+        let mut produced: Vec<u64> = Vec::new();
+        for step in &self.steps {
+            let written = match step {
+                MixStep::Chain { from, to, .. } => {
+                    if !present(&produced, *from) {
+                        return Err(MixContractError::MissingValue { node: *to, from: *from });
+                    }
+                    *to
+                }
+                MixStep::Parallel { node, reference, inputs } => {
+                    let read = std::iter::once(*reference).chain(inputs.iter().copied());
+                    for from in read {
+                        if !present(&produced, from) {
+                            return Err(MixContractError::MissingValue { node: *node, from });
+                        }
+                    }
+                    *node
+                }
+                MixStep::Stack { node, inputs } => {
+                    let read = inputs.iter().flat_map(|input| [input.source, input.origin]);
+                    for from in read {
+                        if !present(&produced, from) {
+                            return Err(MixContractError::MissingValue { node: *node, from });
+                        }
+                    }
+                    *node
+                }
+            };
+            if written == NodeGraph::INPUT
+                || written == NodeGraph::OUTPUT
+                || produced.contains(&written)
+            {
+                return Err(MixContractError::DoubleProduce { node: written });
+            }
+            produced.push(written);
+        }
+        if !present(&produced, self.output) {
+            return Err(MixContractError::NoOutput { node: self.output });
+        }
+        Ok(())
+    }
+}
+
 impl NodeGraph {
     /// The evaluation steps for a graph whose output depends on a mixer, or
     /// `None` when it is purely serial (or has no mixer on the render path).
     pub fn mix_plan(&self, rows: &[Layer]) -> Result<Option<MixPlan>, GraphError> {
         let graph = self.repaired(rows);
         let plan = graph.plan()?;
-        let live = |id: u64| plan.order.contains(&id);
+        // Liveness is `plan()`'s rule, not just "the output reaches it": a node
+        // must also trace back to the input marker. `plan.order` is broader —
+        // it keeps nodes the output reaches through a feeder with no input —
+        // and mixing one of those would grade a branch every serial path
+        // prunes.
+        let input_side = graph.input_side(&plan.order);
+        let live = |id: u64| input_side.contains(&id);
         let is_mixer = |id: u64| {
             graph.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Parallel | NodeKind::LayerMixer))
         };
-        if !plan.order.iter().any(|id| is_mixer(*id)) {
+        if !plan.order.iter().any(|id| is_mixer(*id) && live(*id)) {
             return Ok(None);
         }
         // A link counts only between live nodes; a dangling or pruned feeder
@@ -819,7 +923,9 @@ impl NodeGraph {
             seen
         };
         let mut steps: Vec<MixStep> = Vec::new();
-        for &id in &plan.order {
+        // Skip nodes the serial paths prune: a pruned feeder leaves a gap the
+        // steps must not fill with a passthrough chain.
+        for &id in plan.order.iter().filter(|id| live(**id)) {
             let Some(node) = graph.node(id) else { continue };
             match node.kind {
                 NodeKind::Layer => {
@@ -894,7 +1000,17 @@ impl NodeGraph {
             }
         }
         let output = feeder(Self::OUTPUT, 0).unwrap_or(Self::INPUT);
-        Ok(Some(MixPlan { steps, output }))
+        let mix = MixPlan { steps, output };
+        // Preview, the colour picker and export all walk this one plan. A plan
+        // that reads an image nobody produced, or writes a node twice, would
+        // let those paths disagree; the contract is checked where it is born.
+        if mix.validate().is_err() {
+            debug_assert!(false, "mix plan breaks the mixing contract");
+            // Unreachable for plans this walk builds. The flat layer list is
+            // the safe fallback, as for a serial graph.
+            return Ok(None);
+        }
+        Ok(Some(mix))
     }
 }
 
@@ -938,28 +1054,26 @@ impl GraphDirty {
     }
 }
 
-/// FNV-1a over a serialized value. Stable across runs and Rust versions, and
-/// sensitive to every field that reaches a pixel.
-fn fnv_of_serialized<T: Serialize>(value: &T) -> u64 {
-    struct Fnv(u64);
-
-    impl std::io::Write for Fnv {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            for byte in bytes {
-                self.0 ^= u64::from(*byte);
-                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+/// FNV-1a over bytes. Stable across runs and Rust versions.
+fn fnv_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    hash
+}
 
-    let mut hash = Fnv(0xcbf2_9ce4_8422_2325u64);
-    serde_json::to_writer(&mut hash, value).unwrap_or_default();
-    hash.0
+/// A layer row's pixel-relevant subset, hashed.
+///
+/// Deliberately *not* the whole row: name, `mask_uuid`, `style` and
+/// `select_point` are identity/interface data, so renaming a layer or
+/// re-selecting it must not invalidate a cached branch. The encoding is
+/// `render_plan::layer_params`, the same bytes the dirty comparison and the
+/// node cache key use — one definition of "what a layer consumes" for
+/// fingerprints, dirty tracking and cache identity alike.
+fn layer_row_fingerprint(row: Option<&Layer>) -> u64 {
+    crate::render_plan::layer_params(row).map(|params| fnv_bytes(&params)).unwrap_or(0)
 }
 
 fn mix(hash: u64, value: u64) -> u64 {
@@ -1016,11 +1130,9 @@ impl NodeGraph {
             Some(node) => {
                 hash = mix(hash, node_kind_tag(node.kind));
                 let row = match node.kind {
-                    NodeKind::Layer => rows
-                        .iter()
-                        .find(|row| row.id == id)
-                        .map(fnv_of_serialized)
-                        .unwrap_or(0),
+                    NodeKind::Layer => {
+                        layer_row_fingerprint(rows.iter().find(|row| row.id == id))
+                    }
                     _ => 0,
                 };
                 hash = mix(hash, row);
@@ -1048,6 +1160,47 @@ impl NodeGraph {
         self.fingerprints(rows).get(&Self::OUTPUT).copied().unwrap_or(0)
     }
 
+    /// The incremental identity of every branch a mixer grades, keyed by
+    /// `(mixer node, branch rank)`, where rank is the input position in
+    /// ascending input order (input 0 first).
+    ///
+    /// Each value is the recursive fingerprint of the branch's output node
+    /// from [`fingerprints`](Self::fingerprints), so it covers that branch's
+    /// own layers and everything upstream of it — and nothing beside it. When
+    /// one parallel branch is edited, its own key moves while its siblings'
+    /// keys stay put, which is exactly what a per-branch result cache needs to
+    /// re-run only the edited branch.
+    ///
+    /// The walk is the one [`mix_plan`](Self::mix_plan) produces, on the
+    /// repaired graph, so the keys describe the branches that actually render:
+    /// a pruned feeder has no key and never appears here.
+    pub fn branch_fingerprints(&self, rows: &[Layer]) -> BTreeMap<u64, BTreeMap<u32, u64>> {
+        let mut out = BTreeMap::new();
+        let graph = self.repaired(rows);
+        let Ok(Some(plan)) = graph.mix_plan(rows) else {
+            return out;
+        };
+        let fingerprints = graph.fingerprints(rows);
+        for step in &plan.steps {
+            let (node, branches): (u64, Vec<u64>) = match step {
+                MixStep::Chain { .. } => continue,
+                MixStep::Parallel { node, inputs, .. } => (*node, inputs.clone()),
+                MixStep::Stack { node, inputs } => {
+                    (*node, inputs.iter().map(|input| input.source).collect())
+                }
+            };
+            let ranked = branches
+                .into_iter()
+                .enumerate()
+                .map(|(rank, source)| {
+                    (rank as u32, fingerprints.get(&source).copied().unwrap_or(0))
+                })
+                .collect();
+            out.insert(node, ranked);
+        }
+        out
+    }
+
     /// Each node's *own* inputs: its kind, its row and the `(input, from)`
     /// pairs wired into it. Not recursive, so a diff of this map names exactly
     /// where an edit happened instead of flagging everything downstream.
@@ -1057,7 +1210,7 @@ impl NodeGraph {
             let mut hash = mix(0xcbf2_9ce4_8422_2325u64, node_kind_tag(node.kind));
             let row = match node.kind {
                 NodeKind::Layer => {
-                    rows.iter().find(|row| row.id == node.id).map(fnv_of_serialized).unwrap_or(0)
+                    layer_row_fingerprint(rows.iter().find(|row| row.id == node.id))
                 }
                 _ => 0,
             };
@@ -1427,7 +1580,7 @@ mod node_tests {
         // Both layers are live; only which one the output consumes changes.
         let before = graph(&[(I, 1, 0), (I, 2, 0), (1, O, 0), (2, O, 1)], &[1, 2]);
         let after = graph(&[(I, 1, 0), (I, 2, 0), (2, O, 0), (1, O, 1)], &[1, 2]);
-        let rows = vec![row(1), row(2)];
+        let rows = vec![layer_with_exposure(1, 0.25), row(2)];
         let dirty = after.dirty_between(&before, &rows, &rows);
         assert!(dirty.output_changed, "the output composition changed");
         assert!(!dirty.layers.is_empty(), "a swapped output must re-render a live layer");

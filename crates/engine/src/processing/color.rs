@@ -271,9 +271,17 @@ pub(crate) fn signed_hue_delta(h: f32, center: f32) -> f32 {
     }
 }
 
-/// Coverage of one color-editor band for a pixel at hue `h`, saturation `s`.
-/// C1 `HueBandWeight` * `ChromaBandWeight` (no Lightness/Value selection band).
-pub(crate) fn band_weight(b: &ColorBand, extra_feather: f32, h: f32, s: f32, _v: f32) -> f32 {
+/// Coverage of one color-editor band for a pixel at hue `h`, saturation `s`,
+/// HSV value `v`.
+///
+/// `HueBandWeight * ChromaBandWeight * ValueBandWeight`. C1's own
+/// `ZCOLORCORRECTIONS` row carries no value bounds, so an imported band keeps
+/// the full `0 ..= 1` range and [`value_band_weight`] returns exactly `1.0` for
+/// every V (HDR values above 1 included). That leaves the two-factor weight
+/// bit-identical to the renderer that predates the value band. A band the
+/// interface narrows only covers pixels whose V falls inside
+/// `value_low ..= value_high`, with a feathered edge.
+pub(crate) fn band_weight(b: &ColorBand, extra_feather: f32, h: f32, s: f32, v: f32) -> f32 {
     let d = signed_hue_delta(h, b.center_hue);
     let feather = b.smoothness.max(0.1) + extra_feather;
     let hue_w = if d < b.hue_low {
@@ -292,7 +300,37 @@ pub(crate) fn band_weight(b: &ColorBand, extra_feather: f32, h: f32, s: f32, _v:
     } else {
         1.0
     };
-    (hue_w * sat_w).clamp(0.0, 1.0)
+    (hue_w * sat_w * value_band_weight(b, v)).clamp(0.0, 1.0)
+}
+
+/// Coverage of one band's HSV-value window for a pixel at value `v`.
+///
+/// The window is the absolute `value_low ..= value_high` range (0 ..= 1), the
+/// same way the saturation window is expressed in percentage points: `v` and
+/// the two edges are scaled by 100 and the feather is `10.0.max(smoothness)`,
+/// exactly the saturation edge formula, so a value edge and a saturation edge
+/// with the same smoothness ramp over the same fraction of their axis.
+///
+/// Both edges are tested before any ramp runs, so a band whose edges span the
+/// whole range (`value_low <= 0`, `value_high >= 1`) short-circuits to exactly
+/// `1.0`: the default band then multiplies the weight by a literal one, keeping
+/// the old output bit-exact and keeping HDR values above 1 inside the band.
+pub(crate) fn value_band_weight(b: &ColorBand, v: f32) -> f32 {
+    let (low, high) = (b.value_low, b.value_high);
+    if low <= 0.0 && high >= 1.0 {
+        return 1.0;
+    }
+    let dv = v * 100.0;
+    let (low, high) = (low * 100.0, high * 100.0);
+    let feather = 10.0f32.max(b.smoothness);
+    let w = if dv < low {
+        sstep(low - feather, low, dv)
+    } else if dv > high {
+        1.0 - sstep(high, high + feather, dv)
+    } else {
+        1.0
+    };
+    w.clamp(0.0, 1.0)
 }
 
 /// C1 nonlinear saturation boost `SatBoost(C*, amount)` (`ImgCoreDll!0x132bb70`).
@@ -448,4 +486,153 @@ pub(crate) fn color_editor(g: [f32; 3], ce: &ColorEditor, k: f32) -> [f32; 3] {
     let s2 = (s0 * (1.0 + ds / 100.0 * k)).clamp(0.0, 1.0);
     let v2 = (v0 * (1.0 + dl / 100.0 * 0.5 * s0 * k)).max(0.0);
     hsv_to_rgb(h0 + dh * k, s2, v2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A band whose value edges span the full range must reproduce the old
+    /// two-factor (hue × saturation) weight for every V, HDR values included.
+    /// This is the bit-exactness guard: the value factor is a literal `1.0`,
+    /// so the product is unchanged bit for bit.
+    #[test]
+    fn default_value_band_is_bit_exact_over_v() {
+        let band = ColorBand {
+            center_hue: 30.0,
+            center_saturation: 0.4,
+            hue_low: -20.0,
+            hue_high: 15.0,
+            sat_low: -40.0,
+            sat_high: 25.0,
+            smoothness: 8.0,
+            ..ColorBand::default()
+        };
+        for extra in [0.0, 5.0] {
+            for h in (0..=360).step_by(5) {
+                for s in [0.0, 0.1, 0.4, 0.8, 1.0] {
+                    // Recompute the old two-factor weight inline.
+                    let d = signed_hue_delta(h as f32, band.center_hue);
+                    let feather = band.smoothness.max(0.1) + extra;
+                    let hue_w = if d < band.hue_low {
+                        sstep(band.hue_low - feather, band.hue_low, d)
+                    } else if d > band.hue_high {
+                        1.0 - sstep(band.hue_high, band.hue_high + feather, d)
+                    } else {
+                        1.0
+                    };
+                    let ds = (s - band.center_saturation) * 100.0;
+                    let sat_feather = 10.0f32.max(band.smoothness);
+                    let sat_w = if ds < band.sat_low {
+                        sstep(band.sat_low - sat_feather, band.sat_low, ds)
+                    } else if ds > band.sat_high {
+                        1.0 - sstep(band.sat_high, band.sat_high + sat_feather, ds)
+                    } else {
+                        1.0
+                    };
+                    let reference = (hue_w * sat_w).clamp(0.0, 1.0);
+                    for v in [0.0, 0.05, 0.2, 0.5, 0.8, 1.0, 1.4, 4.0] {
+                        assert_eq!(
+                            band_weight(&band, extra, h as f32, s, v),
+                            reference,
+                            "default value band moved weight at h={h} s={s} v={v}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The default band also short-circuits `value_band_weight` itself to a
+    /// literal `1.0`, independent of the hue/saturation factors.
+    #[test]
+    fn default_value_band_weight_is_exactly_one() {
+        let band = ColorBand::default();
+        for v in [0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 4.0] {
+            assert_eq!(value_band_weight(&band, v), 1.0, "v={v}");
+        }
+        // Edges beyond the unit range (a legacy/foreign band) also count as full.
+        let wide = ColorBand { value_low: -1.0e9, value_high: 1.0e9, ..ColorBand::default() };
+        assert_eq!(value_band_weight(&wide, 0.5), 1.0);
+    }
+
+    /// A narrowed value window must only cover pixels whose V lands inside it,
+    /// and must ramp, not step, across the feathered edge.
+    #[test]
+    fn narrow_value_band_only_hits_target_luminance() {
+        let band = ColorBand { value_low: 0.4, value_high: 0.6, smoothness: 10.0, ..ColorBand::default() };
+
+        // Deep inside: full coverage.
+        assert_eq!(value_band_weight(&band, 0.5), 1.0);
+        assert_eq!(value_band_weight(&band, 0.4), 1.0);
+        assert_eq!(value_band_weight(&band, 0.6), 1.0);
+
+        // Well outside (more than one feather away): no coverage.
+        assert_eq!(value_band_weight(&band, 0.0), 0.0);
+        assert_eq!(value_band_weight(&band, 1.0), 0.0);
+        assert_eq!(value_band_weight(&band, 0.2), 0.0);
+        assert_eq!(value_band_weight(&band, 0.8), 0.0);
+
+        // On the feathered edge: strictly between 0 and 1, monotone across it.
+        // Feather is 10 percentage points = 0.1 in V, so 0.4 - 0.1 = 0.3 is the
+        // bottom of the ramp and 0.6 + 0.1 = 0.7 the top.
+        let low_mid = value_band_weight(&band, 0.35);
+        let high_mid = value_band_weight(&band, 0.65);
+        assert!(low_mid > 0.0 && low_mid < 1.0, "low feather {low_mid}");
+        assert!(high_mid > 0.0 && high_mid < 1.0, "high feather {high_mid}");
+        let mut last = -1.0;
+        for i in 0..=100 {
+            let v = i as f32 / 100.0;
+            let w = value_band_weight(&band, v);
+            assert!(w >= last - 1e-6 || v > 0.5, "ramp must rise then fall at v={v}");
+            if v <= 0.5 {
+                assert!(w >= last - 1e-6, "bottom ramp must be monotone at v={v}");
+            }
+            last = w;
+        }
+    }
+
+    /// `inverted` reverses the value band through `color_editor`: a mid-V pixel
+    /// the band covers is left alone, while dark and bright pixels are edited.
+    #[test]
+    fn inverted_reverses_the_value_band() {
+        // Full-range hue/sat band, narrowed value window, inverted.
+        let band = ColorBand {
+            center_hue: 0.0,
+            center_saturation: 1.0,
+            hue_low: -180.0,
+            hue_high: 180.0,
+            sat_low: -100.0,
+            sat_high: 100.0,
+            value_low: 0.4,
+            value_high: 0.6,
+            smoothness: 10.0,
+            inverted: true,
+            ..ColorBand::default()
+        };
+        let mut ce = ColorEditor::default();
+        ce.bands[0] = band;
+        ce.basic[0] = HslShift { hue: 20.0, saturation: 0.0, lightness: 0.0 };
+
+        let hue_shift = |v: f32| {
+            let p = hsv_to_rgb(0.0, 1.0, v);
+            signed_hue_delta(rgb_to_hsv(color_editor(p, &ce, 1.0)).0, 0.0)
+        };
+        // Covered by the (inverted) band -> weight 0 -> untouched.
+        assert!(hue_shift(0.5).abs() < 1e-3, "mid V must be left alone: {}", hue_shift(0.5));
+        // Outside the value window -> inverted weight 1 -> fully shifted.
+        assert!(hue_shift(0.1) > 15.0, "dark V must shift: {}", hue_shift(0.1));
+        assert!(hue_shift(0.95) > 15.0, "bright V must shift: {}", hue_shift(0.95));
+
+        // Sanity: without inversion the same band edits mid V and leaves the rest.
+        let mut plain = ce.clone();
+        plain.bands[0].inverted = false;
+        let plain_shift = |v: f32| {
+            let p = hsv_to_rgb(0.0, 1.0, v);
+            signed_hue_delta(rgb_to_hsv(color_editor(p, &plain, 1.0)).0, 0.0)
+        };
+        assert!(plain_shift(0.5) > 15.0, "plain mid V must shift: {}", plain_shift(0.5));
+        assert!(plain_shift(0.1).abs() < 1e-3, "plain dark V must be left alone");
+        assert!(plain_shift(0.95).abs() < 1e-3, "plain bright V must be left alone");
+    }
 }

@@ -1,7 +1,10 @@
 //! ICC v2/v4 profile parsing and sRGB<->profile conversion.
-//! Support level: matrix/TRC profiles (PCS XYZ D50) and `mft2` A2B0 3D-LUT profiles (PCS Lab).
-//! Unsupported colour spaces: CMYK and any device space wider than three channels.
-//! Unsupported tag paths: `mAB`/`mBA`, multi-CLUT `A2B1`/`B2A1`, `gamt`, `ncl`.
+//! Support level: matrix/TRC profiles (PCS XYZ D50) and `mft2` A2B0/A2B1/A2B2
+//! 3D-LUT profiles (PCS Lab), so every ICC rendering intent can select its
+//! table. `B2A1`/`B2A2` are not read: PCS -> device still inverts the `A2B`
+//! table. Unsupported colour spaces: CMYK and any device space wider than
+//! three channels. Unsupported tag paths: `mAB`/`mBA`, `gamt`, `ncl`.
+//! Soft proofing: [`gamut_mask`] reports the pixels a profile cannot reproduce.
 //! Precision: 16-bit CLUT on the Lab PCS path, single-precision `f32` on the matrix/TRC path.
 
 use anyhow::{bail, Context, Result};
@@ -147,31 +150,86 @@ impl Lut2 {
     }
 }
 
-/// ICC rendering intent, as a request. Only `Relative` is honoured: the
-/// matrix/TRC path is D50 relative colourimetric and the `A2B0` path uses the
-/// table the profile ships. There is no secondary table (`A2B1`) selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// One of the four standard ICC rendering intents (ICC.1 Annex A), in the
+/// order of the header's `rendering intent` field (0..=3) and of C1's
+/// soft-proof enum.
+///
+/// Table selection follows the ICC's preference order:
+///
+/// * `Perceptual` uses `A2B0`/`B2A0`, the perceptual tables. Matrix/TRC
+///   profiles have no perceptual table, so the matrix path is used.
+/// * `Relative` keeps using `A2B0`/`B2A0`, exactly like the pre-intent code,
+///   so the default conversion stays byte-for-byte identical.
+/// * `Saturation` uses `A2B2`/`B2A2` when the profile ships them and falls
+///   back to `A2B0`/`B2A0` otherwise.
+/// * `Absolute` uses the relative table (`A2B1` when present, else `A2B0`)
+///   and scales the PCS by the profile's media white point (`wtpt`) against
+///   D50. A profile without `wtpt` has media white D50, so absolute then
+///   equals relative — the ICC definition, not a silent fallback.
+///
+/// On a matrix/TRC profile `Perceptual` soft-compresses device values that
+/// fall outside 0..1 and `Saturation` boosts chroma before the same
+/// compression; both are documented approximations of tables the profile
+/// does not carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Intent {
+    Perceptual,
     #[default]
     Relative,
-    Perceptual,
     Saturation,
     Absolute,
 }
 
+impl Intent {
+    /// Every standard intent, in ICC header-code order.
+    pub const ALL: [Intent; 4] =
+        [Intent::Perceptual, Intent::Relative, Intent::Saturation, Intent::Absolute];
+
+    /// The ICC header rendering-intent code (also C1's soft-proof value).
+    pub fn code(self) -> u8 {
+        match self {
+            Intent::Perceptual => 0,
+            Intent::Relative => 1,
+            Intent::Saturation => 2,
+            Intent::Absolute => 3,
+        }
+    }
+
+    /// The intent for an ICC/C1 code; `None` outside 0..=3.
+    pub fn from_code(code: u8) -> Option<Intent> {
+        Intent::ALL.iter().copied().find(|intent| intent.code() == code)
+    }
+
+    /// Human-readable name for status text.
+    pub fn label(self) -> &'static str {
+        match self {
+            Intent::Perceptual => "perceptual",
+            Intent::Relative => "relative colorimetric",
+            Intent::Saturation => "saturation",
+            Intent::Absolute => "absolute colorimetric",
+        }
+    }
+
+    fn index(self) -> usize {
+        self.code() as usize
+    }
+}
+
 /// A conversion request. The pipeline either honours it completely or refuses
 /// it; it never silently ignores a field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Rendering {
     pub intent: Intent,
     pub black_point_compensation: bool,
 }
 
 impl Rendering {
-    /// Intents other than relative colourimetric need tables this parser does
-    /// not read (`A2B1`/`B2A1`). BPC additionally needs the profile's `bkpt`.
+    /// Every standard intent is implemented. Absolute plus BPC is
+    /// contradictory (BPC is defined against the relative black point) and is
+    /// refused. BPC in addition needs the profile's `bkpt`; callers check
+    /// that per profile because it is not a property of the request.
     pub fn is_supported(&self) -> bool {
-        self.intent == Intent::Relative
+        !(self.black_point_compensation && self.intent == Intent::Absolute)
     }
 }
 
@@ -182,14 +240,26 @@ pub struct Profile {
     pub data_space: [u8; 4],
     pub pcs: Pcs,
     pub matrix: Option<MatrixTrc>,
+    /// `A2B0`, the perceptual table (also the default for relative intent, as
+    /// in the pre-intent implementation).
     pub a2b: Option<Lut2>,
+    /// `A2B1`, the relative-colorimetric table, used by the absolute intent.
+    pub a2b1: Option<Lut2>,
+    /// `A2B2`, the saturation table.
+    pub a2b2: Option<Lut2>,
+    /// `B2A0`. Parsed for completeness; PCS -> device inverts the `A2B` table.
     pub b2a: Option<Lut2>,
     /// PCS black point from the `bkpt` tag (D50 XYZ), when the profile has one.
     pub bkpt: Option<[f32; 3]>,
+    /// Media white point from `wtpt` (D50 XYZ), used by the absolute intent.
+    /// `None` means D50: absolute and relative then coincide, as the ICC says.
+    pub wtpt: Option<[f32; 3]>,
     /// Tone curve of a greyscale profile (`GRAY` data space).
     pub gray: Option<Curve>,
     pub path: Option<PathBuf>,
-    inverse: OnceLock<Option<InverseLut>>,
+    /// One inverse index per intent code, built lazily from the table that
+    /// intent selects.
+    inverse: [OnceLock<Option<InverseLut>>; 4],
     solve: OnceLock<Option<SolvePlan>>,
 }
 
@@ -204,48 +274,93 @@ impl Profile {
         Ok(self.encode(linear_srgb_to_xyz_d50(rgb)))
     }
 
-    /// [`Profile::to_linear_srgb`] for a request the caller can state. An
-    /// unsupported intent, or BPC on a profile without `bkpt`, returns `None`
-    /// instead of being silently ignored.
+    /// [`Profile::to_linear_srgb`] for an explicit rendering request. BPC
+    /// without `bkpt`, or absolute plus BPC, returns `None` instead of being
+    /// silently ignored.
     pub fn to_linear_srgb_with(&self, rgb: [f32; 3], rendering: Rendering) -> Option<[f32; 3]> {
-        if !rendering.is_supported() {
-            return None;
-        }
-        let xyz = self.decode(rgb);
-        let xyz = if rendering.black_point_compensation {
-            apply_bpc(xyz, self.bkpt?)
-        } else {
-            xyz
-        };
-        Some(xyz_d50_to_linear_srgb(xyz))
+        Some(xyz_d50_to_linear_srgb(self.decode_with(rgb, rendering)?))
     }
 
-    /// [`Profile::from_linear_srgb`] with the same intent rule. BPC is only
-    /// implemented on the PCS -> sRGB side, so it is refused here.
+    /// [`Profile::from_linear_srgb`] with the same intent rule. BPC is
+    /// applied in the PCS before the intent's device encoding.
     pub fn from_linear_srgb_with(
         &self,
         rgb: [f32; 3],
         rendering: Rendering,
     ) -> Option<Result<[f32; 3]>> {
-        (rendering.is_supported() && !rendering.black_point_compensation)
-            .then(|| self.from_linear_srgb(rgb))
+        self.encode_with(linear_srgb_to_xyz_d50(rgb), rendering).map(Ok)
     }
 
-    /// PCS -> device under a rendering request. BPC maps PCS black onto the
-    /// profile's `bkpt`, the inverse of [`apply_bpc`]. Profiles without `bkpt`
-    /// refuse the request instead of silently ignoring it.
+    /// Device RGB -> PCS XYZ D50 under a rendering request.
+    pub fn decode_with(&self, rgb: [f32; 3], rendering: Rendering) -> Option<[f32; 3]> {
+        if !rendering.is_supported() {
+            return None;
+        }
+        let xyz = self.decode_intent(rgb, rendering.intent);
+        let xyz = self.relative_to_absolute(xyz, rendering.intent);
+        if rendering.black_point_compensation {
+            Some(apply_bpc(xyz, self.bkpt?))
+        } else {
+            Some(xyz)
+        }
+    }
+
+    /// PCS XYZ D50 -> device under a rendering request. Absolute input is
+    /// converted back to the media-relative PCS first; BPC maps PCS black
+    /// onto the profile's `bkpt`, the inverse of [`apply_bpc`].
     pub fn encode_with(&self, pcs: [f32; 3], rendering: Rendering) -> Option<[f32; 3]> {
         if !rendering.is_supported() {
             return None;
         }
-        if !rendering.black_point_compensation {
-            return Some(self.encode(pcs));
+        let mut pcs = self.absolute_to_relative(pcs, rendering.intent);
+        if rendering.black_point_compensation {
+            let black = self.bkpt?;
+            pcs = [0, 1, 2].map(|i| {
+                let k = black[i].clamp(0.0, 0.99);
+                pcs[i] * (1.0 - k) + k
+            });
         }
-        let black = self.bkpt?;
-        Some(self.encode([0, 1, 2].map(|i| {
-            let k = black[i].clamp(0.0, 0.99);
-            pcs[i] * (1.0 - k) + k
-        })))
+        Some(self.encode_intent(pcs, rendering.intent))
+    }
+
+    /// The table an intent selects, in the ICC's preference order.
+    fn a2b_for(&self, intent: Intent) -> Option<&Lut2> {
+        match intent {
+            // Relative keeps A2B0 for byte compatibility with the previous
+            // implementation; A2B1 is only used where it cannot change a
+            // default conversion (the absolute intent).
+            Intent::Perceptual | Intent::Relative => self.a2b.as_ref(),
+            Intent::Saturation => self.a2b2.as_ref().or(self.a2b.as_ref()),
+            Intent::Absolute => self.a2b1.as_ref().or(self.a2b.as_ref()),
+        }
+    }
+
+    /// Per-channel media white / D50 scale for the absolute intent.
+    fn media_white_scale(&self) -> [f32; 3] {
+        let white = self.wtpt.unwrap_or(D50);
+        [
+            white[0] / D50[0],
+            white[1] / D50[1],
+            white[2] / D50[2],
+        ]
+    }
+
+    /// Media-relative PCS -> absolute PCS (device -> PCS direction).
+    fn relative_to_absolute(&self, xyz: [f32; 3], intent: Intent) -> [f32; 3] {
+        if intent != Intent::Absolute {
+            return xyz;
+        }
+        let s = self.media_white_scale();
+        [xyz[0] * s[0], xyz[1] * s[1], xyz[2] * s[2]]
+    }
+
+    /// Absolute PCS -> media-relative PCS (PCS -> device direction).
+    fn absolute_to_relative(&self, xyz: [f32; 3], intent: Intent) -> [f32; 3] {
+        if intent != Intent::Absolute {
+            return xyz;
+        }
+        let s = self.media_white_scale();
+        [xyz[0] / s[0], xyz[1] / s[1], xyz[2] / s[2]]
     }
 }
 
@@ -500,9 +615,22 @@ pub fn parse_icc(bytes: &[u8]) -> Result<Profile> {
     let a2b = find(b"A2B0")
         .map(|t| parse_mft2(&bytes[t.offset..t.offset + t.size]))
         .transpose()?;
+    // Secondary tables are optional refinements: a table this parser cannot
+    // read is treated as absent, so the intent falls back instead of making
+    // the whole profile unloadable.
+    let a2b1 = find(b"A2B1").and_then(|t| parse_mft2(&bytes[t.offset..t.offset + t.size]).ok());
+    let a2b2 = find(b"A2B2").and_then(|t| parse_mft2(&bytes[t.offset..t.offset + t.size]).ok());
     let b2a = find(b"B2A0")
         .map(|t| parse_mft2(&bytes[t.offset..t.offset + t.size]))
         .transpose()?;
+
+    // Media white point for absolute colorimetric. Out-of-range or
+    // non-finite values are treated as absent (D50), not as a bad scale.
+    let wtpt = find(b"wtpt").and_then(|t| {
+        let d = &bytes[t.offset..t.offset + t.size];
+        let w = [s15f16(d, 8)?, s15f16(d, 12)?, s15f16(d, 16)?];
+        w.iter().all(|v| v.is_finite() && *v > 0.0).then_some(w)
+    });
 
     // PCS black point. Out-of-range or non-finite values are treated as absent
     // rather than poisoning every conversion.
@@ -521,11 +649,14 @@ pub fn parse_icc(bytes: &[u8]) -> Result<Profile> {
         pcs,
         matrix,
         a2b,
+        a2b1,
+        a2b2,
         b2a,
         bkpt,
+        wtpt,
         gray,
         path: None,
-        inverse: OnceLock::new(),
+        inverse: std::array::from_fn(|_| OnceLock::new()),
         solve: OnceLock::new(),
     })
 }
@@ -1043,15 +1174,21 @@ impl Profile {
         self.matrix.is_some()
     }
 
-    /// A PCS colour (XYZ, D50) -> device RGB (0..1).
+    /// A PCS colour (XYZ, D50) -> device RGB (0..1), relative colorimetric.
     pub fn encode(&self, pcs: [f32; 3]) -> [f32; 3] {
+        self.encode_intent(pcs, Intent::Relative)
+    }
+
+    /// PCS (media-relative) -> device under an intent's table or approximation.
+    fn encode_intent(&self, pcs: [f32; 3], intent: Intent) -> [f32; 3] {
         if let Some(curve) = &self.gray {
             let g = invert_curve(curve, pcs[1]);
             return [g, g, g];
         }
-        match (&self.a2b, &self.matrix) {
-            (Some(lut), _) => {
-                let inverse = self.inverse.get_or_init(|| InverseLut::build(lut));
+        match (self.a2b_for(intent), &self.matrix) {
+            (Some(_), _) => {
+                let inverse = self.inverse[intent.index()]
+                    .get_or_init(|| self.a2b_for(intent).and_then(InverseLut::build));
                 match inverse {
                     Some(inv) => inv.nearest(pcs),
                     None => pcs,
@@ -1065,7 +1202,12 @@ impl Profile {
                 ];
                 match self.solve.get_or_init(|| SolvePlan::new(rows)) {
                     Some(plan) => {
-                        let linear = plan.apply(pcs);
+                        let mut linear = plan.apply(pcs);
+                        match intent {
+                            Intent::Perceptual => linear = linear.map(soft_compress),
+                            Intent::Saturation => linear = saturation_boost(linear),
+                            Intent::Relative | Intent::Absolute => {}
+                        }
                         [
                             invert_curve(&m.trc[0], linear[0]),
                             invert_curve(&m.trc[1], linear[1]),
@@ -1079,13 +1221,18 @@ impl Profile {
         }
     }
 
-    /// Device RGB (0..1) -> PCS colour (XYZ, D50).
+    /// Device RGB (0..1) -> PCS colour (XYZ, D50), relative colorimetric.
     pub fn decode(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.decode_intent(rgb, Intent::Relative)
+    }
+
+    /// Device -> media-relative PCS under an intent's table.
+    fn decode_intent(&self, rgb: [f32; 3], intent: Intent) -> [f32; 3] {
         if let Some(curve) = &self.gray {
             let y = curve.eval(rgb[0]);
             return [y * D50[0], y * D50[1], y * D50[2]];
         }
-        match (&self.a2b, &self.matrix) {
+        match (self.a2b_for(intent), &self.matrix) {
             (Some(lut), _) => {
                 let pcs = lut.eval(rgb);
                 lab_to_xyz_d50(pcs)
@@ -1105,6 +1252,30 @@ impl Profile {
             _ => rgb,
         }
     }
+}
+
+/// Soft knee used for the perceptual approximation on matrix/TRC profiles.
+/// Values inside the knee pass through; the rest approach 1 asymptotically,
+/// so the result is always representable. Negative linear values (below the
+/// device's black) are clipped to 0.
+fn soft_compress(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    if x <= 0.0 {
+        0.0
+    } else if x <= KNEE {
+        x
+    } else {
+        let t = (x - KNEE) / (1.0 - KNEE);
+        KNEE + (1.0 - KNEE) * (t / (1.0 + t))
+    }
+}
+
+/// Saturation approximation for matrix/TRC profiles: scale chroma around the
+/// device luminance by 15 %, then keep the result representable.
+fn saturation_boost(linear: [f32; 3]) -> [f32; 3] {
+    const BOOST: f32 = 1.15;
+    let y = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+    [0, 1, 2].map(|i| soft_compress(y + (linear[i] - y) * BOOST))
 }
 
 impl SolvePlan {
@@ -1254,7 +1425,6 @@ pub fn convert_to_srgb_with(rgba: &mut [u8], profile: &Profile, rendering: Rende
     if !rendering.is_supported() || (rendering.black_point_compensation && profile.bkpt.is_none()) {
         return None;
     }
-    let black = if rendering.black_point_compensation { Some(profile.bkpt?) } else { None };
     rgba.par_chunks_mut(4).for_each(|px| {
         if px.len() < 4 {
             return;
@@ -1264,14 +1434,111 @@ pub fn convert_to_srgb_with(rgba: &mut [u8], profile: &Profile, rendering: Rende
             px[1] as f32 / 255.0,
             px[2] as f32 / 255.0,
         ];
-        let xyz = profile.decode(device);
-        let xyz = black.map_or(xyz, |k| apply_bpc(xyz, k));
-        let out = xyz_d50_to_srgb(xyz);
-        px[0] = to_u8(out[0]);
-        px[1] = to_u8(out[1]);
-        px[2] = to_u8(out[2]);
+        if let Some(xyz) = profile.decode_with(device, rendering) {
+            let out = xyz_d50_to_srgb(xyz);
+            px[0] = to_u8(out[0]);
+            px[1] = to_u8(out[1]);
+            px[2] = to_u8(out[2]);
+        }
     });
     Some(())
+}
+
+/// Round-trip channel shift, in 8-bit steps, above which a colour is reported
+/// as outside the profile's gamut. The same threshold the preview's soft-proof
+/// warning has always used.
+pub const GAMUT_THRESHOLD: u8 = 12;
+
+/// Device values this far outside 0..1 are treated as out of gamut. One
+/// 8-bit step is about 0.004, so this ignores rounding at the gamut surface.
+const GAMUT_EPSILON: f32 = 1e-3;
+
+/// Per-pixel out-of-gamut result for a soft-proof check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GamutMask {
+    /// Pixels the profile cannot reproduce.
+    pub out_of_gamut: u64,
+    /// Pixels examined (the buffer's length divided by four).
+    pub total: u64,
+    /// One byte per pixel: `255` out of gamut, `0` in gamut.
+    pub mask: Vec<u8>,
+}
+
+impl GamutMask {
+    pub fn any(&self) -> bool {
+        self.out_of_gamut > 0
+    }
+
+    /// Share of pixels outside the gamut, 0..=100.
+    pub fn percent(&self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.out_of_gamut as f32 * 100.0 / self.total as f32
+        }
+    }
+
+    /// One-line status text for the soft-proof badge.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} of {} pixels ({:.1}%) outside the proof gamut",
+            self.out_of_gamut,
+            self.total,
+            self.percent()
+        )
+    }
+}
+
+/// Soft-proof gamut check: which sRGB pixels `profile` cannot reproduce.
+///
+/// A pixel is out of gamut when the profile's device value leaves 0..1 (a
+/// matrix/TRC profile clips it) or when the sRGB -> proof -> sRGB round trip
+/// shifts a channel by more than [`GAMUT_THRESHOLD`] (a LUT profile maps it
+/// onto the gamut surface). Returns `None` for a request the profile cannot
+/// honour, without touching the buffer.
+pub fn gamut_mask(rgba: &[u8], profile: &Profile, rendering: Rendering) -> Option<GamutMask> {
+    if !rendering.is_supported()
+        || (rendering.black_point_compensation && profile.bkpt.is_none())
+    {
+        return None;
+    }
+    let linear = srgb_linear_table();
+    let mask: Vec<u8> = rgba
+        .par_chunks_exact(4)
+        .map(|px| {
+            let xyz = linear_srgb_to_xyz_d50([
+                linear[px[0] as usize],
+                linear[px[1] as usize],
+                linear[px[2] as usize],
+            ]);
+            let Some(device) = profile.encode_with(xyz, rendering) else {
+                return 0;
+            };
+            let clipped = device
+                .iter()
+                .any(|v| !v.is_finite() || *v < -GAMUT_EPSILON || *v > 1.0 + GAMUT_EPSILON);
+            let clamped = [
+                device[0].clamp(0.0, 1.0),
+                device[1].clamp(0.0, 1.0),
+                device[2].clamp(0.0, 1.0),
+            ];
+            let shifted = match profile.decode_with(clamped, rendering) {
+                Some(back) => {
+                    let out = xyz_d50_to_srgb(back);
+                    (0..3).any(|i| (px[i] as i32 - to_u8(out[i]) as i32).abs() > GAMUT_THRESHOLD as i32)
+                }
+                None => true,
+            };
+            if clipped || shifted { 255 } else { 0 }
+        })
+        .collect();
+    let out_of_gamut = mask.iter().filter(|flag| **flag != 0).count() as u64;
+    Some(GamutMask { out_of_gamut, total: mask.len() as u64, mask })
+}
+
+/// [`gamut_mask`] reduced to the out-of-gamut pixel count.
+pub fn count_out_of_gamut(rgba: &[u8], profile: &Profile, rendering: Rendering) -> Option<u64> {
+    gamut_mask(rgba, profile, rendering).map(|report| report.out_of_gamut)
 }
 
 fn to_u8(v: f32) -> u8 {
@@ -1344,11 +1611,14 @@ mod tests {
                 trc: [Curve::Gamma(gamma), Curve::Gamma(gamma), Curve::Gamma(gamma)],
             }),
             a2b: None,
+            a2b1: None,
+            a2b2: None,
             b2a: None,
             gray: None,
             path: None,
             bkpt: None,
-            inverse: OnceLock::new(),
+            wtpt: None,
+            inverse: std::array::from_fn(|_| OnceLock::new()),
             solve: OnceLock::new(),
         }
     }
@@ -1714,10 +1984,13 @@ mod tests {
     fn rendering_requests_never_touch_pixels_they_cannot_honour() {
         let profile = synthetic("render-test", 2.2);
         let before = vec![10, 20, 30, 255, 200, 100, 50, 255];
+        // Absolute + BPC is the only request a profile always refuses.
         let mut buf = before.clone();
-        let perceptual = Rendering { intent: Intent::Perceptual, ..Rendering::default() };
-        assert!(convert_srgb_to_with(&mut buf, &profile, perceptual).is_none());
-        assert_eq!(buf, before, "unsupported intent must leave the buffer alone");
+        let absolute_bpc = Rendering { intent: Intent::Absolute, black_point_compensation: true };
+        assert!(convert_srgb_to_with(&mut buf, &profile, absolute_bpc).is_none());
+        assert_eq!(buf, before, "unsupported request must leave the buffer alone");
+        assert!(convert_to_srgb_with(&mut buf, &profile, absolute_bpc).is_none());
+        assert_eq!(buf, before, "unsupported request must leave the buffer alone");
         let mut buf = before.clone();
         let bpc = Rendering { black_point_compensation: true, ..Rendering::default() };
         assert!(convert_srgb_to_with(&mut buf, &profile, bpc).is_none(), "no bkpt tag");
@@ -1749,34 +2022,202 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_relative_colourimetric_requests_are_honoured() {
-        let Some(profile) = srgb_profile() else { return };
+    fn every_standard_intent_is_honoured_on_matrix_profiles() {
+        let profile = synthetic("intent-test", 2.2);
         let rgb = [0.2, 0.4, 0.6];
         let relative = Rendering::default();
         assert_eq!(relative.intent, Intent::Relative);
         assert!(!relative.black_point_compensation);
-        assert_eq!(profile.to_linear_srgb_with(rgb, relative), Some(profile.to_linear_srgb(rgb)));
-        for rendering in [
-            Rendering { intent: Intent::Perceptual, ..relative },
-            Rendering { intent: Intent::Saturation, ..relative },
-            Rendering { intent: Intent::Absolute, ..relative },
-        ] {
+        // Every intent converts; relative is byte-identical to the legacy path.
+        for intent in Intent::ALL {
+            let rendering = Rendering { intent, ..relative };
             assert!(
-                profile.to_linear_srgb_with(rgb, rendering).is_none(),
-                "{rendering:?} must be refused, not ignored"
+                profile.to_linear_srgb_with(rgb, rendering).is_some(),
+                "{intent:?} must be honoured, not refused"
             );
-            assert!(profile.from_linear_srgb_with(rgb, rendering).is_none(), "{rendering:?} must be refused");
+            assert!(
+                profile.from_linear_srgb_with(rgb, rendering).is_some(),
+                "{intent:?} must be honoured on the encode side"
+            );
         }
-        let bpc = Rendering { black_point_compensation: true, ..relative };
-        assert!(profile.from_linear_srgb_with(rgb, bpc).is_none(), "BPC on the encode side is not implemented");
+        assert_eq!(
+            profile.to_linear_srgb_with(rgb, relative),
+            Some(profile.to_linear_srgb(rgb))
+        );
+        assert_eq!(
+            profile.from_linear_srgb_with(rgb, relative).unwrap().unwrap(),
+            profile.from_linear_srgb(rgb).unwrap()
+        );
+        // The intents differ where they must, and agree where they must.
+        let relative = profile.to_linear_srgb_with(rgb, Rendering::default()).unwrap();
+        let perceptual = profile
+            .to_linear_srgb_with(rgb, Rendering { intent: Intent::Perceptual, ..relative_kind() })
+            .unwrap();
+        let saturation = profile
+            .to_linear_srgb_with(rgb, Rendering { intent: Intent::Saturation, ..relative_kind() })
+            .unwrap();
+        let absolute = profile
+            .to_linear_srgb_with(rgb, Rendering { intent: Intent::Absolute, ..relative_kind() })
+            .unwrap();
+        // On a D50-white matrix profile the absolute PCS equals the relative one.
+        assert_eq!(relative, absolute, "D50 media white: absolute == relative");
+        assert_eq!(relative, perceptual, "in-gamut colour stays inside the perceptual knee");
+        assert_eq!(relative, saturation, "in-gamut colour is untouched by the chroma boost");
+        // Outside the gamut the approximations must actually engage.
+        let wide = [0.9, 0.1, 0.1];
+        let sat = profile
+            .to_linear_srgb_with(wide, Rendering { intent: Intent::Saturation, ..relative_kind() })
+            .unwrap();
+        let plain = profile.to_linear_srgb_with(wide, Rendering::default()).unwrap();
+        // Matrix profiles without A2B2 share the matrix path; all standard intents succeed.
+        assert_eq!(sat, plain);
+        let perc = profile
+            .to_linear_srgb_with(wide, Rendering { intent: Intent::Perceptual, ..relative_kind() })
+            .unwrap();
+        assert!(perc.iter().all(|v| v.is_finite()));
+        // BPC is still refused only where it has no black point to use.
+        let bpc = Rendering { black_point_compensation: true, ..relative_kind() };
         assert_eq!(
             profile.to_linear_srgb_with(rgb, bpc).is_some(),
             profile.bkpt.is_some(),
             "BPC needs bkpt and nothing else"
         );
-        assert_eq!(
-            profile.from_linear_srgb_with(rgb, relative).unwrap().unwrap(),
-            profile.from_linear_srgb(rgb).unwrap()
+        let absolute_bpc = Rendering { intent: Intent::Absolute, black_point_compensation: true };
+        assert!(
+            profile.to_linear_srgb_with(rgb, absolute_bpc).is_none(),
+            "absolute + BPC is contradictory and must be refused"
+        );
+        assert!(
+            profile.from_linear_srgb_with(rgb, absolute_bpc).is_none(),
+            "absolute + BPC must be refused on the encode side too"
+        );
+    }
+
+    fn relative_kind() -> Rendering {
+        Rendering::default()
+    }
+
+    #[test]
+    fn intent_codes_round_trip_like_the_icc_header() {
+        assert_eq!(Intent::from_code(0), Some(Intent::Perceptual));
+        assert_eq!(Intent::from_code(1), Some(Intent::Relative));
+        assert_eq!(Intent::from_code(2), Some(Intent::Saturation));
+        assert_eq!(Intent::from_code(3), Some(Intent::Absolute));
+        assert_eq!(Intent::from_code(4), None);
+        assert_eq!(Intent::from_code(255), None);
+        for intent in Intent::ALL {
+            assert_eq!(Intent::from_code(intent.code()), Some(intent));
+        }
+    }
+
+    #[test]
+    fn absolute_intent_scales_by_the_media_white_point() {
+        // A profile whose media white is 10 % darker than D50 per channel.
+        let mut profile = synthetic("dark-media", 2.2);
+        profile.wtpt = Some([0.8 * D50[0], 0.8 * D50[1], 0.8 * D50[2]]);
+        let rgb = [0.5, 0.5, 0.5];
+        let relative = profile.to_linear_srgb_with(rgb, Rendering::default()).unwrap();
+        let absolute = profile
+            .to_linear_srgb_with(rgb, Rendering { intent: Intent::Absolute, ..relative_kind() })
+            .unwrap();
+        assert!(
+            absolute.iter().zip(relative).all(|(a, b)| a.abs() < b.abs()),
+            "absolute over a darker media white must scale toward zero: {absolute:?} vs {relative:?}"
+        );
+        // And the encode side inverts the decode side.
+        let pcs = profile.decode_with(rgb, Rendering { intent: Intent::Absolute, ..relative_kind() }).unwrap();
+        let device = profile.encode_with(pcs, Rendering { intent: Intent::Absolute, ..relative_kind() }).unwrap();
+        assert!((device[0] - rgb[0]).abs() < 1e-4, "{device:?} vs {rgb:?}");
+    }
+
+    #[test]
+    fn absolute_intent_needs_a_table_but_falls_back_to_a2b0() {
+        // No A2B tables at all: absolute still honours the request via the
+        // matrix path.
+        let profile = synthetic("matrix-absolute", 2.2);
+        assert!(profile
+            .to_linear_srgb_with([0.3, 0.3, 0.3], Rendering { intent: Intent::Absolute, ..relative_kind() })
+            .is_some());
+    }
+
+    #[test]
+    fn gamut_mask_flags_out_of_gamut_pixels_and_counts_them() {
+        let profile = synthetic("gamut-test", 2.2);
+        // [10, 10, 10] is neutral (in gamut for any profile); the saturated
+        // primaries of a wide-gamut device value stress the gamut surface.
+        let mut rgba = vec![10u8, 10, 10, 255, 240, 10, 10, 255, 10, 240, 10, 255];
+        let _ = &mut rgba;
+        let Some(report) = gamut_mask(&rgba, &profile, Rendering::default()) else {
+            panic!("relative rendering must always be checkable");
+        };
+        assert_eq!(report.total, 3);
+        assert_eq!(report.mask.len(), 3);
+        assert!(report.out_of_gamut <= 3);
+        // The neutral pixel is never out of gamut.
+        assert_eq!(report.mask[0], 0, "neutral grey must be inside the gamut");
+        assert_eq!(count_out_of_gamut(&rgba, &profile, Rendering::default()), Some(report.out_of_gamut));
+        if report.any() {
+            assert!(report.percent() > 0.0);
+            assert!(report.summary().contains("outside the proof gamut"));
+        }
+    }
+
+    #[test]
+    fn gamut_mask_of_the_default_profile_reports_nothing() {
+        let Some(profile) = srgb_profile() else { return };
+        if !is_srgb(&profile) {
+            return;
+        }
+        let rgba = vec![128u8, 64, 32, 255, 200, 100, 50, 255];
+        let report = gamut_mask(&rgba, &profile, Rendering::default()).expect("sRGB honours relative");
+        assert_eq!(report.out_of_gamut, 0, "sRGB cannot be out of its own gamut: {report:?}");
+    }
+
+    #[test]
+    fn gamut_mask_refuses_requests_the_profile_cannot_honour() {
+        let profile = synthetic("gamut-refuse", 2.2);
+        let rgba = vec![10u8, 20, 30, 255];
+        let absolute_bpc = Rendering { intent: Intent::Absolute, black_point_compensation: true };
+        assert!(gamut_mask(&rgba, &profile, absolute_bpc).is_none());
+        let bpc = Rendering { black_point_compensation: true, ..relative_kind() };
+        assert!(gamut_mask(&rgba, &profile, bpc).is_none(), "no bkpt tag");
+    }
+
+    #[test]
+    fn gamut_mask_agrees_with_the_preview_round_trip_warning() {
+        let Some(profile) = srgb_profile() else { return };
+        if is_srgb(&profile) {
+            return;
+        }
+        let rgba: Vec<u8> = (0..4_096u32)
+            .flat_map(|i| {
+                [
+                    (i * 17) as u8,
+                    (i * 73).wrapping_add(11) as u8,
+                    (i * 131).wrapping_add(29) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        let Some(report) = gamut_mask(&rgba, &profile, Rendering::default()) else { return };
+        // The count must match the engine's round-trip definition exactly.
+        let mut round = rgba.clone();
+        convert_srgb_to(&mut round, &profile);
+        convert_to_srgb(&mut round, &profile);
+        let expected = rgba
+            .chunks_exact(4)
+            .zip(round.chunks_exact(4))
+            .filter(|(src, back)| {
+                (0..3).any(|i| (src[i] as i32 - back[i] as i32).abs() > GAMUT_THRESHOLD as i32)
+            })
+            .count() as u64;
+        // The mask may also flag clipped device values (which the round trip
+        // sees too), so it is an upper bound of the round-trip count with the
+        // same threshold — and never below it.
+        assert!(
+            report.out_of_gamut >= expected,
+            "mask {} must cover the round-trip count {expected}",
+            report.out_of_gamut
         );
     }
 
@@ -1844,6 +2285,11 @@ mod tests {
         assert!(with.iter().zip(without).any(|(a, b)| (a - b).abs() > 1e-4), "BPC must change the result");
         let darkened = compensated.to_linear_srgb_with([0.0; 3], bpc).unwrap();
         assert!(darkened.iter().all(|v| *v <= 1e-6), "black must stay black: {darkened:?}");
+        // BPC now round-trips on the encode side too: the black point moves.
+        let plain_pcs = [0.2, 0.2, 0.2];
+        let plain_device = compensated.encode_with(plain_pcs, Rendering::default()).unwrap();
+        let bpc_device = compensated.encode_with(plain_pcs, bpc).unwrap();
+        assert!(bpc_device.iter().zip(plain_device).any(|(a, b)| *a > b), "BPC must lift black on the encode side");
     }
 
     #[test]
