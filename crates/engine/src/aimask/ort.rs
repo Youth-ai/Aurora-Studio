@@ -18,7 +18,10 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::lru::{self, ByteLru};
-use aurora_portrait::native_infer::{backend::{BackendKind, BackendRequest, NativeInferBackend}, dispatch};
+use aurora_portrait::native_infer::{
+    backend::{BackendKind, BackendRequest, Host, NativeInferBackend},
+    dispatch,
+};
 
 type Status = *mut c_void;
 type ApiPtr = *const *const c_void;
@@ -1370,7 +1373,11 @@ impl Runtime {
         self.open_session_for_backend(path, BackendRequest::from_env().map_err(anyhow::Error::msg)?)
     }
 
-    fn open_session_for_backend(&self, path: &Path, request: BackendRequest) -> Result<Session> {
+    pub(crate) fn open_session_for_backend(
+        &self,
+        path: &Path,
+        request: BackendRequest,
+    ) -> Result<Session> {
         let mut key = self.session_key(path, &[])?;
         if requires_cpu_reference(key.model_hash, key.model_len) {
             if matches!(request, BackendRequest::Only(k) if k != BackendKind::Cpu) { bail!("this model revision exceeds the original native tolerance; the requested GPU cannot serve it"); }
@@ -1711,9 +1718,32 @@ impl Runtime {
         input: &mut [f32],
         shape: &[i64],
     ) -> Result<Vec<OutputPlane>> {
+        self.run_typed_inner(session, input, shape, false)
+            .map(|(planes, _, _)| planes)
+    }
+
+    pub(crate) fn run_typed_with_receipt(
+        &self,
+        session: &Session,
+        input: &mut [f32],
+        shape: &[i64],
+    ) -> Result<(Vec<OutputPlane>, Provider, bool)> {
+        self.run_typed_inner(session, input, shape, true)
+    }
+
+    fn run_typed_inner(
+        &self,
+        session: &Session,
+        input: &mut [f32],
+        shape: &[i64],
+        retry_auto: bool,
+    ) -> Result<(Vec<OutputPlane>, Provider, bool)> {
         if let Some(request) = session.inner.native_request {
-            match run_native(session, request, input, shape) {
-                Ok(planes) => return Ok(planes),
+            match run_native(session, request, input, shape, retry_auto) {
+                Ok((planes, kind)) => {
+                    let degraded = native_auto_downgraded(request, Host::current(), kind);
+                    return Ok((planes, Provider::Native(kind), degraded));
+                }
                 Err(err) if request == BackendRequest::Auto && !self.is_native_only() => {
                     let reference = self.open_cpu_session(&session.inner.model_path)?;
                     let planes = self.run_typed_ort(&reference, input, shape)?;
@@ -1723,7 +1753,7 @@ impl Runtime {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) = Some(Provider::Cpu);
                     session.set_fallback(Some(format!("native: {err:#}; served by ORT CPU")));
-                    return Ok(planes);
+                    return Ok((planes, Provider::Cpu, true));
                 }
                 Err(err) => return Err(err),
             }
@@ -1735,6 +1765,7 @@ impl Runtime {
             );
         }
         self.run_typed_ort(session, input, shape)
+            .map(|planes| (planes, session.inner.provider, false))
     }
 
     fn run_typed_ort(
@@ -2514,12 +2545,17 @@ fn output_planes(
         .collect()
 }
 
+fn native_auto_downgraded(request: BackendRequest, host: Host, kind: BackendKind) -> bool {
+    request == BackendRequest::Auto && host.auto_order().first() != Some(&kind)
+}
+
 fn run_native(
     session: &Session,
     request: BackendRequest,
     input: &[f32],
     shape: &[i64],
-) -> Result<Vec<OutputPlane>> {
+    retry_auto: bool,
+) -> Result<(Vec<OutputPlane>, BackendKind)> {
     if session.input.element_type != FLOAT {
         bail!("native image adapter needs Float input");
     }
@@ -2554,7 +2590,11 @@ fn run_native(
         .as_ref()
         .filter(|(s, _)| s == &dims)
         .map(|(_, v)| Arc::clone(v));
-    if let Some(native) = cached {
+    let retry_preferred = retry_auto
+        && cached.as_ref().is_some_and(|graph| {
+            native_auto_downgraded(request, Host::current(), graph.kind())
+        });
+    if let Some(native) = cached.as_ref().filter(|_| !retry_preferred) {
         match native
             .run_f32(&inputs)
             .map_err(anyhow::Error::msg)
@@ -2562,7 +2602,7 @@ fn run_native(
         {
             Ok(out) => {
                 record(native.kind());
-                return Ok(out);
+                return Ok((out, native.kind()));
             }
             Err(e) if request != BackendRequest::Auto => return Err(e),
             Err(e) => log::warn!(
@@ -2578,9 +2618,14 @@ fn run_native(
         bail!("model content changed after selection; reopen");
     }
     let overrides = HashMap::from([(session.input.name.clone(), dims.clone())]);
-    let (route, out) = dispatch::open_and_run(request, &bytes, &overrides, &inputs, |r| {
-        output_planes(session, r).map_err(|e| e.to_string())
-    })?;
+    let (route, out) = dispatch::open_and_run_reusing(
+        request,
+        &bytes,
+        &overrides,
+        &inputs,
+        cached.as_ref().filter(|_| retry_preferred),
+        |result| output_planes(session, result).map_err(|error| error.to_string()),
+    )?;
     let reason = route
         .previous_attempts
         .iter()
@@ -2597,7 +2642,7 @@ fn run_native(
         .replace((dims, route.session));
     drop(old);
     record(kind);
-    Ok(out)
+    Ok((out, kind))
 }
 
 unsafe impl Send for SessionInner {}

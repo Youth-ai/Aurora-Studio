@@ -1145,6 +1145,8 @@ mod tests {
             source_to_crop: face_roi.source_to_crop().unwrap(),
             masks: masks.into(),
             mask_provider: "cpu",
+            mask_fallback: None,
+            mask_open_failure: None,
         };
         let row = build_pf30013_face_parsing_row(
             17,

@@ -5,6 +5,7 @@ use aurora_portrait::kernels::plump_pipeline::{
     PlumpProducer, Roi, SessionOutput, Tensor,
 };
 use aurora_portrait::model_sha256::{hex, sha256};
+use aurora_portrait::native_infer::backend::{BackendKind, BackendRequest, Host};
 use aurora_portrait::plump_session::{spec, Route, SessionBinding, SessionStamp};
 use aurora_portrait::{Image, Refusal};
 
@@ -71,13 +72,15 @@ pub struct PlumpOnnxAsset {
 pub enum PlumpRasterBackend {
     Cuda,
     Cpu,
+    Metal,
+    Dx12,
 }
 
 /// The execution lane that actually produced a plump inference result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlumpLane {
     /// The zero-ORT native kernels.
-    Native,
+    Native(BackendKind),
     /// An ONNX Runtime session opened on the CUDA provider.
     OrtCuda,
     /// An ONNX Runtime session opened on the CPU provider.
@@ -88,8 +91,8 @@ pub enum PlumpLane {
 pub struct PlumpRasterReceipt {
     pub backend: PlumpRasterBackend,
     pub lane: PlumpLane,
-    /// Why a CUDA-capable lane still produced CPU pixels. `None` means there was
-    /// no fallback: the CPU lane was the only one, or CUDA produced the result.
+    /// Why a lower-priority lane produced the result. `None` means the chosen
+    /// lane was expected, including an explicit CPU request.
     pub fallback: Option<Refusal>,
 }
 
@@ -426,6 +429,45 @@ fn cuda_strictly_required() -> bool {
     std::env::var_os("PORTRAIT_CUDA_REQUIRED").is_some()
 }
 
+fn native_plump_request(
+    cuda_required: bool,
+    cpu_policy: bool,
+    requested: impl FnOnce() -> Result<BackendRequest, String>,
+) -> Result<BackendRequest, Refusal> {
+    if cuda_required {
+        Ok(BackendRequest::Only(BackendKind::Cuda))
+    } else if cpu_policy {
+        Ok(BackendRequest::Only(BackendKind::Cpu))
+    } else {
+        requested().map_err(|error| {
+            log::warn!("FacePlump backend request rejected: {error}");
+            Refusal::ValueOutOfRange("FacePlump AURORA_GPU_BACKEND")
+        })
+    }
+}
+
+fn stable_lane<T>(previous: &PlumpRasterOutcome<T>, expected: PlumpLane) -> bool {
+    previous.receipt.lane == expected && previous.receipt.fallback.is_none()
+}
+
+fn native_plump_receipt(provider: Provider, degraded: bool) -> Result<PlumpRasterReceipt, Refusal> {
+    let Provider::Native(kind) = provider else {
+        return Err(Refusal::MissingInput(PLUMP_DISPATCH_ERROR));
+    };
+    let backend = match kind {
+        BackendKind::Cuda => PlumpRasterBackend::Cuda,
+        BackendKind::Cpu => PlumpRasterBackend::Cpu,
+        BackendKind::Metal => PlumpRasterBackend::Metal,
+        BackendKind::Dx12 => PlumpRasterBackend::Dx12,
+        BackendKind::OpenCl => return Err(Refusal::MissingInput(PLUMP_DISPATCH_ERROR)),
+    };
+    Ok(PlumpRasterReceipt {
+        backend,
+        lane: PlumpLane::Native(kind),
+        fallback: degraded.then_some(Refusal::MissingInput(PLUMP_NATIVE_FALLBACK)),
+    })
+}
+
 fn infer_with_cached_lane<T, C, F>(
     cached: Option<&PlumpRasterOutcome<T>>,
     expected: PlumpLane,
@@ -438,22 +480,12 @@ where
     C: FnOnce() -> Result<T, Refusal>,
     F: FnOnce() -> Result<T, Refusal>,
 {
-    if let Some(previous) = cached.filter(|previous| previous.receipt.lane == expected) {
+    if let Some(previous) = cached.filter(|previous| stable_lane(previous, expected)) {
         return Ok(previous.clone());
     }
     let cached_cpu = cached.filter(|previous| previous.receipt.lane == PlumpLane::OrtCpu);
     match expected {
-        PlumpLane::Native => {
-            let value = cuda()?;
-            Ok(PlumpRasterOutcome {
-                value,
-                receipt: PlumpRasterReceipt {
-                    backend: PlumpRasterBackend::Cuda,
-                    lane: PlumpLane::Native,
-                    fallback: None,
-                },
-            })
-        }
+        PlumpLane::Native(_) => unreachable!("native inference returns a call-local receipt"),
         PlumpLane::OrtCpu => {
             let value = cpu()?;
             Ok(PlumpRasterOutcome {
@@ -500,6 +532,7 @@ const PLUMP_CUDA_SESSION_ERROR: &str = "FacePlump ONNX CUDA session";
 const PLUMP_CPU_SESSION_ERROR: &str = "FacePlump ONNX CPU session";
 const PLUMP_CUDA_INJECTED_ERROR: &str = "FacePlump ONNX CUDA injected failure";
 const PLUMP_DISPATCH_ERROR: &str = "FacePlump ONNX dispatch";
+const PLUMP_NATIVE_FALLBACK: &str = "FacePlump native inference used a lower-priority backend";
 
 pub(super) fn retryable_inference_refusal(refusal: &Refusal) -> bool {
     matches!(
@@ -525,19 +558,20 @@ fn infer_onnx(
     let native_only = runtime.is_native_only();
     let cuda_required = cuda_strictly_required();
     let cpu_policy = explicit_cpu_policy();
-    let expected = if native_only {
-        PlumpLane::Native
-    } else if cuda_required {
-        PlumpLane::OrtCuda
-    } else if cpu_policy {
-        PlumpLane::OrtCpu
-    } else if runtime.available_providers().contains(&Provider::Cuda) {
+    let native_request = native_only
+        .then(|| native_plump_request(cuda_required, cpu_policy, BackendRequest::from_env))
+        .transpose()?;
+    let expected = if let Some(request) = native_request {
+        PlumpLane::Native(match request {
+            BackendRequest::Auto => Host::current().auto_order()[0],
+            BackendRequest::Only(kind) => kind,
+        })
+    } else if cuda_required || (!cpu_policy && runtime.available_providers().contains(&Provider::Cuda)) {
         PlumpLane::OrtCuda
     } else {
         PlumpLane::OrtCpu
     };
-    let injected = !native_only
-        && expected == PlumpLane::OrtCuda
+    let injected = expected == PlumpLane::OrtCuda
         && !cpu_policy
         && injected_cuda_failure();
     let cached = if injected {
@@ -553,19 +587,10 @@ fn infer_onnx(
             .filter(|entry| cache_entry_matches(entry, asset, input_digest))
             .map(|entry| entry.outcome.clone())
     };
-    let cuda = || {
-        if injected {
-            return Err(Refusal::MissingInput(PLUMP_CUDA_INJECTED_ERROR));
-        }
-        let session = if native_only {
-            runtime.open_session(&asset.path)
-        } else {
-            runtime.open_session_on(&asset.path, &[Provider::Cuda])
-        }
-        .map_err(|_| Refusal::MissingInput(PLUMP_CUDA_SESSION_ERROR))?;
+    let infer = |session: &Session| {
         infer_session(
             runtime,
-            &session,
+            session,
             nchw,
             input_shape,
             input_digest,
@@ -574,28 +599,34 @@ fn infer_onnx(
             asset.net_sha256,
         )
     };
-    let cpu = || {
+    let outcome = if let Some(request) = native_request {
+        if let Some(previous) = cached.as_ref().filter(|previous| stable_lane(previous, expected)) {
+            return Ok(previous.clone());
+        }
         let session = runtime
-            .open_cpu_session(&asset.path)
-            .map_err(|_| Refusal::MissingInput(PLUMP_CPU_SESSION_ERROR))?;
-        infer_session(
-            runtime,
-            &session,
-            nchw,
-            input_shape,
-            input_digest,
-            output_tensor,
-            asset.model_id,
-            asset.net_sha256,
-        )
+            .open_session_for_backend(&asset.path, request)
+            .map_err(|_| Refusal::MissingInput(PLUMP_CUDA_SESSION_ERROR))?;
+        let (value, provider, degraded) = infer(&session)?;
+        let receipt = native_plump_receipt(provider, degraded)?;
+        PlumpRasterOutcome { value, receipt }
+    } else {
+        let cuda = || {
+            if injected {
+                return Err(Refusal::MissingInput(PLUMP_CUDA_INJECTED_ERROR));
+            }
+            let session = runtime
+                .open_session_on(&asset.path, &[Provider::Cuda])
+                .map_err(|_| Refusal::MissingInput(PLUMP_CUDA_SESSION_ERROR))?;
+            infer(&session).map(|(value, _, _)| value)
+        };
+        let cpu = || {
+            let session = runtime
+                .open_cpu_session(&asset.path)
+                .map_err(|_| Refusal::MissingInput(PLUMP_CPU_SESSION_ERROR))?;
+            infer(&session).map(|(value, _, _)| value)
+        };
+        infer_with_cached_lane(cached.as_ref(), expected, cuda_required, cuda, cpu)?
     };
-    let outcome = infer_with_cached_lane(
-        cached.as_ref(),
-        expected,
-        cuda_required && !native_only,
-        cuda,
-        cpu,
-    )?;
     {
         let cache = LAST_INFER.get_or_init(|| std::sync::Mutex::new(None));
         let mut guard = match cache.lock() {
@@ -622,7 +653,7 @@ fn infer_session(
     output_tensor: &'static str,
     model_id: u32,
     net_sha256: [u8; 32],
-) -> Result<SessionOutput, Refusal> {
+) -> Result<(SessionOutput, Provider, bool), Refusal> {
     let dims = input_shape.map(i64::from);
     if session.input.dims != dims {
         return Err(Refusal::ShapeMismatch("FacePlump ONNX input"));
@@ -631,8 +662,8 @@ fn infer_session(
         return Err(Refusal::ShapeMismatch("FacePlump ONNX output"));
     }
     let mut input = nchw.to_vec();
-    let outputs = runtime
-        .run(&session, &mut input, &dims)
+    let (outputs, provider, degraded) = runtime
+        .run_typed_with_receipt(session, &mut input, &dims)
         .map_err(|err| {
             log::warn!("FacePlump model {model_id} {:?} dispatch failed: {err:#}", session.provider());
             Refusal::MissingInput(PLUMP_DISPATCH_ERROR)
@@ -652,19 +683,23 @@ fn infer_session(
     ];
     let output = Tensor {
         shape,
-        data: outputs.into_iter().next().unwrap_or_default(),
+        data: outputs.into_iter().next().unwrap().values,
     };
     output.validate().map_err(pipeline_refusal)?;
-    Ok(SessionOutput {
-        stamp: SessionStamp {
-            model_id,
-            net_sha256,
-            input_digest,
-            input_shape,
-            output_tensor,
+    Ok((
+        SessionOutput {
+            stamp: SessionStamp {
+                model_id,
+                net_sha256,
+                input_digest,
+                input_shape,
+                output_tensor,
+            },
+            tensor: output,
         },
-        tensor: output,
-    })
+        provider,
+        degraded,
+    ))
 }
 
 pub(super) fn pack_nchw(
@@ -1165,36 +1200,6 @@ mod tests {
         .unwrap();
         assert_eq!((back_to_cpu.value, back_to_cpu.receipt.lane), (12, PlumpLane::OrtCpu));
 
-        let native = infer_with_cached_lane(
-            Some(&reopened_cuda),
-            PlumpLane::Native,
-            false,
-            || Ok(5),
-            || panic!("native execution never reads the ORT CPU cache"),
-        )
-        .unwrap();
-        assert_eq!((native.value, native.receipt.lane), (5, PlumpLane::Native));
-
-        let native_hit = infer_with_cached_lane(
-            Some(&native),
-            PlumpLane::Native,
-            false,
-            || panic!("a native hit does not reopen a session"),
-            || panic!("a native hit never reads CPU"),
-        )
-        .unwrap();
-        assert_eq!(native_hit.value, 5);
-
-        let back_to_ort = infer_with_cached_lane(
-            Some(&native),
-            PlumpLane::OrtCuda,
-            false,
-            || Ok(13),
-            || panic!("a native entry must not serve the ORT lane"),
-        )
-        .unwrap();
-        assert_eq!(back_to_ort.receipt.lane, PlumpLane::OrtCuda);
-
         assert_eq!(
             infer_with_cached_lane(
                 None,
@@ -1204,6 +1209,39 @@ mod tests {
                 || panic!("an explicit CUDA requirement must not fall back to CPU"),
             ),
             Err(Refusal::MissingInput("FacePlump ONNX CUDA session"))
+        );
+    }
+
+    #[test]
+    fn native_fallback_never_satisfies_a_preferred_or_explicit_lane() {
+        let value = 5;
+        for kind in [BackendKind::Cpu, BackendKind::Dx12] {
+            let provider = Provider::Native(kind);
+            let degraded = PlumpRasterOutcome {
+                value,
+                receipt: native_plump_receipt(provider, true).unwrap(),
+            };
+            assert_eq!(degraded.receipt.lane, PlumpLane::Native(kind));
+            assert!(!stable_lane(&degraded, PlumpLane::Native(BackendKind::Cuda)));
+            assert!(!stable_lane(&degraded, PlumpLane::Native(kind)));
+            let explicit = PlumpRasterOutcome {
+                value,
+                receipt: native_plump_receipt(provider, false).unwrap(),
+            };
+            assert!(stable_lane(&explicit, PlumpLane::Native(kind)));
+            assert!(!stable_lane(&explicit, PlumpLane::OrtCpu));
+        }
+        let recovered = PlumpRasterOutcome {
+            value,
+            receipt: native_plump_receipt(Provider::Native(BackendKind::Cuda), false).unwrap(),
+        };
+        assert!(stable_lane(&recovered, PlumpLane::Native(BackendKind::Cuda)));
+        assert!(!stable_lane(&recovered, PlumpLane::Native(BackendKind::Cpu)));
+        assert_eq!(native_plump_request(true, true, || unreachable!()), Ok(BackendRequest::Only(BackendKind::Cuda)));
+        assert_eq!(native_plump_request(false, true, || unreachable!()), Ok(BackendRequest::Only(BackendKind::Cpu)));
+        assert_eq!(
+            native_plump_request(false, false, || Err("invalid backend".into())),
+            Err(Refusal::ValueOutOfRange("FacePlump AURORA_GPU_BACKEND"))
         );
     }
 

@@ -73,6 +73,7 @@ pub struct ExportRenderObservation {
     pub source_size: (u32, u32),
     pub output_size: (u32, u32),
     pub portrait: Option<crate::PortraitRunReport>,
+    pub unexpected_portrait_fallback: bool,
 }
 
 /// Stage 1 input: everything `start_export` already resolved, minus the pixels.
@@ -213,6 +214,9 @@ pub fn render_frame(frame: AcquiredFrame, cancel: &CancelToken) -> Result<Render
             source_snapshot: source.snapshot_id(),
             source_size: source.size(),
             output_size: (width, height),
+            unexpected_portrait_fallback: crate::file_engine::frame_has_device_fallback(
+                portrait.as_ref(),
+            ),
             portrait,
         });
     }

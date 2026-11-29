@@ -63,6 +63,14 @@ fn verified_effects(
     observation: &ExportRenderObservation,
     expected: Option<u32>,
 ) -> Result<Vec<u32>> {
+    ensure!(
+        !observation.unexpected_portrait_fallback,
+        "unexpected portrait device fallback: {:?}",
+        observation
+            .portrait
+            .as_ref()
+            .and_then(|report| report.device_fallback.as_ref())
+    );
     let rows = observation
         .portrait
         .as_ref()
@@ -304,6 +312,7 @@ mod tests {
             source_size: (64, 32),
             output_size: (64, 32),
             portrait: None,
+            unexpected_portrait_fallback: false,
         };
         assert!(verified_effects(&observation, None).unwrap().is_empty());
         assert!(verified_effects(&observation, Some(30021)).is_err());
@@ -324,5 +333,32 @@ mod tests {
             );
             assert_eq!(verified_effects(&observation, None).is_ok(), neutral_ok);
         }
+    }
+
+    #[test]
+    fn receipt_rejects_unexpected_fallback_even_when_the_requested_effect_executed() {
+        let mut executed = effect(30021, true);
+        executed.fallback_reason = Some("reported row path".into());
+        let mut observation = ExportRenderObservation {
+            source_snapshot: 1,
+            source_size: (64, 32),
+            output_size: (64, 32),
+            portrait: Some(PortraitRunReport {
+                effects: vec![executed],
+                ..PortraitRunReport::default()
+            }),
+            unexpected_portrait_fallback: false,
+        };
+        assert_eq!(
+            verified_effects(&observation, Some(30021)).unwrap(),
+            [30021]
+        );
+        observation.unexpected_portrait_fallback = true;
+        let error = verified_effects(&observation, Some(30021)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected portrait device fallback")
+        );
     }
 }

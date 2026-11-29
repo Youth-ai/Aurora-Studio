@@ -31,6 +31,7 @@ use crate::{AiMaskKind, Collection, CollectionKind, ExportJob, HdrOptions, JobSt
 mod library_ops;
 #[path = "file_engine_services.rs"]
 mod services;
+pub(crate) use services::frame_has_device_fallback;
 /// Per-photo portrait capability evidence; see the module docs. Declared here
 /// (not in `lib.rs`) because only this engine can supply the decoded frame and
 /// its identity, and it stays private to the engine.

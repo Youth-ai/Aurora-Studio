@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
+use aurora_portrait::cuda::CudaError;
 #[cfg(windows)]
 use aurora_portrait::cuda_model_preprocess::ModelPreprocess;
 use aurora_portrait::cuda_model_preprocess::{QuantUniforms, f32_to_u8_cpu};
@@ -218,6 +219,15 @@ pub struct FaceParsingProducerInputs {
     pub masks: Arc<Vec<u8>>,
     /// Backend that actually quantized `masks`: `cuda` or `cpu`.
     pub mask_provider: &'static str,
+    /// Exact CUDA error observed when this call's CUDA mask quantizer failed
+    /// and the CPU lane produced `masks`. A stable CPU policy
+    /// (`AURORA_FACE_PARSING_MASK_BACKEND=cpu`, or no device at load) and a
+    /// successful CUDA quantization both leave this `None`.
+    pub mask_fallback: Option<CudaError>,
+    /// Why the auto CUDA mask quantizer could not open when this producer was
+    /// loaded. This is a producer-lifetime limitation, not a per-call fallback;
+    /// explicit `cuda` fails `FaceParsingProducer::load` instead.
+    pub mask_open_failure: Option<CudaError>,
 }
 
 impl FaceParsingProducerInputs {
@@ -376,6 +386,12 @@ pub struct FaceParsingInference {
     pub provider: &'static str,
     /// Backend that quantized the model probabilities into `parsing.masks`.
     pub mask_provider: &'static str,
+    /// Set only when this call tried the CUDA mask quantizer and it failed.
+    /// The CPU lane still produced `parsing.masks`.
+    pub mask_fallback: Option<CudaError>,
+    /// Producer-lifetime reason the CUDA mask quantizer is unavailable, when
+    /// `AURORA_FACE_PARSING_MASK_BACKEND=auto` could not open it at load.
+    pub mask_open_failure: Option<CudaError>,
 }
 
 /// The two PF108 TeethWhitenV3 atlases: 512x512x3 RGB8 each.
@@ -429,9 +445,17 @@ pub struct FaceParsingProducer {
     teeth_luts: Result<Arc<TeethLuts>>,
     #[cfg(windows)]
     mask_gpu: Option<ModelPreprocess>,
+    /// Set only when auto-open failed. A no-device host and a broken CUDA
+    /// installation are both kept here so the caller can report the exact
+    /// reason instead of silently treating CPU masks as a CUDA result.
+    mask_open_failure: Option<CudaError>,
 }
 
 impl FaceParsingProducer {
+    pub(crate) fn mask_open_failure(&self) -> Option<CudaError> {
+        self.mask_open_failure.clone()
+    }
+
     pub fn load(model_path: impl AsRef<Path>) -> Result<Self> {
         let model_path = model_path.as_ref().to_path_buf();
         ensure!(
@@ -470,29 +494,33 @@ impl FaceParsingProducer {
             "FaceParsingV2 expects one float32 [1,17,384,384] output"
         );
         #[cfg(windows)]
-        let mask_gpu = match std::env::var(FACE_PARSING_V2_MASK_BACKEND_ENV)
+        let (mask_gpu, mask_open_failure) = match std::env::var(FACE_PARSING_V2_MASK_BACKEND_ENV)
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
             .as_str()
         {
-            "cpu" => None,
-            "cuda" => Some(
-                ModelPreprocess::open()
-                    .map_err(|error| {
-                        anyhow::anyhow!(
-                            "FaceParsingV2 CUDA mask quantization was required: {error:?}"
-                        )
-                    })?,
+            "cpu" => (None, None),
+            "cuda" => (
+                Some(ModelPreprocess::open().map_err(|error| {
+                    anyhow::anyhow!(
+                        "FaceParsingV2 CUDA mask quantization was required: {error:?}"
+                    )
+                })?),
+                None,
             ),
             _ => match ModelPreprocess::open() {
-                Ok(gpu) => Some(gpu),
+                Ok(gpu) => (Some(gpu), None),
                 Err(error) => {
-                    log::warn!("FaceParsingV2 CUDA mask quantization unavailable: {error:?}");
-                    None
+                    log::warn!(
+                        "FaceParsingV2 CUDA mask quantization unavailable (auto); CPU quantizer in use: {error:?}"
+                    );
+                    (None, Some(error))
                 }
             },
         };
+        #[cfg(not(windows))]
+        let mask_open_failure: Option<CudaError> = None;
         Ok(Self {
             model_path,
             session,
@@ -500,6 +528,7 @@ impl FaceParsingProducer {
             teeth_luts,
             #[cfg(windows)]
             mask_gpu,
+            mask_open_failure,
         })
     }
 
@@ -588,7 +617,7 @@ impl FaceParsingProducer {
                 probability[index]
             );
         }
-        let (masks, mask_provider) = self.quantize_masks(&probability)?;
+        let (masks, mask_provider, mask_fallback) = self.quantize_masks(&probability)?;
 
         let teeth_crop = teeth_crop_plane(&masks)?;
 
@@ -602,25 +631,33 @@ impl FaceParsingProducer {
                 source_to_crop,
                 masks: Arc::new(masks),
                 mask_provider,
+                mask_fallback: mask_fallback.clone(),
+                mask_open_failure: self.mask_open_failure.clone(),
             },
             teeth_crop,
             input,
             provider: self.session.provider().label(),
             mask_provider,
+            mask_fallback,
+            mask_open_failure: self.mask_open_failure.clone(),
         })
     }
 
-    fn quantize_masks(&self, probability: &[f32]) -> Result<(Vec<u8>, &'static str)> {
+    fn quantize_masks(
+        &self,
+        probability: &[f32],
+    ) -> Result<(Vec<u8>, &'static str, Option<CudaError>)> {
         #[cfg(windows)]
         if let Some(gpu) = self.mask_gpu.as_ref() {
             match gpu.f32_to_u8(probability, &PROBABILITY_QUANT) {
-                Ok((masks, _)) => return Ok((masks, "cuda")),
+                Ok((masks, _)) => return Ok((masks, "cuda", None)),
                 Err(error) => {
                     log::warn!("FaceParsingV2 CUDA mask quantization failed; using CPU: {error:?}");
+                    return quantize_masks_on_cpu(probability, Some(error));
                 }
             }
         }
-        Ok((quantize_mask_cpu(probability)?, "cpu"))
+        quantize_masks_on_cpu(probability, None)
     }
 
     pub(crate) fn pf90004_bundle(
@@ -713,12 +750,48 @@ impl FaceParsingProducer {
         bright_ui: f32,
         deyellow_ui: f32,
     ) -> Result<ProducerInputs> {
-        let mut inputs = self
-            .produce_mask_inputs(frame, job_id, source_to_crop, common01, bright_ui, deyellow_ui)?;
-        inputs.pf90004 = Some(Self::pf90004_bundle(
-            frame, inputs.parsing.as_ref().expect("canonical parsing was produced"),
-        )?);
-        Ok(inputs)
+        self.produce_with_mask_fallback(
+            frame,
+            job_id,
+            source_to_crop,
+            common01,
+            bright_ui,
+            deyellow_ui,
+        )
+        .0
+    }
+
+    /// The per-call mask-quantization fallback survives a later teeth or
+    /// PF90004 refusal, so the caller can still mark the frame retryable.
+    pub(crate) fn produce_with_mask_fallback(
+        &self,
+        frame: &Image,
+        job_id: u64,
+        source_to_crop: [[f32; 3]; 2],
+        common01: f32,
+        bright_ui: f32,
+        deyellow_ui: f32,
+    ) -> (Result<ProducerInputs>, Option<CudaError>) {
+        let (inputs, mask_fallback) = self.produce_mask_inputs_with_fallback(
+            frame,
+            job_id,
+            source_to_crop,
+            common01,
+            bright_ui,
+            deyellow_ui,
+        );
+        let result = inputs.and_then(|mut inputs| {
+            let pf90004 = Self::pf90004_bundle(
+                frame,
+                inputs
+                    .parsing
+                    .as_ref()
+                    .expect("canonical parsing was produced"),
+            )?;
+            inputs.pf90004 = Some(pf90004);
+            Ok(inputs)
+        });
+        (result, mask_fallback)
     }
 
     /// Produces `parsing` plus, only for an active PF108 family, the teeth plane.
@@ -728,7 +801,7 @@ impl FaceParsingProducer {
     /// hashes nothing and contributes nothing to the cache key. A zero-support
     /// teeth plane stays explicit for an active family; the caller must not
     /// treat it as a positive PF108 selection.
-    pub(crate) fn produce_mask_inputs(
+    pub(crate) fn produce_mask_inputs_with_fallback(
         &self,
         frame: &Image,
         job_id: u64,
@@ -736,39 +809,44 @@ impl FaceParsingProducer {
         common01: f32,
         bright_ui: f32,
         deyellow_ui: f32,
-    ) -> Result<ProducerInputs> {
-        ensure!(
-            common01.is_finite()
-                && bright_ui.is_finite()
-                && deyellow_ui.is_finite()
-                && (0.0..=1.0).contains(&common01)
-                && (0.0..=100.0).contains(&bright_ui)
-                && (0.0..=100.0).contains(&deyellow_ui),
-            "PF108 common01 must be in 0..=1 and both UI values in 0..=100"
-        );
-        let inference = self.infer(frame, job_id, source_to_crop)?;
-        let teeth = if teeth_active(common01, bright_ui, deyellow_ui) {
-            let luts = self
-                .teeth_luts
-                .as_ref()
-                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-            Some(teeth_bundle_with_luts(
-                frame,
-                job_id,
-                &inference.parsing,
-                common01,
-                bright_ui,
-                deyellow_ui,
-                luts,
-            )?)
-        } else {
-            None
-        };
-        Ok(ProducerInputs {
-            parsing: Some(inference.parsing),
-            teeth,
-            ..ProducerInputs::default()
-        })
+    ) -> (Result<ProducerInputs>, Option<CudaError>) {
+        let mut mask_fallback = None;
+        let result = (|| {
+            ensure!(
+                common01.is_finite()
+                    && bright_ui.is_finite()
+                    && deyellow_ui.is_finite()
+                    && (0.0..=1.0).contains(&common01)
+                    && (0.0..=100.0).contains(&bright_ui)
+                    && (0.0..=100.0).contains(&deyellow_ui),
+                "PF108 common01 must be in 0..=1 and both UI values in 0..=100"
+            );
+            let inference = self.infer(frame, job_id, source_to_crop)?;
+            mask_fallback = inference.mask_fallback.clone();
+            let teeth = if teeth_active(common01, bright_ui, deyellow_ui) {
+                let luts = self
+                    .teeth_luts
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                Some(teeth_bundle_with_luts(
+                    frame,
+                    job_id,
+                    &inference.parsing,
+                    common01,
+                    bright_ui,
+                    deyellow_ui,
+                    luts,
+                )?)
+            } else {
+                None
+            };
+            Ok(ProducerInputs {
+                parsing: Some(inference.parsing),
+                teeth,
+                ..ProducerInputs::default()
+            })
+        })();
+        (result, mask_fallback)
     }
 
     /// Produce the per-job producer bundle for one renderer job.
@@ -897,6 +975,16 @@ pub(crate) fn teeth_bundle_with_luts(
         whiten_lut: Arc::clone(whiten_lut),
         bright_lut: Arc::clone(bright_lut),
     })
+}
+
+/// Quantize on CPU and carry the exact CUDA failure that made this call fall
+/// back. The error is per-call data: a stable CPU policy passes `None`, so the
+/// session can keep caching ordinary CPU-mask results.
+fn quantize_masks_on_cpu(
+    probability: &[f32],
+    cuda_error: Option<CudaError>,
+) -> Result<(Vec<u8>, &'static str, Option<CudaError>)> {
+    Ok((quantize_mask_cpu(probability)?, "cpu", cuda_error))
 }
 
 fn quantize_mask_cpu(probability: &[f32]) -> Result<Vec<u8>> {
@@ -1307,6 +1395,21 @@ mod tests {
     }
 
     #[test]
+    fn per_call_cuda_failure_is_carried_as_a_cpu_fallback() {
+        let len =
+            FACE_PARSING_V2_CLASSES * (FACE_PARSING_V2_SIDE as usize).pow(2);
+        let probability = vec![0.5f32; len];
+        let error = CudaError::Driver("cuLaunchKernel", 719);
+        let (masks, provider, fallback) =
+            quantize_masks_on_cpu(&probability, Some(error.clone())).unwrap();
+        assert_eq!(provider, "cpu");
+        assert_eq!(masks, quantize_mask_cpu(&probability).unwrap());
+        assert_eq!(fallback, Some(error));
+        let (_, _, stable_cpu) = quantize_masks_on_cpu(&probability, None).unwrap();
+        assert_eq!(stable_cpu, None);
+    }
+
+    #[test]
     fn probability_quantization_preserves_pf108_trunc_bytes() {
         let expected_len =
             FACE_PARSING_V2_CLASSES * FACE_PARSING_V2_SIDE as usize * FACE_PARSING_V2_SIDE as usize;
@@ -1358,6 +1461,8 @@ mod tests {
             .unwrap(),
             masks: Arc::new(masks),
             mask_provider: "cpu",
+            mask_fallback: None,
+            mask_open_failure: None,
         };
         let skin = project_face_parsing_skin_mask(&parsing, 2, 1).unwrap();
         assert_eq!(skin, [200, 200]);

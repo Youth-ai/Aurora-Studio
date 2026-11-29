@@ -42,10 +42,26 @@ pub fn open_and_run<T>(
     bytes: &[u8],
     shapes: &ShapeOverrides,
     inputs: &NamedInputs<'_>,
+    validate: impl FnMut(NamedOutputs) -> Result<T, String>,
+) -> Result<(RoutedSession, T), RouteError> {
+    open_and_run_reusing(request, bytes, shapes, inputs, None, validate)
+}
+
+pub fn open_and_run_reusing<T>(
+    request: BackendRequest,
+    bytes: &[u8],
+    shapes: &ShapeOverrides,
+    inputs: &NamedInputs<'_>,
+    reusable: Option<&Arc<dyn NativeInferBackend>>,
     mut validate: impl FnMut(NamedOutputs) -> Result<T, String>,
 ) -> Result<(RoutedSession, T), RouteError> {
     let ((session, output), _, previous_attempts) =
         backend::select(request, Host::current(), |kind| {
+            if let Some(existing) = reusable.filter(|graph| graph.kind() == kind) {
+                if let Ok(output) = existing.run_f32(inputs).and_then(&mut validate) {
+                    return Ok((Arc::clone(existing), output));
+                }
+            }
             let session = open_one(kind, bytes, shapes)?;
             if session.kind() != kind {
                 return Err("factory returned a different device".into());

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use aurora_portrait::kernels::face_width_414;
+use aurora_portrait::cuda::CudaError;
 use aurora_portrait::{Image, Refusal};
 use serde::Deserialize;
 
@@ -56,6 +57,7 @@ const FACE_TEETH_MAPPING_ERROR: &str = "C1 faceParsing 14-class teeth mapping";
 const FACE_PARSING_V2_MODEL_ERROR: &str = "FaceParsingV2 canonical model";
 const FACE_PARSING_V2_ROI_ERROR: &str = "FaceParsingV2 ROI";
 const FACE_PARSING_V2_PRODUCE_ERROR: &str = "FaceParsingV2 canonical producer";
+const FACE_PARSING_V2_MASK_LANE_RETRY: &str = "FaceParsingV2 mask lane retry";
 
 fn face_input_model_refusal(error: &anyhow::Error, otherwise: &'static str) -> Refusal {
     Refusal::MissingInput(if error.is::<PortraitInferenceFailure>() {
@@ -3899,6 +3901,17 @@ impl FaceStageTransform {
     }
 }
 
+/// One producer call's result plus the exact per-call mask-quantization
+/// fallback, when the CUDA quantizer failed but the CPU lane succeeded.
+///
+/// The fallback is carried by value so the session flight and renderer can
+/// see it without a process-wide/thread-local trace.
+struct FaceInputProduction {
+    result: Result<FaceInputBundle, Refusal>,
+    mask_fallback: Option<CudaError>,
+    mask_open_failure: Option<CudaError>,
+}
+
 pub struct FaceInputProducer {
     runtime: &'static Runtime,
     detection: Session,
@@ -4049,7 +4062,7 @@ impl FaceInputProducer {
     }
 
     pub fn produce(&self, job_id: u64, source: &Image) -> Result<FaceInputBundle, Refusal> {
-        self.produce_with_sha(job_id, source, None, true)
+        self.produce_with_sha(job_id, source, None, true).result
     }
 
     /// Reuse the exact SHA-256 computed for the session's cache identity.
@@ -4059,6 +4072,33 @@ impl FaceInputProducer {
         source: &Image,
         source_sha256: Option<[u8; 32]>,
         include_radiance: bool,
+    ) -> FaceInputProduction {
+        let mask_open_failure = self
+            .parsing
+            .as_ref()
+            .and_then(FaceParsingProducer::mask_open_failure);
+        let mut mask_fallback = None;
+        let result = self.produce_with_sha_inner(
+            job_id,
+            source,
+            source_sha256,
+            include_radiance,
+            &mut mask_fallback,
+        );
+        FaceInputProduction {
+            result,
+            mask_fallback,
+            mask_open_failure,
+        }
+    }
+
+    fn produce_with_sha_inner(
+        &self,
+        job_id: u64,
+        source: &Image,
+        source_sha256: Option<[u8; 32]>,
+        include_radiance: bool,
+        mask_fallback: &mut Option<CudaError>,
     ) -> Result<FaceInputBundle, Refusal> {
         if job_id == 0 {
             return Err(Refusal::ValueOutOfRange("face input job ticket"));
@@ -4087,15 +4127,30 @@ impl FaceInputProducer {
                     // projection plus two full-frame hashes and changes no
                     // pixel. `attach_pf108_inputs` builds it once the family is
                     // resolved, and only for an active family.
-                    let output = if include_radiance {
-                        parsing.produce(source, job_id, source_to_crop, 0.0, 0.0, 0.0)
+                    let (output, parsed_fallback) = if include_radiance {
+                        parsing.produce_with_mask_fallback(
+                            source,
+                            job_id,
+                            source_to_crop,
+                            0.0,
+                            0.0,
+                            0.0,
+                        )
                     } else {
-                        parsing.produce_mask_inputs(source, job_id, source_to_crop, 0.0, 0.0, 0.0)
+                        parsing.produce_mask_inputs_with_fallback(
+                            source,
+                            job_id,
+                            source_to_crop,
+                            0.0,
+                            0.0,
+                            0.0,
+                        )
                     };
+                    *mask_fallback = parsed_fallback;
                     output.map_err(|error| {
-                            log::warn!("FaceParsingV2 canonical producer refused: {error:#}");
-                            face_input_model_refusal(&error, FACE_PARSING_V2_PRODUCE_ERROR)
-                        })
+                        log::warn!("FaceParsingV2 canonical producer refused: {error:#}");
+                        face_input_model_refusal(&error, FACE_PARSING_V2_PRODUCE_ERROR)
+                    })
                 });
                 let landmark_chain = (|| -> Result<_, Refusal> {
                     let points17 = self.points17(source, roi_xywh)?;
@@ -4702,6 +4757,7 @@ fn runtime_identity_fingerprint(backend: FaceInputBackend) -> u64 {
         "AURORA_ORT_DIR",
         "AURORA_GPU_DLL_DIRS",
         "AURORA_FACE_INPUT_BACKEND",
+        "AURORA_FACE_PARSING_MASK_BACKEND",
     ] {
         std::env::var_os(name)
             .map(|value| value.to_string_lossy().into_owned())
@@ -4927,7 +4983,9 @@ fn refusal_cache() -> &'static Mutex<HashMap<FaceInputAliasKey, FaceInputRefusal
 pub(crate) fn retryable_face_input_refusal(refusal: &Refusal) -> bool {
     matches!(
         refusal,
-        Refusal::MissingInput(MODEL_RUNTIME_ERROR | "ONNX Runtime")
+        Refusal::MissingInput(
+            MODEL_RUNTIME_ERROR | "ONNX Runtime" | FACE_PARSING_V2_MASK_LANE_RETRY
+        )
     )
 }
 
@@ -5057,8 +5115,17 @@ fn remember_slim(
 /// `OnceLock`; the others wait on it without holding either cache mutex. The
 /// slot is dropped as soon as the result is in the cache (or the build failed,
 /// so a later call can retry).
+#[derive(Clone)]
+struct FaceInputFlightOutcome {
+    result: Result<Arc<FaceInputBundle>, Refusal>,
+    /// This call observed a per-call FaceParsingV2 mask-quantization fallback.
+    /// A degraded bundle is returned to the caller but never enters the result
+    /// cache, and a refusal from the same call never enters the refusal cache.
+    degraded: bool,
+}
+
 struct FaceInputResultFlight {
-    cell: OnceLock<Result<Arc<FaceInputBundle>, Refusal>>,
+    cell: OnceLock<FaceInputFlightOutcome>,
 }
 
 fn result_flights(
@@ -5184,6 +5251,17 @@ impl FaceInputSession {
     ) -> Result<FaceInputBundle, Refusal> {
         let digest = digest.unwrap_or_else(|| frame_digest(source));
         let mut bundle = self.produce_with_digest(job_id, source, digest)?;
+        let mask_fallback = bundle
+            .model_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.parsing.as_ref())
+            .and_then(|parsing| parsing.mask_fallback.clone());
+        let mask_open_failure = bundle
+            .model_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.parsing.as_ref())
+            .and_then(|parsing| parsing.mask_open_failure.clone())
+            .filter(|error| !super::expected_mask_open_failure(error));
         if include_radiance
             && let Some(inputs) = bundle.model_inputs.as_mut()
             && let Some(parsing) = inputs.parsing.as_ref()
@@ -5191,7 +5269,11 @@ impl FaceInputSession {
             inputs.pf90004 = Some(FaceParsingProducer::pf90004_bundle(source, parsing)
                 .map_err(|error| {
                     log::warn!("FaceParsingV2 radiance payload refused: {error:#}");
-                    Refusal::MissingInput(FACE_PARSING_V2_PRODUCE_ERROR)
+                    if mask_fallback.is_some() || mask_open_failure.is_some() {
+                        Refusal::MissingInput(FACE_PARSING_V2_MASK_LANE_RETRY)
+                    } else {
+                        Refusal::MissingInput(FACE_PARSING_V2_PRODUCE_ERROR)
+                    }
                 })?);
         }
         Ok(bundle)
@@ -5245,9 +5327,12 @@ impl FaceInputSession {
             .cell
             .get_or_init(|| self.produce_uncached(job_id, source, digest, &alias));
         release_result_flight(&alias, &flight);
-        match outcome {
+        match &outcome.result {
             Ok(bundle) => Ok(bundle.for_render(job_id, source, digest)),
             Err(refusal) => {
+                if outcome.degraded {
+                    return Err(Refusal::MissingInput(FACE_PARSING_V2_MASK_LANE_RETRY));
+                }
                 remember_refusal(&alias, refusal);
                 Err(refusal.clone())
             }
@@ -5263,14 +5348,17 @@ impl FaceInputSession {
         source: &Image,
         digest: [u8; 32],
         alias: &FaceInputAliasKey,
-    ) -> Result<Arc<FaceInputBundle>, Refusal> {
+    ) -> FaceInputFlightOutcome {
         let cached = result_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .lookup(alias);
         if let Some(cached) = cached {
             if cached_bundle_matches(&cached, alias.source) {
-                return Ok(cached);
+                return FaceInputFlightOutcome {
+                    result: Ok(cached),
+                    degraded: false,
+                };
             }
             let mut cache = result_cache()
                 .lock()
@@ -5283,16 +5371,54 @@ impl FaceInputSession {
             "portrait face uncached source {}x{}, parsing={}",
             source.width, source.height, self.key.include_parsing
         );
-        let bundle = self
+        let production = self
             .producer
-            .produce_with_sha(job_id, source, Some(digest), false)?;
-        let result_key = FaceInputResultKey::from_bundle(&self.key, &bundle, alias.source)?;
+            .produce_with_sha(job_id, source, Some(digest), false);
+        let FaceInputProduction {
+            result,
+            mask_fallback,
+            mask_open_failure,
+        } = production;
+        let unexpected_open = mask_open_failure
+            .filter(|error| !super::expected_mask_open_failure(error));
+        let degraded = mask_fallback.is_some() || unexpected_open.is_some();
+        let bundle = match result {
+            Ok(bundle) => bundle,
+            Err(refusal) => {
+                return FaceInputFlightOutcome {
+                    result: Err(refusal),
+                    degraded,
+                };
+            }
+        };
+        if degraded {
+            let detail = mask_fallback.as_ref().or(unexpected_open.as_ref());
+            log::warn!(
+                "FaceParsingV2 mask lane did not produce the CUDA result for this call; not caching the bundle: {detail:?}"
+            );
+            return FaceInputFlightOutcome {
+                result: Ok(Arc::new(bundle)),
+                degraded: true,
+            };
+        }
+        let result_key = match FaceInputResultKey::from_bundle(&self.key, &bundle, alias.source) {
+            Ok(key) => key,
+            Err(refusal) => {
+                return FaceInputFlightOutcome {
+                    result: Err(refusal),
+                    degraded: false,
+                };
+            }
+        };
         let bundle = Arc::new(bundle);
         result_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(alias.clone(), result_key, Arc::clone(&bundle));
-        Ok(bundle)
+        FaceInputFlightOutcome {
+            result: Ok(bundle),
+            degraded: false,
+        }
     }
 
     pub fn invalidate_all() {
@@ -6713,6 +6839,8 @@ mod frame_digest_scope_tests {
                 source_to_crop,
                 masks: Arc::clone(&parsing_masks),
                 mask_provider: "cpu",
+                mask_fallback: None,
+                mask_open_failure: None,
             }),
             teeth: Some(TeethProducerInputs {
                 job_id: JOB,
@@ -7093,6 +7221,8 @@ mod frame_digest_scope_tests {
             .unwrap(),
             masks: Arc::new(parsing_masks),
             mask_provider: "cpu",
+            mask_fallback: None,
+            mask_open_failure: None,
         };
 
         let mut extra = std::collections::BTreeMap::new();

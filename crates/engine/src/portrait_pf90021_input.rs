@@ -452,6 +452,8 @@ mod tests {
                 .source_to_crop().unwrap(),
             masks: masks.into(),
             mask_provider: "cpu",
+            mask_fallback: None,
+            mask_open_failure: None,
         };
         assert_eq!(pf90021_lip_mask(false, Some(&parsing), 17, 2, 1), Err(Refusal::MissingInput(PF90021_LIP_MASK)));
         assert_eq!(pf90021_lip_mask(true, Some(&parsing), 18, 2, 1), Err(Refusal::ValueOutOfRange("FaceParsingV2 lip job ticket")));

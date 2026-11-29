@@ -49,7 +49,7 @@ const MAX_BYTES: usize = 256 << 20;
 /// Bump this whenever a change to decoding or rendering alters output pixels.
 /// Cached frames outlive rebuilds, so without a bump an upgraded engine would
 /// keep serving frames produced by the old algorithm.
-const RENDER_VERSION: u32 = 9;
+const RENDER_VERSION: u32 = 10;
 
 /// Everything that changes the rendered bytes. `generation` is deliberately
 /// absent: a redraw of the same content must hit.

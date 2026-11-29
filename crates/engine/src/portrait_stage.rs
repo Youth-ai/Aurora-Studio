@@ -793,7 +793,7 @@ pub enum PortraitBackend {
     Cuda,
     /// A macOS Metal compute pipeline produced the row's pixels.
     Metal,
-    /// A WGPU/Vulkan compute pipeline produced the row's pixels.
+    /// A compute backend other than CUDA or Metal produced the row's pixels.
     Wgpu,
     Skipped,
 }
@@ -847,6 +847,11 @@ pub enum DeviceFallback {
     Cuda(CudaError),
     /// A model-backed inference failed or used a fallback lane.
     Inference(Refusal),
+    /// FaceParsingV2 mask quantization could not use the requested CUDA lane
+    /// and produced CPU masks. This is a typed marker because the same
+    /// `CudaError::Unavailable` would otherwise be excused by host policy; a
+    /// per-call quantization failure must always keep the frame out of caches.
+    MaskLane(CudaError),
 }
 
 #[derive(Debug)]
@@ -956,7 +961,7 @@ fn refusal_runtime_status(refusal: &Refusal) -> PortraitRuntimeStatus {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn record_device_fallback(
+pub(crate) fn record_device_fallback(
     report: &mut PortraitRunReport,
     error: &CudaError,
     attempted_device: bool,
@@ -971,6 +976,32 @@ fn record_device_fallback(
         && (report.device_fallback.is_none() || upgrade)
     {
         report.device_fallback = Some(DeviceFallback::Cuda(error.clone()));
+    }
+}
+
+/// A CUDA mask-quantizer open failure that is the expected state of a host
+/// with no CUDA lane (no driver/device), rather than a broken CUDA install.
+/// Only the former may keep the normal CPU cache path.
+pub(crate) fn expected_mask_open_failure(error: &CudaError) -> bool {
+    matches!(
+        error,
+        CudaError::Unavailable("nvcuda.dll" | "AURORA_GPU_BACKEND excludes CUDA")
+            | CudaError::Driver("cuInit", 100)
+            | CudaError::Driver("cuDeviceGet", 100)
+    )
+}
+
+/// Record the per-call FaceParsingV2 mask-lane fallback. Unlike
+/// [`record_device_fallback`], this arm is never excused by the host's CPU
+/// policy, because the GPU task existed and failed on this call.
+pub(crate) fn record_mask_lane_fallback(report: &mut PortraitRunReport, error: &CudaError) {
+    if report.device_fallback.is_none()
+        || matches!(
+            &report.device_fallback,
+            Some(DeviceFallback::Cuda(CudaError::Unavailable(_)))
+        )
+    {
+        report.device_fallback = Some(DeviceFallback::MaskLane(error.clone()));
     }
 }
 
@@ -2835,6 +2866,8 @@ impl ProducerInputs {
             hash = fnv_usize(hash, parsing.masks.len());
             hash = fnv1a64(hash, &parsing.masks);
             hash = fnv1a64(hash, parsing.mask_provider.as_bytes());
+            hash = fnv_u64(hash, u64::from(parsing.mask_fallback.is_some()));
+            hash = fnv_u64(hash, u64::from(parsing.mask_open_failure.is_some()));
         }
         if let Some(slim) = self.slim.as_ref() {
             hash = fnv_u64(fnv1a64(hash, b"PF8025/PF8026"), slim.fingerprint());
@@ -6265,7 +6298,7 @@ fn log_report(report: &PortraitRunReport) {
                     .collect::<Vec<_>>()
             ),
             PortraitBackend::Wgpu => log::debug!(
-                "portrait PF{} executed on WGPU/Vulkan",
+                "portrait PF{} executed on a non-CUDA/Metal GPU backend",
                 effect.pf,
             ),
             PortraitBackend::Cpu => {
@@ -7022,6 +7055,9 @@ fn apply_portrait_effects_impl(
                     // geometry pass returns identical bytes.
                     let roi_geometry_stable =
                         pf30013_reference_stays_aligned(&report.effects);
+                    if let Some(cause) = inputs.plump.and_then(|plump| plump.raster_fallback.as_ref()) {
+                        record_inference_fallback(&mut report, cause);
+                    }
                     let result = match (plump_descriptor.as_ref(), inputs.plump, inputs.plump_refusal) {
                         (Ok(_), None, Some(refusal)) => {
                             if portrait_plump_onnx::retryable_inference_refusal(refusal) {
@@ -7056,14 +7092,9 @@ fn apply_portrait_effects_impl(
                     run.backend = match group.backend {
                         PlumpRasterBackend::Cuda => PortraitBackend::Cuda,
                         PlumpRasterBackend::Cpu => PortraitBackend::Cpu,
+                        PlumpRasterBackend::Metal => PortraitBackend::Metal,
+                        PlumpRasterBackend::Dx12 => PortraitBackend::Wgpu,
                     };
-                    if group.backend == PlumpRasterBackend::Cpu {
-                        if let Some(cause) =
-                            inputs.plump.and_then(|plump| plump.raster_fallback.as_ref())
-                        {
-                            record_inference_fallback(&mut report, cause);
-                        }
-                    }
                     run.skipped = false;
                     run.executed = true;
                 }
@@ -13968,6 +13999,42 @@ mod tests {
             Some(DeviceFallback::Inference(Refusal::MissingInput(
                 "FacePlump ONNX dispatch"
             )))
+        );
+    }
+
+    #[test]
+    fn mask_open_failure_is_expected_only_without_a_driver_or_by_explicit_policy() {
+        assert!(expected_mask_open_failure(&CudaError::Unavailable("nvcuda.dll")));
+        assert!(expected_mask_open_failure(&CudaError::Unavailable(
+            "AURORA_GPU_BACKEND excludes CUDA"
+        )));
+        assert!(expected_mask_open_failure(&CudaError::Driver("cuInit", 100)));
+        assert!(expected_mask_open_failure(&CudaError::Driver(
+            "cuDeviceGet",
+            100
+        )));
+        assert!(!expected_mask_open_failure(&CudaError::Driver(
+            "cuCtxCreate_v2",
+            100
+        )));
+        assert!(!expected_mask_open_failure(&CudaError::Driver("cuInit", 999)));
+        assert!(!expected_mask_open_failure(&CudaError::Unavailable("ptx image")));
+        assert!(!expected_mask_open_failure(&CudaError::Driver(
+            "cuModuleLoadDataEx",
+            222
+        )));
+    }
+
+    #[test]
+    fn mask_lane_fallback_is_never_excused_by_host_policy() {
+        let mut report = PortraitRunReport::default();
+        let unavailable = CudaError::Unavailable("no CUDA device");
+        record_device_fallback(&mut report, &unavailable, false);
+        assert!(report.device_fallback.is_none());
+        record_mask_lane_fallback(&mut report, &unavailable);
+        assert_eq!(
+            report.device_fallback,
+            Some(DeviceFallback::MaskLane(unavailable))
         );
     }
 

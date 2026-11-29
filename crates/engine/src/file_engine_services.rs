@@ -357,7 +357,10 @@ impl<'a> RenderService<'a> {
                 // Portrait thumbnails from an older analysis source are stale.
                 let mut adj_hash = crate::aurora_store::hash_adjustments(adjustments);
                 if portrait {
-                    adj_hash ^= 0x18d7_0c7e_94b5_453f;
+                    // Bumped alongside the per-call FaceParsingV2 mask-fallback
+                    // gate so a degraded `.athumb` written by an older build
+                    // cannot be served after the gate exists.
+                    adj_hash ^= 0x5d1e_3b9a_7c42_08f6;
                 }
                 (store.clone(), e.rel_path.clone(), mtime_ns, adj_hash)
             })
@@ -2977,13 +2980,14 @@ impl<'a> LibraryService<'a> {
     }
 }
 
-fn frame_has_device_fallback(report: Option<&crate::portrait_stage::PortraitRunReport>) -> bool {
+pub(crate) fn frame_has_device_fallback(report: Option<&crate::portrait_stage::PortraitRunReport>) -> bool {
     use crate::portrait_stage::DeviceFallback;
     use aurora_portrait::cuda::CudaError;
     match report.and_then(|report| report.device_fallback.as_ref()) {
         Some(DeviceFallback::Cuda(CudaError::Driver(..))) => true,
         Some(DeviceFallback::Cuda(CudaError::Unavailable(_))) => !cuda_fallback_expected(),
         Some(DeviceFallback::Inference(_)) => true,
+        Some(DeviceFallback::MaskLane(_)) => true,
         _ => false,
     }
 }
@@ -3024,6 +3028,13 @@ mod g095_preview_fallback_gate_tests {
             aurora_portrait::Refusal::MissingInput("FacePlump ONNX dispatch"),
         )));
         assert!(frame_has_device_fallback(Some(&inference)));
+        let mask_lane = report(Some(DeviceFallback::MaskLane(CudaError::Unavailable(
+            "no CUDA device",
+        ))));
+        assert!(
+            frame_has_device_fallback(Some(&mask_lane)),
+            "a per-call mask-lane failure is never excused by host policy"
+        );
         assert!(!frame_has_device_fallback(Some(&report(None))));
         assert!(!frame_has_device_fallback(None));
     }

@@ -1511,10 +1511,27 @@ fn stage_face_bundle(
     include_radiance: bool,
     digest: Option<[u8; 32]>,
     runtime_failure: &OnceLock<aurora_portrait::Refusal>,
+    mask_fallback: &OnceLock<aurora_portrait::cuda::CudaError>,
+    mask_open_failure: &OnceLock<aurora_portrait::cuda::CudaError>,
 ) -> Result<crate::FaceInputBundle, aurora_portrait::Refusal> {
     let record_runtime_failure = |refusal: &aurora_portrait::Refusal| {
         if crate::portrait_stage::portrait_face_input_stage::retryable_face_input_refusal(refusal) {
             let _ = runtime_failure.set(refusal.clone());
+        }
+    };
+    let record_mask_failure = |bundle: &crate::FaceInputBundle| {
+        let Some(parsing) = bundle
+            .model_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.parsing.as_ref())
+        else {
+            return;
+        };
+        if let Some(error) = parsing.mask_fallback.as_ref() {
+            let _ = mask_fallback.set(error.clone());
+        }
+        if let Some(error) = parsing.mask_open_failure.as_ref() {
+            let _ = mask_open_failure.set(error.clone());
         }
     };
     let open = |parsing| {
@@ -1533,6 +1550,7 @@ fn stage_face_bundle(
     let produce = |session: &crate::FaceInputSession| {
         session.produce_for_render(job_id, frame, digest, include_radiance)
             .inspect_err(record_runtime_failure)
+            .inspect(|bundle| record_mask_failure(bundle))
     };
     match produce(&session) {
         Ok(bundle) => Ok(bundle),
@@ -1559,9 +1577,20 @@ fn stage_bundle_cached<'a>(
     include_radiance: bool,
     digest: Option<[u8; 32]>,
     runtime_failure: &OnceLock<aurora_portrait::Refusal>,
+    mask_fallback: &OnceLock<aurora_portrait::cuda::CudaError>,
+    mask_open_failure: &OnceLock<aurora_portrait::cuda::CudaError>,
 ) -> Result<&'a crate::FaceInputBundle, aurora_portrait::Refusal> {
     match cell.get_or_init(|| {
-        stage_face_bundle(job_id, frame, include_parsing, include_radiance, digest, runtime_failure)
+        stage_face_bundle(
+            job_id,
+            frame,
+            include_parsing,
+            include_radiance,
+            digest,
+            runtime_failure,
+            mask_fallback,
+            mask_open_failure,
+        )
     }) {
         Ok(bundle) => Ok(bundle),
         Err(refusal) => Err(refusal.clone()),
@@ -3816,6 +3845,8 @@ fn render_sized(
         // attachment block will run, because it costs a further model pass.
         let mut makeup_row_refusals = std::collections::BTreeMap::new();
         let face_runtime_failure = OnceLock::new();
+        let face_mask_fallback = OnceLock::new();
+        let face_mask_open_failure = OnceLock::new();
         let stage_bundle = OnceLock::new();
         let projected_source_bundle = OnceLock::new();
         let stage_include_parsing = want_stage_parsing && want_stage_attachments;
@@ -3837,6 +3868,8 @@ fn render_sized(
                 want_radiance && portrait_size == [out_w, out_h],
                 None,
                 &face_runtime_failure,
+                &face_mask_fallback,
+                &face_mask_open_failure,
             )
         };
         if want_stage_slim {
@@ -3850,6 +3883,8 @@ fn render_sized(
                         want_radiance,
                         stage_sha256,
                         &face_runtime_failure,
+                        &face_mask_fallback,
+                        &face_mask_open_failure,
                     )?
                     .slim_inputs(stage_frame)
                 };
@@ -3943,6 +3978,8 @@ fn render_sized(
                                     want_radiance,
                                     stage_sha256,
                                     &face_runtime_failure,
+                                    &face_mask_fallback,
+                                    &face_mask_open_failure,
                                 )
                             }
                         }
@@ -3956,6 +3993,8 @@ fn render_sized(
                         want_radiance,
                         stage_sha256,
                         &face_runtime_failure,
+                        &face_mask_fallback,
+                        &face_mask_open_failure,
                     )
                 };
                 match attachment_bundle {
@@ -4256,6 +4295,20 @@ fn render_sized(
             &adj.extra,
             &inputs,
         );
+        // The sidecar is captured when the successful bundle is produced,
+        // before individual consumers decide whether to copy `parsing` into
+        // `ProducerInputs`. Missing that field must not hide a failed GPU lane.
+        if let Some(error) = face_mask_fallback.get() {
+            crate::portrait_stage::record_mask_lane_fallback(&mut report, error);
+        }
+        // An auto-open failure is a producer-lifetime limitation. A no-device
+        // host stays on the normal CPU path; a broken CUDA install is reported
+        // and must not be cached as if the CUDA lane had produced the masks.
+        if let Some(error) = face_mask_open_failure.get()
+            && !crate::portrait_stage::expected_mask_open_failure(error)
+        {
+            crate::portrait_stage::record_mask_lane_fallback(&mut report, error);
+        }
         if let Some(cause) = face_runtime_failure.get() {
             crate::portrait_stage::record_inference_fallback(&mut report, cause);
         }
