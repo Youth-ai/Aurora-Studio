@@ -64,7 +64,7 @@ fn full_res_export_test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// thumbnail-sized JPEG is ~1 MiB. The default budget is derived from this
 /// machine's memory at engine start, never from a fixed image count.
 const SOURCE_CACHE_MIN_BYTES: usize = 256 * 1024 * 1024;
-const SOURCE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const SOURCE_CACHE_MAX_BYTES: usize = 1536 * 1024 * 1024;
 /// Used only when the platform cannot report memory and no env override is set.
 const SOURCE_CACHE_FALLBACK_BYTES: usize = 768 * 1024 * 1024;
 /// One admission unit for a decode. A request reserves as many units as its
@@ -7878,7 +7878,7 @@ mod tests {
         let small = source_cache_budget_from_memory(16 * 1024 * mib as u64, 8 * 1024 * mib as u64);
         assert!((1024 * mib..=1536 * mib).contains(&small), "16 GiB → {small}");
         let large = source_cache_budget_from_memory(32 * 1024 * mib as u64, 20 * 1024 * mib as u64);
-        assert!((2048 * mib..=3072 * mib).contains(&large), "32 GiB → {large}");
+        assert_eq!(large, SOURCE_CACHE_MAX_BYTES, "32 GiB → {large}");
         assert_eq!(
             source_cache_budget_from_memory(2 * 1024 * mib as u64, 1024 * mib as u64),
             SOURCE_CACHE_MIN_BYTES

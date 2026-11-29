@@ -8,7 +8,7 @@ use super::{
     onnx_proto::DataType,
 };
 use std::sync::Arc;
-const MAX_LIVE_ESTIMATE: usize = 128 << 20;
+const MAX_LIVE_ESTIMATE: usize = 512 << 20;
 
 pub struct NativeCpuSession {
     graph: IrGraph,
@@ -68,9 +68,25 @@ fn value(op: &Op, x: f32) -> f32 {
 impl NativeCpuSession {
     pub fn from_bytes(bytes: &[u8], o: &ShapeOverrides) -> Result<Self, String> {
         let graph = load_and_plan(bytes, o).map_err(|e| e.to_string())?.graph;
+        let mut used = vec![false; graph.tensors.len()];
+        for &id in graph.inputs.iter().chain(&graph.outputs) {
+            if let Some(slot) = used.get_mut(id.0) {
+                *slot = true;
+            }
+        }
+        for node in &graph.nodes {
+            for id in node.inputs.iter().chain(&node.outputs).flatten() {
+                if let Some(slot) = used.get_mut(id.0) {
+                    *slot = true;
+                }
+            }
+        }
         let mut estimate = 0usize;
         let mut last = vec![0; graph.tensors.len()];
-        for t in &graph.tensors {
+        for (idx, t) in graph.tensors.iter().enumerate() {
+            if !used[idx] {
+                continue;
+            }
             if t.dtype != DataType::Float {
                 return Err(format!(
                     "CPU subset requires F32: {} is {:?}",

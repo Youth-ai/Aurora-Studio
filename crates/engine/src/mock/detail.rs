@@ -100,28 +100,47 @@ fn gaussian_support(sigma: f32) -> usize {
 }
 
 #[inline]
+fn srgb_to_linear_lut() -> &'static [f32; 4097] {
+    static LUT: std::sync::OnceLock<[f32; 4097]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 4097];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let v = i as f32 / 4096.0;
+            *slot = if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        table
+    })
+}
+
+#[inline]
 fn srgb_to_linear_f32(v: f32) -> f32 {
     let v = v.clamp(0.0, 1.0);
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
+    let scaled = v * 4096.0;
+    let idx = (scaled as usize).min(4095);
+    let frac = scaled - idx as f32;
+    let lut = srgb_to_linear_lut();
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
 }
 
 fn padded_luma_f32(rgb: &[[f32; 3]], w: usize, h: usize) -> Vec<f32> {
     let pw = w + 2;
     let mut pad = vec![0.0f32; pw * (h + 2)];
-    for y in 0..h {
-        let src = &rgb[y * w..(y + 1) * w];
-        let dst = &mut pad[(y + 1) * pw..(y + 2) * pw];
-        for x in 0..w {
-            let p = src[x];
-            dst[x + 1] = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) * 255.0;
-        }
-        dst[0] = dst[1];
-        dst[w + 1] = dst[w];
-    }
+    pad[pw..(h + 1) * pw]
+        .par_chunks_mut(pw)
+        .enumerate()
+        .for_each(|(y, dst)| {
+            let src = &rgb[y * w..(y + 1) * w];
+            for x in 0..w {
+                let p = src[x];
+                dst[x + 1] = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) * 255.0;
+            }
+            dst[0] = dst[1];
+            dst[w + 1] = dst[w];
+        });
     let (top, rest) = pad.split_at_mut(pw);
     top.copy_from_slice(&rest[..pw]);
     let last_src = h * pw;
@@ -235,21 +254,24 @@ pub(super) fn stage_color_nr_f32(
     let (radius, step) = color_filter_support(adj.color, scale);
     let max_x = (w - 1) as isize;
 
-    // The luma/chroma transform is only read by its own row, so keeping it in a
-    // row scratch instead of a whole-frame buffer halves this pass's memory
-    // without changing the arithmetic or the parallelism.
+    // Reuse one per-worker row scratch buffer instead of allocating and
+    // spawning a nested Rayon job for every single row.
     let mut horiz = vec![[0.0f32; 3]; w * h];
-    horiz.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
-        let src = &rgb[y * w..(y + 1) * w];
-        let mut encoded = vec![[0.0f32; 3]; w];
-        encoded.par_iter_mut().zip(src.par_iter()).for_each(|(slot, src)| {
-            let r = srgb_to_linear_f32(src[0]) * 65535.0;
-            let g = srgb_to_linear_f32(src[1]) * 65535.0;
-            let b = srgb_to_linear_f32(src[2]) * 65535.0;
-            let l = (K[0] * r + K[1] * g + K[2] * b).max(0.0) + K[3];
-            let inv_l = 1.0 / l;
-            *slot = [l, (r - g) * inv_l, (b - g) * inv_l];
-        });
+    horiz
+        .par_chunks_mut(w)
+        .enumerate()
+        .for_each_init(
+            || vec![[0.0f32; 3]; w],
+            |encoded, (y, out_row)| {
+                let src = &rgb[y * w..(y + 1) * w];
+                for (slot, s) in encoded.iter_mut().zip(src.iter()) {
+                    let r = srgb_to_linear_f32(s[0]) * 65535.0;
+                    let g = srgb_to_linear_f32(s[1]) * 65535.0;
+                    let b = srgb_to_linear_f32(s[2]) * 65535.0;
+                    let l = (K[0] * r + K[1] * g + K[2] * b).max(0.0) + K[3];
+                    let inv_l = 1.0 / l;
+                    *slot = [l, (r - g) * inv_l, (b - g) * inv_l];
+                }
         for x in 0..w {
             let [lc, uc, vc] = encoded[x];
             let t_root = (pz + pw * lc).max(1.0);

@@ -851,7 +851,8 @@ impl AppState {
         }
         let (fw, fh) = self.frame_size();
         let scale = self.effective_scale();
-        let max_size = ((fw * region.width).max(fh * region.height) * scale).clamp(64.0, 8192.0) as u32;
+        let max_cap = if quality == RenderQuality::Draft { 1280.0 } else { 8192.0 };
+        let max_size = ((fw * region.width).max(fh * region.height) * scale).clamp(64.0, max_cap) as u32;
         let mask_overlay = if self.prefs.panels.mask_overlay || self.cursor.is_mask_tool() { self.editor.active_layer } else { None };
         Some(PreviewRequest {
             image,
