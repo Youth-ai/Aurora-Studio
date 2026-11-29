@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 
-use super::SlimProducerInputs;
+use super::{PortraitInferenceFailure, SlimProducerInputs};
 use super::portrait_face_input_stage::{frame_digest, sha256_32};
 use crate::aimask::{Runtime, Session};
 use aurora_portrait::{Image, Refusal};
@@ -99,8 +99,13 @@ struct CachedLandmarkSession {
 }
 
 struct LandmarkSessionSlot {
-    cell: OnceLock<std::result::Result<Arc<CachedLandmarkSession>, String>>,
+    cell: OnceLock<std::result::Result<Arc<CachedLandmarkSession>, LandmarkSessionFailure>>,
     last_used: AtomicU64,
+}
+
+struct LandmarkSessionFailure {
+    message: String,
+    runtime: bool,
 }
 
 impl LandmarkSessionSlot {
@@ -153,11 +158,12 @@ fn open_verified_landmark_session(
         );
     }
 
-    let session = if runtime.is_native_only() {
-        runtime.open_session(model)?
+    let session = (if runtime.is_native_only() {
+        runtime.open_session(model)
     } else {
-        runtime.open_cpu_session(model)?
-    };
+        runtime.open_cpu_session(model)
+    })
+    .context(PortraitInferenceFailure)?;
     if session.input.element_type != 1
         || session.input.dims.as_slice() != [1, 3, SIDE as i64, SIDE as i64]
     {
@@ -234,11 +240,14 @@ fn cached_landmark_session(
     let outcome = slot.cell.get_or_init(|| {
         open_verified_landmark_session(runtime, &canonical)
             .map(Arc::new)
-            .map_err(|err| format!("{err:#}"))
+            .map_err(|err| LandmarkSessionFailure {
+                message: format!("{err:#}"),
+                runtime: err.is::<PortraitInferenceFailure>(),
+            })
     });
     match outcome {
         Ok(cached) => Ok(Arc::clone(cached)),
-        Err(message) => {
+        Err(failure) => {
             let mut cache = landmark_session_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -247,7 +256,12 @@ fn cached_landmark_session(
                     cache.remove(&key);
                 }
             }
-            bail!("{message}");
+            let error = anyhow::Error::msg(failure.message.clone());
+            Err(if failure.runtime {
+                error.context(PortraitInferenceFailure)
+            } else {
+                error
+            })
         }
     }
 }
@@ -288,15 +302,18 @@ impl FaceLandmarkProducerInputs {
             bail!("expected 142 finite source landmarks");
         }
 
-        let runtime = Runtime::get().context("ONNX Runtime is not available")?;
+        let runtime = Runtime::get()
+            .context("ONNX Runtime is not available")
+            .context(PortraitInferenceFailure)?;
         let cached = cached_landmark_session(runtime, model)?;
 
         let fit_pre = fit_52(&points142)?;
         let crop_matrix = half(fit_pre);
         let mut crop_bgr = warp_bgr(source, crop_matrix)?;
         let crop_sha256 = sha256_f32(&crop_bgr);
-        let outputs =
-            runtime.run(&cached.session, &mut crop_bgr, &[1, 3, SIDE as i64, SIDE as i64])?;
+        let outputs = runtime
+            .run(&cached.session, &mut crop_bgr, &[1, 3, SIDE as i64, SIDE as i64])
+            .context(PortraitInferenceFailure)?;
         if outputs.len() != 1 || outputs[0].len() != POINTS52 * 2 {
             bail!("landmark model returned an unexpected tensor");
         }

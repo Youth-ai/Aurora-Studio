@@ -526,7 +526,12 @@ impl VendorSkeleton {
         }
     }
 
+    /// Resolve a non-empty mapping. Sparse regional mappings are valid, but
+    /// an unassigned table cannot produce a vendor skeleton from model anchors.
     pub fn from_anchors(set: &AnchorSet, table: &SlotTable) -> Result<Self, Refusal> {
+        if table.slots.iter().all(Option::is_none) {
+            return Err(Refusal::MissingInput("vendor skeleton slot mapping"));
+        }
         let mut skeleton = Self::empty();
         for slot in 0..VENDOR_SLOT_COUNT {
             let Some(binding) = table.slots[slot] else {
@@ -1169,6 +1174,14 @@ mod tests {
         assert_eq!(
             skeleton.pf404_control_points().unwrap().evidence,
             Evidence::Inferred
+        );
+    }
+
+    #[test]
+    fn vendor_skeleton_refuses_unassigned_anchor_mapping_at_entry() {
+        assert_eq!(
+            VendorSkeleton::from_anchors(&coco_set(), &SlotTable::unassigned()),
+            Err(Refusal::MissingInput("vendor skeleton slot mapping"))
         );
     }
 

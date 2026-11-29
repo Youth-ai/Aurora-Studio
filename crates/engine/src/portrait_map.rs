@@ -142,7 +142,7 @@ pub static C1_PARAMS: &[C1Param] = &[
     C1Param { id: 107, key: "lipstickDegree", family: Family::Makeup, target: Target::Effect("product-layer Makeup control; AdjustmentSet has no matching field (semantic only, response curve unverified)") },
     C1Param { id: 108, key: "teethWhitening", family: Family::Teeth, target: Target::Effect("product-layer Teeth control; AdjustmentSet has no matching field (semantic only, response curve unverified)") },
     C1Param { id: 109, key: "teethWhitening_brightness", family: Family::Teeth, target: Target::Effect("product-layer Teeth control; AdjustmentSet has no matching field (semantic only, response curve unverified)") },
-    C1Param { id: 110, key: "teethWhitening_deYellow", family: Family::Eye, target: Target::Effect("product-layer Eye control; AdjustmentSet has no matching field (semantic only, response curve unverified)") },
+    C1Param { id: 110, key: "teethWhitening_deYellow", family: Family::Teeth, target: Target::Effect("product-layer Teeth control; AdjustmentSet has no matching field (semantic only, response curve unverified)") },
     C1Param { id: 111, key: "eyePupilDegree", family: Family::Makeup, target: Target::Effect("product-layer Makeup control; AdjustmentSet has no matching field (semantic only, response curve unverified)") },
     C1Param { id: 114, key: "", family: Family::Makeup, target: Target::Effect("effect-config ParamFlag in SymEyeLashColorMakeup; no UI semantic key") },
     C1Param { id: 115, key: "faceDecorationDegree", family: Family::Makeup, target: Target::Effect("product-layer Makeup control; AdjustmentSet has no matching field (semantic only, response curve unverified)") },

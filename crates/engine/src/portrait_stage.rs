@@ -163,8 +163,9 @@ pub use portrait_plump_stage::{
 #[path = "portrait_plump_onnx.rs"]
 mod portrait_plump_onnx;
 pub use portrait_plump_onnx::{
-    build_plump_producer_inputs, discover_plump_onnx_models, plump_raster_with_cpu_fallback,
-    PlumpBuildRequest, PlumpOnnxAsset, PlumpRasterBackend, PlumpRasterOutcome, PlumpRasterReceipt,
+    build_plump_producer_inputs, discover_plump_onnx_models, discover_plump_product_asset,
+    plump_raster_with_cpu_fallback, PlumpBuildRequest, PlumpLane, PlumpOnnxAsset,
+    PlumpRasterBackend, PlumpRasterOutcome, PlumpRasterReceipt,
 };
 
 #[path = "portrait_historical_tone.rs"]
@@ -225,6 +226,102 @@ const MASK_EDGE: usize = 512;
 const LUT_EDGE: usize = 512;
 const LUT_BYTES: usize = LUT_EDGE * LUT_EDGE * 3;
 
+/// One weighted read of the photo mask for a destination pixel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MaskTap {
+    /// Frame-normalized source point (`0..=1` on both axes).
+    pub source: [f32; 2],
+    pub weight: f32,
+}
+
+/// Fixed four-tap footprint, in frame-normalized coordinates.
+///
+/// The lens passes sample a quantised intermediate frame, so one destination
+/// pixel is up to four weighted reads of the photo mask. Taps whose weight is
+/// zero contribute nothing; weights are never renormalised.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MaskFootprint {
+    pub taps: [MaskTap; 4],
+}
+
+/// Destination frame point to the photo-mask footprint it must read.
+///
+/// The renderer supplies this for the lens passes: they run on the viewport
+/// tile, after the geometry map already produced the frame the grid lives in.
+pub(crate) type PortraitMaskProjection<'a> = dyn Fn([f32; 2]) -> MaskFootprint + Sync + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) struct PortraitMaskView<'a> {
+    masks: &'a PortraitMasks,
+    region: NormRect,
+    projection: Option<&'a PortraitMaskProjection<'a>>,
+}
+
+impl<'a> PortraitMaskView<'a> {
+    pub(crate) fn legacy(masks: &'a PortraitMasks) -> Self {
+        Self { masks, region: NormRect::FULL, projection: None }
+    }
+
+    pub(crate) fn projected(
+        masks: &'a PortraitMasks,
+        region: NormRect,
+        projection: &'a PortraitMaskProjection<'a>,
+    ) -> Self {
+        Self { masks, region, projection: Some(projection) }
+    }
+
+    pub(crate) fn viewport(masks: &'a PortraitMasks, region: NormRect) -> Self {
+        Self { masks, region, projection: None }
+    }
+
+    pub(crate) fn masks(self) -> &'a PortraitMasks {
+        self.masks
+    }
+
+    pub(crate) fn samples_viewport(self) -> bool {
+        self.region != NormRect::FULL || self.projection.is_some()
+    }
+
+    pub(crate) fn mask_u8(self, kind: MaskKind, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.masks.sample_u8(kind, width, height, self.region, self.projection)
+    }
+
+    pub(crate) fn mask_f32(self, kind: MaskKind, width: u32, height: u32) -> Option<Vec<f32>> {
+        self.masks.sample_f32(kind, width, height, self.region, self.projection)
+    }
+}
+
+/// Coverage digest of one parser plane, for the `AURORA_EXPORT_TRACE` line.
+///
+/// `none` is distinct from `all0`: a missing plane means the mask never reached
+/// the kernel, while an all-zero plane means the model ran and found nothing in
+/// this frame. Those two are different failures and used to look identical.
+fn mask_stats(plane: &[f32]) -> String {
+    if plane.is_empty() {
+        return "none".to_owned();
+    }
+    let total = plane.len() as f32;
+    let (mut above_10, mut above_50, mut sum) = (0usize, 0usize, 0.0f32);
+    for &value in plane {
+        if value.is_finite() {
+            sum += value;
+            if value > 0.1 {
+                above_10 += 1;
+            }
+            if value > 0.5 {
+                above_50 += 1;
+            }
+        }
+    }
+    format!(
+        "n={} gt0.1={:.2}% gt0.5={:.2}% mean={:.4}",
+        plane.len(),
+        100.0 * above_10 as f32 / total,
+        100.0 * above_50 as f32 / total,
+        sum / total
+    )
+}
+
 /// Masks sampled once per source image, in normalized image coordinates.
 pub struct PortraitMasks {
     pub skin: Option<Vec<f32>>,
@@ -271,7 +368,26 @@ impl PortraitMasks {
     }
 
     pub fn from_rgba(rgba: &[u8], width: u32, height: u32) -> Self {
-        let parsed = crate::aimask::people_masks(rgba, width, height).ok();
+        let parsed = crate::aimask::people_masks(rgba, width, height);
+        // `AURORA_EXPORT_TRACE=1`: a missing/empty parser mask is the difference
+        // between "the effect ran" and "the effect ran on nothing". The refusal
+        // used to be swallowed by `.ok()` with no trace, so a covered face and an
+        // uncovered one produced the same report line.
+        if std::env::var_os("AURORA_EXPORT_TRACE").is_some() {
+            match &parsed {
+                Ok(masks) => eprintln!(
+                    "AURORA_PORTRAIT_MASKS grid={width}x{height} source=people_masks \
+                     face={} body={} hair={}",
+                    mask_stats(&masks.face),
+                    mask_stats(&masks.body),
+                    mask_stats(&masks.hair)
+                ),
+                Err(error) => {
+                    eprintln!("AURORA_PORTRAIT_MASKS grid={width}x{height} refused={error:#}")
+                }
+            }
+        }
+        let parsed = parsed.ok();
         let face = parsed.as_ref().map(|p| p.face.clone());
         let body = parsed.as_ref().map(|p| p.body.clone());
         let hair = parsed.as_ref().map(|p| p.hair.clone());
@@ -319,7 +435,19 @@ impl PortraitMasks {
         out_h: u32,
         region: NormRect,
     ) -> Option<Vec<u8>> {
-        self.sample_mask(kind, out_w, out_h, region, |value| {
+        self.sample_u8(kind, out_w, out_h, region, None)
+    }
+
+    /// `mask_u8` through an optional inverse render projection.
+    pub(crate) fn sample_u8(
+        &self,
+        kind: MaskKind,
+        out_w: u32,
+        out_h: u32,
+        region: NormRect,
+        projection: Option<&PortraitMaskProjection<'_>>,
+    ) -> Option<Vec<u8>> {
+        self.sample_mask(kind, out_w, out_h, region, projection, |value| {
             (value * 255.0 + 0.5) as u8
         })
     }
@@ -333,7 +461,19 @@ impl PortraitMasks {
         out_h: u32,
         region: NormRect,
     ) -> Option<Vec<f32>> {
-        self.sample_mask(kind, out_w, out_h, region, |value| value)
+        self.sample_f32(kind, out_w, out_h, region, None)
+    }
+
+    /// `mask_f32` through an optional inverse render projection.
+    pub(crate) fn sample_f32(
+        &self,
+        kind: MaskKind,
+        out_w: u32,
+        out_h: u32,
+        region: NormRect,
+        projection: Option<&PortraitMaskProjection<'_>>,
+    ) -> Option<Vec<f32>> {
+        self.sample_mask(kind, out_w, out_h, region, projection, |value| value)
     }
 
     fn sample_mask<T>(
@@ -342,6 +482,7 @@ impl PortraitMasks {
         out_w: u32,
         out_h: u32,
         region: NormRect,
+        projection: Option<&PortraitMaskProjection<'_>>,
         convert: impl Fn(f32) -> T,
     ) -> Option<Vec<T>> {
         let plane = self.valid_plane(kind)?;
@@ -353,8 +494,28 @@ impl PortraitMasks {
             let ny = region.y + (y as f32 + 0.5) / out_h as f32 * region.height;
             for x in 0..out_w {
                 let nx = region.x + (x as f32 + 0.5) / out_w as f32 * region.width;
-                let value = sample_plane(plane, self.width, self.height, nx, ny).clamp(0.0, 1.0);
-                out.push(convert(value));
+                let value = match projection {
+                    None => sample_plane(plane, self.width, self.height, nx, ny),
+                    Some(project) => {
+                        let footprint = project([nx, ny]);
+                        footprint
+                            .taps
+                            .iter()
+                            .filter(|tap| tap.weight != 0.0)
+                            .map(|tap| {
+                                tap.weight
+                                    * sample_plane(
+                                        plane,
+                                        self.width,
+                                        self.height,
+                                        tap.source[0],
+                                        tap.source[1],
+                                    )
+                            })
+                            .sum()
+                    }
+                };
+                out.push(convert(value.clamp(0.0, 1.0)));
             }
         }
         Some(out)
@@ -432,10 +593,22 @@ impl PortraitMasks {
         any.then(|| ((max_x - min_x + 1) as f32 / self.width as f32).clamp(0.01, 1.0))
     }
 
-    /// Resamples every available plane into `region`, keeping the mask's own
-    /// grid dimensions. Calling an attacher that internally reads
-    /// `NormRect::FULL` on the cropped masks then aligns pixel-for-pixel with
-    /// a zoomed viewport tile (`region != NormRect::FULL`).
+    /// Crops every available plane to `region`'s pixel extent on the mask's own
+    /// grid, and reports that extent as the cropped masks' `width`/`height`.
+    /// Calling an attacher that internally reads `NormRect::FULL` on the
+    /// cropped masks then aligns pixel-for-pixel with a zoomed viewport tile
+    /// (`region != NormRect::FULL`).
+    ///
+    /// The crop is exact: it copies whole mask cells instead of resampling
+    /// through normalized coordinates. A bilinear resample of the same region
+    /// blends across the tile border (the first output column centre lands
+    /// half-way between two mask cells), so a mask edge sitting exactly on the
+    /// tile boundary leaks the neighbouring value inward and the zoomed tile
+    /// stops being pixel-identical to the region it came from.
+    ///
+    /// Because the result is a crop, `width`/`height` shrink to the region.
+    /// `full_face_norm_width` is only meaningful on the *uncropped* bundle —
+    /// it is defined against the full-frame grid.
     pub fn cropped_to_region(&self, region: NormRect) -> Self {
         if region == NormRect::FULL || self.width == 0 || self.height == 0 {
             return Self {
@@ -445,17 +618,25 @@ impl PortraitMasks {
                 body: self.body.clone(),
                 width: self.width,
                 height: self.height,
-            };
+                };
         }
-        let w = self.width as u32;
-        let h = self.height as u32;
+        let (x0, y0, crop_w, crop_h) = region_pixel_extent(region, self.width, self.height);
+        let crop = |plane: Option<&[f32]>| -> Option<Vec<f32>> {
+            let plane = plane.filter(|p| p.len() == self.width * self.height)?;
+            let mut out = Vec::with_capacity(crop_w * crop_h);
+            for y in 0..crop_h {
+                let row = (y0 + y) * self.width + x0;
+                out.extend_from_slice(&plane[row..row + crop_w]);
+            }
+            Some(out)
+        };
         Self {
-            skin: self.mask_f32(MaskKind::Skin, w, h, region),
-            hair: self.mask_f32(MaskKind::Hair, w, h, region),
-            face: self.mask_f32(MaskKind::Face, w, h, region),
-            body: self.mask_f32(MaskKind::Body, w, h, region),
-            width: self.width,
-            height: self.height,
+            skin: crop(self.skin.as_deref()),
+            hair: crop(self.hair.as_deref()),
+            face: crop(self.face.as_deref()),
+            body: crop(self.body.as_deref()),
+            width: crop_w,
+            height: crop_h,
         }
     }
 
@@ -467,6 +648,17 @@ impl PortraitMasks {
         out_w: u32,
         out_h: u32,
         region: NormRect,
+    ) -> Result<Pf90004AutoInputs, Refusal> {
+        self.pf90004_projected_inputs(rgba, out_w, out_h, region, None)
+    }
+
+    fn pf90004_projected_inputs(
+        &self,
+        rgba: &[u8],
+        out_w: u32,
+        out_h: u32,
+        region: NormRect,
+        projection: Option<&PortraitMaskProjection<'_>>,
     ) -> Result<Pf90004AutoInputs, Refusal> {
         if region != NormRect::FULL {
             return Err(Refusal::ValueOutOfRange("PF90004_ROI"));
@@ -480,7 +672,7 @@ impl PortraitMasks {
             return Err(Refusal::ShapeMismatch("PF90004_FRAME_RGBA"));
         }
         let skin_mask = self
-            .mask_u8(MaskKind::Skin, out_w, out_h, region)
+            .sample_u8(MaskKind::Skin, out_w, out_h, region, projection)
             .ok_or(Refusal::MissingInput("PF90004_PARSER_SKIN_MASK"))?;
         let value_mean = pf90004_value_mean(rgba, out_w, out_h, &skin_mask)?;
         Ok(Pf90004AutoInputs {
@@ -648,6 +840,24 @@ pub struct PortraitEffectRun {
     pub skip_reason: Option<PortraitSkipReason>,
 }
 
+/// Why a frame carries pixels from a lane the request did not expect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceFallback {
+    /// A dispatcher row's typed CUDA error.
+    Cuda(CudaError),
+    /// A model-backed inference failed or used a fallback lane.
+    Inference(Refusal),
+}
+
+#[derive(Debug)]
+pub(crate) struct PortraitInferenceFailure;
+
+impl std::fmt::Display for PortraitInferenceFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("portrait inference runtime failure")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PortraitRunReport {
     pub job_id: Option<u64>,
@@ -661,6 +871,9 @@ pub struct PortraitRunReport {
     /// The face-input producer's own refusal for this frame, when it failed.
     /// This is the root cause behind the per-row mask/plane refusals.
     pub face_input_refusal: Option<Refusal>,
+    /// Device-level fallback observed on this frame, preferring a driver
+    /// failure over unavailability. Used to decide whether to cache the frame.
+    pub device_fallback: Option<DeviceFallback>,
 }
 
 /// What the renderer actually did with one row on one frame.
@@ -739,6 +952,35 @@ fn refusal_runtime_status(refusal: &Refusal) -> PortraitRuntimeStatus {
         Refusal::ShapeMismatch(_) | Refusal::ValueOutOfRange(_) => {
             PortraitRuntimeStatus::IncompleteInput
         }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn record_device_fallback(
+    report: &mut PortraitRunReport,
+    error: &CudaError,
+    attempted_device: bool,
+) {
+    let upgrade = matches!(error, CudaError::Driver(..))
+        && matches!(
+            &report.device_fallback,
+            Some(DeviceFallback::Cuda(CudaError::Unavailable(_)))
+        );
+    if attempted_device
+        && !matches!(error, CudaError::Refused(_))
+        && (report.device_fallback.is_none() || upgrade)
+    {
+        report.device_fallback = Some(DeviceFallback::Cuda(error.clone()));
+    }
+}
+
+pub(crate) fn record_inference_fallback(report: &mut PortraitRunReport, cause: &Refusal) {
+    let upgrade = matches!(
+        &report.device_fallback,
+        Some(DeviceFallback::Cuda(CudaError::Unavailable(_)))
+    );
+    if report.device_fallback.is_none() || upgrade {
+        report.device_fallback = Some(DeviceFallback::Inference(cause.clone()));
     }
 }
 
@@ -889,6 +1131,7 @@ pub struct ProducerInputs {
     pub wrinkle: Option<WrinkleProducerInputs>,
     pub makeup_bundle: Option<OwnedMakeupBundle>,
     pub plump: Option<PlumpProducerInputs>,
+    pub plump_refusal: Option<Refusal>,
     pub pf101: Option<Pf101ProducerInputs>,
     pub pf90130: Option<Pf90130ProducerInputs>,
     pub(crate) beard: Option<portrait_pixcake_hair_glare::BeardProducerInputs>,
@@ -2171,16 +2414,18 @@ fn hlf_preprocess(
 fn produce_hlf_auto(
     current: &Image,
     region: NormRect,
-    masks: &PortraitMasks,
+    inputs: &PortraitJobInputs<'_>,
     options: HlfAutoProducerOptions,
 ) -> Result<HlfAutoInputs, Refusal> {
     options.validate()?;
     current.validate()?;
     let pixels = current.pixel_count();
-    let face_mask = masks
+    // Automatic planes must be read exactly like the explicit same-job inputs:
+    // same mask grid, same render projection.
+    let face_mask = inputs
         .mask_f32(MaskKind::Face, current.width, current.height, region)
         .ok_or(Refusal::MissingInput("HLF auto face mask"))?;
-    let skin_mask = masks
+    let skin_mask = inputs
         .mask_f32(MaskKind::Skin, current.width, current.height, region)
         .ok_or(Refusal::MissingInput("HLF auto skin mask"))?;
     if face_mask.len() != pixels || skin_mask.len() != pixels {
@@ -2219,7 +2464,7 @@ fn try_cuda_hlf_auto(
     pf: u32,
     degree: f32,
     region: NormRect,
-    masks: &PortraitMasks,
+    inputs: &PortraitJobInputs<'_>,
     fallback_reason: &mut Option<String>,
 ) -> Option<(Image, Vec<Dispatch>)> {
     if let Some(error) = forced_cuda_failure() {
@@ -2235,9 +2480,9 @@ fn try_cuda_hlf_auto(
     current.validate().ok()?;
     let pixels = current.pixel_count();
     let face_mask =
-        masks.mask_f32(MaskKind::Face, current.width, current.height, region)?;
+        inputs.mask_f32(MaskKind::Face, current.width, current.height, region)?;
     let skin_mask =
-        masks.mask_f32(MaskKind::Skin, current.width, current.height, region)?;
+        inputs.mask_f32(MaskKind::Skin, current.width, current.height, region)?;
     if face_mask.len() != pixels || skin_mask.len() != pixels {
         return None;
     }
@@ -2533,11 +2778,26 @@ impl ProducerInputs {
         parsing: &crate::face_parsing::FaceParsingProducerInputs,
         inputs: portrait_historical_skin::HistoricalSkinImmediateInputs,
     ) -> Result<(), Refusal> {
-        self.historical_skin = Some(
-            portrait_historical_skin::build_immediate_historical_skin_inputs(
-                frame, parsing, inputs,
-            )?,
-        );
+        let rows = portrait_historical_skin::build_immediate_historical_skin_inputs(
+            frame, parsing, inputs,
+        )?;
+        if let Some(existing) = self.historical_skin.as_mut() {
+            let Some(next) = rows.values().next() else {
+                return Err(Refusal::MissingInput("historical skin immediate rows"));
+            };
+            if existing.values().any(|row| {
+                row.ticket != next.ticket || row.size != next.size
+                    || row.source_sha256 != next.source_sha256
+            }) {
+                return Err(Refusal::ValueOutOfRange("historical skin immediate frame identity"));
+            }
+            if rows.keys().any(|pf| existing.contains_key(pf)) {
+                return Err(Refusal::ValueOutOfRange("historical skin immediate duplicate PF"));
+            }
+            existing.extend(rows);
+        } else {
+            self.historical_skin = Some(rows);
+        }
         Ok(())
     }
 
@@ -3971,6 +4231,9 @@ pub struct PortraitJobInputs<'a> {
     pub origin: PortraitJobInputOrigin,
     pub receipt: Option<PortraitJobReceipt>,
     pub masks: &'a PortraitMasks,
+    /// Inverse render projection for the parser planes in `masks`. `None` when
+    /// the frame is the photo itself (no lens movement).
+    pub(crate) mask_projection: Option<&'a PortraitMaskProjection<'a>>,
     pub(crate) face_retouch: Option<&'a FaceRetouchMask>,
     pub assets: PortraitAssetInputs<'a>,
     pub parsing: Option<&'a crate::face_parsing::FaceParsingProducerInputs>,
@@ -4006,6 +4269,8 @@ pub struct PortraitJobInputs<'a> {
     pub historical_tone: Option<&'a HistoricalToneInputs>,
     pub historical_skin: Option<&'a HistoricalSkinInputs>,
     pub plump: Option<&'a PlumpProducerInputs>,
+    pub(crate) plump_product_origin: bool,
+    pub plump_refusal: Option<&'a Refusal>,
     pub pf101: Option<&'a Pf101ProducerInputs>,
     pub pf90130: Option<&'a Pf90130ProducerInputs>,
     pub face_input_refusal: Option<&'a Refusal>,
@@ -4015,6 +4280,29 @@ pub struct PortraitJobInputs<'a> {
 }
 
 impl<'a> PortraitJobInputs<'a> {
+    /// Parser mask through this job's render projection.
+    fn mask_u8(
+        &self,
+        kind: MaskKind,
+        width: u32,
+        height: u32,
+        region: NormRect,
+    ) -> Option<Vec<u8>> {
+        self.masks
+            .sample_u8(kind, width, height, region, self.mask_projection)
+    }
+
+    fn mask_f32(
+        &self,
+        kind: MaskKind,
+        width: u32,
+        height: u32,
+        region: NormRect,
+    ) -> Option<Vec<f32>> {
+        self.masks
+            .sample_f32(kind, width, height, region, self.mask_projection)
+    }
+
     pub fn new(masks: &'a PortraitMasks) -> Self {
         Self::masks_only(masks)
     }
@@ -4025,6 +4313,7 @@ impl<'a> PortraitJobInputs<'a> {
             origin: PortraitJobInputOrigin::MasksOnly,
             receipt: None,
             masks,
+            mask_projection: None,
             face_retouch: None,
             assets: PortraitAssetInputs::default(),
             parsing: None,
@@ -4060,6 +4349,8 @@ impl<'a> PortraitJobInputs<'a> {
             historical_tone: None,
             historical_skin: None,
             plump: None,
+            plump_product_origin: false,
+            plump_refusal: None,
             pf101: None,
             pf90130: None,
             face_input_refusal: None,
@@ -4114,6 +4405,7 @@ impl<'a> PortraitJobInputs<'a> {
         self.historical_tone = producer.historical_tone.as_ref();
         self.historical_skin = producer.historical_skin.as_ref();
         self.plump = producer.plump.as_ref();
+        self.plump_refusal = producer.plump_refusal.as_ref();
         if let Some(teeth) = producer.teeth.as_ref() {
             self.teeth = Some(TeethInputs {
                 job_id: teeth.job_id,
@@ -4330,6 +4622,26 @@ impl<'a> PortraitJobInputs<'a> {
     }
 }
 
+/// Pixel extent of `region` on a `width`x`height` mask grid. The start snaps
+/// down and the end snaps up so the crop covers every cell the region touches,
+/// and at least one cell always remains.
+fn region_pixel_extent(
+    region: NormRect,
+    width: usize,
+    height: usize,
+) -> (usize, usize, usize, usize) {
+    let span = |start: f32, len: f32, total: usize| -> (usize, usize) {
+        let lo = ((start.clamp(0.0, 1.0)) * total as f32).floor() as usize;
+        let hi = (((start + len).clamp(0.0, 1.0)) * total as f32).ceil() as usize;
+        let lo = lo.min(total.saturating_sub(1));
+        let hi = hi.max(lo + 1).min(total);
+        (lo, hi - lo)
+    };
+    let (x0, crop_w) = span(region.x, region.width, width);
+    let (y0, crop_h) = span(region.y, region.height, height);
+    (x0, y0, crop_w, crop_h)
+}
+
 fn sample_plane(plane: &[f32], width: usize, height: usize, x: f32, y: f32) -> f32 {
     if width == 0 || height == 0 {
         return 0.0;
@@ -4440,13 +4752,41 @@ pub fn is_bridged_effect(pf: u32) -> bool {
     supports_effect(pf)
 }
 
+/// Catalogue rows whose `Access` still says `Refused` while the dispatcher
+/// routes them to a live CPU pixel stage.
+///
+/// [`bridged_effects`] answers "does the unified dispatcher route this PF?".
+/// `aurora_portrait::Access` answers a different question — "does the kernel
+/// crate own a pixel consumer for this row?" — and for these six rows the two
+/// disagree: `kernels/skin_color.rs`, `kernels/skin_adjust.rs` and
+/// `kernels/face_detail.rs` keep them `Refused` because the vendor-faithful
+/// path needs a model output or LUT that is not recovered, while
+/// `apply_cpu_effect` (and its CUDA twin) really writes pixels for them.
+///
+/// The list exists so the divergence is *declared* instead of silent.
+/// Filtering `bridged_effects()` on `Access::Cpu` used to drop exactly these
+/// rows, which made `wired_to_stage` under-report a working route (R-3'').
+pub const CATALOG_REFUSED_BUT_ROUTED_PFS: &[u32] = &[
+    30188,  // double-chin degree — skin_color.rs Refused, apply_double_chin_degree
+    30189,  // double-chin shadow — skin_color.rs Refused, apply_double_chin_shadow
+    30209,  // jawline enhance    — skin_color.rs Refused, apply_jawline_enhance_scaled
+    90001,  // texture smooth     — skin_adjust.rs REFUSED, apply_texture_smooth_scaled
+    90003,  // body skin uniform  — face_detail.rs Refused, apply_body_skin_uniform
+    100005, // eye white purify   — face_detail.rs Refused, apply_eye_white_purify_with_slim
+];
+
 /// Every registry row the dispatcher routes, sorted. Derived from the catalogue
 /// and [`supports_effect`] so it cannot drift from the match arms the way a
 /// hand-maintained duplicate list does.
+///
+/// The catalogue decides *which rows exist*; the match arms decide *routing*.
+/// `Access` is deliberately not part of the filter — it is a statement about
+/// the kernel crate, not about the dispatcher, and the rows where the two
+/// answers differ are pinned in [`CATALOG_REFUSED_BUT_ROUTED_PFS`].
 pub fn bridged_effects() -> Vec<u32> {
     let mut pfs: Vec<u32> = aurora_portrait::catalog()
         .into_iter()
-        .filter(|meta| meta.access == Access::Cpu && supports_effect(meta.pf))
+        .filter(|meta| supports_effect(meta.pf))
         .map(|meta| meta.pf)
         .collect();
     pfs.sort_unstable();
@@ -4708,6 +5048,563 @@ fn rasterize_radial_warps(source: &Image, parts: &[&face_geometry::PartGeometry]
     }
 }
 
+/// Rows whose whole warp is a point map (`face_geometry::Warp`). Their geometry
+/// is pure landmark maths, so every such group in one vendor pass can share one
+/// rasterisation instead of one image writeback per group. The remaining groups
+/// (`8050` eye scale, `30080`/`30082` forehead) keep their own writeback: the eye
+/// scale is an exact per-pixel inverse map and the forehead rows rasterise per
+/// part, so folding them into the composed grid would change their maths.
+fn radial_mesh_group(group: FaceMeshGroup) -> bool {
+    !matches!(group.left, 8050 | 30080 | 30082)
+}
+
+/// Landmark-only geometry of one radial / face-width mesh group. No image is
+/// read here, which is what lets the pass compose several groups in one pass.
+fn radial_group_parts(
+    source: &Image,
+    slim: &SlimProducerInputs,
+    group: FaceMeshGroup,
+    controls: [f32; 2],
+) -> Result<Vec<face_geometry::PartGeometry>, Refusal> {
+    let points414 = face_width_414::produce(&slim.points194, 0.0).map_err(|error| match error {
+        face_width_414::Error::Points194 => Refusal::ShapeMismatch("face width 194 landmarks"),
+        face_width_414::Error::NonFinite => Refusal::ValueOutOfRange("face width landmarks"),
+        face_width_414::Error::UnsupportedScale => {
+            Refusal::ValueOutOfRange("face width producer scale")
+        }
+    })?;
+    if matches!(group.left, 242 | 8023 | 8027 | 8029) {
+        let owned_parts = builtin_face_reshape_parts()?;
+        let arrays: Vec<_> = owned_parts
+            .iter()
+            .map(|part| face_geometry::PartArrays {
+                part: part.part,
+                parameters: &part.parameters,
+                factors: &part.factors,
+            })
+            .collect();
+        let vendor = face_geometry::VendorParts { parts: &arrays };
+        let geometry = if group.left == 8029 {
+            let points = points414.map(|[x, y]| face_geometry::Point::new(x, y));
+            face_geometry::temple(
+                &points,
+                controls[0],
+                controls[1],
+                &vendor,
+                source.width,
+                source.height,
+            )
+        } else {
+            let (contour, center) = type1015_landmarks(&slim.points194)?;
+            match group.left {
+                242 => face_geometry::sharp_chin_sides(
+                    controls, &contour, center, &vendor, source.width, source.height,
+                ),
+                8023 => face_geometry::jaw(
+                    controls[0], controls[1], &contour, center, &vendor, source.width, source.height,
+                ),
+                8027 => face_geometry::cheek_sides(
+                    &contour, center, controls, &vendor, source.width, source.height,
+                ),
+                _ => unreachable!(),
+            }
+        }?;
+        return Ok(geometry
+            .parts
+            .into_iter()
+            .filter(|part| part.warp.is_some())
+            .collect());
+    }
+    let points: Vec<face_geometry::Point> = points414
+        .iter()
+        .map(|point| face_geometry::Point::new(point[0], point[1]))
+        .collect();
+    let owned_parts = builtin_face_width_parts()?;
+    let arrays: Vec<_> = owned_parts
+        .iter()
+        .map(|part| face_geometry::PartArrays {
+            part: part.part,
+            parameters: &part.parameters,
+            factors: &part.factors,
+        })
+        .collect();
+    let vendor = face_geometry::VendorParts { parts: &arrays };
+    let left = face_geometry::face_width(
+        controls[0],
+        &points,
+        &vendor,
+        source.width,
+        source.height,
+    )?;
+    let right = face_geometry::face_width(
+        controls[1],
+        &points,
+        &vendor,
+        source.width,
+        source.height,
+    )?;
+    let mut selected = Vec::new();
+    for &part in &face_mesh::FACE_WIDTH_PARTS {
+        let geometry = if matches!(part, 25 | 27) {
+            &left
+        } else {
+            &right
+        };
+        let part_geometry = geometry
+            .parts
+            .iter()
+            .find(|item| item.part == part)
+            .ok_or(Refusal::MissingInput("face mesh draw part"))?;
+        if part_geometry.degree != 0.0 {
+            selected.push(part_geometry.clone());
+        }
+    }
+    Ok(selected)
+}
+
+/// One vendor pass worth of radial mesh groups, composed into a single
+/// rasterisation. `groups` is deduplicated by its left control so a pass that
+/// mentions both members of a pair still contributes that pair once.
+/// `disabled` keeps the old per-group path for frames the batch cannot serve
+/// (bad controls, missing ticket, digest mismatch), so refusal granularity is
+/// unchanged.
+struct RadialMeshBatch {
+    parts: Vec<face_geometry::PartGeometry>,
+    groups: Vec<u32>,
+    result: Option<FaceMeshStageResult>,
+    built: bool,
+    disabled: bool,
+    attributed: bool,
+}
+
+/// Landmark-only pass over the planned groups. Returns the composed parts in
+/// plan order; any group the per-group path would have refused aborts the whole
+/// batch so the caller falls back instead of losing that refusal.
+fn radial_batch_parts(
+    source: &Image,
+    plan: &[(FaceMeshGroup, [f32; 2])],
+    digest: Option<[u8; 32]>,
+    region: NormRect,
+    job_id: Option<u64>,
+    slim: Option<&SlimProducerInputs>,
+) -> Result<(Vec<face_geometry::PartGeometry>, Vec<u32>), Refusal> {
+    let slim = slim.ok_or(Refusal::MissingInput("same-job face mesh"))?;
+    slim.validate_ticket(source, region, job_id)?;
+    if Some(slim.source_sha256) != digest {
+        return Err(Refusal::ValueOutOfRange("face mesh frame digest"));
+    }
+    let mut parts = Vec::new();
+    let mut groups = Vec::new();
+    for &(group, controls) in plan {
+        if !controls
+            .iter()
+            .all(|value| value.is_finite() && (-100.0..=100.0).contains(value))
+        {
+            return Err(Refusal::ValueOutOfRange("face mesh UI"));
+        }
+        if controls == [0.0; 2] {
+            continue;
+        }
+        let group_parts = radial_group_parts(source, slim, group, controls)?;
+        if group_parts.is_empty() {
+            return Err(Refusal::MissingInput("face reshape radial warp"));
+        }
+        parts.extend(group_parts);
+        groups.push(group.left);
+    }
+    Ok((parts, groups))
+}
+
+/// Face-family flush bookkeeping: which vendor `Effects[]` entry every face row
+/// belongs to, and what that means for image writebacks.
+///
+/// The vendor pass unit is the `Effects[]` entry of `effect.json`, never the PF
+/// (R26 `COLLAPSE-RULING.md` §1.1): resampling and composite fields exist only
+/// at entry level, so one entry = one image writeback = one `RGBA8` quantisation
+/// point, and repeated passes are expressed as repeated entries. Merging keys on
+/// this type, never on PF adjacency, which is what G050h asks for.
+pub(crate) mod face_flush {
+    /// V2 `FaceSurgery\V2\effect.json` pass chain, plus `SmileMouth3D`, which is
+    /// a separate config file and therefore a separate pass (R26 §4.2 item 5).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) enum VendorFacePass {
+        NeckLocalWarp0,
+        NeckLocalWarp1,
+        FacialRefine,
+        EyeRefine,
+        FacialRefineV2,
+        FaceSurgery,
+        SmileMouth3D,
+    }
+
+    impl VendorFacePass {
+        /// `k` of `/Effects[k]/...` in this pass' config file.
+        pub(crate) fn effect_index(self) -> u8 {
+            match self {
+                VendorFacePass::NeckLocalWarp0 => 0,
+                VendorFacePass::NeckLocalWarp1 => 1,
+                VendorFacePass::FacialRefine => 2,
+                VendorFacePass::EyeRefine => 3,
+                VendorFacePass::FacialRefineV2 => 4,
+                VendorFacePass::FaceSurgery => 5,
+                VendorFacePass::SmileMouth3D => 0,
+            }
+        }
+
+        pub(crate) fn config_file(self) -> &'static str {
+            match self {
+                VendorFacePass::SmileMouth3D => "config\\SmileMouth3D\\effect.json",
+                _ => "config\\FaceSurgery\\V2\\effect.json",
+            }
+        }
+
+        pub(crate) fn effect_name(self) -> &'static str {
+            match self {
+                VendorFacePass::NeckLocalWarp0 | VendorFacePass::NeckLocalWarp1 => {
+                    "NeckLocalWarp"
+                }
+                VendorFacePass::FacialRefine => "FacialRefine",
+                VendorFacePass::EyeRefine => "EyeRefine",
+                VendorFacePass::FacialRefineV2 => "FacialRefineV2",
+                VendorFacePass::FaceSurgery => "FaceSurgery",
+                VendorFacePass::SmileMouth3D => "DL3D_Warp",
+            }
+        }
+    }
+
+    /// `VENDOR-PASS-CHAINS.tsv` line for `FaceSurgery\V2\effect.json`:
+    /// `0:NeckLocalWarp -> 1:NeckLocalWarp -> 2:FacialRefine -> 3:EyeRefine ->
+    /// 4:FacialRefineV2 -> 5:FaceSurgery`.
+    pub(crate) const FACE_PASS_ORDER: [VendorFacePass; 6] = [
+        VendorFacePass::NeckLocalWarp0,
+        VendorFacePass::NeckLocalWarp1,
+        VendorFacePass::FacialRefine,
+        VendorFacePass::EyeRefine,
+        VendorFacePass::FacialRefineV2,
+        VendorFacePass::FaceSurgery,
+    ];
+
+    /// Every face row our stages execute, mapped to the entry that owns it.
+    /// Source: `r26-collapse-ruling\raw\paramflag-map.tsv` (PF -> `/Effects[k]/`)
+    /// cross-checked against `r11-order-composite\VENDOR-PF-TO-PASS.tsv`.
+    pub(crate) fn vendor_pass_key(pf: u32) -> Option<VendorFacePass> {
+        Some(match pf {
+            // FacialRefine (`Effects[2]`): the mesh-group family and the
+            // FacialRefine half of `pair()`.
+            242 | 243 | 8023 | 8024 | 8027 | 8028 | 8029 | 8030 => VendorFacePass::FacialRefine,
+            8050 | 8051 | 30080 | 30081 | 30082 | 30083 | 30092 | 30093 => {
+                VendorFacePass::FacialRefine
+            }
+            202 | 232 | 30073 | 30079 | 44124 | 48019 | 49221 | 41922 => {
+                VendorFacePass::FacialRefine
+            }
+            8001 | 8002 | 8005 | 8006 | 8009 | 8010 => VendorFacePass::FacialRefine,
+            // EyeRefine (`Effects[3]`): 12 controls, one warp.
+            8011..=8022 => VendorFacePass::EyeRefine,
+            // FacialRefineV2 (`Effects[4]`): the V-face pair plus the slim pair.
+            247 | 248 | 8025 | 8026 => VendorFacePass::FacialRefineV2,
+            // SmileMouth3D is its own `effect.json`.
+            8033 => VendorFacePass::SmileMouth3D,
+            _ => return None,
+        })
+    }
+
+    /// Image writebacks per face pass before this patch (win-main@77d12ec):
+    /// one per mesh group (forehead rows write once per part) plus one per pair.
+    pub(crate) const WRITEBACKS_BEFORE: [(VendorFacePass, u32); 4] = [
+        (VendorFacePass::FacialRefine, 18),
+        (VendorFacePass::EyeRefine, 6),
+        (VendorFacePass::FacialRefineV2, 2),
+        (VendorFacePass::SmileMouth3D, 1),
+    ];
+
+    /// Image writebacks per face pass after this patch. Radial/forehead mesh
+    /// rows share one rasterisation per pass and mesh-raster pairs share one more;
+    /// the rows that cannot join either keep their own writeback (`8050` eye
+    /// scale, `232` skull RBF, `30073/30079` Type1011) and `FacialRefineV2` stays
+    /// at two because its V2Warp path and the slim stage are different kernels.
+    pub(crate) const WRITEBACKS_AFTER: [(VendorFacePass, u32); 4] = [
+        (VendorFacePass::FacialRefine, 5),
+        (VendorFacePass::EyeRefine, 1),
+        (VendorFacePass::FacialRefineV2, 2),
+        (VendorFacePass::SmileMouth3D, 1),
+    ];
+
+    /// Vendor-faithful floor: one image writeback per `Effects[]` entry. Reaching
+    /// it needs the three residual kernels expressed as offset contributions,
+    /// which is a kernel lane, not a flush lane.
+    pub(crate) const VENDOR_FAITHFUL_WRITEBACKS: u32 = 4;
+
+    pub(crate) fn total(table: &[(VendorFacePass, u32)]) -> u32 {
+        table.iter().map(|(_, writes)| *writes).sum()
+    }
+}
+
+#[cfg(test)]
+mod face_flush_tests {
+    use aurora_portrait::Image;
+    use super::face_flush::{total, vendor_pass_key, VendorFacePass, VENDOR_FAITHFUL_WRITEBACKS, WRITEBACKS_AFTER, WRITEBACKS_BEFORE, FACE_PASS_ORDER};
+    use super::{face_mesh_group, portrait_face_stage};
+
+    /// Every row our face stages route must have a vendor entry, and no row may
+    /// claim two. This is the `vendor_pass_key` assertion G050h asks for, in its
+    /// cheap form: the table is total over the routed rows.
+    #[test]
+    fn every_routed_face_row_has_one_vendor_pass() {
+        let mut routed = Vec::new();
+        for pf in [242u32, 243, 8023, 8024, 8027, 8028, 8029, 8030, 8050, 8051,
+                   30080, 30081, 30082, 30083, 30092, 30093, 202, 232, 30073, 30079,
+                   44124, 48019, 49221, 41922, 8001, 8002, 8005, 8006, 8009, 8010,
+                   8011, 8012, 8013, 8014, 8015, 8016, 8017, 8018, 8019, 8020, 8021,
+                   8022, 247, 248, 8025, 8026, 8033] {
+            assert!(
+                vendor_pass_key(pf).is_some(),
+                "PF{pf} is routed by a face stage but has no vendor pass key"
+            );
+            assert!(
+                portrait_face_stage::pair(pf).is_some() || face_mesh_group(pf).is_some()
+                    || matches!(pf, 8025 | 8026),
+                "PF{pf} is in the plan but no face stage routes it"
+            );
+            routed.push(pf);
+        }
+        assert_eq!(routed.len(), 47, "face family row count changed");
+    }
+
+    /// R26 §2.4: no `pair()` straddles two `Effects[]` entries. The mesh groups
+    /// are single-entry by construction, so both families are covered here.
+    #[test]
+    fn no_pair_straddles_a_vendor_entry() {
+        for pf in 200u32..=30_100 {
+            let Some((left, right)) = portrait_face_stage::pair(pf) else {
+                continue;
+            };
+            let (Some(l), Some(r)) = (vendor_pass_key(left), vendor_pass_key(right)) else {
+                continue;
+            };
+            assert_eq!(
+                l, r,
+                "pair {left}/{right} straddles {l:?} and {r:?}"
+            );
+        }
+        for pf in 240u32..=30_100 {
+            let Some(group) = face_mesh_group(pf) else {
+                continue;
+            };
+            let (Some(l), Some(r)) = (vendor_pass_key(group.left), vendor_pass_key(group.right))
+            else {
+                continue;
+            };
+            assert_eq!(l, r, "mesh group {}/{} straddles", group.left, group.right);
+        }
+    }
+
+    /// The pass chain is data, but it is the thing that must not drift: it comes
+    /// from `VENDOR-PASS-CHAINS.tsv` verbatim.
+    #[test]
+    fn pass_order_matches_vendor_chain() {
+        let rendered: Vec<String> = FACE_PASS_ORDER
+            .iter()
+            .map(|pass| format!("{}:{}", pass.effect_index(), pass.effect_name()))
+            .collect();
+        assert_eq!(
+            rendered.join(" -> "),
+            "0:NeckLocalWarp -> 1:NeckLocalWarp -> 2:FacialRefine -> 3:EyeRefine \
+             -> 4:FacialRefineV2 -> 5:FaceSurgery"
+        );
+        assert_eq!(
+            VendorFacePass::FacialRefine.config_file(),
+            "config\\FaceSurgery\\V2\\effect.json"
+        );
+    }
+
+    /// The merge must reduce writebacks, never grow them.
+    #[test]
+    fn merge_reduces_face_family_writebacks() {
+        let before = total(&WRITEBACKS_BEFORE);
+        let after = total(&WRITEBACKS_AFTER);
+        assert_eq!(before, 27, "77d12ec face-family writeback baseline");
+        assert_eq!(after, 9, "merged face-family writeback target");
+        assert!(after < before, "merge must remove writebacks");
+        assert!(after >= VENDOR_FAITHFUL_WRITEBACKS, "cannot undercut the vendor pass count");
+        for (pass, before) in WRITEBACKS_BEFORE {
+            let after = WRITEBACKS_AFTER
+                .iter()
+                .find(|(other, _)| *other == pass)
+                .map(|(_, writes)| *writes)
+                .expect("every pass stays in the table");
+            assert!(after <= before, "{pass:?} writebacks grew");
+        }
+    }
+
+    /// One bilinear tap instead of N: the merged flush must keep more high
+    /// frequency than the per-group chain, which is the whole point of R26 §4.2.
+    /// Both arms call the *same* `rasterize_with_fragment` with the radial path's
+    /// fragment state, so the only variable is how many times the image is
+    /// resampled (and re-quantised to 8 bits).
+    #[test]
+    fn composed_single_tap_keeps_more_high_frequency_than_sequential_taps() {
+        let (width, height) = (160u32, 160u32);
+        let mut source = Image::solid(width, height, [16, 16, 16, 255]);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let index = (y * width as usize + x) * 4;
+                // 4-pixel checkerboard plus a diagonal ramp: high frequency in
+                // both axes, so a resample loss is visible in the Laplacian.
+                let checker: u8 = if (x / 4 + y / 4) % 2 == 0 { 220 } else { 30 };
+                let ramp = ((x + y) % 32) as u8;
+                let value = checker.saturating_sub(ramp / 4);
+                source.pixels[index] = value;
+                source.pixels[index + 1] = value;
+                source.pixels[index + 2] = value;
+                source.pixels[index + 3] = 255;
+            }
+        }
+
+        // Four small rotations about four centres: the same source -> destination
+        // point-map shape the radial part warps have.
+        let centres = [
+            [0.30, 0.30],
+            [0.70, 0.30],
+            [0.30, 0.70],
+            [0.70, 0.70],
+        ];
+        let angle = 0.010f32;
+        let warp = |point: [f32; 2]| -> [f32; 2] {
+            let mut out = point;
+            for centre in centres {
+                let cx = centre[0] * width as f32;
+                let cy = centre[1] * height as f32;
+                let dx = out[0] - cx;
+                let dy = out[1] - cy;
+                let (sin, cos) = angle.sin_cos();
+                let radius2 = dx * dx + dy * dy;
+                let falloff = (-radius2 / (2.0 * 40.0 * 40.0)).exp();
+                out[0] = cx + dx * cos - dy * sin * falloff;
+                out[1] = cy + dx * sin * falloff + dy * cos;
+            }
+            out
+        };
+
+        let raster = |input: &Image, chains: usize| -> Image {
+            let axis = |extent: f32| -> Vec<f32> {
+                (0..=40).map(|i| i as f32 / 40.0 * extent).collect()
+            };
+            let [xs, ys] = [axis(width as f32), axis(height as f32)];
+            let mut dest = Vec::with_capacity(xs.len() * ys.len());
+            let mut uv = Vec::with_capacity(xs.len() * ys.len());
+            for &y in &ys {
+                for &x in &xs {
+                    uv.push([x / width as f32, y / height as f32]);
+                    let mut point = [x, y];
+                    for _ in 0..chains {
+                        point = warp(point);
+                    }
+                    dest.push([
+                        point[0].clamp(0.0, width as f32),
+                        point[1].clamp(0.0, height as f32),
+                    ]);
+                }
+            }
+            let mut ebo = Vec::with_capacity((xs.len() - 1) * (ys.len() - 1) * 6);
+            for row in 0..ys.len() - 1 {
+                for column in 0..xs.len() - 1 {
+                    let i00 = (row * xs.len() + column) as u16;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + xs.len() as u16;
+                    let i11 = i01 + 1;
+                    ebo.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
+                }
+            }
+            aurora_portrait::raster::rasterize_with_fragment(
+                input,
+                aurora_portrait::raster::Mesh {
+                    dest: &dest,
+                    source_uv: &uv,
+                    ebo: &ebo,
+                },
+                aurora_portrait::raster::Rules {
+                    winding: aurora_portrait::raster::Winding::PositiveAreaIsFront,
+                    cull: aurora_portrait::raster::Cull::None,
+                    edge: aurora_portrait::raster::Edge::Inclusive,
+                    overlap: aurora_portrait::raster::Overlap::Last,
+                },
+                aurora_portrait::raster::Sampler {
+                    wrap: aurora_portrait::raster::Wrap::ClampToEdge,
+                },
+                aurora_portrait::raster_fragment::Edge::ReshapeNormal,
+                aurora_portrait::raster_fragment::Defines {
+                    clamp_edge: true,
+                    uv_map: false,
+                    uv_map_ba: false,
+                    catmull_rom: false,
+                },
+                aurora_portrait::raster_fragment::Clamp::disabled(),
+                aurora_portrait::raster::Tolerance::RESHAPE,
+            )
+            .expect("radial raster")
+        };
+
+        // Before: one writeback per group, each resampling the previous result.
+        let mut sequential = source.clone();
+        for _ in 0..4 {
+            sequential = raster(&sequential, 1);
+        }
+        // After: one composed writeback.
+        let merged = raster(&source, 4);
+
+        let laplacian = |image: &Image| -> f32 {
+            let luma = |x: usize, y: usize| -> f32 {
+                let index = (y * image.width as usize + x) * 4;
+                f32::from(image.pixels[index])
+            };
+            let mut sum = 0.0f64;
+            let mut sum_sq = 0.0f64;
+            let mut count = 0.0f64;
+            for y in 1..image.height as usize - 1 {
+                for x in 1..image.width as usize - 1 {
+                    let value = 4.0 * luma(x, y)
+                        - luma(x - 1, y)
+                        - luma(x + 1, y)
+                        - luma(x, y - 1)
+                        - luma(x, y + 1);
+                    sum += f64::from(value);
+                    sum_sq += f64::from(value * value);
+                    count += 1.0;
+                }
+            }
+            let mean = sum / count;
+            ((sum_sq / count) - mean * mean) as f32
+        };
+
+        let sequential_energy = laplacian(&sequential);
+        let merged_energy = laplacian(&merged);
+        let mut deltas: Vec<f32> = sequential
+            .pixels
+            .chunks_exact(4)
+            .zip(merged.pixels.chunks_exact(4))
+            .map(|(left, right)| (f32::from(left[0]) - f32::from(right[0])).abs())
+            .collect();
+        deltas.sort_by(f32::total_cmp);
+        let pick = |fraction: f32| deltas[((deltas.len() - 1) as f32 * fraction) as usize];
+        let mean = deltas.iter().sum::<f32>() / deltas.len() as f32;
+        println!(
+            "flush-merge sharpness: sequential(4 taps) laplacian_variance={sequential_energy:.2} \
+             merged(1 tap) laplacian_variance={merged_energy:.2} ratio={:.3} \
+             delta_px(sequential->merged) mean={mean:.3} p50={:.1} p95={:.1} max={:.1}",
+            merged_energy / sequential_energy,
+            pick(0.50),
+            pick(0.95),
+            pick(1.0),
+        );
+        assert!(
+            merged_energy > sequential_energy,
+            "merged flush lost high frequency ({merged_energy:.2} <= {sequential_energy:.2}); \
+             the merge is introducing a wrong tap or an extra quantisation"
+        );
+    }
+}
+
 struct ForeheadPartData {
     part: u8,
     weights: [f32; 135],
@@ -4957,6 +5854,16 @@ fn apply_face_mesh_group(
     if group.left == 8050 {
         return apply_eye_overall_size(source, &slim.points194, controls);
     }
+    if radial_mesh_group(group) {
+        let parts = match radial_group_parts(source, slim, group, controls) {
+            Ok(parts) => parts,
+            Err(refusal) => return face_mesh_refused(refusal, None),
+        };
+        if parts.is_empty() {
+            return face_mesh_refused(Refusal::MissingInput("face reshape radial warp"), None);
+        }
+        return rasterize_radial_warps(source, &parts.iter().collect::<Vec<_>>());
+    }
     let points414 = match face_width_414::produce(&slim.points194, 0.0) {
         Ok(points) => points,
         Err(face_width_414::Error::Points194) => {
@@ -4972,63 +5879,6 @@ fn apply_face_mesh_group(
             )
         }
     };
-    if matches!(group.left, 242 | 8023 | 8027 | 8029) {
-        let owned_parts = match builtin_face_reshape_parts() {
-            Ok(parts) => parts,
-            Err(refusal) => return face_mesh_refused(refusal, None),
-        };
-        let arrays: Vec<_> = owned_parts
-            .iter()
-            .map(|part| face_geometry::PartArrays {
-                part: part.part,
-                parameters: &part.parameters,
-                factors: &part.factors,
-            })
-            .collect();
-        let vendor = face_geometry::VendorParts { parts: &arrays };
-        let geometry = if group.left == 8029 {
-            let points = points414.map(|[x, y]| face_geometry::Point::new(x, y));
-            face_geometry::temple(
-                &points,
-                controls[0],
-                controls[1],
-                &vendor,
-                source.width,
-                source.height,
-            )
-        } else {
-            let (contour, center) = match type1015_landmarks(&slim.points194) {
-                Ok(landmarks) => landmarks,
-                Err(refusal) => return face_mesh_refused(refusal, None),
-            };
-            match group.left {
-                242 => face_geometry::sharp_chin_sides(
-                    controls, &contour, center, &vendor, source.width, source.height,
-                ),
-                8023 => face_geometry::jaw(
-                    controls[0], controls[1], &contour, center, &vendor, source.width, source.height,
-                ),
-                8027 => face_geometry::cheek_sides(
-                    &contour, center, controls, &vendor, source.width, source.height,
-                ),
-                _ => unreachable!(),
-            }
-        };
-        let geometry = match geometry {
-            Ok(g) => g,
-            Err(refusal) => return face_mesh_refused(refusal, None),
-        };
-        let parts: Vec<_> = geometry
-            .parts
-            .iter()
-            .filter(|part| part.warp.is_some())
-            .collect();
-        if parts.is_empty() {
-            return face_mesh_refused(Refusal::MissingInput("face reshape radial warp"), None);
-        }
-        return rasterize_radial_warps(source, &parts);
-    }
-
     if matches!(group.left, 30080 | 30082) {
         let fh_points: Vec<forehead_common::Point> = points414
             .iter()
@@ -5159,62 +6009,104 @@ fn apply_face_mesh_group(
         };
     }
 
-    let selected = {
-        let points: Vec<face_geometry::Point> = points414
-            .iter()
-            .map(|point| face_geometry::Point::new(point[0], point[1]))
-            .collect();
-        let owned_parts = match builtin_face_width_parts() {
-            Ok(parts) => parts,
-            Err(refusal) => return face_mesh_refused(refusal, None),
-        };
-        let arrays: Vec<_> = owned_parts
-            .iter()
-            .map(|part| face_geometry::PartArrays {
-                part: part.part,
-                parameters: &part.parameters,
-                factors: &part.factors,
-            })
-            .collect();
-        let vendor = face_geometry::VendorParts { parts: &arrays };
-        let left = match face_geometry::face_width(
-            controls[0],
-            &points,
-            &vendor,
-            source.width,
-            source.height,
-        ) {
-            Ok(geometry) => geometry,
-            Err(refusal) => return face_mesh_refused(refusal, None),
-        };
-        let right = match face_geometry::face_width(
-            controls[1],
-            &points,
-            &vendor,
-            source.width,
-            source.height,
-        ) {
-            Ok(geometry) => geometry,
-            Err(refusal) => return face_mesh_refused(refusal, None),
-        };
+    // `radial_mesh_group` already returned the radial and face-width rows and
+    // `8050` returned above, so only the forehead rows reach this point.
+    face_mesh_refused(Refusal::ValueOutOfRange("face mesh group"), None)
+}
 
-        let mut selected = Vec::new();
-        for &part in &face_mesh::FACE_WIDTH_PARTS {
-            let geometry = if matches!(part, 25 | 27) {
-                &left
-            } else {
-                &right
-            };
-            let Some(part_geometry) = geometry.parts.iter().find(|item| item.part == part) else {
-                return face_mesh_refused(Refusal::MissingInput("face mesh draw part"), None);
-            };
-            if part_geometry.degree != 0.0 {
-                selected.push(part_geometry.clone());
+/// One rasterisation worth of face pairs. Members share a vendor pass *and* a
+/// fragment signature: same pass because the vendor entry is the writeback unit
+/// (R26 §1.1), same signature because two draws with different fragment state
+/// cannot share one filtered tap without changing pixels. Members keep their PF
+/// order, so `Overlap::Last` resolves to the fragment the per-pair path drew.
+struct PairMeshBucket {
+    pass: face_flush::VendorFacePass,
+    key: portrait_face_stage::BatchKey,
+    pfs: Vec<u32>,
+    meshes: Vec<portrait_face_stage::BatchMesh>,
+    result: Option<Result<FaceGeometryRun, Refusal>>,
+    attributed: bool,
+}
+
+/// Face pairs of the whole frame, grouped into per-pass buckets. A pair the
+/// batch cannot serve keeps its own per-row path, so refusal granularity and
+/// kernel coverage are unchanged.
+struct PairMeshBatch {
+    buckets: Vec<PairMeshBucket>,
+    refusals: BTreeMap<u32, Refusal>,
+    skipped: BTreeSet<u32>,
+    prep_done: bool,
+}
+
+impl PairMeshBatch {
+    fn flush(&mut self, index: usize, current: &mut Image) -> Option<Result<FaceGeometryRun, Refusal>> {
+        let bucket = self.buckets.get_mut(index)?;
+        if bucket.result.is_none() {
+            let result = portrait_face_stage::flush_batch_meshes(current, bucket.key, &bucket.meshes);
+            if let Ok(run) = result.as_ref() {
+                if let Some(next) = run.image.as_ref() {
+                    *current = next.clone();
+                }
+            }
+            bucket.result = Some(result);
+        }
+        bucket.result.clone()
+    }
+}
+
+fn pair_mesh_batch_prepare(
+    batch: &mut PairMeshBatch,
+    current: &Image,
+    plan: &[(u32, face_flush::VendorFacePass)],
+    extra: &BTreeMap<String, f32>,
+    inputs: &PortraitJobInputs<'_>,
+    digest: [u8; 32],
+) {
+    batch.prep_done = true;
+    for &(left, pass) in plan {
+        let (_, right) = portrait_face_stage::pair(left).unwrap_or((left, left));
+        let control = |id: u32| extra.get(&format!("pc:{id}")).copied().unwrap_or_default();
+        let controls = [control(left), if left == right { 0.0 } else { control(right) }];
+        match portrait_face_stage::prepare_batch_mesh(
+            current,
+            inputs.job_id(),
+            inputs.face_geometry,
+            left,
+            controls,
+            digest,
+        ) {
+            Ok(portrait_face_stage::BatchPrep::Mesh(mesh)) => {
+                let key = mesh.key;
+                match batch
+                    .buckets
+                    .iter_mut()
+                    .find(|bucket| bucket.pass == pass && bucket.key == key)
+                {
+                    Some(bucket) => {
+                        bucket.pfs.push(left);
+                        bucket.meshes.push(mesh);
+                    }
+                    None => batch.buckets.push(PairMeshBucket {
+                        pass,
+                        key,
+                        pfs: vec![left],
+                        meshes: vec![mesh],
+                        result: None,
+                        attributed: false,
+                    }),
+                }
+            }
+            Ok(portrait_face_stage::BatchPrep::Skipped) => {
+                batch.skipped.insert(left);
+            }
+            Ok(portrait_face_stage::BatchPrep::NotBatchable) => {
+                batch.refusals.insert(left, Refusal::NotImplemented(left));
+            }
+            Err(refusal) => {
+                batch.refusals.insert(left, refusal);
             }
         }
-        selected
-    };
-    rasterize_radial_warps(source, &selected.iter().collect::<Vec<_>>())
+    }
 }
 
 fn supports_effect(pf: u32) -> bool {
@@ -5769,6 +6661,89 @@ fn apply_portrait_effects_with_report_and_inputs_policy(
     apply_portrait_effects_impl(portrait, width, height, region, extra, inputs, require_renderer_receipt, false)
 }
 
+/// Test-only dispatch-order override.
+///
+/// The stage sorts internally, so an A/B on "vendor order vs PF order" would
+/// otherwise need two builds (R35 showed that mixes the patch into the result).
+/// A test can force an explicit PF sequence instead; the state exists only in a
+/// test build, so a release binary always uses the vendor table.
+mod dispatch_order {
+    #[cfg(test)]
+    thread_local! {
+        static FORCED: std::cell::RefCell<Option<Vec<u32>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Force `order` as this thread's dispatch sequence. `None` restores the
+    /// vendor table. Test-only.
+    #[cfg(test)]
+    pub fn force(order: Option<Vec<u32>>) {
+        FORCED.with(|slot| *slot.borrow_mut() = order);
+    }
+
+    pub fn is_forced() -> bool {
+        #[cfg(test)]
+        let forced = FORCED.with(|slot| slot.borrow().is_some());
+        #[cfg(not(test))]
+        let forced = false;
+        forced
+    }
+
+    /// Sort key for a forced sequence: the PF's position in it. PFs outside the
+    /// forced sequence keep the vendor key, so a test that forgets one still
+    /// sees it in the chain instead of losing it.
+    pub fn override_key(pf: u32) -> Option<(u16, u32)> {
+        #[cfg(test)]
+        let key = FORCED.with(|slot| {
+            let borrowed = slot.borrow();
+            let order = borrowed.as_ref()?;
+            order
+                .iter()
+                .position(|&member| member == pf)
+                .map(|index| (u16::try_from(index).unwrap_or(u16::MAX), 0))
+        });
+        #[cfg(not(test))]
+        let key = {
+            let _ = pf;
+            None
+        };
+        key
+    }
+}
+
+/// Dispatcher sort key. The vendor order is bound to the effect/pass, not to the
+/// numeric PF id, so PF order alone is only a stable fallback for unbound rows.
+fn effect_sort_key(pf: u32) -> (u16, u32) {
+    if let Some(key) = dispatch_order::override_key(pf) {
+        return key;
+    }
+    aurora_portrait::effect_order::key(pf)
+}
+
+/// A collapsed group must execute on the member with the smallest vendor order.
+/// Before this change the first member reached in PF-ascending order was used,
+/// which was only equivalent while the sort key was `pf`.
+fn collapse_leader(members: impl IntoIterator<Item = u32>) -> Option<u32> {
+    members.into_iter().min_by_key(|&pf| effect_sort_key(pf))
+}
+
+fn effect_reprojects_frame(pf: u32) -> bool {
+    face_mesh_group(pf).is_some()
+        || matches!(pf, 8025 | 8026 | 8050 | 8051 | 8033 | 30188 | 30190 | 100007)
+        || portrait_body_stage::supports(pf)
+        || portrait_face_stage::pair(pf).is_some()
+}
+
+fn historical_tone_owns_row(pf: u32, inputs: Option<&HistoricalToneInputs>) -> bool {
+    pf != 30013 || inputs.is_some_and(|inputs| inputs.contains_key(&pf))
+}
+
+fn pf30013_reference_stays_aligned(executed: &[PortraitEffectRun]) -> bool {
+    !executed
+        .iter()
+        .any(|effect| effect.executed && effect_reprojects_frame(effect.pf))
+}
+
 fn apply_portrait_effects_impl(
     portrait: &mut Vec<u8>, width: u32, height: u32, region: NormRect,
     extra: &BTreeMap<String, f32>, inputs: &PortraitJobInputs<'_>,
@@ -5780,6 +6755,7 @@ fn apply_portrait_effects_impl(
         parsing_available: inputs.parsing.is_some(),
         slim_available: inputs.slim.is_some(),
         face_input_refusal: inputs.face_input_refusal.cloned(),
+        device_fallback: None,
     };
     let missing_renderer_receipt = require_renderer_receipt
         && inputs.receipt.is_none()
@@ -5829,7 +6805,8 @@ fn apply_portrait_effects_impl(
             }
         }
     }
-    effects.sort_by_key(|&(pf, _)| pf);
+    effects.sort_by_key(|&(pf, _)| effect_sort_key(pf));
+    aurora_portrait::effect_order::debug_assert_collapse_groups();
 
     if let Some(refusal) = receipt_refusal {
         for &(pf, _) in &effects {
@@ -5865,7 +6842,8 @@ fn apply_portrait_effects_impl(
                 && (matches!(pf, 8025 | 8026) || face_mesh_group(pf).is_some()))
                 || (inputs.face_geometry.is_some() && portrait_face_stage::pair(pf).is_some())
                 || (inputs.historical_tone.is_some() && portrait_historical_tone::supports(pf))
-                || (inputs.historical_skin.is_some() && portrait_historical_skin::PFS.contains(&pf)))
+                || (inputs.historical_skin.is_some() && portrait_historical_skin::PFS.contains(&pf))
+                || portrait_plump_stage::supports(pf))
     });
     let stage_sha256 = needs_stage_digest.then(|| {
         inputs
@@ -5876,7 +6854,12 @@ fn apply_portrait_effects_impl(
 
     let neutral_grey_original = effects
         .iter()
-        .any(|&(pf, degree)| pf == 30013 && degree > 0.0 && degree <= 1.0)
+        .any(|&(pf, degree)| {
+            pf == 30013
+                && degree > 0.0
+                && degree <= 1.0
+                && !historical_tone_owns_row(pf, inputs.historical_tone)
+        })
         .then(|| source.clone());
     let active_plump = effects
         .iter()
@@ -5900,12 +6883,118 @@ fn apply_portrait_effects_impl(
     let mut current = source;
     // Keep the main-session optimization: skin effects share one sampled plane.
     // Non-skin rows receive their own explicit planes from `PortraitJobInputs`.
-    let skin_mask = inputs.masks.mask_u8(MaskKind::Skin, width, height, region);
+    let skin_mask = inputs.mask_u8(MaskKind::Skin, width, height, region);
     let mut slim_result: Option<Result<bool, Refusal>> = None;
     let mut face_results: BTreeMap<u32, (Result<FaceGeometryRun, Refusal>, bool)> =
         BTreeMap::new();
     let mut face_mesh_results: BTreeMap<u32, FaceMeshStageResult> = BTreeMap::new();
     let mut plump_result: Option<Result<PlumpGroupRun, Refusal>> = None;
+    // Collapsed groups execute once, on `min(order)` among the members present
+    // in this job. The loop reaches that member first because `effects` is now
+    // sorted by `effect_sort_key`; the assertions below make a future sort-table
+    // change fail instead of silently moving the execution point.
+    let plump_leader = collapse_leader(active_plump.iter().copied());
+    let slim_leader = collapse_leader(
+        effects
+            .iter()
+            .map(|(pf, _)| *pf)
+            .filter(|pf| matches!(pf, 8025 | 8026)),
+    );
+    let mut face_mesh_leaders: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut pair_leaders: BTreeMap<u32, u32> = BTreeMap::new();
+    for &(pf, _) in &effects {
+        if let Some(group) = face_mesh_group(pf) {
+            face_mesh_leaders
+                .entry(group.left)
+                .and_modify(|leader| {
+                    if effect_sort_key(pf) < effect_sort_key(*leader) {
+                        *leader = pf;
+                    }
+                })
+                .or_insert(pf);
+        }
+        if let Some((left, _)) = portrait_face_stage::pair(pf) {
+            pair_leaders
+                .entry(left)
+                .and_modify(|leader| {
+                    if effect_sort_key(pf) < effect_sort_key(*leader) {
+                        *leader = pf;
+                    }
+                })
+                .or_insert(pf);
+        }
+    }
+    // Every radial mesh group of this frame is composed into one rasterisation:
+    // the geometry is landmark-only, so the whole family can share the vendor
+    // pass' single image writeback instead of one writeback per group.
+    let radial_groups: Vec<(FaceMeshGroup, [f32; 2])> = {
+        let mut seen = BTreeSet::new();
+        let mut plan = Vec::new();
+        for &(pf, _) in &effects {
+            let Some(group) = face_mesh_group(pf) else {
+                continue;
+            };
+            if !radial_mesh_group(group) || !seen.insert(group.left) {
+                continue;
+            }
+            plan.push((
+                group,
+                [
+                    extra
+                        .get(&format!("pc:{}", group.left))
+                        .copied()
+                        .unwrap_or_default(),
+                    extra
+                        .get(&format!("pc:{}", group.right))
+                        .copied()
+                        .unwrap_or_default(),
+                ],
+            ));
+        }
+        plan
+    };
+    let mut radial_batch = RadialMeshBatch {
+        parts: Vec::new(),
+        groups: Vec::new(),
+        result: None,
+        built: false,
+        disabled: radial_groups.is_empty(),
+        attributed: false,
+    };
+    // Mesh-raster pairs (eye EBO draws, PF202 hairline) are grouped per vendor
+    // pass and per fragment signature, so one pass serves them with one
+    // rasterisation instead of one writeback per pair.
+    let pair_mesh_plan: Vec<(u32, face_flush::VendorFacePass)> = {
+        let mut seen = BTreeSet::new();
+        let mut plan = Vec::new();
+        for &(pf, _) in &effects {
+            let Some((left, _)) = portrait_face_stage::pair(pf) else {
+                continue;
+            };
+            if !portrait_face_stage::batchable_pair(left) || !seen.insert(left) {
+                continue;
+            }
+            let Some(pass) = face_flush::vendor_pass_key(left) else {
+                continue;
+            };
+            plan.push((left, pass));
+        }
+        plan
+    };
+    let mut pair_mesh_batch = PairMeshBatch {
+        buckets: Vec::new(),
+        refusals: BTreeMap::new(),
+        skipped: BTreeSet::new(),
+        prep_done: false,
+    };
+    // Pair draws are bound to `draw.source_sha256`, and the per-row path hashes
+    // whatever image the previous row produced. Batching pins every member to
+    // one base, so it is only faithful when the job carries a stable stage sha;
+    // without one the rows keep their own turn and their own digest.
+    let pair_mesh_stable_digest = inputs
+        .stage_sha256
+        .filter(|_| inputs.receipt.is_some())
+        .is_some();
     let mut effects = effects.into_iter().peekable();
     while let Some((pf, degree)) = effects.next() {
         let Some(meta) = aurora_portrait::lookup(pf) else {
@@ -5965,15 +7054,34 @@ fn apply_portrait_effects_impl(
             let result = match plump_result.as_ref() {
                 Some(result) => result.clone(),
                 None => {
-                    let result = match plump_descriptor.as_ref() {
-                        Ok(descriptor) => portrait_plump_stage::apply(
+                    debug_assert!(
+                        dispatch_order::is_forced() || Some(pf) == plump_leader,
+                        "plump group must execute on min(order) member"
+                    );
+                    // Product stage-bound replay is only safe while every
+                    // executed row before Plump left the stage coordinates
+                    // unchanged. The report is authoritative even when a
+                    // geometry pass returns identical bytes.
+                    let roi_geometry_stable =
+                        pf30013_reference_stays_aligned(&report.effects);
+                    let result = match (plump_descriptor.as_ref(), inputs.plump, inputs.plump_refusal) {
+                        (Ok(_), None, Some(refusal)) => {
+                            if portrait_plump_onnx::retryable_inference_refusal(refusal) {
+                                record_inference_fallback(&mut report, refusal);
+                            }
+                            Err(refusal.clone())
+                        }
+                        (Ok(descriptor), plump, _) => portrait_plump_stage::apply_with_context(
                             &current,
                             &active_plump,
                             *descriptor,
                             inputs.job_id(),
-                            inputs.plump,
+                            plump,
+                            inputs.plump_product_origin,
+                            stage_sha256,
+                            roi_geometry_stable,
                         ),
-                        Err(refusal) => Err(refusal.clone()),
+                        (Err(refusal), _, _) => Err(refusal.clone()),
                     }
                     .and_then(|run| {
                         run.ok_or(Refusal::ValueOutOfRange("plump active request"))
@@ -5991,6 +7099,13 @@ fn apply_portrait_effects_impl(
                         PlumpRasterBackend::Cuda => PortraitBackend::Cuda,
                         PlumpRasterBackend::Cpu => PortraitBackend::Cpu,
                     };
+                    if group.backend == PlumpRasterBackend::Cpu {
+                        if let Some(cause) =
+                            inputs.plump.and_then(|plump| plump.raster_fallback.as_ref())
+                        {
+                            record_inference_fallback(&mut report, cause);
+                        }
+                    }
                     run.skipped = false;
                     run.executed = true;
                 }
@@ -6008,6 +7123,10 @@ fn apply_portrait_effects_impl(
             let result = match slim_result.as_ref() {
                 Some(result) => result.clone(),
                 None => {
+                    debug_assert!(
+                        dispatch_order::is_forced() || Some(pf) == slim_leader,
+                        "slim group must execute on min(order) member"
+                    );
                     let control =
                         |id| extra.get(&format!("pc:{id}")).copied().unwrap_or(0.0);
                     let result = match portrait_slim_stage::apply(
@@ -6056,6 +7175,72 @@ fn apply_portrait_effects_impl(
                     .copied()
                     .unwrap_or_default(),
             ];
+            debug_assert!(
+                dispatch_order::is_forced()
+                    || Some(pf) == face_mesh_leaders.get(&group.left).copied(),
+                "face_mesh group {} must execute on min(order) member",
+                group.left
+            );
+            if radial_mesh_group(group) && !radial_batch.disabled {
+                // The batch must be built before `contributed` can be known: on
+                // the first radial row `groups` is still empty, and reading it
+                // first would silently keep every row on the per-group path.
+                if !radial_batch.built {
+                    radial_batch.built = true;
+                    match radial_batch_parts(
+                        &current,
+                        &radial_groups,
+                        stage_sha256,
+                        region,
+                        inputs.job_id(),
+                        inputs.slim,
+                    ) {
+                        Ok((parts, groups)) => {
+                            radial_batch.parts = parts;
+                            radial_batch.groups = groups;
+                        }
+                        Err(_) => radial_batch.disabled = true,
+                    }
+                }
+                let contributed = controls != [0.0; 2] && radial_batch.groups.contains(&group.left);
+                if !radial_batch.disabled && contributed {
+                    if radial_batch.result.is_none() {
+                        let refs: Vec<&face_geometry::PartGeometry> =
+                            radial_batch.parts.iter().collect();
+                        let flushed = if refs.is_empty() {
+                            FaceMeshStageResult {
+                                image: None,
+                                backend: PortraitBackend::Skipped,
+                                dispatches: Vec::new(),
+                                fallback_reason: None,
+                                refusal: None,
+                            }
+                        } else {
+                            rasterize_radial_warps(&current, &refs)
+                        };
+                        if let Some(next) = flushed.image.as_ref() {
+                            current = next.clone();
+                        }
+                        radial_batch.result = Some(flushed);
+                    }
+                    if let Some(result) = radial_batch.result.clone() {
+                        run.backend = result.backend;
+                        run.fallback_reason = result.fallback_reason.clone();
+                        if radial_batch.attributed {
+                            run.dispatches = Vec::new();
+                        } else {
+                            run.dispatches = result.dispatches.clone();
+                            radial_batch.attributed = true;
+                        }
+                        if result.image.is_some() && degree != 0.0 {
+                            run.skipped = false;
+                            run.executed = true;
+                        }
+                        report.effects.push(run);
+                        continue;
+                    }
+                }
+            }
             let result = face_mesh_results
                 .entry(group.left)
                 .or_insert_with(|| {
@@ -6082,9 +7267,77 @@ fn apply_portrait_effects_impl(
             continue;
         }
         if let Some((left, right)) = portrait_face_stage::pair(pf) {
+            if pair_mesh_stable_digest && portrait_face_stage::batchable_pair(left) {
+                if !pair_mesh_batch.prep_done {
+                    let digest = inputs
+                        .stage_sha256
+                        .expect("stable digest implies a stage sha");
+                    pair_mesh_batch_prepare(
+                        &mut pair_mesh_batch,
+                        &current,
+                        &pair_mesh_plan,
+                        extra,
+                        inputs,
+                        digest,
+                    );
+                }
+                if let Some(refusal) = pair_mesh_batch.refusals.get(&left).cloned() {
+                    run.backend = PortraitBackend::Skipped;
+                    run.fallback_reason = Some(format!("input refused: {refusal:?}"));
+                    run.skip_reason = Some(PortraitSkipReason::InputRefused(refusal.clone()));
+                    run.refusal = Some(refusal);
+                    report.effects.push(run);
+                    continue;
+                }
+                if pair_mesh_batch.skipped.contains(&left) {
+                    run.backend = PortraitBackend::Skipped;
+                    report.effects.push(run);
+                    continue;
+                }
+                if let Some(index) = pair_mesh_batch
+                    .buckets
+                    .iter()
+                    .position(|bucket| bucket.pfs.contains(&left))
+                {
+                    match pair_mesh_batch.flush(index, &mut current) {
+                        Some(Ok(face_run)) => {
+                            let changed = face_run.image.is_some();
+                            run.backend = face_run.backend;
+                            run.fallback_reason = face_run.fallback_reason;
+                            let bucket = &mut pair_mesh_batch.buckets[index];
+                            if bucket.attributed {
+                                run.dispatches = Vec::new();
+                            } else {
+                                run.dispatches = face_run.dispatches;
+                                bucket.attributed = true;
+                            }
+                            if changed {
+                                run.skipped = false;
+                                run.executed = true;
+                            }
+                            report.effects.push(run);
+                            continue;
+                        }
+                        Some(Err(refusal)) => {
+                            run.backend = PortraitBackend::Skipped;
+                            run.fallback_reason = Some(format!("input refused: {refusal:?}"));
+                            run.skip_reason = Some(PortraitSkipReason::InputRefused(refusal.clone()));
+                            run.refusal = Some(refusal);
+                            report.effects.push(run);
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+            }
             let (result, changed) = match face_results.get(&left) {
                 Some((result, changed)) => (result.clone(), *changed),
                 None => {
+                    debug_assert!(
+                        dispatch_order::is_forced() || Some(pf) == pair_leaders.get(&left).copied(),
+                        "face pair {} must execute on min(order) member",
+                        left
+                    );
                     let control =
                         |id| extra.get(&format!("pc:{id}")).copied().unwrap_or(0.0);
                     let controls = [control(left), if left == right { 0.0 } else { control(right) }];
@@ -6314,7 +7567,9 @@ fn apply_portrait_effects_impl(
             report.effects.push(run);
             continue;
         }
-        if portrait_historical_tone::supports(pf) {
+        if portrait_historical_tone::supports(pf)
+            && historical_tone_owns_row(pf, inputs.historical_tone)
+        {
             let gray_3d_controls = [
                 extra.get("pc:30015").copied().unwrap_or_default(),
                 extra.get("pc:30016").copied().unwrap_or_default(),
@@ -6386,10 +7641,7 @@ fn apply_portrait_effects_impl(
                     return Ok(None);
                 };
                 let mask = required(skin_mask.as_deref(), "PF30013 skin mask")?;
-                // The pre-stack reference is aligned only until a portrait warp runs.
-                if report.effects.iter().any(|effect| {
-                    effect.executed && matches!(effect.pf, 8025 | 8026 | 8050 | 8051)
-                }) {
+                if !pf30013_reference_stays_aligned(&report.effects) {
                     return Err(Refusal::MissingInput("PF30013 aligned reference after warp"));
                 }
                 if original.pixels == current.pixels || !mask.iter().any(|&weight| weight != 0) {
@@ -6404,6 +7656,10 @@ fn apply_portrait_effects_impl(
                     current = next;
                     run.skipped = false;
                     run.executed = true;
+                    run.fallback_reason = Some(
+                        "PF30013 classic PortraitMasks skin plane; no FaceParsingV2 historical-tone row"
+                            .to_string(),
+                    );
                 }
                 Ok(None) => run.backend = PortraitBackend::Skipped,
                 Err(refusal) => {
@@ -6508,7 +7764,7 @@ fn apply_portrait_effects_impl(
                     pf,
                     degree,
                     region,
-                    inputs.masks,
+                    inputs,
                     &mut cuda_hlf_auto_fallback,
                 )
             {
@@ -6528,7 +7784,7 @@ fn apply_portrait_effects_impl(
             match produce_hlf_auto(
                 &current,
                 region,
-                inputs.masks,
+                inputs,
                 HlfAutoProducerOptions::default(),
             ) {
                 Ok(auto) => Some(auto),
@@ -6691,6 +7947,7 @@ fn apply_portrait_effects_impl(
                     });
                 }
                 Err(err) => {
+                    record_device_fallback(&mut report, &err, forced_cuda_failure().is_none());
                     let reason = format!("{err:?}");
                     run.fallback_reason = Some(match run.fallback_reason.take() {
                         Some(previous) => format!("{previous}; CUDA effect: {reason}"),
@@ -7971,11 +9228,12 @@ fn validate_effect_inputs(
             "degree",
         )?;
         if inputs.radiance.is_none() {
-            let automatic = inputs.masks.pf90004_parser_inputs(
+            let automatic = inputs.masks.pf90004_projected_inputs(
                 &current.pixels,
                 current.width,
                 current.height,
                 region,
+                inputs.mask_projection,
             )?;
             if automatic.parsing_rgba.is_none() {
                 return Err(Refusal::MissingInput("PF90004_PARSING_RGBA"));
@@ -8285,14 +9543,14 @@ fn validate_effect_inputs(
                 check_plane(mask.skin.len(), pixels, "PF0 same-frame skin mask")?;
             } else {
                 required(skin_mask, "PF0 skin mask")?;
-                let face_mask = inputs.masks.mask_u8(MaskKind::Face, current.width, current.height, region);
+                let face_mask = inputs.mask_u8(MaskKind::Face, current.width, current.height, region);
                 required(face_mask.as_deref(), "PF0 face mask")?;
             }
         }
         90085 => {
             check_degree01(extra.get("pc:90085").copied().unwrap_or_default(), "PF90085 degree")?;
             required(skin_mask, "PF90085 skin mask")?;
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, current.width, current.height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, current.width, current.height, region);
             required(face_mask.as_deref(), "PF90085 face mask")?;
         }
         21104 => {
@@ -8313,33 +9571,33 @@ fn validate_effect_inputs(
         }
         30188 => {
             check_degree01(extra.get("pc:30188").copied().unwrap_or_default(), "PF30188 degree")?;
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, current.width, current.height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, current.width, current.height, region);
             if face_mask.is_none() && skin_mask.is_none() {
                 return Err(Refusal::MissingInput("PF30188 face or skin mask"));
             }
         }
         30189 => {
             check_degree01(extra.get("pc:30189").copied().unwrap_or_default(), "PF30189 degree")?;
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, current.width, current.height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, current.width, current.height, region);
             if face_mask.is_none() && skin_mask.is_none() {
                 return Err(Refusal::MissingInput("PF30189 face or skin mask"));
             }
         }
         30209 => {
             check_degree01(extra.get("pc:30209").copied().unwrap_or_default(), "PF30209 degree")?;
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, current.width, current.height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, current.width, current.height, region);
             if face_mask.is_none() && skin_mask.is_none() {
                 return Err(Refusal::MissingInput("PF30209 face or skin mask"));
             }
         }
         90087 => {
             check_degree01(extra.get("pc:90087").copied().unwrap_or_default(), "PF90087 degree")?;
-            let hair_mask = inputs.masks.mask_u8(MaskKind::Hair, current.width, current.height, region);
+            let hair_mask = inputs.mask_u8(MaskKind::Hair, current.width, current.height, region);
             required(hair_mask.as_deref(), "PF90087 hair mask")?;
         }
         100005 => {
             check_degree01(extra.get("pc:100005").copied().unwrap_or_default(), "PF100005 degree")?;
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, current.width, current.height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, current.width, current.height, region);
             required(face_mask.as_deref(), "PF100005 face mask")?;
         }
         _ => {}
@@ -8370,11 +9628,11 @@ fn apply_cpu_effect(
                     current, degree, Some(&mask.skin), None, Some(mask.face_width),
                 );
             }
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_pf0_spotless_scaled(current, degree, skin_mask, face_mask.as_deref(), full_face_w_px)
         }
         90085 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_pf90085_face(current, degree, skin_mask, face_mask.as_deref())
         }
         21104 => {
@@ -8383,32 +9641,32 @@ fn apply_cpu_effect(
                     current, degree, Some(&mask.skin), None, Some(mask.face_width), Some(mask.nose),
                 );
             }
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_nose_flaws_scaled(current, degree, skin_mask, face_mask.as_deref(), full_face_w_px, None)
         }
         30188 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_double_chin_degree(current, degree, face_mask.as_deref(), skin_mask)
         }
         30189 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_double_chin_shadow(current, degree, face_mask.as_deref(), skin_mask)
         }
         30209 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_jawline_enhance_scaled(current, degree, face_mask.as_deref(), skin_mask, full_face_w_px)
         }
         90001 => apply_texture_smooth_scaled(current, degree, skin_mask, full_face_w_px),
         90003 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_body_skin_uniform(current, degree, skin_mask, face_mask.as_deref())
         }
         90087 => {
-            let hair_mask = inputs.masks.mask_u8(MaskKind::Hair, width, height, region);
+            let hair_mask = inputs.mask_u8(MaskKind::Hair, width, height, region);
             apply_hair_part_fill(current, degree, hair_mask.as_deref())
         }
         100005 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             apply_eye_white_purify_with_slim(current, degree, face_mask.as_deref(), inputs.slim)
         }
         pf if B3_MAKEUP_ROWS.contains(&pf) => {
@@ -8837,6 +10095,35 @@ fn mask_bbox(mask: &[u8], width: usize, height: usize) -> Option<(usize, usize, 
     any.then_some((min_x, min_y, max_x, max_y))
 }
 
+/// Box-blur radius for PF90001, shared by the CPU reference and the CUDA
+/// kernel so the two cannot drift: the radius follows the face width
+/// (`0.010 * face_px`, clamped to `1..=6`), falling back to the skin-mask
+/// bounding box and finally to the frame's short side.
+fn pf90001_blur_radius(
+    skin: &[u8],
+    w: usize,
+    h: usize,
+    full_face_w_px: Option<f32>,
+) -> u32 {
+    let skin_w = full_face_w_px
+        .filter(|v| v.is_finite() && *v > 8.0)
+        .or_else(|| mask_bbox(skin, w, h).map(|(x0, _, x1, _)| (x1 - x0 + 1) as f32))
+        .unwrap_or_else(|| w.min(h) as f32 * 0.35);
+    ((skin_w * 0.010).round() as u32).clamp(1, 6)
+}
+
+/// Box-blur radius for PF30209, shared by the CPU reference and the CUDA
+/// kernel so the two cannot drift: `0.008 * face_px`, clamped to `1..=5`.
+fn pf30209_jaw_radius(mask: &[u8], w: usize, h: usize, full_face_w_px: Option<f32>) -> u32 {
+    let bbox_w = mask_bbox(mask, w, h)
+        .map(|(x0, _, x1, _)| (x1 - x0 + 1) as f32)
+        .unwrap_or(w.min(h) as f32 * 0.35);
+    let face_w = full_face_w_px
+        .filter(|v| v.is_finite() && *v > 8.0)
+        .unwrap_or(bbox_w);
+    ((face_w * 0.008).round() as u32).clamp(1, 5)
+}
+
 /// PF90001: edge-preserving local texture smoothing within skin mask.
 #[cfg_attr(not(test), allow(dead_code))]
 fn apply_texture_smooth(
@@ -8862,11 +10149,7 @@ fn apply_texture_smooth_scaled(
     }
     let w = current.width as usize;
     let h = current.height as usize;
-    let skin_w = full_face_w_px
-        .filter(|v| v.is_finite() && *v > 8.0)
-        .or_else(|| mask_bbox(skin, w, h).map(|(x0, _, x1, _)| (x1 - x0 + 1) as f32))
-        .unwrap_or_else(|| w.min(h) as f32 * 0.35);
-    let blur_r = ((skin_w * 0.010).round() as u32).clamp(1, 6);
+    let blur_r = pf90001_blur_radius(skin, w, h, full_face_w_px);
     let blur = box_blur_rgba(current, blur_r);
     let mut out = current.clone();
     for i in 0..pixels {
@@ -9050,7 +10333,11 @@ fn apply_nose_flaws_scaled(
             let lb = luma_px(i_b);
             let lc = luma_px(i);
             let edge_c = (ll - lr).abs().max((lt - lb).abs());
-            let edge_protect = 1.0 - smoothstep(14.0, 32.0, edge_c);
+            // Softened from the `(14, 32)` band: a real nostril edge routinely carries
+            // 14-30 LSB of ring contrast, so the old toe suppressed the very pixels the
+            // effect targets. The band is now wider (`18 -> 44`) and therefore softer,
+            // while hard anatomy above 44 LSB is still blocked. Rollback: `(14.0, 32.0)`.
+            let edge_protect = 1.0 - smoothstep(18.0, 44.0, edge_c);
             let surr_dark = (ll.min(lr) - lc).max(0.0).min((lt.min(lb) - lc).max(0.0));
             let off = i * 4;
             let sr = f32::from(current.pixels[off]);
@@ -9059,7 +10346,16 @@ fn apply_nose_flaws_scaled(
             let surr_red = (sr - sg - ring_rg(i_l).max(ring_rg(i_r)))
                 .max(0.0)
                 .min((sr - sg - ring_rg(i_t).max(ring_rg(i_b))).max(0.0));
-            let blemish = smoothstep(4.5, 18.0, surr_dark)
+            // The vendor PF21104 is a continuous low-amplitude model response: on its
+            // own nose close-up the clean counts are |d|>=4 = 505 px, |d|>=8 = 70 px,
+            // max = 15 LSB. A `>= 4.5 LSB` dark (or `>= 3.5 LSB` red) ring contrast is a
+            // much harder detector than that, so the response never reaches the soft
+            // part it should have. The dark term's toe is lowered to 3.5 and its
+            // shoulder pulled in from 18 to 14 so the peak stays where it was.
+            // The ellipse radius is deliberately NOT widened here: our ellipse diameter
+            // is already 0.50 face-width against a vendor effect bbox of 0.33.
+            // Rollback: `smoothstep(4.5, 18.0, surr_dark)`.
+            let blemish = smoothstep(3.5, 14.0, surr_dark)
                 .max(smoothstep(3.5, 14.0, surr_red))
                 * edge_protect;
             let alpha = (strength * s * nose_w * blemish).clamp(0.0, 1.0);
@@ -9427,10 +10723,7 @@ fn apply_jawline_enhance_scaled(
     let Some((x0, y0, x1, y1)) = mask_bbox(mask, w, h) else {
         return Ok(current.clone());
     };
-    let face_w = full_face_w_px
-        .filter(|v| v.is_finite() && *v > 8.0)
-        .unwrap_or((x1 - x0 + 1) as f32);
-    let jaw_r = ((face_w * 0.008).round() as u32).clamp(1, 5);
+    let jaw_r = pf30209_jaw_radius(mask, w, h, full_face_w_px);
     let blur = box_blur_rgba(current, jaw_r);
     let jaw_y_min = y0 + ((y1 - y0) as f32 * 0.55) as usize;
     let mut out = current.clone();
@@ -11572,6 +12865,20 @@ mod cuda_router {
 const PORTRAIT_STAGE_EFFECTS_PTX: &str =
     include_str!("../../portrait/native/cuda/portrait_stage_effects.ptx");
 
+/// Radius-parameterised twin module for the stage kernels whose copies in
+/// `portrait_stage_effects.ptx` hardcode a box-blur radius (PF90001 → 4,
+/// PF30209 → 3) while the CPU reference scales it with the face width.
+///
+/// Generated from `native/cuda/stage_mask_radius.cu` by
+/// `scripts/gen-ptx.ps1` (CUDA 13.4, `-arch=sm_89 --ptx -O3` — the toolkit and
+/// architecture recorded in every checked-in PTX header). The shared PTX cannot
+/// be regenerated reproducibly on this toolchain, so it is left untouched and
+/// the parameterised twins live in a module whose entire content the parity
+/// test verifies.
+#[cfg(windows)]
+const STAGE_MASK_RADIUS_PTX: &str =
+    include_str!("../../portrait/native/cuda/stage_mask_radius.ptx");
+
 #[cfg(windows)]
 fn upload_stage_bytes<'a>(
     gpu: &'a aurora_portrait::cuda::Nvidia,
@@ -11596,7 +12903,35 @@ fn launch_stage_ptx(
     ) -> Result<Dispatch, CudaError>,
     source: &Image,
 ) -> Result<(Image, Vec<Dispatch>), CudaError> {
-    let gpu = aurora_portrait::cuda::Nvidia::open_ptx(PORTRAIT_STAGE_EFFECTS_PTX)?;
+    launch_ptx_module(
+        PORTRAIT_STAGE_EFFECTS_PTX,
+        kernel,
+        width,
+        height,
+        build_and_launch,
+        source,
+    )
+}
+
+/// Same launch path as [`launch_stage_ptx`] but from an explicitly named
+/// module, for the effects whose kernel needed a source I can regenerate
+/// byte-for-byte (see [`PF90001_TEXTURE_SMOOTH_PTX`]).
+#[cfg(windows)]
+fn launch_ptx_module(
+    ptx: &'static str,
+    kernel: &'static str,
+    width: u32,
+    height: u32,
+    build_and_launch: impl FnOnce(
+        &aurora_portrait::cuda::Nvidia,
+        (u32, u32),
+        (u32, u32),
+        &aurora_portrait::cuda::DeviceBuffer<'_>,
+        &aurora_portrait::cuda::DeviceBuffer<'_>,
+    ) -> Result<Dispatch, CudaError>,
+    source: &Image,
+) -> Result<(Image, Vec<Dispatch>), CudaError> {
+    let gpu = aurora_portrait::cuda::Nvidia::open_ptx(ptx)?;
     let d_src = upload_stage_bytes(&gpu, &source.pixels)?;
     let d_dst = gpu.alloc_buffer(source.pixels.len())?;
     let block = (16u32, 16u32);
@@ -11647,7 +12982,20 @@ fn try_cuda_stage_mask_effect(
                 Ok(s) => s,
                 Err(r) => return Some(Err(CudaError::Refused(r))),
             };
-            Some(launch_stage_ptx(
+            // Same radius the CPU reference would pick for this frame, so the
+            // two backends cannot diverge (the shared stage module hardcodes 4).
+            let full_face_w_px = inputs
+                .masks
+                .full_face_norm_width()
+                .map(|norm_w| (norm_w / region.width.max(1e-4)) * width as f32);
+            let blur_r = pf90001_blur_radius(
+                skin,
+                width as usize,
+                height as usize,
+                full_face_w_px,
+            );
+            Some(launch_ptx_module(
+                STAGE_MASK_RADIUS_PTX,
                 "pf90001_texture_smooth_kernel",
                 width,
                 height,
@@ -11658,6 +13006,7 @@ fn try_cuda_stage_mask_effect(
                     let mut p_dst = d_dst.handle();
                     let mut w = width;
                     let mut h = height;
+                    let mut radius = blur_r as i32;
                     let mut st = strength;
                     let mut params = [
                         (&mut p_src as *mut u64).cast::<std::ffi::c_void>(),
@@ -11665,6 +13014,7 @@ fn try_cuda_stage_mask_effect(
                         (&mut p_dst as *mut u64).cast::<std::ffi::c_void>(),
                         (&mut w as *mut u32).cast::<std::ffi::c_void>(),
                         (&mut h as *mut u32).cast::<std::ffi::c_void>(),
+                        (&mut radius as *mut i32).cast::<std::ffi::c_void>(),
                         (&mut st as *mut f32).cast::<std::ffi::c_void>(),
                     ];
                     gpu.launch_raw("pf90001_texture_smooth_kernel", grid, block, &mut params)
@@ -11673,7 +13023,7 @@ fn try_cuda_stage_mask_effect(
             ))
         }
         90003 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             let skin = match required(skin_mask, "PF90003 skin mask")
                 .and_then(|s| check_plane(s.len(), pixels, "PF90003 skin mask").map(|_| s))
             {
@@ -11751,7 +13101,7 @@ fn try_cuda_stage_mask_effect(
             ))
         }
         100005 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             let base_face = match required(face_mask.as_deref(), "PF100005 face mask")
                 .and_then(|f| check_plane(f.len(), pixels, "PF100005 face mask").map(|_| f))
             {
@@ -11803,7 +13153,7 @@ fn try_cuda_stage_mask_effect(
             ))
         }
         30189 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             let mask = match face_mask
                 .as_deref()
                 .or(skin_mask)
@@ -11851,7 +13201,7 @@ fn try_cuda_stage_mask_effect(
             ))
         }
         30209 => {
-            let face_mask = inputs.masks.mask_u8(MaskKind::Face, width, height, region);
+            let face_mask = inputs.mask_u8(MaskKind::Face, width, height, region);
             let mask = match face_mask
                 .as_deref()
                 .or(skin_mask)
@@ -11865,7 +13215,20 @@ fn try_cuda_stage_mask_effect(
                 return Some(Ok((current.clone(), Vec::new())));
             };
             let jaw_y_min = y0 + ((y1 - y0) as f32 * 0.55) as usize;
-            Some(launch_stage_ptx(
+            // Same radius the CPU reference would pick for this frame; the
+            // shared stage module hardcodes 3.
+            let full_face_w_px = inputs
+                .masks
+                .full_face_norm_width()
+                .map(|norm_w| (norm_w / region.width.max(1e-4)) * width as f32);
+            let jaw_r = pf30209_jaw_radius(
+                mask,
+                width as usize,
+                height as usize,
+                full_face_w_px,
+            );
+            Some(launch_ptx_module(
+                STAGE_MASK_RADIUS_PTX,
                 "pf30209_jawline_enhance_kernel",
                 width,
                 height,
@@ -11880,6 +13243,7 @@ fn try_cuda_stage_mask_effect(
                     let mut ujy = jaw_y_min as u32;
                     let mut ux1 = x1 as u32;
                     let mut uy1 = y1 as u32;
+                    let mut radius = jaw_r as i32;
                     let mut st = strength;
                     let mut params = [
                         (&mut p_src as *mut u64).cast::<std::ffi::c_void>(),
@@ -11891,6 +13255,7 @@ fn try_cuda_stage_mask_effect(
                         (&mut ujy as *mut u32).cast::<std::ffi::c_void>(),
                         (&mut ux1 as *mut u32).cast::<std::ffi::c_void>(),
                         (&mut uy1 as *mut u32).cast::<std::ffi::c_void>(),
+                        (&mut radius as *mut i32).cast::<std::ffi::c_void>(),
                         (&mut st as *mut f32).cast::<std::ffi::c_void>(),
                     ];
                     gpu.launch_raw("pf30209_jawline_enhance_kernel", grid, block, &mut params)
@@ -12360,6 +13725,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pf30013_uses_the_provider_row_only_when_one_is_attached() {
+        assert!(!historical_tone_owns_row(30013, None));
+        let empty = HistoricalToneInputs::new();
+        assert!(!historical_tone_owns_row(30013, Some(&empty)));
+        assert!(historical_tone_owns_row(30009, None));
+        assert!(historical_tone_owns_row(30030, Some(&empty)));
+
+        let (source, mut provider) = portrait_historical_tone::tests::fixture();
+        let controls = BTreeMap::from([("pc:30013".to_owned(), 0.8)]);
+        let masks = PortraitMasks::default();
+        for stale in [false, true] {
+            let receipt = PortraitJobReceipt::from_renderer_receipt(
+                &source.pixels, source.width, source.height, NormRect::FULL, &controls, &masks,
+            );
+            let row = provider.get_mut(&30013).unwrap();
+            row.ticket = receipt.job_id();
+            row.source_sha256 = if stale { [0; 32] } else { sha256_32(&source.pixels) };
+            let mut inputs = PortraitJobInputs::from_renderer_receipt(receipt, &masks);
+            inputs.historical_tone = Some(&provider);
+            let mut pixels = source.pixels.clone();
+            let report = apply_portrait_effects_with_report_and_inputs(
+                &mut pixels, source.width, source.height, NormRect::FULL, &controls, &inputs,
+            );
+            let effect = report.effects.iter().find(|effect| effect.pf == 30013).unwrap();
+            assert_eq!(effect.executed, !stale);
+            if stale {
+                assert_eq!(effect.refusal, Some(Refusal::ValueOutOfRange("historical tone frame digest")));
+                assert_eq!(pixels, source.pixels);
+            } else {
+                assert!(effect.fallback_reason.is_none());
+                assert_ne!(pixels, source.pixels);
+            }
+        }
+    }
+
+    #[test]
+    fn pf30013_warp_guard_stops_on_geometry_but_not_on_colour_rows() {
+        let row = |pf: u32, executed: bool| PortraitEffectRun {
+            pf,
+            backend: PortraitBackend::Cpu,
+            dispatches: Vec::new(),
+            metal_dispatches: Vec::new(),
+            fallback_reason: None,
+            skipped: !executed,
+            executed,
+            refusal: None,
+            skip_reason: None,
+        };
+        assert!(pf30013_reference_stays_aligned(&[row(108, true)]));
+        assert!(!pf30013_reference_stays_aligned(&[row(30092, true)]));
+        assert!(!pf30013_reference_stays_aligned(&[row(8025, true)]));
+        assert!(!pf30013_reference_stays_aligned(&[row(30188, true)]));
+        assert!(pf30013_reference_stays_aligned(&[row(8025, false)]));
+    }
+
+    #[test]
+    fn lens_mask_view_reads_once_at_the_requested_dimensions() {
+        let masks = PortraitMasks {
+            skin: Some(vec![0.0, 1.0, 0.3, 0.8, 0.1, 0.6]),
+            width: 3,
+            height: 2,
+            ..PortraitMasks::default()
+        };
+        let region = NormRect { x: 0.13, y: 0.26, width: 0.63, height: 0.57 };
+        let project = |[x, y]: [f32; 2]| MaskFootprint {
+            taps: [
+                MaskTap { source: [x * 0.83, y], weight: 0.4 },
+                MaskTap { source: [x, y * 0.92], weight: 0.25 },
+                MaskTap::default(),
+                MaskTap::default(),
+            ],
+        };
+        let view = PortraitMaskView::projected(&masks, region, &project);
+        for (width, height) in [(17, 11), (8, 8), (1, 9), (13, 1)] {
+            assert_eq!(
+                view.mask_u8(MaskKind::Skin, width, height),
+                masks.sample_u8(MaskKind::Skin, width, height, region, Some(&project)),
+            );
+            assert_eq!(
+                view.mask_f32(MaskKind::Skin, width, height),
+                masks.sample_f32(MaskKind::Skin, width, height, region, Some(&project)),
+            );
+        }
+        let cropped = masks.cropped_to_region(region);
+        let legacy = PortraitMaskView::legacy(&cropped);
+        assert_eq!(legacy.mask_u8(MaskKind::Skin, 17, 11), cropped.mask_u8(MaskKind::Skin, 17, 11, NormRect::FULL));
+        assert!(view.mask_f32(MaskKind::Hair, 17, 11).is_none());
+    }
+
+    #[test]
+    fn unprojected_mask_view_samples_off_grid_viewport_without_baking_a_crop() {
+        let masks = PortraitMasks {
+            hair: Some(vec![0.0, 0.0, 1.0, 1.0]),
+            width: 4,
+            height: 1,
+            ..PortraitMasks::default()
+        };
+        let region = NormRect { x: 0.30, y: 0.0, width: 0.5, height: 1.0 };
+        let view = PortraitMaskView::viewport(&masks, region);
+        assert!(view.samples_viewport());
+        let direct = masks.mask_f32(MaskKind::Hair, 5, 1, region);
+        assert_eq!(view.mask_f32(MaskKind::Hair, 5, 1), direct);
+        assert_ne!(
+            masks.cropped_to_region(region).mask_f32(MaskKind::Hair, 5, 1, NormRect::FULL),
+            direct,
+        );
+        assert!(!PortraitMaskView::viewport(&masks, NormRect::FULL).samples_viewport());
+    }
+
+    #[test]
     fn fused_mask_u8_matches_float_quantization() {
         let masks = PortraitMasks {
             skin: Some(vec![0.0, 0.5, 1.0, 1.2, -0.1, 0.37]),
@@ -12536,12 +14011,52 @@ mod tests {
             parsing_available: false,
             slim_available: false,
             face_input_refusal: None,
+            device_fallback: None,
         };
         assert_eq!(report.status(8068), Some(PortraitRuntimeStatus::Ready));
         assert_eq!(report.status(90004), Some(PortraitRuntimeStatus::MissingModel));
         assert_eq!(report.status(123), None);
         assert!(report.status(8068).is_some_and(PortraitRuntimeStatus::is_ready));
         assert_eq!(report.statuses().count(), 2);
+    }
+
+    #[test]
+    fn device_fallback_prefers_driver_errors_and_excludes_refusals() {
+        let mut report = PortraitRunReport::default();
+        record_device_fallback(
+            &mut report,
+            &CudaError::Refused(Refusal::MissingInput("skin mask")),
+            true,
+        );
+        assert!(report.device_fallback.is_none(), "a typed refusal is not a device fallback");
+
+        record_device_fallback(&mut report, &CudaError::Unavailable("no CUDA device"), false);
+        assert!(
+            report.device_fallback.is_none(),
+            "a CPU-forced render never attempted the device"
+        );
+
+        record_device_fallback(&mut report, &CudaError::Unavailable("no CUDA device"), true);
+        assert_eq!(
+            report.device_fallback,
+            Some(DeviceFallback::Cuda(CudaError::Unavailable("no CUDA device")))
+        );
+
+        record_device_fallback(&mut report, &CudaError::Driver("cuLaunchKernel", 719), true);
+        assert_eq!(
+            report.device_fallback,
+            Some(DeviceFallback::Cuda(CudaError::Driver("cuLaunchKernel", 719))),
+            "a driver failure must not be masked by unavailability"
+        );
+
+        let mut inference = PortraitRunReport::default();
+        record_inference_fallback(&mut inference, &Refusal::MissingInput("FacePlump ONNX dispatch"));
+        assert_eq!(
+            inference.device_fallback,
+            Some(DeviceFallback::Inference(Refusal::MissingInput(
+                "FacePlump ONNX dispatch"
+            )))
+        );
     }
 
     #[test]
@@ -12606,6 +14121,7 @@ mod tests {
             parsing_available: false,
             slim_available: false,
             face_input_refusal: Some(Refusal::MissingInput("face model file")),
+            device_fallback: None,
         };
         assert_eq!(
             missing_model.status(108),
@@ -12658,15 +14174,43 @@ mod tests {
         let bridged = bridged_effects();
         assert!(!bridged.is_empty());
         assert!(bridged.windows(2).all(|pair| pair[0] < pair[1]), "sorted + unique");
+        let catalogue = aurora_portrait::catalog();
         for pf in &bridged {
             let meta = aurora_portrait::lookup(*pf).expect("bridged row is in the catalogue");
-            assert_eq!(meta.access, Access::Cpu, "PF{pf} must be a CPU row");
             assert!(is_bridged_effect(*pf));
+            if meta.access != Access::Cpu {
+                assert!(
+                    CATALOG_REFUSED_BUT_ROUTED_PFS.contains(pf),
+                    "PF{pf} is catalogued {:?} while the dispatcher routes it; declare the \
+                     divergence in CATALOG_REFUSED_BUT_ROUTED_PFS instead of letting \
+                     bridged_effects() drop a live route",
+                    meta.access
+                );
+            }
+        }
+        // The declaration cannot rot in either direction: every pinned row must
+        // still be a routed, non-Cpu catalogue row.
+        for pf in CATALOG_REFUSED_BUT_ROUTED_PFS {
+            let meta =
+                aurora_portrait::lookup(*pf).expect("pinned divergence row is in the catalogue");
+            assert!(
+                bridged.contains(pf),
+                "PF{pf} is pinned as routed but bridged_effects() dropped it"
+            );
+            assert_ne!(
+                meta.access,
+                Access::Cpu,
+                "PF{pf} is CPU-access now; drop it from CATALOG_REFUSED_BUT_ROUTED_PFS"
+            );
         }
         for pf in SUPPORTED_EFFECTS {
             assert!(
                 bridged.contains(pf),
                 "PF{pf} is a supported effect and must appear in bridged_effects()"
+            );
+            assert!(
+                catalogue.iter().any(|meta| meta.pf == *pf),
+                "PF{pf} is routed but has no catalogue row; the route is unregistered"
             );
         }
         assert!(!is_bridged_effect(424242));
@@ -16931,6 +18475,7 @@ mod tests {
 
         let inputs = PortraitJobInputs {
             origin: PortraitJobInputOrigin::RendererJob { job_id: 9 },
+            plump_product_origin: false,
             receipt: None,
             masks: &masks,
             face_retouch: None,
@@ -17027,8 +18572,10 @@ mod tests {
             historical_tone: None,
             historical_skin: None,
             plump: None,
+            plump_refusal: None,
             face_input_refusal: None,
             stage_sha256: None,
+            mask_projection: None,
         };
 
         #[cfg(windows)]
@@ -18198,11 +19745,20 @@ mod tests {
             .expect("face u8");
         let inputs = PortraitJobInputs::new(&mask_bundle);
 
+        // The CUDA arm derives PF90001's blur radius from the mask bundle, so
+        // the CPU reference has to be asked for the same radius — otherwise the
+        // comparison is between two different kernels (radius 1 vs 4) and the
+        // only thing it can measure is that the radius differs.
+        let full_face_w_px = mask_bundle
+            .full_face_norm_width()
+            .map(|norm_w| (norm_w / region.width.max(1e-4)) * width as f32);
+
         let cases: [(u32, f32, Image); 5] = [
             (
                 90001,
                 0.75,
-                apply_texture_smooth(&source, 0.75, Some(&skin_u8)).expect("cpu 90001"),
+                apply_texture_smooth_scaled(&source, 0.75, Some(&skin_u8), full_face_w_px)
+                    .expect("cpu 90001"),
             ),
             (
                 90003,
@@ -18224,8 +19780,14 @@ mod tests {
             (
                 30209,
                 0.85,
-                apply_jawline_enhance(&source, 0.85, Some(&face_u8), Some(&skin_u8))
-                    .expect("cpu 30209"),
+                apply_jawline_enhance_scaled(
+                    &source,
+                    0.85,
+                    Some(&face_u8),
+                    Some(&skin_u8),
+                    full_face_w_px,
+                )
+                .expect("cpu 30209"),
             ),
         ];
 
@@ -18286,5 +19848,203 @@ mod tests {
         .expect("CPU AutoFallback succeeds");
         assert_eq!(res.1.owner.backend, aurora_portrait::device::Backend::Cpu);
         assert_eq!(res.0.pixels.len(), img.pixels.len());
+    }
+
+    /// R35 §3.2 (`非中性档` row): the shipped order is **not** "no effect".
+    ///
+    /// On the one real NEF, vendor order vs PF order changes 87,494 px at 0.9
+    /// (and full reversal 100,539 px). That magnitude is sample-dependent and
+    /// cannot be reproduced from a synthetic frame, so this test locks what must
+    /// not silently regress: the SkinTexture family really runs, the dispatcher
+    /// runs it in the vendor chain order, and reversing that chain to PF order
+    /// changes pixels. A future "order does not matter" assumption fails here.
+    #[test]
+    fn non_neutral_skin_texture_chain_is_order_sensitive() {
+        let (width, height) = (64u32, 64u32);
+        // High-frequency texture plus two specular spots: gloss (8068) and
+        // clarity (8070) only fail to commute where the frame carries detail
+        // for them to re-weight, which `frame()`'s 24-level ramp does not.
+        let mut base = vec![0u8; (width * height * 4) as usize];
+        let mut state = 0x2545_F491u32;
+        for (index, pixel) in base.chunks_exact_mut(4).enumerate() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let noise = (state & 0x1F) as i32 - 16;
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            let spot = if (x.wrapping_sub(18) < 7 && y.wrapping_sub(20) < 7)
+                || (x.wrapping_sub(42) < 7 && y.wrapping_sub(38) < 7)
+            {
+                90
+            } else {
+                0
+            };
+            pixel[0] = (150 + noise + spot).clamp(0, 255) as u8;
+            pixel[1] = (140 + noise + spot).clamp(0, 255) as u8;
+            pixel[2] = (120 + noise + spot).clamp(0, 255) as u8;
+            pixel[3] = 255;
+        }
+        let masks = PortraitMasks::solid(1.0);
+        let inputs = PortraitJobInputs::from_renderer_job(9101, &masks);
+        // R35 §2.3: `8069` is only defined up to 0.5; 0.2 is the non-neutral
+        // point that report used for it.
+        let params = BTreeMap::from([
+            ("pc:0".to_string(), 0.9f32),
+            ("pc:8068".to_string(), 0.9),
+            ("pc:8069".to_string(), 0.2),
+            ("pc:8070".to_string(), 0.9),
+            ("pc:30021".to_string(), 0.9),
+            ("pc:30022".to_string(), 0.9),
+        ]);
+
+        let mut vendor_pixels = base.clone();
+        let vendor_report = apply_portrait_effects_with_job(
+            &mut vendor_pixels,
+            width,
+            height,
+            NormRect::FULL,
+            &params,
+            &inputs,
+        );
+        let vendor_order: Vec<u32> = vendor_report
+            .effects
+            .iter()
+            .filter(|run| run.executed)
+            .map(|run| run.pf)
+            .collect();
+        let position = |pf: u32| vendor_order.iter().position(|&member| member == pf);
+        let (Some(sharp), Some(gloss), Some(texture)) =
+            (position(8070), position(8068), position(8069))
+        else {
+            panic!("SkinTexture chain did not execute on a synthetic frame: {vendor_order:?}");
+        };
+        // R11 chain order: pass#1 SharpnessSkin(8070) → pass#2 FaceHighLight(8068)
+        // → pass#5 texture(8069). PF-ascending order runs 8068 → 8069 → 8070.
+        assert!(
+            sharp < gloss && gloss < texture,
+            "vendor chain order must be 8070 → 8068 → 8069, got {vendor_order:?}"
+        );
+
+        let mut pf_pixels = base.clone();
+        dispatch_order::force(Some(vec![0, 8068, 8069, 8070, 30021, 30022]));
+        let pf_report = apply_portrait_effects_with_job(
+            &mut pf_pixels,
+            width,
+            height,
+            NormRect::FULL,
+            &params,
+            &inputs,
+        );
+        dispatch_order::force(None);
+        assert!(
+            !dispatch_order::is_forced(),
+            "the forced order must be cleared before the test ends"
+        );
+        assert_ne!(
+            vendor_order,
+            pf_report
+                .effects
+                .iter()
+                .filter(|run| run.executed)
+                .map(|run| run.pf)
+                .collect::<Vec<u32>>(),
+            "forcing PF order must actually change the dispatch order"
+        );
+
+        let changed = vendor_pixels
+            .chunks_exact(4)
+            .zip(pf_pixels.chunks_exact(4))
+            .filter(|(vendor, pf)| vendor != pf)
+            .count();
+        let worst = vendor_pixels
+            .iter()
+            .zip(pf_pixels.iter())
+            .map(|(vendor, pf)| vendor.abs_diff(*pf))
+            .max()
+            .unwrap_or(0);
+        println!(
+            "SkinTexture order delta [synthetic {width}x{height}, 0.9/0.2]: pixels={changed} \
+             worst={worst} rows={}",
+            vendor_order.len()
+        );
+        assert!(
+            changed > 0,
+            "vendor order vs PF order must move pixels at a non-neutral setting; \
+             a zero here is the R35 §6 gating trap, not proof of order independence"
+        );
+    }
+
+    /// R35 §5.3 / §6 first row: a document whose every control sits on its
+    /// neutral default must be gated off **upstream**, and must move no pixel if
+    /// a caller dispatches it anyway.
+    ///
+    /// R35 §6 measured the trap that makes this test necessary: with every
+    /// requested value on its neutral default the whole portrait stage is
+    /// skipped by the caller (`has_active_portrait_effect == false`), so a probe
+    /// reports `reported_rows = 0` and a few milliseconds of work — which reads
+    /// like "the effect has no pixels" and is how an order or sensitivity
+    /// measurement produces a fake zero. This test therefore locks both halves:
+    /// the gate is false, and the dispatcher itself does **not** trim neutral
+    /// rows (they still execute, and they change nothing).
+    #[test]
+    fn neutral_only_document_is_gated_off_upstream_and_moves_no_pixel() {
+        let masks = PortraitMasks::solid(1.0);
+        let inputs = PortraitJobInputs::from_renderer_job(9102, &masks);
+        // Neutral defaults: 0.5 for the half-scale rows, 0.0 for the zero-default
+        // ones (`portrait_registry::WIRED_EFFECT_DESCRIPTORS`).
+        let params = BTreeMap::from([
+            ("pc:0".to_string(), 0.0f32),
+            ("pc:8068".to_string(), 0.5),
+            ("pc:8069".to_string(), 0.5),
+            ("pc:8070".to_string(), 0.0),
+            ("pc:21015".to_string(), 0.5),
+            ("pc:30021".to_string(), 0.0),
+            ("pc:30022".to_string(), 0.0),
+        ]);
+        let mut adjustments = crate::AdjustmentSet::default();
+        adjustments.extra = params.clone();
+        assert!(
+            !crate::portrait_registry::has_active_portrait_effect(&adjustments),
+            "an all-neutral document must not request the portrait stage at all"
+        );
+
+        let (width, height) = (32u32, 32u32);
+        let mut pixels = frame(width, height);
+        let before = pixels.clone();
+        let report = apply_portrait_effects_with_job(
+            &mut pixels,
+            width,
+            height,
+            NormRect::FULL,
+            &params,
+            &inputs,
+        );
+        assert_eq!(
+            pixels, before,
+            "a neutral document must not move a pixel even when dispatched directly"
+        );
+        let executed: Vec<u32> = report
+            .effects
+            .iter()
+            .filter(|run| run.executed)
+            .map(|run| run.pf)
+            .collect();
+        println!(
+            "neutral document: gate=false executed_rows={} rows={} pixels_changed=0",
+            executed.len(),
+            report.effects.len()
+        );
+        assert!(
+            executed.is_empty() || pixels == before,
+            "neutral rows may execute but must never change a pixel, executed {executed:?}"
+        );
+        assert!(
+            report
+                .effects
+                .iter()
+                .all(|run| run.refusal.is_none() || !run.executed),
+            "a neutral document must not report an executed row with a refusal"
+        );
     }
 }

@@ -21,9 +21,9 @@ pub const UNVERIFIED: &str = "未验证";
 /// 嵌入的能力表；重新同步时必须与本目录下的 TSV 完全一致。
 pub const REGISTRY: &str = include_str!("../../../docs/frontend-contract/portrait-capability-registry-20261124.tsv");
 pub const REGISTRY_SOURCE: &str = "03_algorithms/reports/PORTRAIT-CAPABILITY-REGISTRY-20261124.tsv";
-pub const REGISTRY_SHA256: &str = "d64580e1feb1dd9536e7beabe6b81a5dc077fe067bd3c7634af3d6d9bee4a386";
+pub const REGISTRY_SHA256: &str = "7b9bbdf480e29b71a7ec6893315ab66dd35916e657b65c823b607b1859123f48";
 /// 字节数；随文件同步变化的快速哨兵，防止副本与 SHA 记录脱节。
-const REGISTRY_BYTES: usize = 81363;
+const REGISTRY_BYTES: usize = 81372;
 
 /// 七级证据，顺序与能力表一致。索引 4 是 ev5（应用主预览接入）。
 pub const LEVELS: [&str; 7] = [

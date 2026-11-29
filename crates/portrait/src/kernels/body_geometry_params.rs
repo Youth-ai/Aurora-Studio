@@ -298,6 +298,26 @@ pub fn control_curve(pf: u32) -> Option<ControlCurve> {
     })
 }
 
+/// Every decoded `ShoulderWidth` curve for `pf`, in file order.
+///
+/// The vendor table holds two `EffectName` entries on the same PFs 417/418, and
+/// both were decoded: `SHOULDER_WIDTH_NARROW` and `SHOULDER_WIDTH_WIDEN`. Only
+/// the narrow row is reachable through [`control_curve`], because that function
+/// returns a single `ControlCurve` and the narrow row is the compatibility view
+/// existing callers use. The widen constant therefore existed in the module
+/// while being unreachable from any accessor.
+///
+/// This function exposes both rows and nothing else: it selects no default, it
+/// does not decide which row a caller should apply, and it has no caller in the
+/// render path yet. Ordering is the decoded file order, so `[0]` is always the
+/// row [`control_curve`] returns.
+pub fn control_curves(pf: u32) -> Vec<ControlCurve> {
+    match pf {
+        417 | 418 => vec![SHOULDER_WIDTH_NARROW.narrow, SHOULDER_WIDTH_WIDEN.widen],
+        _ => control_curve(pf).into_iter().collect(),
+    }
+}
+
 /// `maxHeadSize` from the decoded effect containing this PF. PF406 is the
 /// `HeadZoom` effect and has no `maxHeadSize` field; it uses
 /// `face_dist_threshold` instead.
@@ -379,5 +399,39 @@ mod tests {
         assert_eq!(SHOULDER_WIDTH_NARROW.radius_scale[0], 1.2000000476837158);
         assert_eq!(SHOULDER_WIDTH_WIDEN.radius_scale[1], 1.3200000524520874);
         assert_eq!(control_curve(417), Some(SHOULDER_WIDTH_NARROW.narrow));
+    }
+
+    #[test]
+    fn control_curves_exposes_both_shoulder_width_rows() {
+        // Decoded file order: the narrow row first, matching `control_curve`.
+        for pf in [417, 418] {
+            let both = control_curves(pf);
+            assert_eq!(both.len(), 2, "PF{pf}");
+            assert_eq!(both[0], SHOULDER_WIDTH_NARROW.narrow, "PF{pf}");
+            assert_eq!(both[1], SHOULDER_WIDTH_WIDEN.widen, "PF{pf}");
+            assert_eq!(Some(both[0]), control_curve(pf), "PF{pf} compatibility view");
+        }
+
+        // Every other row keeps exactly the single curve `control_curve` gives,
+        // so this accessor changes no existing decision.
+        for pf in [400, 401, 403, 404, 405, 406, 407, 408, 410, 411, 412, 413, 414, 415, 416,
+                   30074, 30075, 30094, 30095, 38556] {
+            let single = control_curves(pf);
+            assert_eq!(single.len(), 1, "PF{pf} must stay single-row");
+            assert_eq!(Some(single[0]), control_curve(pf), "PF{pf}");
+        }
+
+        assert!(control_curves(90041).is_empty());
+        assert!(control_curves(999_999).is_empty());
+    }
+
+    #[test]
+    fn right_shoulder_and_swan_neck_keep_their_own_ranges() {
+        // Decoded PoseRefine RightShoulder row (R09 §6.1): [0.0, 0.4].
+        assert_eq!(control_curve(411).unwrap().degrees, [0.0, 0.4, 0.0]);
+        assert_eq!(control_curve(412).unwrap().degrees, [0.0, 0.4, 0.0]);
+        // SwanNeck keeps its own 0.55 row.
+        assert_eq!(control_curve(413).unwrap().degrees, [0.0, 0.55, 0.0]);
+        assert_eq!(control_curve(414).unwrap().degrees, [0.0, 0.55, 0.0]);
     }
 }

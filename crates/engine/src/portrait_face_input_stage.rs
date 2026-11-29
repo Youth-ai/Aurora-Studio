@@ -12,7 +12,7 @@ use aurora_portrait::kernels::face_width_414;
 use aurora_portrait::{Image, Refusal};
 use serde::Deserialize;
 
-use super::{FaceLandmarkProducerInputs, ProducerInputs, SlimProducerInputs};
+use super::{FaceLandmarkProducerInputs, PortraitInferenceFailure, ProducerInputs, SlimProducerInputs};
 use crate::aimask::{Provider, Runtime, Session};
 use crate::face_parsing::{
     FACE_PARSING_V2_AIMODELS_ENV, FACE_PARSING_V2_MODEL_ENV, FACE_PARSING_V2_MODEL_ROOT_ENV,
@@ -50,11 +50,20 @@ const MODEL_OUTPUT_ERROR: &str = "C1 face model output";
 const MODEL_RUNTIME_ERROR: &str = "C1 face model runtime";
 const FACE_INPUT_BACKEND_ENV: &str = "AURORA_FACE_INPUT_BACKEND";
 const FACE_LANDMARK_ERROR: &str = "C1 face landmarks";
+const FACE_LANDMARK_52_MODEL_ERROR: &str = "142->52 face landmark model";
 const FACE_MESH_SCORE_ERROR: &str = "C1 face mesh score";
 const FACE_TEETH_MAPPING_ERROR: &str = "C1 faceParsing 14-class teeth mapping";
 const FACE_PARSING_V2_MODEL_ERROR: &str = "FaceParsingV2 canonical model";
 const FACE_PARSING_V2_ROI_ERROR: &str = "FaceParsingV2 ROI";
 const FACE_PARSING_V2_PRODUCE_ERROR: &str = "FaceParsingV2 canonical producer";
+
+fn face_input_model_refusal(error: &anyhow::Error, otherwise: &'static str) -> Refusal {
+    Refusal::MissingInput(if error.is::<PortraitInferenceFailure>() {
+        MODEL_RUNTIME_ERROR
+    } else {
+        otherwise
+    })
+}
 const FACE_STAGE_TRANSFORM_ERROR: &str = "face input source-to-stage transform";
 
 /// PF-F: bounded same-process bridge between `Source::face_input_image()` and the
@@ -949,7 +958,7 @@ impl FaceInputBundle {
         if requested_pfs.is_empty() {
             return Ok(());
         }
-        let assets = super::discover_plump_onnx_models()?;
+        let asset = super::discover_plump_product_asset()?;
         let mut slots = [0.0f32; 17];
         for (slot_idx, pf) in [
             (0usize, 30_191u32),
@@ -996,7 +1005,7 @@ impl FaceInputBundle {
             landmarks: &self.points414,
             roi,
             plane4: None,
-            asset: &assets[1],
+            asset: &asset,
             channel_map: aurora_portrait::kernels::plump_pipeline::ChannelMap {
                 color: [0, 1, 2],
                 split_mask: 3,
@@ -1076,6 +1085,22 @@ impl FaceInputBundle {
         &self,
         source: &Image,
         masks: Option<&super::PortraitMasks>,
+        extra: &std::collections::BTreeMap<String, f32>,
+        producer: &mut ProducerInputs,
+    ) -> Result<(), Refusal> {
+        self.attach_pixcake_repair_and_eyebag_from_extra_with_view(
+            source,
+            masks.map(super::PortraitMaskView::legacy),
+            extra,
+            producer,
+        )
+    }
+
+    /// `masks` variant of [`Self::attach_pixcake_repair_and_eyebag_from_extra`].
+    pub(crate) fn attach_pixcake_repair_and_eyebag_from_extra_with_view(
+        &self,
+        source: &Image,
+        masks: Option<super::PortraitMaskView<'_>>,
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
@@ -1174,13 +1199,8 @@ impl FaceInputBundle {
                 }
             }
         }
-        let fallback_skin = masks.and_then(|m| {
-            m.mask_u8(
-                super::MaskKind::Skin,
-                source.width,
-                source.height,
-                crate::NormRect::FULL,
-            )
+        let fallback_skin = masks.and_then(|view| {
+            view.mask_u8(super::MaskKind::Skin, source.width, source.height)
         });
         let skin_mask_ref = parsing_skin.as_deref().or(fallback_skin.as_deref());
 
@@ -1249,6 +1269,22 @@ impl FaceInputBundle {
         &self,
         source: &Image,
         masks: Option<&super::PortraitMasks>,
+        extra: &std::collections::BTreeMap<String, f32>,
+        producer: &mut ProducerInputs,
+    ) -> Result<(), Refusal> {
+        self.attach_pixcake_remaining_19_from_extra_with_view(
+            source,
+            masks.map(super::PortraitMaskView::legacy),
+            extra,
+            producer,
+        )
+    }
+
+    /// `masks` variant of [`Self::attach_pixcake_remaining_19_from_extra`].
+    pub(crate) fn attach_pixcake_remaining_19_from_extra_with_view(
+        &self,
+        source: &Image,
+        masks: Option<super::PortraitMaskView<'_>>,
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
@@ -1358,7 +1394,7 @@ impl FaceInputBundle {
         }
 
         let mask_u8 = |kind: super::MaskKind| {
-            masks.and_then(|m| m.mask_u8(kind, source.width, source.height, crate::NormRect::FULL))
+            masks.and_then(|view| view.mask_u8(kind, source.width, source.height))
         };
         let skin_from_masks = mask_u8(super::MaskKind::Skin);
         let body_from_masks = mask_u8(super::MaskKind::Body);
@@ -1676,6 +1712,22 @@ impl FaceInputBundle {
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
+        self.attach_historical_tone_from_extra_with_view(
+            source,
+            masks.map(super::PortraitMaskView::legacy),
+            extra,
+            producer,
+        )
+    }
+
+    /// `masks` variant of [`Self::attach_historical_tone_from_extra`].
+    pub(crate) fn attach_historical_tone_from_extra_with_view(
+        &self,
+        source: &Image,
+        masks: Option<super::PortraitMaskView<'_>>,
+        extra: &std::collections::BTreeMap<String, f32>,
+        producer: &mut ProducerInputs,
+    ) -> Result<(), Refusal> {
         use crate::portrait_historical_tone_provider::{
             build_historical_tone_inputs, HistoricalToneEyeRedVeinsPayload,
             HistoricalToneGray3dPayload, HistoricalToneHairColorPayload,
@@ -1698,11 +1750,9 @@ impl FaceInputBundle {
         let mut rows = Vec::new();
 
         if c30009 != 0.0 {
-            if let Some(hair_mask) = masks.and_then(|m| {
-                m.hair
-                    .as_ref()
-                    .map(|plane| sample_mask_plane(plane, m.width, m.height, source.width, source.height))
-            }) {
+            if let Some(hair_mask) = masks
+                .and_then(|view| sample_view_plane(view, super::MaskKind::Hair, source.width, source.height))
+            {
                 let mut sum = [0.0f64; 3];
                 let mut wsum = 0.0f64;
                 for (i, &w) in hair_mask.iter().enumerate() {
@@ -1883,6 +1933,22 @@ impl FaceInputBundle {
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
+        self.attach_historical_skin_from_extra_with_view(
+            source,
+            masks.map(super::PortraitMaskView::legacy),
+            extra,
+            producer,
+        )
+    }
+
+    /// `masks` variant of [`Self::attach_historical_skin_from_extra`].
+    pub(crate) fn attach_historical_skin_from_extra_with_view(
+        &self,
+        source: &Image,
+        masks: Option<super::PortraitMaskView<'_>>,
+        extra: &std::collections::BTreeMap<String, f32>,
+        producer: &mut ProducerInputs,
+    ) -> Result<(), Refusal> {
         use super::portrait_historical_skin::{
             HistoricalSkinData, HistoricalSkinImmediateInputs, HistoricalSkinImmediateRow,
             HistoricalSkinPass,
@@ -1901,11 +1967,9 @@ impl FaceInputBundle {
         let mut p = parsing.clone();
         p.job_id = self.job_id;
         let pixels = source.pixel_count();
-        let body_mask_f32 = if let Some(body) = masks.and_then(|m| {
-            m.body
-                .as_ref()
-                .map(|plane| sample_mask_plane(plane, m.width, m.height, source.width, source.height))
-        }) {
+        let body_mask_f32 = if let Some(body) = masks
+            .and_then(|view| sample_view_plane(view, super::MaskKind::Body, source.width, source.height))
+        {
             body
         } else {
             return Ok(());
@@ -1994,6 +2058,22 @@ impl FaceInputBundle {
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
+        self.attach_hair_detail_from_extra_with_view(
+            source,
+            masks.map(super::PortraitMaskView::legacy),
+            extra,
+            producer,
+        )
+    }
+
+    /// `masks` variant of [`Self::attach_hair_detail_from_extra`].
+    pub(crate) fn attach_hair_detail_from_extra_with_view(
+        &self,
+        source: &Image,
+        masks: Option<super::PortraitMaskView<'_>>,
+        extra: &std::collections::BTreeMap<String, f32>,
+        producer: &mut ProducerInputs,
+    ) -> Result<(), Refusal> {
         self.validate_ticket(source, Some(self.job_id))?;
         let c90139 = extra.get("pc:90139").copied().unwrap_or(0.0);
         let c90160 = extra.get("pc:90160").copied().unwrap_or(0.0);
@@ -2006,11 +2086,9 @@ impl FaceInputBundle {
         if c90139 <= 0.0 && c90160 <= 0.0 {
             return Ok(());
         }
-        let Some(hair_f32) = masks.and_then(|m| {
-            m.hair
-                .as_ref()
-                .map(|plane| sample_mask_plane(plane, m.width, m.height, source.width, source.height))
-        }) else {
+        let Some(hair_f32) = masks
+            .and_then(|view| sample_view_plane(view, super::MaskKind::Hair, source.width, source.height))
+        else {
             return Ok(());
         };
 
@@ -2218,6 +2296,26 @@ impl FaceInputBundle {
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
+        self.attach_pf90004_from_extra_with_view(
+            source,
+            masks.map(super::PortraitMaskView::legacy),
+            extra,
+            producer,
+        )
+    }
+
+    /// `masks` variant of [`Self::attach_pf90004_from_extra`].
+    ///
+    /// A projected view samples the skin plane on the rendered frame through
+    /// the per-pixel lens footprint; the legacy view keeps the baked
+    /// `pf90004_parser_inputs` statistic unchanged.
+    pub(crate) fn attach_pf90004_from_extra_with_view(
+        &self,
+        source: &Image,
+        masks: Option<super::PortraitMaskView<'_>>,
+        extra: &std::collections::BTreeMap<String, f32>,
+        producer: &mut ProducerInputs,
+    ) -> Result<(), Refusal> {
         self.validate_ticket(source, Some(self.job_id))?;
         let c90004 = extra.get("pc:90004").copied().unwrap_or(0.0);
         if !c90004.is_finite() {
@@ -2335,16 +2433,32 @@ impl FaceInputBundle {
             face_rgba.extend_from_slice(&[fv, fv, p2[i], fv]);
         }
 
-        let (skin_mask, value_mean) = if let Some(auto) = masks.and_then(|m| {
-            m.pf90004_parser_inputs(
-                &source.pixels,
-                source.width,
-                source.height,
-                crate::NormRect::FULL,
-            )
-            .ok()
-        }) {
-            (auto.skin_mask, auto.value_mean)
+        let auto_inputs = masks.and_then(|view| {
+            if view.samples_viewport() {
+                view.mask_u8(super::MaskKind::Skin, source.width, source.height)
+                    .and_then(|skin_mask| {
+                        let value_mean = super::pf90004_value_mean(
+                            &source.pixels,
+                            source.width,
+                            source.height,
+                            &skin_mask,
+                        ).ok()?;
+                        Some((skin_mask, value_mean))
+                    })
+            } else {
+                view.masks()
+                    .pf90004_parser_inputs(
+                        &source.pixels,
+                        source.width,
+                        source.height,
+                        crate::NormRect::FULL,
+                    )
+                    .ok()
+                    .map(|auto| (auto.skin_mask, auto.value_mean))
+            }
+        });
+        let (skin_mask, value_mean) = if let Some(auto) = auto_inputs {
+            auto
         } else {
             let skin = project(&slots[crate::face_parsing::FACE_PARSING_V2_SKIN_CLASS]);
             let skin_mask = if skin.iter().any(|&v| v > 0) {
@@ -2481,11 +2595,15 @@ impl FaceInputBundle {
     pub fn attach_pf108_inputs(
         &self,
         source: &Image,
+        common01: f32,
         bright_ui: f32,
         deyellow_ui: f32,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
         self.validate_ticket(source, Some(self.job_id))?;
+        if !common01.is_finite() || !(0.0..=1.0).contains(&common01) {
+            return Err(Refusal::ValueOutOfRange("PF108 common UI"));
+        }
         if !bright_ui.is_finite()
             || !deyellow_ui.is_finite()
             || !(0.0..=100.0).contains(&bright_ui)
@@ -2501,19 +2619,38 @@ impl FaceInputBundle {
             .parsing
             .clone()
             .ok_or(Refusal::MissingInput("FaceParsingV2 parsing planes"))?;
-        let teeth = match inputs.teeth.as_ref() {
-            Some(teeth) => Some(super::TeethProducerInputs {
-                job_id: self.job_id,
+        parsing.job_id = self.job_id;
+        // This is the only place the resolved family exists, so it is the only
+        // place the full-frame teeth plane may be built. `common01` is required
+        // rather than inferred from the two children: `dz = common * deyellow`
+        // and `ea = common * bright`, an absent parent resolves to 1.0 and an
+        // explicit `pc:108 = 0` resolves to 0.
+        let teeth = if crate::face_parsing::teeth_active(common01, bright_ui, deyellow_ui) {
+            let luts = match crate::face_parsing::shared_teeth_luts() {
+                Ok(luts) => luts,
+                Err(error) => {
+                    log::warn!("PF108 teeth atlases are unavailable: {error}");
+                    return Err(Refusal::MissingInput("PF108 teeth mask or LUTs"));
+                }
+            };
+            match crate::face_parsing::teeth_bundle_with_luts(
+                source,
+                self.job_id,
+                &parsing,
+                common01,
                 bright_ui,
                 deyellow_ui,
-                ..teeth.clone()
-            }),
-            None if bright_ui > 0.0 || deyellow_ui > 0.0 => {
-                return Err(Refusal::MissingInput("PF108 teeth mask or LUTs"));
+                &luts,
+            ) {
+                Ok(teeth) => Some(teeth),
+                Err(error) => {
+                    log::warn!("PF108 teeth producer refused: {error:#}");
+                    return Err(Refusal::MissingInput("PF108 teeth mask or LUTs"));
+                }
             }
-            None => None,
+        } else {
+            None
         };
-        parsing.job_id = self.job_id;
         if producer.parsing.is_none() {
             producer.parsing = Some(parsing);
         }
@@ -3341,9 +3478,10 @@ impl FaceInputBundle {
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
         use crate::wrinkle_legacy::{
-            WrinkleFaceRoiContract, WrinkleLegacySkinMaskProducer, WrinkleLegacySkinMaskTexture,
-            WrinkleMaskMiniImage, WrinkleMaskMiniImageProducer, WrinkleProducerInputs,
-            WrinkleSameJobReceipt, WRINKLE_MASK_ROI_SIDE,
+            wrinkle_mask_byte, wrinkle_mask_gain, WrinkleFaceRoiContract,
+            WrinkleLegacySkinMaskProducer, WrinkleLegacySkinMaskTexture, WrinkleMaskMiniImage,
+            WrinkleMaskMiniImageProducer, WrinkleProducerInputs, WrinkleSameJobReceipt,
+            WRINKLE_MASK_ROI_SIDE,
         };
         use aurora_portrait::kernels::skin_adjust::{Roi, WrinkleUniforms};
 
@@ -3482,6 +3620,13 @@ impl FaceInputBundle {
         let p_ml = self.points194[73];
         let p_mr = self.points194[83];
         let p_glab = midpoint(self.points194[4], self.points194[9]);
+        // R34: one attenuation knob for the four P15 wrinkle masks, read once per
+        // frame (never per pixel). All-`1.0` keeps the hot loop byte-identical.
+        let wrinkle_gain: std::collections::BTreeMap<u32, f32> = [21025u32, 21069, 21070, 21071]
+            .into_iter()
+            .map(|pf| (pf, wrinkle_mask_gain(pf)))
+            .collect();
+        let any_wrinkle_gain = wrinkle_gain.values().any(|gain| *gain != 1.0);
         let build_pf_mask = |pf_list: &[u32]| -> Vec<u8> {
             let mut m = vec![0u8; pixels * 4];
             for y in ry0..ry1 {
@@ -3495,6 +3640,11 @@ impl FaceInputBundle {
                     for &pf in pf_list {
                         let c = control(pf).clamp(0.0, 1.0);
                         if c <= 0.001 { continue; }
+                        let gain = if any_wrinkle_gain {
+                            *wrinkle_gain.get(&pf).unwrap_or(&1.0)
+                        } else {
+                            1.0
+                        };
                         let rw = match pf {
                             21024 => ellipse_weight(fx, fy, p_glab[0], p_glab[1], eye_dist * 0.28, eye_dist * 0.25),
                             90024 => ellipse_weight(fx, fy, p_glab[0], p_glab[1] - eye_dist * 0.45, eye_dist * 0.85, eye_dist * 0.42),
@@ -3524,9 +3674,9 @@ impl FaceInputBundle {
                             90015 => ellipse_weight(fx, fy, p_chin[0], p_chin[1] + eye_dist * 0.72, eye_dist * 0.95, eye_dist * 0.85),
                             _ => 0.0,
                         };
-                        w_max = w_max.max(rw * c);
+                        w_max = w_max.max(rw * c * gain);
                     }
-                    let val = (w_max * sk * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let val = wrinkle_mask_byte(w_max, sk, 1.0);
                     let off = idx * 4;
                     m[off] = val;
                     m[off + 1] = val;
@@ -3841,7 +3991,7 @@ impl FaceInputProducer {
                         Ok(Some(FaceParsingProducer::load(&paths.parsing).map_err(
                             |error| {
                                 log::warn!("FaceParsingV2 canonical model refused: {error:#}");
-                                Refusal::MissingInput(FACE_PARSING_V2_MODEL_ERROR)
+                                face_input_model_refusal(&error, FACE_PARSING_V2_MODEL_ERROR)
                             },
                         )?))
                     } else {
@@ -3931,14 +4081,20 @@ impl FaceInputProducer {
                     let source_to_crop = roi
                         .source_to_crop()
                         .map_err(|_| Refusal::MissingInput(FACE_PARSING_V2_ROI_ERROR))?;
+                    // The per-job bundle never carries a PF108 teeth plane: the
+                    // document's resolved family is not known here, and a plane
+                    // built for a zero-strength frame costs a full-frame
+                    // projection plus two full-frame hashes and changes no
+                    // pixel. `attach_pf108_inputs` builds it once the family is
+                    // resolved, and only for an active family.
                     let output = if include_radiance {
-                        parsing.produce(source, job_id, source_to_crop, 0.0, 0.0)
+                        parsing.produce(source, job_id, source_to_crop, 0.0, 0.0, 0.0)
                     } else {
-                        parsing.produce_mask_inputs(source, job_id, source_to_crop, 0.0, 0.0)
+                        parsing.produce_mask_inputs(source, job_id, source_to_crop, 0.0, 0.0, 0.0)
                     };
                     output.map_err(|error| {
                             log::warn!("FaceParsingV2 canonical producer refused: {error:#}");
-                            Refusal::MissingInput(FACE_PARSING_V2_PRODUCE_ERROR)
+                            face_input_model_refusal(&error, FACE_PARSING_V2_PRODUCE_ERROR)
                         })
                 });
                 let landmark_chain = (|| -> Result<_, Refusal> {
@@ -3950,7 +4106,7 @@ impl FaceInputProducer {
                         points142.clone(),
                         source_sha256,
                     )
-                    .map_err(|_| Refusal::MissingInput("142->52 face landmark model"))?;
+                    .map_err(|error| face_input_model_refusal(&error, FACE_LANDMARK_52_MODEL_ERROR))?;
                     let points194 = landmark_producer.points194.clone();
                     let points414 = face_width_414::produce(&points194, 0.0)
                         .map_err(|error| match error {
@@ -3981,7 +4137,7 @@ impl FaceInputProducer {
                 points142.clone(),
                 source_sha256,
             )
-            .map_err(|_| Refusal::MissingInput("142->52 face landmark model"))?;
+            .map_err(|error| face_input_model_refusal(&error, FACE_LANDMARK_52_MODEL_ERROR))?;
             let points194 = landmark_producer.points194.clone();
             let points414 = face_width_414::produce(&points194, 0.0)
                 .map_err(|error| match error {
@@ -4768,15 +4924,20 @@ fn refusal_cache() -> &'static Mutex<HashMap<FaceInputAliasKey, FaceInputRefusal
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn retryable_face_input_refusal(refusal: &Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::MissingInput(MODEL_RUNTIME_ERROR | "ONNX Runtime")
+    )
+}
+
 /// A per-frame model refusal is deterministic for the same session and frame.
 /// Runtime and model-load failures stay retryable.
 fn cacheable_refusal(refusal: &Refusal) -> bool {
     match refusal {
         Refusal::ShapeMismatch(_) | Refusal::ValueOutOfRange(_) => true,
-        Refusal::MissingInput(reason) => !matches!(
-            *reason,
-            MODEL_RUNTIME_ERROR | FACE_PARSING_V2_MODEL_ERROR | "ONNX Runtime" | "face model file"
-        ),
+        Refusal::MissingInput(FACE_PARSING_V2_MODEL_ERROR | "face model file") => false,
+        Refusal::MissingInput(_) => !retryable_face_input_refusal(refusal),
         Refusal::UnknownEffect(_) | Refusal::NotImplemented(_) => false,
     }
 }
@@ -5765,6 +5926,29 @@ fn sample_mask_plane(
     out
 }
 
+/// Reads one mask at the rendered frame's resolution through a borrowed view.
+///
+/// The `PortraitMasks` plane uses the legacy resampler at full frame. A viewport
+/// reads from the original grid, with a lens footprint when one is present.
+fn sample_view_plane(
+    view: super::PortraitMaskView<'_>,
+    kind: super::MaskKind,
+    out_w: u32,
+    out_h: u32,
+) -> Option<Vec<f32>> {
+    if view.samples_viewport() {
+        return view.mask_f32(kind, out_w, out_h);
+    }
+    let masks = view.masks();
+    let plane = match kind {
+        super::MaskKind::Skin => masks.skin.as_deref(),
+        super::MaskKind::Hair => masks.hair.as_deref(),
+        super::MaskKind::Face => masks.face.as_deref(),
+        super::MaskKind::Body => masks.body.as_deref(),
+    }?;
+    Some(sample_mask_plane(plane, masks.width, masks.height, out_w, out_h))
+}
+
 /// Streaming, zero-copy SHA-256 with runtime x86_64 SHA-NI acceleration.
 /// Bit-identical to `aurora_portrait::model_sha256::sha256` without copying
 /// the entire 97 MiB RGBA frame into a padded buffer.
@@ -6304,9 +6488,8 @@ mod pff_tests {
                 size: [2, 2],
             },
         };
-        let refusal = Refusal::MissingInput("C1 face mesh score");
+        let refusal = Refusal::MissingInput("C1 face detection score");
         assert!(cacheable_refusal(&refusal));
-        assert!(!cacheable_refusal(&Refusal::MissingInput(MODEL_RUNTIME_ERROR)));
         remember_refusal(&alias, &refusal);
         assert_eq!(cached_refusal(&alias), Some(refusal));
 
@@ -6317,11 +6500,15 @@ mod pff_tests {
                 size: [2, 2],
             },
         };
-        remember_refusal(
-            &runtime_alias,
-            &Refusal::MissingInput(MODEL_RUNTIME_ERROR),
-        );
-        assert_eq!(cached_refusal(&runtime_alias), None);
+        for otherwise in [FACE_PARSING_V2_PRODUCE_ERROR, FACE_LANDMARK_52_MODEL_ERROR] {
+            let runtime = anyhow::anyhow!("test run error").context(PortraitInferenceFailure);
+            let refusal = face_input_model_refusal(&runtime, otherwise);
+            assert!(retryable_face_input_refusal(&refusal));
+            remember_refusal(&runtime_alias, &refusal);
+            assert_eq!(cached_refusal(&runtime_alias), None);
+            let invalid_output = anyhow::anyhow!("test invalid output");
+            assert!(cacheable_refusal(&face_input_model_refusal(&invalid_output, otherwise)));
+        }
         refusal_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -6695,6 +6882,11 @@ mod frame_digest_scope_tests {
         }
     }
 
+    // `attach_slim` needs the vendor V-face geometry
+    // (`private-assets/portrait/vface`), so the chain cannot be built on a tree
+    // without private assets. Gate it the way every other asset-backed test in
+    // this crate is gated instead of failing with a bare `MissingInput`.
+    #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
     #[test]
     fn eye_and_brow_chained_reshape_warps_textured_face_pixels() {
         let w = 256u32;
@@ -6914,6 +7106,19 @@ mod frame_digest_scope_tests {
         let mut producer = ProducerInputs::default();
         b.attach_wrinkle_from_extra(&source, &extra, &mut producer)
             .expect("attach wrinkle inputs");
+        extra.insert("pc:90086".into(), 0.5);
+        let body_masks = super::super::PortraitMasks {
+            width: 1,
+            height: 1,
+            body: Some(vec![1.0]),
+            ..Default::default()
+        };
+        b.attach_historical_skin_from_extra(&source, Some(&body_masks), &extra, &mut producer)
+            .expect("attach body tone without replacing the wrinkle rows");
+        assert_eq!(
+            b.attach_historical_skin_from_extra(&source, Some(&body_masks), &extra, &mut producer),
+            Err(Refusal::ValueOutOfRange("historical skin immediate duplicate PF"))
+        );
         let w_inputs = producer.wrinkle.as_ref().expect("wrinkle attached");
         for (pf, x, y, other_x, other_y) in [
             (21025, 110, 178, 128, 122),
@@ -6934,6 +7139,7 @@ mod frame_digest_scope_tests {
             .historical_skin
             .as_ref()
             .expect("historical_skin attached");
+        assert!(h_inputs.contains_key(&90086));
 
         let masks = super::super::PortraitMasks::default();
         let mut job_inputs = super::super::PortraitJobInputs::from_renderer_job(JOB, &masks);
@@ -6944,6 +7150,18 @@ mod frame_digest_scope_tests {
         // Simulated prior effect modified pixel (0,0) before wrinkles run
         let mut mutated = source.clone();
         mutated.pixels[0] = mutated.pixels[0].saturating_sub(5);
+        assert!(
+            super::super::portrait_historical_skin::apply_with_stage_sha(
+                &mutated,
+                Some(JOB),
+                90086,
+                0.5,
+                Some(h_inputs),
+                Some(stage_sha),
+            )
+            .expect("body tone row resolves in the combined recipe")
+            .is_some()
+        );
 
         // Verify all 5 routed wrinkle PFs execute via portrait_stage & brighten dark creases
         for pf in [21025u32, 21069, 21070, 21071, 90015] {

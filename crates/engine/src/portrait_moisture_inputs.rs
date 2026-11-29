@@ -26,14 +26,15 @@
 //! Mask provenance: `PortraitMasks` comes from `aimask::people_masks` at 512x512
 //! and is cached by the mock renderer (`src.portrait_masks()`); `mask_u8` /
 //! `mask_f32` resample it to the rendered frame. Missing planes are refused, not
-//! zero-filled.
+//! zero-filled. `attach_moisture_inputs_with_view` performs the same reads through
+//! the G065 lens projection, once per consumer size.
 
 use aurora_portrait::kernels::moisture::MaskChannel;
 use aurora_portrait::{Image, Refusal};
 
 use crate::portrait_stage::{
-    FaceInputBundle, MaskKind, MoistureBodyInputs, MoistureFaceInputs, PortraitMasks,
-    ProducerInputs,
+    FaceInputBundle, MaskKind, MoistureBodyInputs, MoistureFaceInputs, PortraitMaskView,
+    PortraitMasks, ProducerInputs,
 };
 
 /// Resampled face plane used as the neutral bY stand-in (n x n samples).
@@ -112,16 +113,37 @@ impl FaceInputBundle {
     /// Builds and attaches PF90002/PF90010 inputs for this exact frame from the
     /// people-parser masks. Refuses on a ticket/digest mismatch, on empty masks
     /// (`masks.width == 0`), or when the Face/Body plane is absent.
+    ///
+    /// Legacy entry point: every read uses the full-frame masks with no lens
+    /// projection. The pixel math is the pre-G065 one.
     pub fn attach_moisture_inputs(
         &self,
         source: &Image,
         masks: &PortraitMasks,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
+        self.attach_moisture_inputs_with_view(source, PortraitMaskView::legacy(masks), producer)
+    }
+
+    /// The same inputs sampled through `view`.
+    ///
+    /// G065: each consumer reads the parser plane at its own destination size —
+    /// the Face plane at the rendered frame, the `skin_side` skin-map table on
+    /// its own `MOISTURE_SKIN_MAP_SIDE` grid, and the Body plane at the rendered
+    /// frame. The projection is therefore evaluated once per consumer pixel
+    /// instead of being baked into a cropped copy and resampled again. A
+    /// `legacy` view reproduces the old reads byte for byte.
+    pub(crate) fn attach_moisture_inputs_with_view(
+        &self,
+        source: &Image,
+        view: PortraitMaskView<'_>,
+        producer: &mut ProducerInputs,
+    ) -> Result<(), Refusal> {
         self.validate_ticket(source, Some(self.job_id))?;
         source
             .validate()
             .map_err(|_| Refusal::ShapeMismatch("PF90002 source frame"))?;
+        let masks = view.masks();
         if masks.width == 0 || masks.height == 0 {
             return Err(Refusal::MissingInput("PF90002/PF90010 portrait masks"));
         }
@@ -129,8 +151,8 @@ impl FaceInputBundle {
         let height = source.height;
         let pixels = source.pixel_count();
 
-        let face_plane = masks
-            .mask_u8(MaskKind::Face, width, height, crate::NormRect::FULL)
+        let face_plane = view
+            .mask_u8(MaskKind::Face, width, height)
             .ok_or(Refusal::MissingInput("PF90002 face mask"))?;
         if face_plane.len() != pixels {
             return Err(Refusal::ShapeMismatch("PF90002 face mask"));
@@ -140,15 +162,18 @@ impl FaceInputBundle {
             mask_rgba.extend_from_slice(&[value, value, value, 255]);
         }
         let skin_side = MOISTURE_SKIN_MAP_SIDE;
-        let skin_map = masks
-            .mask_f32(MaskKind::Face, skin_side, skin_side, crate::NormRect::FULL)
+        // Independent read on purpose: resampling `face_plane` down to the table
+        // would evaluate the projection on the full-size grid and average it,
+        // not on the 16x16 samples the kernel actually reads.
+        let skin_map = view
+            .mask_f32(MaskKind::Face, skin_side, skin_side)
             .ok_or(Refusal::MissingInput("PF90002 skin map"))?;
         if skin_map.len() != (skin_side as usize) * (skin_side as usize) {
             return Err(Refusal::ShapeMismatch("PF90002 skin map"));
         }
 
-        let weight_skin = masks
-            .mask_f32(MaskKind::Body, width, height, crate::NormRect::FULL)
+        let weight_skin = view
+            .mask_f32(MaskKind::Body, width, height)
             .ok_or(Refusal::MissingInput("PF90010 body mask"))?;
         if weight_skin.len() != pixels {
             return Err(Refusal::ShapeMismatch("PF90010 body mask"));
@@ -377,5 +402,168 @@ mod tests {
         assert!(bundle(JOB, &source)
             .attach_moisture_inputs(&other, &masks, &mut producer)
             .is_err());
+    }
+
+    /// Half-frame step in the Face plane, flat Body plane.
+    fn step_masks(side: usize) -> PortraitMasks {
+        let half = side / 2;
+        let face = (0..side * side)
+            .map(|i| if i % side < half { 0.0 } else { 1.0 })
+            .collect();
+        PortraitMasks {
+            skin: None,
+            hair: None,
+            face: Some(face),
+            body: Some(vec![1.0; side * side]),
+            width: side,
+            height: side,
+        }
+    }
+
+    #[test]
+    fn legacy_view_matches_the_full_frame_plane_reads() {
+        let source = source();
+        let masks = step_masks(64);
+        let mut producer = ProducerInputs::default();
+        bundle(JOB, &source)
+            .attach_moisture_inputs(&source, &masks, &mut producer)
+            .unwrap();
+
+        let expected_face = masks
+            .mask_u8(MaskKind::Face, 8, 8, crate::NormRect::FULL)
+            .unwrap();
+        let face = producer.moisture_face.as_ref().unwrap();
+        assert_eq!(face.blur_alpha, expected_face);
+        assert_eq!(
+            face.mask_rgba.iter().step_by(4).copied().collect::<Vec<_>>(),
+            expected_face
+        );
+        assert_eq!(
+            face.skin_map,
+            masks
+                .mask_f32(
+                    MaskKind::Face,
+                    MOISTURE_SKIN_MAP_SIDE,
+                    MOISTURE_SKIN_MAP_SIDE,
+                    crate::NormRect::FULL
+                )
+                .unwrap()
+        );
+        let body = producer.moisture_body.as_ref().unwrap();
+        assert_eq!(
+            body.weight_skin,
+            masks
+                .mask_f32(MaskKind::Body, 8, 8, crate::NormRect::FULL)
+                .unwrap()
+        );
+        assert_eq!(body.weight_dog, body.weight_skin);
+    }
+
+    #[test]
+    fn projected_view_reads_full_size_and_skin_side_planes_independently() {
+        use crate::portrait_stage::{MaskFootprint, MaskTap};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let source = source();
+        let masks = step_masks(64);
+
+        // Identity projection: the three reads must equal the legacy planes
+        // exactly, so the routing itself cannot change the pixel math.
+        let identity = |point: [f32; 2]| MaskFootprint {
+            taps: [
+                MaskTap { source: point, weight: 1.0 },
+                MaskTap::default(),
+                MaskTap::default(),
+                MaskTap::default(),
+            ],
+        };
+        let identity_view =
+            PortraitMaskView::projected(&masks, crate::NormRect::FULL, &identity);
+        assert!(identity_view.samples_viewport());
+        let mut producer = ProducerInputs::default();
+        bundle(JOB, &source)
+            .attach_moisture_inputs_with_view(&source, identity_view, &mut producer)
+            .unwrap();
+        let face = producer.moisture_face.as_ref().unwrap();
+        assert_eq!(
+            face.blur_alpha,
+            masks
+                .mask_u8(MaskKind::Face, 8, 8, crate::NormRect::FULL)
+                .unwrap()
+        );
+        assert_eq!(
+            face.skin_map,
+            masks
+                .mask_f32(
+                    MaskKind::Face,
+                    MOISTURE_SKIN_MAP_SIDE,
+                    MOISTURE_SKIN_MAP_SIDE,
+                    crate::NormRect::FULL
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            producer.moisture_body.as_ref().unwrap().weight_skin,
+            masks
+                .mask_f32(MaskKind::Body, 8, 8, crate::NormRect::FULL)
+                .unwrap()
+        );
+
+        // A step at 0.55 falls in a different place on the 8x8 frame grid
+        // (4/4) than on the 16x16 skin table (9/7). If the table were a
+        // downsample of the full-size plane it could not show 9/7, and the
+        // invocation count shows the projection ran at both sizes.
+        let calls = AtomicUsize::new(0);
+        let saw_skin_center = AtomicBool::new(false);
+        let step = |point: [f32; 2]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            if point
+                == [
+                    0.5 / MOISTURE_SKIN_MAP_SIDE as f32,
+                    0.5 / MOISTURE_SKIN_MAP_SIDE as f32,
+                ]
+            {
+                saw_skin_center.store(true, Ordering::Relaxed);
+            }
+            let source = if point[0] < 0.55 { 0.1 } else { 0.9 };
+            MaskFootprint {
+                taps: [
+                    MaskTap { source: [source, 0.5], weight: 1.0 },
+                    MaskTap::default(),
+                    MaskTap::default(),
+                    MaskTap::default(),
+                ],
+            }
+        };
+        let step_view = PortraitMaskView::projected(&masks, crate::NormRect::FULL, &step);
+        let mut producer = ProducerInputs::default();
+        bundle(JOB, &source)
+            .attach_moisture_inputs_with_view(&source, step_view, &mut producer)
+            .unwrap();
+
+        let face = producer.moisture_face.as_ref().unwrap();
+        assert_eq!(face.blur_alpha.len(), 8 * 8);
+        for row in face.blur_alpha.chunks(8) {
+            assert!(row[..4].iter().all(|v| *v == 0), "row={row:?}");
+            assert!(row[4..].iter().all(|v| *v == 255), "row={row:?}");
+        }
+        assert_eq!(face.skin_map.len(), 16 * 16);
+        for row in face.skin_map.chunks(16) {
+            assert!(row[..9].iter().all(|v| *v == 0.0), "row={row:?}");
+            assert!(row[9..].iter().all(|v| *v == 1.0), "row={row:?}");
+        }
+        assert!(producer
+            .moisture_body
+            .as_ref()
+            .unwrap()
+            .weight_skin
+            .iter()
+            .all(|v| *v == 1.0));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            8 * 8 + 8 * 8 + 16 * 16,
+            "Face@frame + Body@frame + Face@skin_side"
+        );
+        assert!(saw_skin_center.load(Ordering::Relaxed));
     }
 }

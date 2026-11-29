@@ -550,9 +550,6 @@ pub fn white_hair(
                 + source.pixels[offset + channel] as f32 * inverse;
             out.pixels[offset + channel] = trunc_byte(value);
         }
-        let alpha_value =
-            source.pixels[offset + 3] as f32 + repair.pixels[offset + 3] as f32 * alpha;
-        out.pixels[offset + 3] = trunc_byte(alpha_value);
     }
     Ok(out)
 }
@@ -1623,7 +1620,7 @@ mod tests {
         let src = pixel([10, 20, 30, 200]);
         let repair = pixel([50, 60, 70, 255]);
         let out = white_hair(&src, 100.0, &[0], &repair).unwrap();
-        assert_eq!(out.pixel(0, 0), [50, 60, 70, 255]);
+        assert_eq!(out.pixel(0, 0), [50, 60, 70, 200]);
     }
 
     #[test]

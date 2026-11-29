@@ -593,6 +593,175 @@ fn validate_plane(name: &str, plane: &[f32], dtype: c_int, check: PlaneCheck) ->
     Ok(())
 }
 
+/// How a non-square source is mapped onto a fixed square model input.
+///
+/// The vendor preprocessing contract for `skinMasking`/`subjectMasking` is
+/// **NOT_FOUND**: the ONNX metadata proves the tensor shapes but says nothing
+/// about letterbox, crop or stretch. `Stretch` is therefore the default because
+/// it is the existing pixel behaviour; `Letterbox` is an explicit candidate
+/// selected with `AURORA_AIMASK_GEOMETRY=letterbox`, not a claim about the
+/// vendor. See `AIMASK-GEOMETRY.md` in the R22 lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeMode {
+    Stretch,
+    Letterbox,
+}
+
+impl ResizeMode {
+    fn from_env() -> Self {
+        let value = std::env::var("AURORA_AIMASK_GEOMETRY").unwrap_or_default();
+        if value.trim().eq_ignore_ascii_case("letterbox") {
+            Self::Letterbox
+        } else {
+            Self::Stretch
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
+}
+
+/// The paired forward/inverse axis maps used by one model view.
+///
+/// `source_axis` maps a model pixel centre to the source, `model_axis` maps a
+/// source pixel centre back. Both use the same `offset`/`content`/`scale`, so a
+/// letterbox is never paired with a full-frame inverse (the bug this type
+/// exists to make impossible).
+struct ModelView {
+    src_w: usize,
+    src_h: usize,
+    in_w: usize,
+    in_h: usize,
+    mode: ResizeMode,
+    scale_x: f32,
+    scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+    content_w: f32,
+    content_h: f32,
+}
+
+impl ModelView {
+    fn new(src_w: usize, src_h: usize, in_w: usize, in_h: usize, mode: ResizeMode) -> Self {
+        debug_assert!(src_w > 0 && src_h > 0 && in_w > 0 && in_h > 0);
+        if mode == ResizeMode::Letterbox {
+            let scale = (in_w as f32 / src_w as f32).min(in_h as f32 / src_h as f32);
+            let content_w = src_w as f32 * scale;
+            let content_h = src_h as f32 * scale;
+            Self {
+                src_w,
+                src_h,
+                in_w,
+                in_h,
+                mode,
+                scale_x: scale,
+                scale_y: scale,
+                offset_x: (in_w as f32 - content_w) * 0.5,
+                offset_y: (in_h as f32 - content_h) * 0.5,
+                content_w,
+                content_h,
+            }
+        } else {
+            Self {
+                src_w,
+                src_h,
+                in_w,
+                in_h,
+                mode,
+                scale_x: in_w as f32 / src_w as f32,
+                scale_y: in_h as f32 / src_h as f32,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                content_w: in_w as f32,
+                content_h: in_h as f32,
+            }
+        }
+    }
+
+    fn axis(&self, axis: Axis) -> (f32, f32, f32, usize, usize) {
+        match axis {
+            Axis::X => (
+                self.offset_x,
+                self.content_w,
+                self.scale_x,
+                self.src_w,
+                self.in_w,
+            ),
+            Axis::Y => (
+                self.offset_y,
+                self.content_h,
+                self.scale_y,
+                self.src_h,
+                self.in_h,
+            ),
+        }
+    }
+
+    /// Model index -> continuous source index, or `None` for a letterbox pad
+    /// pixel. Both the preprocess and postprocess call this pair, which is what
+    /// keeps the two directions from drifting apart.
+    fn model_to_source(&self, model: f32, axis: Axis) -> Option<f32> {
+        let (offset, content, scale, src_extent, in_extent) = self.axis(axis);
+        let centered = model + 0.5 - offset;
+        if centered < 0.0 || centered >= content {
+            return None;
+        }
+        Some(if self.mode == ResizeMode::Stretch {
+            (model + 0.5) * src_extent as f32 / in_extent as f32 - 0.5
+        } else {
+            centered / scale - 0.5
+        })
+    }
+
+    /// Continuous source index -> model index. The exact inverse of
+    /// `model_to_source` for every value it accepts.
+    fn source_to_model(&self, source: f32, axis: Axis) -> Option<f32> {
+        let (offset, _content, scale, src_extent, in_extent) = self.axis(axis);
+        Some(if self.mode == ResizeMode::Stretch {
+            (source + 0.5) * in_extent as f32 / src_extent as f32 - 0.5
+        } else {
+            // A source pixel centre can map half a model pixel before the first
+            // content pixel (or after the last one); the sampled model index is
+            // clamped by `axis_sample` and pad pixels are masked in `resample_letterbox`.
+            (source + 0.5) * scale + offset - 0.5
+        })
+    }
+
+    /// Model index -> source sample (two indices plus lerp weight).
+    fn source_axis(&self, index: usize, axis: Axis) -> Option<(usize, usize, f32)> {
+        let source = self.model_to_source(index as f32, axis)?;
+        Some(axis_sample(source, self.axis(axis).3))
+    }
+
+    /// Source index -> model sample (two indices plus lerp weight).
+    fn model_axis(&self, index: usize, axis: Axis) -> Option<(usize, usize, f32)> {
+        let model = self.source_to_model(index as f32, axis)?;
+        Some(axis_sample(model, self.axis(axis).4))
+    }
+
+    fn in_content(&self, x: usize, y: usize) -> bool {
+        if self.mode == ResizeMode::Stretch {
+            return true;
+        }
+        let cx = x as f32 + 0.5;
+        let cy = y as f32 + 0.5;
+        cx >= self.offset_x
+            && cx < self.offset_x + self.content_w
+            && cy >= self.offset_y
+            && cy < self.offset_y + self.content_h
+    }
+}
+
+fn axis_sample(position: f32, extent: usize) -> (usize, usize, f32) {
+    let x0 = (position.floor().max(0.0) as usize).min(extent - 1);
+    let x1 = (x0 + 1).min(extent - 1);
+    let frac = (position - x0 as f32).clamp(0.0, 1.0);
+    (x0, x1, frac)
+}
+
 /// A loaded model plus what its metadata says about the tensors.
 pub(crate) struct Segmenter {
     pub(crate) session: Session,
@@ -602,6 +771,7 @@ pub(crate) struct Segmenter {
     pub(crate) nchw: bool,
     pub(crate) channels: usize,
     pub(crate) out_nchw: bool,
+    resize: ResizeMode,
 }
 
 type ModelCache = Mutex<HashMap<String, Arc<Segmenter>>>;
@@ -630,7 +800,8 @@ impl Segmenter {
 
     fn load_with_cpu_fallback(name: &str, cpu_only: bool) -> Result<Arc<Segmenter>> {
         let backend=aurora_portrait::native_infer::backend::BackendRequest::from_env().map_err(anyhow::Error::msg)?;
-        let cache_key=format!("{name}:{}:{}",backend.label(),cpu_only);
+        let resize = ResizeMode::from_env();
+        let cache_key=format!("{name}:{}:{}:{resize:?}",backend.label(),cpu_only);
         let load_lock = model_lock(&cache_key);
         let _loading = load_lock.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(model) = model_cache()
@@ -697,7 +868,7 @@ impl Segmenter {
             );
         }
         log::info!(
-            "AI session {name}: provider={} key={} input {:?} {} {} output {:?} {} {}",
+            "AI session {name}: provider={} key={} input {:?} {} {} output {:?} {} {} geometry={resize:?}",
             session.provider().label(),
             session.session_key().short(),
             dims,
@@ -715,6 +886,7 @@ impl Segmenter {
             nchw,
             channels,
             out_nchw,
+            resize,
         });
         model_cache()
             .lock()
@@ -776,6 +948,13 @@ impl Segmenter {
     }
 
     fn input_tensor(&self, rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
+        match self.resize {
+            ResizeMode::Stretch => self.input_tensor_stretch(rgba, w, h),
+            ResizeMode::Letterbox => self.input_tensor_letterbox(rgba, w, h),
+        }
+    }
+
+    fn input_tensor_stretch(&self, rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
         let mut tensor = vec![0.0f32; 3 * self.in_w * self.in_h];
         let xs: Vec<_> = (0..self.in_w)
             .map(|x| {
@@ -819,6 +998,67 @@ impl Segmenter {
             });
         }
         tensor
+    }
+
+    /// Candidate letterbox: the same aspect-preserving, centre-padded map used
+    /// by the C1 face detector, but only when explicitly selected. Padding is
+    /// zero after `/255`; the model contract for skin/subject is NOT_FOUND, so
+    /// this is unverified against the vendor (see `AIMASK-GEOMETRY.md`).
+    fn input_tensor_letterbox(&self, rgba: &[u8], w: usize, h: usize) -> Vec<f32> {
+        let mut tensor = vec![0.0f32; 3 * self.in_w * self.in_h];
+        let view = ModelView::new(w, h, self.in_w, self.in_h, ResizeMode::Letterbox);
+        let xs: Vec<_> = (0..self.in_w)
+            .map(|x| view.source_axis(x, Axis::X))
+            .collect();
+        let ys: Vec<_> = (0..self.in_h)
+            .map(|y| view.source_axis(y, Axis::Y))
+            .collect();
+        let plane = self.in_w * self.in_h;
+        if self.nchw {
+            tensor.par_chunks_mut(plane).enumerate().for_each(|(c, channel)| {
+                for y in 0..self.in_h {
+                    let Some((y0, y1, fy)) = ys[y] else {
+                        continue;
+                    };
+                    for x in 0..self.in_w {
+                        let Some((x0, x1, fx)) = xs[x] else {
+                            continue;
+                        };
+                        let at = |xx: usize, yy: usize| rgba[(yy * w + xx) * 4 + c] as f32 / 255.0;
+                        let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+                        let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+                        channel[y * self.in_w + x] = top * (1.0 - fy) + bottom * fy;
+                    }
+                }
+            });
+        } else {
+            tensor.par_chunks_mut(self.in_w * 3).enumerate().for_each(|(y, row)| {
+                let Some((y0, y1, fy)) = ys[y] else {
+                    return;
+                };
+                for x in 0..self.in_w {
+                    let Some((x0, x1, fx)) = xs[x] else {
+                        continue;
+                    };
+                    let at = |xx: usize, yy: usize, c: usize| {
+                        rgba[(yy * w + xx) * 4 + c] as f32 / 255.0
+                    };
+                    for c in 0..3 {
+                        let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
+                        let bottom = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+                        row[x * 3 + c] = top * (1.0 - fy) + bottom * fy;
+                    }
+                }
+            });
+        }
+        tensor
+    }
+
+    fn resample_to_source(&self, src: &[f32], w: usize, h: usize) -> Vec<f32> {
+        match self.resize {
+            ResizeMode::Stretch => resample(src, self.in_w, self.in_h, w, h),
+            ResizeMode::Letterbox => resample_letterbox(src, self.in_w, self.in_h, w, h),
+        }
     }
 
     /// Runs the model and returns its first output plus that output's dtype.
@@ -920,6 +1160,36 @@ fn resample(src: &[f32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<f32> {
     out
 }
 
+/// Paired inverse of `input_tensor_letterbox`: source pixel centre -> model
+/// pixel, with every model pixel outside the letterbox content treated as 0.
+/// `Stretch` never reaches this function; it keeps the legacy `resample` path.
+fn resample_letterbox(src: &[f32], sw: usize, sh: usize, w: usize, h: usize) -> Vec<f32> {
+    let view = ModelView::new(w, h, sw, sh, ResizeMode::Letterbox);
+    let mut out = vec![0.0f32; w * h];
+    let xs: Vec<_> = (0..w).map(|x| view.model_axis(x, Axis::X)).collect();
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let Some((y0, y1, fy)) = view.model_axis(y, Axis::Y) else {
+            return;
+        };
+        for (x, sample) in xs.iter().enumerate() {
+            let Some((x0, x1, fx)) = *sample else {
+                continue;
+            };
+            let at = |xx: usize, yy: usize| {
+                if view.in_content(xx, yy) {
+                    src[yy * sw + xx]
+                } else {
+                    0.0
+                }
+            };
+            let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+            let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+            row[x] = (top + (bottom - top) * fy).clamp(0.0, 1.0);
+        }
+    });
+    out
+}
+
 /// Subject/people/clothing mask: 0..1 per pixel of the input image.
 pub fn subject_mask(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>> {
     let (w, h) = (w as usize, h as usize);
@@ -937,7 +1207,7 @@ pub fn subject_mask(rgba: &[u8], w: u32, h: u32) -> Result<Vec<f32>> {
             run.output.len()
         );
     }
-    let mask = resample(&run.output[..expected], model.in_w, model.in_h, w, h);
+    let mask = model.resample_to_source(&run.output[..expected], w, h);
     run.finish(post_started.elapsed().as_secs_f64() * 1000.0);
     Ok(mask)
 }
@@ -973,7 +1243,7 @@ pub fn people_class_mask(rgba: &[u8], w: u32, h: u32, class: PeopleClass) -> Res
         );
     }
     let plane = class_plane(&run.output, pixels, classes, model.out_nchw, class as usize);
-    let mask = resample(&plane, model.in_w, model.in_h, w, h);
+    let mask = model.resample_to_source(&plane, w, h);
     run.finish(post_started.elapsed().as_secs_f64() * 1000.0);
     Ok(mask)
 }
@@ -1020,11 +1290,11 @@ pub fn people_masks(rgba: &[u8], w: u32, h: u32) -> Result<PeopleMasks> {
         ],
     );
     let (face, (body, hair)) = rayon::join(
-        || resample(&face, model.in_w, model.in_h, w, h),
+        || model.resample_to_source(&face, w, h),
         || {
             rayon::join(
-                || resample(&body, model.in_w, model.in_h, w, h),
-                || resample(&hair, model.in_w, model.in_h, w, h),
+                || model.resample_to_source(&body, w, h),
+                || model.resample_to_source(&hair, w, h),
             )
         },
     );
@@ -1485,7 +1755,7 @@ mod tests {
                 .into_iter()
                 .map(|class| {
                     let plane = class_plane(&out, pixels, classes, model.out_nchw, class);
-                    resample(&plane, model.in_w, model.in_h, w as usize, h as usize)
+                    model.resample_to_source(&plane, w as usize, h as usize)
                 })
                 .collect::<Vec<_>>()
         };
@@ -1493,11 +1763,11 @@ mod tests {
             let [face, body, hair] =
                 class_planes(&out, pixels, classes, model.out_nchw, requested);
             let (face, (body, hair)) = rayon::join(
-                || resample(&face, model.in_w, model.in_h, w as usize, h as usize),
+                || model.resample_to_source(&face, w as usize, h as usize),
                 || {
                     rayon::join(
-                        || resample(&body, model.in_w, model.in_h, w as usize, h as usize),
-                        || resample(&hair, model.in_w, model.in_h, w as usize, h as usize),
+                        || model.resample_to_source(&body, w as usize, h as usize),
+                        || model.resample_to_source(&hair, w as usize, h as usize),
                     )
                 },
             );
@@ -1737,5 +2007,136 @@ mod tests {
         assert_eq!(eviction.pending, 0, "no entry has an outside holder");
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.bytes(), 4);
+    }
+
+    #[test]
+    fn stretch_axis_matches_the_pre_change_formula() {
+        let (w, h, side) = (6048usize, 4032usize, 512usize);
+        let view = ModelView::new(w, h, side, side, ResizeMode::Stretch);
+        for x in [0usize, 1, side / 3, side - 1] {
+            let sx = (x as f32 + 0.5) * w as f32 / side as f32 - 0.5;
+            let expected = axis_sample(sx, w);
+            let actual = view.source_axis(x, Axis::X).expect("stretch has no pad");
+            assert_eq!((actual.0, actual.1), (expected.0, expected.1));
+            assert_eq!(actual.2.to_bits(), expected.2.to_bits());
+        }
+        for y in [0usize, 1, side / 3, side - 1] {
+            let sy = (y as f32 + 0.5) * h as f32 / side as f32 - 0.5;
+            let expected = axis_sample(sy, h);
+            let actual = view.source_axis(y, Axis::Y).expect("stretch has no pad");
+            assert_eq!((actual.0, actual.1), (expected.0, expected.1));
+            assert_eq!(actual.2.to_bits(), expected.2.to_bits());
+        }
+    }
+
+    #[test]
+    fn geometry_round_trip_is_within_one_pixel_for_both_orientations() {
+        let cases = [
+            (4032usize, 6048usize),
+            (6048, 4032),
+            (4536, 6048),
+            (6048, 4536),
+            (3402, 6048),
+            (6048, 3402),
+            (2268, 4032),
+            (4032, 2268),
+        ];
+        for (w, h) in cases {
+            for side in [512usize, 320] {
+                for mode in [ResizeMode::Stretch, ResizeMode::Letterbox] {
+                    let view = ModelView::new(w, h, side, side, mode);
+                    for axis in [Axis::X, Axis::Y] {
+                        let extent = match axis {
+                            Axis::X => w,
+                            Axis::Y => h,
+                        };
+                        for source in [0usize, extent / 7, extent / 3, extent / 2, extent - 1] {
+                            let model = view
+                                .source_to_model(source as f32, axis)
+                                .expect("every source centre maps into the model content");
+                            let back = view
+                                .model_to_source(model, axis)
+                                .expect("the paired inverse accepts its own output");
+                            assert!(
+                                (back - source as f32).abs() <= 1.0,
+                                "{mode:?} {w}x{h} -> {side}: source {source} -> model {model} -> {back}"
+                            );
+                        }
+                        for model in [0usize, side / 7, side / 3, side / 2, side - 1] {
+                            let Some(source) = view.model_to_source(model as f32, axis) else {
+                                continue;
+                            };
+                            let back = view
+                                .source_to_model(source, axis)
+                                .expect("the paired forward accepts its own inverse");
+                            assert!(
+                                (back - model as f32).abs() <= 1.0,
+                                "{mode:?} {w}x{h} -> {side}: model {model} -> source {source} -> {back}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn letterbox_padding_is_not_content() {
+        let view = ModelView::new(6048, 4032, 512, 512, ResizeMode::Letterbox);
+        assert!(view.model_to_source(0.0, Axis::Y).is_none(), "top pad");
+        assert!(view.model_to_source(511.0, Axis::Y).is_none(), "bottom pad");
+        assert!(view.model_to_source(0.0, Axis::X).is_some(), "left edge is content");
+        assert!(!view.in_content(0, 0));
+        assert!(view.in_content(256, 256));
+    }
+
+    #[test]
+    fn letterbox_edge_offset_matches_half_the_short_side_difference() {
+        let cases = [
+            (6048usize, 4032usize),
+            (6048, 4536),
+            (6048, 3402),
+            (3402, 6048),
+        ];
+        for (w, h) in cases {
+            let stretch = ModelView::new(w, h, 512, 512, ResizeMode::Stretch);
+            let letterbox = ModelView::new(w, h, 512, 512, ResizeMode::Letterbox);
+            let (axis, short, long) = if w >= h {
+                (Axis::Y, h, w)
+            } else {
+                (Axis::X, w, h)
+            };
+            let stretch_model = stretch.source_to_model(0.0, axis).expect("stretch edge");
+            let letterbox_model = letterbox.source_to_model(0.0, axis).expect("letterbox edge");
+            let difference_model = (letterbox_model - stretch_model).abs();
+            let difference_source = difference_model / letterbox.scale_x;
+            let expected = (long - short) as f32 * 0.5;
+            println!(
+                "{w}x{h}: {difference_model:.4} model px = {difference_source:.2} source px, expected {expected:.2}"
+            );
+            assert!(
+                (difference_source - expected).abs() <= 1.0,
+                "{w}x{h}: {difference_source} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn letterbox_resample_does_not_read_padding() {
+        // Content is 0, padding is 1. A correct paired inverse only samples the
+        // content rectangle, so the source-resolution mask must stay all zero.
+        let side = 512usize;
+        let view = ModelView::new(6048, 4032, side, side, ResizeMode::Letterbox);
+        let mut model = vec![1.0f32; side * side];
+        for y in 0..side {
+            for x in 0..side {
+                if view.in_content(x, y) {
+                    model[y * side + x] = 0.0;
+                }
+            }
+        }
+        let out = resample_letterbox(&model, side, side, 6048, 4032);
+        assert_eq!(out.len(), 6048 * 4032);
+        assert!(out.iter().all(|value| *value == 0.0), "padding leaked into the mask");
     }
 }

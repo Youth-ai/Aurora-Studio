@@ -23,6 +23,8 @@ pub mod sycl_openvino_backend;
 pub mod wgpu_compute_backend;
 pub mod private_assets;
 pub mod effect_descriptor;
+/// Vendor-derived effective effect order (R11) and the 29 collapse-group guards.
+pub mod effect_order;
 pub mod vendor_slots;
 pub mod kernels;
 pub mod native_infer_graph;

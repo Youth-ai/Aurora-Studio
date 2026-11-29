@@ -501,6 +501,8 @@ fn unsigned_ui(ui: f32, field: &'static str) -> Result<f32, Refusal> {
 const KNOTS: [f32; 3] = [0.0, 0.5, 1.0];
 const NEGATIVE: [f32; 3] = [1.0, 0.0, 0.0];
 const POSITIVE: [f32; 3] = [0.0, 0.0, 1.0];
+const PF205_SHRINK: [f32; 3] = [-1.0, 0.0, 0.0];
+const PF205_STRETCH: [f32; 3] = [0.0, 0.0, 1.0];
 
 // --------------------------------------------------------------- radial mesh
 
@@ -1086,6 +1088,51 @@ pub fn sharp_chin_sides(
         parts,
         offsets: Vec::new(),
     })
+}
+
+// ------------------------------------------- row 7b: chin length PF205
+
+/// PF205 `chinLength` uses two Type1015 parts:
+/// `FaceSurgery/V2/effect.json` `Effects[2].FacialRefinePart[21]/[22]`, both
+/// with `RenderParamRanges [0,0.5,1]`; part 21 is `[-1,0,0]` (slider < 50,
+/// shrink) and part 22 is `[0,0,1]` (slider > 50, stretch).
+pub fn chin_length_degrees(ui: f32) -> Result<[f32; 2], Refusal> {
+    let parameter = unsigned_ui(ui, "chin_length_ui")?;
+    Ok([
+        check_degree(map(parameter, &KNOTS, &PF205_SHRINK), "chin_length_degree")?,
+        check_degree(map(parameter, &KNOTS, &PF205_STRETCH), "chin_length_degree")?,
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn chin_length_parts(
+    points: &[Point],
+    center: Point,
+    vendor: &VendorParts<'_>,
+    ui: f32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<PartGeometry>, Refusal> {
+    if points.len() < 33 {
+        return Err(Refusal::MissingInput("chin length 33 points"));
+    }
+    if !center.finite() {
+        return Err(Refusal::ValueOutOfRange("chin_length_center"));
+    }
+    if width == 0 || height == 0 {
+        return Err(Refusal::ValueOutOfRange("image_dimensions"));
+    }
+    let degrees = chin_length_degrees(ui)?;
+    let mut parts = Vec::with_capacity(2);
+    for (index, part) in [21u8, 22u8].into_iter().enumerate() {
+        let arrays = vendor
+            .get(part)
+            .ok_or(Refusal::MissingInput("effect.json chin length parts 21/22"))?;
+        parts.push(build_type1015(
+            points, center, arrays, part, 205, degrees[index], width, height,
+        )?);
+    }
+    Ok(parts)
 }
 
 // -------------------------------------- rows 8/9: forehead PF30080..PF30083
@@ -2016,6 +2063,42 @@ mod tests {
         assert!(close(neg.parts[2].degree, 1.0));
         assert_eq!(out.parts[0].pf, 242);
         assert_eq!(out.parts[1].pf, 243);
+    }
+
+    #[test]
+    fn pf205_uses_two_direction_ranges_and_parts_21_22() {
+        let points = uniform_points(33);
+        let factors = [1.0f32; 33];
+        let rows = [[0.0f32; 33], [0.0f32; 33]];
+        let parts = [
+            PartArrays {
+                part: 21,
+                parameters: &rows[0],
+                factors: &factors,
+            },
+            PartArrays {
+                part: 22,
+                parameters: &rows[1],
+                factors: &factors,
+            },
+        ];
+        let vendor = VendorParts { parts: &parts };
+        let low = chin_length_parts(&points, p(0.0, 0.0), &vendor, 25.0, 100, 100).unwrap();
+        assert_eq!(low.len(), 2);
+        assert_eq!((low[0].part, low[0].pf), (21, 205));
+        assert_eq!((low[1].part, low[1].pf), (22, 205));
+        assert!(close(low[0].degree, -0.5));
+        assert!(close(low[1].degree, 0.0));
+        let high = chin_length_parts(&points, p(0.0, 0.0), &vendor, 75.0, 100, 100).unwrap();
+        assert!(close(high[0].degree, 0.0));
+        assert!(close(high[1].degree, 0.5));
+        let neutral = chin_length_parts(&points, p(0.0, 0.0), &vendor, 50.0, 100, 100).unwrap();
+        assert!(close(neutral[0].degree, 0.0));
+        assert!(close(neutral[1].degree, 0.0));
+        assert_eq!(
+            chin_length_parts(&points, p(0.0, 0.0), &vendor, 101.0, 100, 100).unwrap_err(),
+            Refusal::ValueOutOfRange("chin_length_ui")
+        );
     }
 
     #[test]

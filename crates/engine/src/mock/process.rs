@@ -1467,26 +1467,41 @@ fn needs_producer_attach(extra: &std::collections::BTreeMap<String, f32>) -> boo
     })
 }
 
-/// PF108's `(bright, de-yellow)` percentages for one document.
+/// PF108's resolved `(common01, bright, de-yellow)` controls for one document.
 ///
 /// The one resolver both the renderer and the stage dispatcher read. The old
 /// `unwrap_or(0.7)` here applied the legacy sibling default to every document,
 /// so a document that only drove `pc:109` (bright) also ran the de-yellow LUT
 /// at 70 %, and the parent's absent `pc:108` left the mask product at zero.
-fn teeth_ui_percents(
+///
+/// `common01` is part of the answer because the median plane the kernel applies
+/// is `common * child`: the producer needs it to decide whether a teeth plane
+/// exists at all, and an absent parent (→ `1.0`) is a different document from an
+/// explicit `pc:108 = 0`.
+fn teeth_family_controls(
     extra: &std::collections::BTreeMap<String, f32>,
-) -> Result<(f32, f32), aurora_portrait::Refusal> {
-    crate::portrait_stage::pf108_ui_percents(extra)
+) -> Result<(f32, f32, f32), aurora_portrait::Refusal> {
+    let family = crate::portrait_stage::pf108_family(extra)?;
+    Ok((family.common01, family.bright_ui(), family.deyellow_ui()))
 }
 
-fn lens_moves_portrait_pixels(src: &Source, lens: &crate::LensCorrection) -> bool {
-    lens.shift_x.abs() > 1.0e-6
-        || lens.shift_y.abs() > 1.0e-6
-        || lens.tilt.abs() > 1.0e-6
-        || (lens.distortion.abs() > 1.0e-6
-            && (!lens.use_profile
-                || super::lens_profile::warp_for(lens, src.lens_shot.as_ref(), src.lens_auto.as_ref())
-                    .is_some_and(|warp| warp.distortion.iter().any(|&(_, shift)| shift != 0.0))))
+/// The two rendered lens passes, as one inverse map in viewport pixels.
+///
+/// `None` when the correction cannot move a pixel: no manual term, or a
+/// requested profile without a calibration table (the renderer leaves those
+/// frames alone).
+fn portrait_lens_sample_map(
+    src: &Source,
+    lens: &crate::LensCorrection,
+    width: u32,
+    height: u32,
+) -> Option<super::detail::LensSampleMap> {
+    let warp = if lens.use_profile && lens.distortion != 0.0 {
+        super::lens_profile::warp_for(lens, src.lens_shot.as_ref(), src.lens_auto.as_ref())
+    } else {
+        None
+    };
+    super::detail::LensSampleMap::new(width, height, lens, warp)
 }
 
 fn stage_face_bundle(
@@ -1495,19 +1510,29 @@ fn stage_face_bundle(
     include_parsing: bool,
     include_radiance: bool,
     digest: Option<[u8; 32]>,
+    runtime_failure: &OnceLock<aurora_portrait::Refusal>,
 ) -> Result<crate::FaceInputBundle, aurora_portrait::Refusal> {
-    let session = match crate::FaceInputSession::open_from_env(include_parsing) {
+    let record_runtime_failure = |refusal: &aurora_portrait::Refusal| {
+        if crate::portrait_stage::portrait_face_input_stage::retryable_face_input_refusal(refusal) {
+            let _ = runtime_failure.set(refusal.clone());
+        }
+    };
+    let open = |parsing| {
+        crate::FaceInputSession::open_from_env(parsing).inspect_err(record_runtime_failure)
+    };
+    let session = match open(include_parsing) {
         Ok(session) => session,
         Err(refusal) if include_parsing => {
             log::warn!(
                 "canonical FaceParsingV2 session unavailable; retrying slim-only face input: {refusal:?}"
             );
-            crate::FaceInputSession::open_from_env(false)?
+            open(false)?
         }
         Err(refusal) => return Err(refusal),
     };
     let produce = |session: &crate::FaceInputSession| {
         session.produce_for_render(job_id, frame, digest, include_radiance)
+            .inspect_err(record_runtime_failure)
     };
     match produce(&session) {
         Ok(bundle) => Ok(bundle),
@@ -1515,7 +1540,7 @@ fn stage_face_bundle(
             log::warn!(
                 "canonical FaceParsingV2 unavailable; retrying slim-only face input: {refusal:?}"
             );
-            produce(&crate::FaceInputSession::open_from_env(false)?)
+            produce(&open(false)?)
         }
         Err(refusal) => Err(refusal),
     }
@@ -1533,8 +1558,11 @@ fn stage_bundle_cached<'a>(
     include_parsing: bool,
     include_radiance: bool,
     digest: Option<[u8; 32]>,
+    runtime_failure: &OnceLock<aurora_portrait::Refusal>,
 ) -> Result<&'a crate::FaceInputBundle, aurora_portrait::Refusal> {
-    match cell.get_or_init(|| stage_face_bundle(job_id, frame, include_parsing, include_radiance, digest)) {
+    match cell.get_or_init(|| {
+        stage_face_bundle(job_id, frame, include_parsing, include_radiance, digest, runtime_failure)
+    }) {
         Ok(bundle) => Ok(bundle),
         Err(refusal) => Err(refusal.clone()),
     }
@@ -3703,6 +3731,36 @@ fn render_sized(
         let masks = projected_masks.as_ref().unwrap_or(source_masks);
         let mask_fingerprint = projected_masks.is_none()
             .then(|| portrait_src.portrait_masks_receipt_fingerprint());
+        // The geometry grid above is image-space. The lens passes are not: they
+        // run on the cropped viewport tile, so their centre follows the tile.
+        // Sample the grid back through that tile-space inverse instead of
+        // baking it, which would freeze a distortion that moves with pan/zoom.
+        let lens_map = (region.width > 0.0 && region.height > 0.0)
+            .then(|| portrait_lens_sample_map(src, &adj.lens, out_w, out_h))
+            .flatten();
+        let lens_footprint = lens_map.as_ref().map(|lens_map| {
+            move |frame: [f32; 2]| -> crate::portrait_stage::MaskFootprint {
+                let stage = [
+                    (frame[0] - region.x) / region.width * out_w as f32,
+                    (frame[1] - region.y) / region.height * out_h as f32,
+                ];
+                let footprint = lens_map.footprint_at(stage);
+                let mut out = crate::portrait_stage::MaskFootprint::default();
+                for (slot, tap) in out.taps.iter_mut().zip(footprint.taps) {
+                    *slot = crate::portrait_stage::MaskTap {
+                        source: [
+                            region.x + tap.source[0] / out_w as f32 * region.width,
+                            region.y + tap.source[1] / out_h as f32 * region.height,
+                        ],
+                        weight: tap.weight,
+                    };
+                }
+                out
+            }
+        });
+        let mask_projection = lens_footprint
+            .as_ref()
+            .map(|project| project as &crate::portrait_stage::PortraitMaskProjection<'_>);
         let portrait_size = [portrait_src.size().0, portrait_src.size().1];
         let receipt =
             crate::portrait_stage::PortraitJobReceipt::from_renderer_receipt_with_fingerprints(
@@ -3718,6 +3776,7 @@ fn render_sized(
         // Face landmarks come from the full decoded source and are mapped
         // through the renderer's FrameMap into the current out_w/out_h stage.
         let mut producer_inputs: Option<ProducerInputs> = None;
+        let mut product_plump = false;
         // PF-F §11: one Stage Frame per rendered frame. Both portrait blocks
         // below used to rebuild the same RGBA stage image from `rgba.clone()`;
         // build it once here and let both read it.
@@ -3755,13 +3814,17 @@ fn render_sized(
         // fallback after the source path refused, and an eager call would add
         // one inference to every frame. Parsing is requested only when the
         // attachment block will run, because it costs a further model pass.
+        let mut makeup_row_refusals = std::collections::BTreeMap::new();
+        let face_runtime_failure = OnceLock::new();
         let stage_bundle = OnceLock::new();
         let projected_source_bundle = OnceLock::new();
         let stage_include_parsing = want_stage_parsing && want_stage_attachments;
         let want_radiance = adj.extra.get("pc:90004").is_some_and(|&value| value > 0.0);
         // Automatic lens profiles are also used for non-geometric corrections.
         // Only a correction that moves pixels can invalidate the source projection.
-        let geometric_lens = lens_moves_portrait_pixels(src, &adj.lens);
+        // The model bundle's crop transforms are affine, so the lens map is the
+        // only thing that sends it to the rendered-frame fallback.
+        let geometric_lens = lens_map.is_some();
         let source_face_frame = OnceLock::new();
         let source_face_bundle = OnceLock::new();
         let on_source = || {
@@ -3773,6 +3836,7 @@ fn render_sized(
                 stage_include_parsing,
                 want_radiance && portrait_size == [out_w, out_h],
                 None,
+                &face_runtime_failure,
             )
         };
         if want_stage_slim {
@@ -3785,6 +3849,7 @@ fn render_sized(
                         stage_include_parsing,
                         want_radiance,
                         stage_sha256,
+                        &face_runtime_failure,
                     )?
                     .slim_inputs(stage_frame)
                 };
@@ -3877,6 +3942,7 @@ fn render_sized(
                                     stage_include_parsing,
                                     want_radiance,
                                     stage_sha256,
+                                    &face_runtime_failure,
                                 )
                             }
                         }
@@ -3889,6 +3955,7 @@ fn render_sized(
                         stage_include_parsing,
                         want_radiance,
                         stage_sha256,
+                        &face_runtime_failure,
                     )
                 };
                 match attachment_bundle {
@@ -3938,9 +4005,16 @@ fn render_sized(
                             }
                         }
                         match bundle.attach_plump_from_extra(stage_frame, &adj.extra, &mut inputs) {
-                            Ok(()) if inputs.plump.is_some() => attached = true,
+                            Ok(()) if inputs.plump.is_some() => {
+                                product_plump = true;
+                                attached = true;
+                            }
                             Ok(()) => {}
-                            Err(refusal) => log::warn!("same-frame FacePlump input refused: {refusal:?}"),
+                            Err(refusal) => {
+                                log::warn!("same-frame FacePlump input refused: {refusal:?}");
+                                inputs.plump_refusal = Some(refusal);
+                                attached = true;
+                            }
                         }
                         if bundle
                             .attach_eye_and_brow_geometry(stage_frame, &adj.extra, &mut inputs)
@@ -3954,10 +4028,11 @@ fn render_sized(
                             // come from the same control set, so a child-only
                             // document neither inherits the legacy 70 % sibling
                             // nor runs at a zero common weight.
-                            match teeth_ui_percents(&adj.extra) {
-                                Ok((bright_ui, deyellow_ui)) => {
+                            match teeth_family_controls(&adj.extra) {
+                                Ok((common01, bright_ui, deyellow_ui)) => {
                                     match bundle.attach_pf108_inputs(
                                         stage_frame,
+                                        common01,
                                         bright_ui,
                                         deyellow_ui,
                                         &mut inputs,
@@ -4020,18 +4095,20 @@ fn render_sized(
                                 })
                                 .collect();
                         if any_makeup_row_active(&adj.extra) {
-                            let makeup_face_mask = masks.mask_u8(
+                            let makeup_face_mask = masks.sample_u8(
                                 crate::portrait_stage::MaskKind::Face,
                                 stage_frame.width,
                                 stage_frame.height,
                                 region,
+                                mask_projection,
                             );
-                            match bundle.attach_makeup_bundle_with_options(
+                            match bundle.attach_makeup_bundle_with_report(
                                 stage_frame,
                                 &active_makeup_rows,
                                 makeup_face_mask.as_deref(),
                                 Some(&adj.extra),
                                 &mut inputs,
+                                &mut makeup_row_refusals,
                             ) {
                                 Ok(()) => attached = true,
                                 Err(refusal) => {
@@ -4049,12 +4126,12 @@ fn render_sized(
                                 }
                             }
                         }
-                        // Crop PortraitMasks once into the current viewport `region` so
-                        // attachers that read `NormRect::FULL` align pixel-for-pixel at
-                        // every zoom/pan level (fit-to-screen, 65%, 100%, 125%, 24MP).
-                        let cropped_masks = (region != NormRect::FULL)
-                            .then(|| masks.cropped_to_region(region));
-                        let stage_masks = cropped_masks.as_ref().unwrap_or(masks);
+                        let stage_masks = match mask_projection {
+                            Some(projection) => crate::portrait_stage::PortraitMaskView::projected(
+                                masks, region, projection,
+                            ),
+                            None => crate::portrait_stage::PortraitMaskView::viewport(masks, region),
+                        };
                         // The apply path needs moisture planes only for
                         // PF90002 (face) or PF90010 (body); both live in the
                         // same producer call.
@@ -4063,7 +4140,7 @@ fn render_sized(
                             || adj.extra.get("pc:90010").copied().unwrap_or(0.0) != 0.0;
                         if moisture_active
                             && bundle
-                                .attach_moisture_inputs(stage_frame, stage_masks, &mut inputs)
+                                .attach_moisture_inputs_with_view(stage_frame, stage_masks, &mut inputs)
                                 .is_ok()
                         {
                             attached = true;
@@ -4075,7 +4152,7 @@ fn render_sized(
                                 inputs.face_input_refusal.get_or_insert(refusal);
                             }
                         }
-                        match bundle.attach_historical_tone_from_extra(
+                        match bundle.attach_historical_tone_from_extra_with_view(
                             stage_frame,
                             Some(stage_masks),
                             &adj.extra,
@@ -4089,7 +4166,7 @@ fn render_sized(
                             }
                         }
                         if bundle
-                            .attach_historical_skin_from_extra(
+                            .attach_historical_skin_from_extra_with_view(
                                 stage_frame,
                                 Some(stage_masks),
                                 &adj.extra,
@@ -4100,7 +4177,7 @@ fn render_sized(
                             attached = true;
                         }
                         if bundle
-                            .attach_hair_detail_from_extra(
+                            .attach_hair_detail_from_extra_with_view(
                                 stage_frame,
                                 Some(stage_masks),
                                 &adj.extra,
@@ -4112,7 +4189,7 @@ fn render_sized(
                         }
                         if want_parsing
                             && bundle
-                                .attach_pf90004_from_extra(
+                                .attach_pf90004_from_extra_with_view(
                                     stage_frame,
                                     Some(stage_masks),
                                     &adj.extra,
@@ -4123,7 +4200,7 @@ fn render_sized(
                             attached = true;
                         }
                         if bundle
-                            .attach_pixcake_repair_and_eyebag_from_extra(
+                            .attach_pixcake_repair_and_eyebag_from_extra_with_view(
                                 stage_frame,
                                 Some(stage_masks),
                                 &adj.extra,
@@ -4134,7 +4211,7 @@ fn render_sized(
                             attached = true;
                         }
                         if bundle
-                            .attach_pixcake_remaining_19_from_extra(
+                            .attach_pixcake_remaining_19_from_extra_with_view(
                                 stage_frame,
                                 Some(stage_masks),
                                 &adj.extra,
@@ -4164,19 +4241,37 @@ fn render_sized(
         let mut inputs =
             crate::portrait_stage::PortraitJobInputs::from_renderer_receipt(receipt, masks);
         inputs.stage_sha256 = stage_sha256;
+        inputs.mask_projection = mask_projection;
         inputs.face_retouch = face_retouch.as_ref();
         if let Some(producer) = producer_inputs.as_ref() {
             inputs.fill_from_producer_inputs(producer);
         }
+        inputs.plump_product_origin = product_plump;
         let _portrait = crate::compute::telemetry::span(crate::compute::telemetry::Stage::Portrait);
-        Some(crate::portrait_stage::apply_portrait_colors_before_body(
+        let mut report = crate::portrait_stage::apply_portrait_colors_before_body(
             &mut rgba,
             out_w,
             out_h,
             region,
             &adj.extra,
             &inputs,
-        ))
+        );
+        if let Some(cause) = face_runtime_failure.get() {
+            crate::portrait_stage::record_inference_fallback(&mut report, cause);
+        }
+        for effect in &mut report.effects {
+            if matches!(&effect.refusal, Some(aurora_portrait::Refusal::MissingInput(
+                "makeup bundle row" | "makeup bundle" | "makeup mask" | "makeup material"
+                | "same-job human catchlight"
+            ))) && let Some(refusal) = makeup_row_refusals.remove(&effect.pf) {
+                if effect.fallback_reason.is_some() {
+                    effect.fallback_reason = Some(format!("input refused: {refusal:?}"));
+                }
+                effect.skip_reason = Some(crate::portrait_stage::PortraitSkipReason::InputRefused(refusal.clone()));
+                effect.refusal = Some(refusal);
+            }
+        }
+        Some(report)
     } else {
         None
     };
@@ -5620,13 +5715,15 @@ mod tests {
     fn pf108_child_controls_do_not_inherit_the_legacy_sibling_default() {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("pc:109".to_string(), 0.6f32);
-        let (bright_ui, deyellow_ui) = teeth_ui_percents(&extra).unwrap();
+        let (common01, bright_ui, deyellow_ui) = teeth_family_controls(&extra).unwrap();
+        assert_eq!(common01, 1.0, "a driven child carries the full common weight");
         assert!((bright_ui - 60.0).abs() < 1.0e-3, "bright_ui={bright_ui}");
         assert_eq!(deyellow_ui, 0.0, "a bright-only document has no de-yellow");
 
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("pc:110".to_string(), 0.7f32);
-        let (bright_ui, deyellow_ui) = teeth_ui_percents(&extra).unwrap();
+        let (common01, bright_ui, deyellow_ui) = teeth_family_controls(&extra).unwrap();
+        assert_eq!(common01, 1.0);
         assert_eq!(bright_ui, 0.0, "a de-yellow-only document has no bright");
         assert!((deyellow_ui - 70.0).abs() < 1.0e-3, "deyellow_ui={deyellow_ui}");
 
@@ -5634,18 +5731,26 @@ mod tests {
         // still run at 70 % and the frame stays byte-identical to before.
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("pc:108".to_string(), 0.5f32);
-        let (bright_ui, deyellow_ui) = teeth_ui_percents(&extra).unwrap();
+        let (common01, bright_ui, deyellow_ui) = teeth_family_controls(&extra).unwrap();
+        assert_eq!(common01, 0.5, "a stored parent keeps its own weight");
         assert!((bright_ui - 70.0).abs() < 1.0e-3, "bright_ui={bright_ui}");
         assert!(
             (deyellow_ui - 70.0).abs() < 1.0e-3,
             "deyellow_ui={deyellow_ui}"
         );
 
+        // An explicit zero parent is not an absent one: the document drives
+        // nothing, so the producer must not build a teeth plane at all.
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("pc:108".to_string(), 0.0f32);
+        let (common01, bright_ui, deyellow_ui) = teeth_family_controls(&extra).unwrap();
+        assert_eq!((common01, bright_ui, deyellow_ui), (0.0, 0.0, 0.0));
+
         // A malformed control is a refusal, not a silent default.
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("pc:109".to_string(), f32::NAN);
         assert_eq!(
-            teeth_ui_percents(&extra),
+            teeth_family_controls(&extra),
             Err(aurora_portrait::Refusal::ValueOutOfRange("PF108 bright UI"))
         );
     }
@@ -5687,14 +5792,14 @@ mod tests {
     fn portrait_source_projection_ignores_identity_lens_profiles() {
         let src = Source::from_linear(2, 2, vec![[0.0; 3]; 4]);
         let mut lens = crate::LensCorrection { use_profile: true, ..Default::default() };
-        assert!(!lens_moves_portrait_pixels(&src, &lens));
+        assert!(portrait_lens_sample_map(&src, &lens, 2, 2).is_none());
         lens.distortion = 100.0;
-        assert!(!lens_moves_portrait_pixels(&src, &lens), "profile is unavailable");
+        assert!(portrait_lens_sample_map(&src, &lens, 2, 2).is_none(), "profile is unavailable");
         lens.use_profile = false;
-        assert!(lens_moves_portrait_pixels(&src, &lens), "manual distortion");
+        assert!(portrait_lens_sample_map(&src, &lens, 2, 2).is_some(), "manual distortion");
         lens.distortion = 0.0;
         lens.shift_x = 10.0;
-        assert!(lens_moves_portrait_pixels(&src, &lens), "lens shift");
+        assert!(portrait_lens_sample_map(&src, &lens, 2, 2).is_some(), "lens shift");
         for row in ["pc:0", "pc:21104"] {
             assert!(needs_stage_face_parsing(&[(row.to_string(), 1.0)].into()));
             assert!(!needs_stage_face_parsing(&[(row.to_string(), 0.0)].into()));

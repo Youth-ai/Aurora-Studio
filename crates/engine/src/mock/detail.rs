@@ -1580,6 +1580,15 @@ fn sample_bilinear(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> [f32; 3] {
     acc
 }
 
+fn manual_distortion_scale(distortion: f32, r2: f32) -> f32 {
+    1.0 + 0.30 * distortion * r2
+}
+
+fn profile_distortion_scale(curve: &[(f32, f32)], strength: f32, r_px: f32, t: f32) -> f32 {
+    let t_src = t - crate::mock::lens_profile::LensWarp::sample_curve(curve, t) * strength;
+    if r_px > 1e-4 { t_src / t } else { 1.0 }
+}
+
 /// Radial resampling for lens distortion (positive corrects barrel, negative
 /// corrects pincushion), a radial gain for light falloff, per-channel radial
 /// offsets for chromatic aberration, and a purple-fringe clean-up pass.
@@ -1630,7 +1639,7 @@ pub(crate) fn stage_lens(
             let dy = (y as f32 + 0.5 - cy) / cy;
             let r2 = dx * dx + dy * dy;
             // Radial remap: sample further out for barrel correction.
-            let radial = 1.0 + 0.30 * distortion * r2;
+            let radial = manual_distortion_scale(distortion, r2);
             let sx = cx + dx * cx * radial;
             let sy = cy + dy * cy * radial;
             let outside = sx < 0.0 || sy < 0.0 || sx > w as f32 || sy > h as f32;
@@ -1899,45 +1908,14 @@ fn stage_movement_impl<T: Copy + Send + Sync>(
     sample: impl Fn(&[T], usize, usize, f32, f32) -> [f32; 3] + Sync,
     quantize: impl Fn(f32) -> T + Sync,
 ) {
-    let tilt = adj.tilt.clamp(-45.0, 45.0);
-    if w == 0 || h == 0 || (adj.shift_x == 0.0 && adj.shift_y == 0.0 && tilt == 0.0) {
+    let Some(movement) = LensMovementMap::new(w, h, adj) else {
         return;
-    }
-    let shift_mag = adj.shift_x.hypot(adj.shift_y);
-    // Native multiplies the tilt by the shared movement amount; a variant with
-    // only a tilt keeps unit scale instead of collapsing to no-op.
-    let m = if shift_mag > 0.0 { 0.01 * shift_mag } else { 1.0 };
-    let tq = (m * tilt.to_radians().tan()).atan();
-    let k = (tq * 0.5).tan();
-    let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5) = (1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0);
-    m0 += k * m4;
-    m1 += k * m4;
-    m2 += k * m4;
-    m3 += k * m0;
-    m4 += k * m1;
-    m5 += k * m2;
-    let diag = (((w * w + h * h) as f32).sqrt()).max(1.0);
-    m2 /= diag;
-    m5 /= diag;
-    let tx = adj.shift_x * 0.01 * w as f32 * 0.5;
-    let ty = adj.shift_y * 0.01 * h as f32 * 0.5;
+    };
     let src = buf.to_vec();
-    let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
     buf.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         for x in 0..w {
-            let xx = x as f32 + 0.5 - cx;
-            let yy = y as f32 + 0.5 - cy;
-            let a = m0 - m2 * xx;
-            let b = m1 - m2 * yy;
-            let c = m3 - m5 * xx;
-            let d = m4 - m5 * yy;
-            let det = d * a - c * b;
-            let (u, v) = if det.abs() < 1e-6 {
-                (xx, yy)
-            } else {
-                ((d * xx - c * yy) / det - tx, (a * yy - b * xx) / det - ty)
-            };
-            let rgb = sample(&src, w, h, cx + u, cy + v);
+            let [sx, sy] = movement.source_at([x as f32 + 0.5, y as f32 + 0.5]);
+            let rgb = sample(&src, w, h, sx, sy);
             let i = x * 4;
             for k in 0..3 {
                 row[i + k] = quantize(rgb[k]);
@@ -1945,6 +1923,186 @@ fn stage_movement_impl<T: Copy + Send + Sync>(
             row[i + 3] = src[(y * w + x) * 4 + 3];
         }
     });
+}
+
+struct LensMovementMap {
+    center: [f32; 2],
+    matrix: [f32; 6],
+    shift: [f32; 2],
+}
+
+impl LensMovementMap {
+    fn new(w: usize, h: usize, adj: &LensCorrection) -> Option<Self> {
+        let tilt = adj.tilt.clamp(-45.0, 45.0);
+        if w == 0 || h == 0 || (adj.shift_x == 0.0 && adj.shift_y == 0.0 && tilt == 0.0) {
+            return None;
+        }
+        let shift_mag = adj.shift_x.hypot(adj.shift_y);
+        // Native multiplies the tilt by the shared movement amount; a variant
+        // with only a tilt keeps unit scale instead of collapsing to no-op.
+        let m = if shift_mag > 0.0 { 0.01 * shift_mag } else { 1.0 };
+        let tq = (m * tilt.to_radians().tan()).atan();
+        let k = (tq * 0.5).tan();
+        let (mut m0, mut m1, mut m2, mut m3, mut m4, mut m5) = (1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0);
+        m0 += k * m4;
+        m1 += k * m4;
+        m2 += k * m4;
+        m3 += k * m0;
+        m4 += k * m1;
+        m5 += k * m2;
+        let diag = (((w * w + h * h) as f32).sqrt()).max(1.0);
+        m2 /= diag;
+        m5 /= diag;
+        Some(Self {
+            center: [w as f32 * 0.5, h as f32 * 0.5],
+            matrix: [m0, m1, m2, m3, m4, m5],
+            shift: [adj.shift_x * 0.01 * w as f32 * 0.5, adj.shift_y * 0.01 * h as f32 * 0.5],
+        })
+    }
+
+    fn source_at(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [cx, cy] = self.center;
+        let [m0, m1, m2, m3, m4, m5] = self.matrix;
+        let [tx, ty] = self.shift;
+        let xx = x - cx;
+        let yy = y - cy;
+        let a = m0 - m2 * xx;
+        let b = m1 - m2 * yy;
+        let c = m3 - m5 * xx;
+        let d = m4 - m5 * yy;
+        let det = d * a - c * b;
+        let (u, v) = if det.abs() < 1e-6 {
+            (xx, yy)
+        } else {
+            ((d * xx - c * yy) / det - tx, (a * yy - b * xx) / det - ty)
+        };
+        [cx + u, cy + v]
+    }
+}
+
+/// Inverse coordinates for the two rendered lens passes, in viewport pixels.
+/// One weighted read of the photo for a destination pixel.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LensTap {
+    pub source: [f32; 2],
+    pub weight: f32,
+}
+
+/// Fixed four-tap footprint of the two rendered lens passes.
+///
+/// The movement pass samples the already-quantised intermediate frame, so a
+/// destination pixel is not a point read of the photo. Up to four intermediate
+/// lattice points carry the bilinear weight, and each one is its own radial
+/// inverse. A lattice point the first pass painted black contributes no weight;
+/// weights are never renormalised.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LensFootprint {
+    pub taps: [LensTap; 4],
+}
+
+pub(crate) struct LensSampleMap {
+    movement: Option<LensMovementMap>,
+    width: f32,
+    height: f32,
+    half_diag: f32,
+    distortion: f32,
+    profile_curve: Option<Vec<(f32, f32)>>,
+    hide_outside: bool,
+}
+
+impl LensSampleMap {
+    pub(crate) fn new(
+        w: u32,
+        h: u32,
+        adj: &LensCorrection,
+        warp: Option<crate::mock::lens_profile::LensWarp>,
+    ) -> Option<Self> {
+        let (w, h) = (w as usize, h as usize);
+        let movement = LensMovementMap::new(w, h, adj);
+        let profile_curve = if adj.use_profile { warp.map(|warp| warp.distortion) } else { None };
+        let distortion = if adj.use_profile
+            && !profile_curve.as_ref().is_some_and(|curve| curve.iter().any(|&(_, shift)| shift != 0.0))
+        {
+            0.0
+        } else {
+            (adj.distortion / 100.0).clamp(-1.0, 1.0)
+        };
+        if w == 0 || h == 0 || (distortion == 0.0 && movement.is_none()) {
+            return None;
+        }
+        Some(Self {
+            movement,
+            width: w as f32,
+            height: h as f32,
+            half_diag: ((w * w + h * h) as f32).sqrt() * 0.5,
+            distortion,
+            profile_curve,
+            hide_outside: adj.hide_distorted_areas,
+        })
+    }
+
+    fn radial_source(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let cx = self.width * 0.5;
+        let cy = self.height * 0.5;
+        let clamp = |[x, y]: [f32; 2]| {
+            [x.clamp(0.5, self.width - 0.5), y.clamp(0.5, self.height - 0.5)]
+        };
+        if self.distortion == 0.0 {
+            return Some([x, y]);
+        }
+        let [sx, sy] = if let Some(curve) = &self.profile_curve {
+            let dx = x - cx;
+            let dy = y - cy;
+            let r_px = (dx * dx + dy * dy).sqrt();
+            let k = profile_distortion_scale(curve, self.distortion, r_px, r_px / self.half_diag);
+            [cx + dx * k, cy + dy * k]
+        } else {
+            let dx = (x - cx) / cx;
+            let dy = (y - cy) / cy;
+            let radial = manual_distortion_scale(self.distortion, dx * dx + dy * dy);
+            [cx + dx * cx * radial, cy + dy * cy * radial]
+        };
+        if self.hide_outside && (sx < 0.0 || sy < 0.0 || sx > self.width || sy > self.height) {
+            return None;
+        }
+        Some(clamp([sx, sy]))
+    }
+
+    /// Per-destination-pixel footprint of `stage_lens` then `stage_movement`.
+    ///
+    /// Without a movement pass this is the single radial inverse. With one, the
+    /// movement inverse lands between four intermediate pixels; each of those
+    /// carries its bilinear weight through the radial inverse of the first pass.
+    pub(crate) fn footprint_at(&self, point: [f32; 2]) -> LensFootprint {
+        let clamp = |[x, y]: [f32; 2]| {
+            [x.clamp(0.5, self.width - 0.5), y.clamp(0.5, self.height - 0.5)]
+        };
+        let mut out = LensFootprint::default();
+        let Some(movement) = self.movement.as_ref() else {
+            if let Some(source) = self.radial_source(point) {
+                out.taps[0] = LensTap { source, weight: 1.0 };
+            }
+            return out;
+        };
+        let q = clamp(movement.source_at(point));
+        let (fx, fy) = (q[0] - 0.5, q[1] - 0.5);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let mut slot = 0;
+        for (dy, wy) in [(0.0, 1.0 - ty), (1.0, ty)] {
+            for (dx, wx) in [(0.0, 1.0 - tx), (1.0, tx)] {
+                // The movement pass clamps its reads to the tile edge, so the
+                // intermediate lattice point is edge-replicated, then read
+                // through the first pass' radial inverse.
+                let at = clamp([x0 + dx + 0.5, y0 + dy + 0.5]);
+                if let Some(source) = self.radial_source(at) {
+                    out.taps[slot] = LensTap { source, weight: wx * wy };
+                }
+                slot += 1;
+            }
+        }
+        out
+    }
 }
 
 /// One separable 1D Gaussian gather along `d`, weights `exp(-4 ln2 t^2)` and
@@ -2081,8 +2239,7 @@ fn stage_lens_profile(
             // The table gives how far the lens moved a point outward, so the
             // source for an output pixel sits at `t - shift`. The sign follows
             // the measured EF 11-24 barrel table and is unverified against C1.
-            let t_src = t - LensWarp::sample_curve(&warp.distortion, t) * distortion;
-            let k = if r_px > 1e-4 { t_src / t } else { 1.0 };
+            let k = profile_distortion_scale(&warp.distortion, distortion, r_px, t);
             let sx = cx + dx * k;
             let sy = cy + dy * k;
             let outside = sx < 0.0 || sy < 0.0 || sx > w as f32 || sy > h as f32;
@@ -2177,8 +2334,7 @@ pub(crate) fn stage_lens_profile16(
             let dy = y as f32 + 0.5 - cy;
             let r_px = (dx * dx + dy * dy).sqrt();
             let t = r_px / half_diag;
-            let t_src = t - LensWarp::sample_curve(&warp.distortion, t) * distortion;
-            let k = if r_px > 1e-4 { t_src / t } else { 1.0 };
+            let k = profile_distortion_scale(&warp.distortion, distortion, r_px, t);
             let sx = cx + dx * k;
             let sy = cy + dy * k;
             let outside = sx < 0.0 || sy < 0.0 || sx > w as f32 || sy > h as f32;
@@ -4990,6 +5146,60 @@ over1={over1} diff_px={diff_px}",
     /// The profile remap must sample the frame it was given: with blue-only CA,
     /// red stays on the distortion's radius, so the ring moves outward by the
     /// table's shift instead of sitting still or collapsing to zero.
+    #[test]
+    fn portrait_lens_coordinates_match_movement_and_distortion_sampling() {
+        let (w, h) = (20, 12);
+        let source: Vec<u8> = (0..w * h)
+            .flat_map(|i| [i as u8, i as u8, i as u8, 255])
+            .collect();
+        let lens = LensCorrection {
+            distortion: -70.0,
+            shift_x: 15.0,
+            shift_y: -8.0,
+            tilt: 18.0,
+            use_profile: false,
+            ..Default::default()
+        };
+        let profile = crate::mock::lens_profile::LensWarp {
+            distortion: vec![(0.0, 0.0), (1.0, -0.2)],
+            ..Default::default()
+        };
+        for warp in [None, Some(profile)] {
+            let adjusted = LensCorrection { use_profile: warp.is_some(), ..lens.clone() };
+            let map = LensSampleMap::new(w as u32, h as u32, &adjusted, warp.clone()).unwrap();
+            let mut rendered = source.clone();
+            stage_lens(&mut rendered, w, h, &adjusted, warp.as_ref());
+            stage_movement(&mut rendered, w, h, &adjusted);
+            for y in 0..h {
+                for x in 0..w {
+                    // The movement pass reads a quantised intermediate frame, so
+                    // the reference is the weighted footprint, not one point.
+                    let footprint = map.footprint_at([x as f32 + 0.5, y as f32 + 0.5]);
+                    let expected: f32 = footprint
+                        .taps
+                        .iter()
+                        .filter(|tap| tap.weight != 0.0)
+                        .map(|tap| {
+                            tap.weight
+                                * sample_bilinear(&source, w, h, tap.source[0], tap.source[1])[0]
+                        })
+                        .sum();
+                    let expected = expected.round();
+                    let actual = f32::from(rendered[(y * w + x) * 4]);
+                    // The reference quantizes between the two bilinear passes.
+                    assert!((actual - expected).abs() <= 1.0, "{x},{y}: {actual} vs {expected}");
+                }
+            }
+        }
+        let lens = LensCorrection {
+            distortion: 100.0,
+            hide_distorted_areas: true,
+            ..lens
+        };
+        let map = LensSampleMap::new(w as u32, h as u32, &lens, None).unwrap();
+        assert_eq!(map.footprint_at([0.5, 0.5]).taps[0].weight, 0.0);
+    }
+
     #[test]
     fn lens_remap_samples_the_input_frame() {
         let mut profiled = ring(64, 0.5);

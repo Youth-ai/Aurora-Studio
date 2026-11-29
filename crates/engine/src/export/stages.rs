@@ -65,6 +65,14 @@ pub struct PublishTarget {
     /// Catalog variant index used by the output-name template.
     pub variant: usize,
     pub cancel: CancelToken,
+    pub render_observer: Option<std::sync::mpsc::Sender<ExportRenderObservation>>,
+}
+
+pub struct ExportRenderObservation {
+    pub source_snapshot: u64,
+    pub source_size: (u32, u32),
+    pub output_size: (u32, u32),
+    pub portrait: Option<crate::PortraitRunReport>,
 }
 
 /// Stage 1 input: everything `start_export` already resolved, minus the pixels.
@@ -139,19 +147,75 @@ pub fn acquire_source(prepared: PreparedExport) -> Result<AcquiredFrame, String>
     Ok(AcquiredFrame { source, info, recipe, adjustments, max_size, target })
 }
 
+/// Export-time portrait telemetry (`AURORA_EXPORT_TRACE=1`).
+///
+/// Stage 2 is the one place a portrait run's verdict is invisible from the
+/// outside: the report is dropped together with the rendered buffer, so an
+/// export that wrote zero portrait pixels looks exactly like one that did.
+/// This prints the report the renderer already produced instead of discarding
+/// it, so "the export carried a portrait parameter and the row did/did not
+/// write pixels" is answerable from the run's own stdout.
+fn trace_portrait_run(
+    report: &Option<crate::portrait_stage::PortraitRunReport>,
+    out: (u32, u32),
+    source: (u32, u32),
+    max_size: u32,
+) {
+    if std::env::var_os("AURORA_EXPORT_TRACE").is_none() {
+        return;
+    }
+    eprintln!(
+        "AURORA_EXPORT_RENDER out={}x{} source={}x{} max_size={max_size}",
+        out.0, out.1, source.0, source.1
+    );
+    let Some(report) = report else {
+        eprintln!("AURORA_EXPORT_PORTRAIT report=none");
+        return;
+    };
+    eprintln!(
+        "AURORA_EXPORT_PORTRAIT rows={} parsing={} slim={} face_input_refusal={:?}",
+        report.effects.len(),
+        report.parsing_available,
+        report.slim_available,
+        report.face_input_refusal
+    );
+    for run in &report.effects {
+        eprintln!(
+            "AURORA_EXPORT_PORTRAIT_ROW pf={} backend={:?} executed={} skipped={} dispatches={} \
+             refusal={:?} skip_reason={:?}",
+            run.pf,
+            run.backend,
+            run.executed,
+            run.skipped,
+            run.dispatches.len(),
+            run.refusal,
+            run.skip_reason
+        );
+    }
+}
+
 /// Stage 2: the real develop/render, on the GPU lane.
 pub fn render_frame(frame: AcquiredFrame, cancel: &CancelToken) -> Result<RenderedExport, String> {
     if cancel.is_cancelled() {
         return Err(CANCELLED.to_string());
     }
     let AcquiredFrame { source, info, recipe, adjustments, max_size, target } = frame;
-    let (pixels, width, height) = if recipe.bit_depth == 16 {
+    let (pixels, width, height, portrait) = if recipe.bit_depth == 16 {
         let out = process::render16(&source, &adjustments, NormRect::FULL, max_size, false);
-        (RenderedPixels::Rgba16(out.rgba), out.width, out.height)
+        (RenderedPixels::Rgba16(out.rgba), out.width, out.height, out.portrait_report)
     } else {
         let out = process::render(&source, &adjustments, NormRect::FULL, max_size, false, None);
-        (RenderedPixels::Rgba8(out.rgba), out.width, out.height)
+        (RenderedPixels::Rgba8(out.rgba), out.width, out.height, out.portrait_report)
     };
+    trace_portrait_run(&portrait, (width, height), source.size(), max_size);
+    if let Some(observer) = &target.render_observer {
+        let _ = observer.send(ExportRenderObservation {
+            source_snapshot: source.snapshot_id(),
+            source_size: source.size(),
+            output_size: (width, height),
+            portrait,
+        });
+    }
     Ok(RenderedExport { pixels, width, height, info, recipe, target })
 }
 
@@ -342,6 +406,7 @@ mod tests {
             outputs: Arc::new(Mutex::new(HashMap::new())),
             variant: 1,
             cancel,
+            render_observer: None,
         }
     }
 
@@ -392,6 +457,18 @@ mod tests {
         ))
         .expect("a ready source needs no decode");
         assert_eq!(ready.source.size(), (4, 4));
+        let source_snapshot = ready.source.snapshot_id();
+        let mut ready = ready;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        ready.target.render_observer = Some(sender);
+        let rendered = render_frame(ready, &CancelToken::new()).expect("neutral frame renders");
+        let observed = receiver.try_recv().expect("render returns its observation");
+        assert_eq!(observed.source_snapshot, source_snapshot);
+        assert_eq!(observed.source_size, (4, 4));
+        assert_eq!(observed.output_size, (rendered.width, rendered.height));
+        assert!(
+            !observed.portrait.iter().any(|report| report.effects.iter().any(|row| row.executed))
+        );
 
         let err = match acquire_source(prepared(
             SourceAcquire::Deferred(Box::new(|| anyhow::bail!("decoder refused"))),

@@ -4251,6 +4251,15 @@ impl FileEngine {
         services::ExportService::new(self)
     }
 
+    pub fn start_export_observed(
+        &self,
+        job: ExportJob,
+    ) -> anyhow::Result<std::sync::mpsc::Receiver<crate::export::stages::ExportRenderObservation>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.exports().start_export_with_observer(job, Some(sender))?;
+        Ok(receiver)
+    }
+
     /// Compositional merge service (see `file_engine_services`).
     fn merges(&self) -> services::MergeService<'_> {
         services::MergeService::new(self)

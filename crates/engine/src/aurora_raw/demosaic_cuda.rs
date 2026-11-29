@@ -41,9 +41,30 @@ pub(crate) fn fused_cuda_enabled() -> bool {
 /// increment per host<->device copy they perform. One fused call must leave it
 /// at exactly 2 (the raw window up, the finished frame down); the two-segment
 /// path it replaces performs 4 for the same frame.
+///
+/// The census is per-thread, not process-wide. `cargo test` runs one test per
+/// thread in a single process, and every fused caller in this crate is itself a
+/// test, so a process-wide counter is read by one test while its neighbours are
+/// still incrementing it: a differences-only assertion then reports a
+/// neighbour's copies as its own. `Nvidia::with_reusable_buffers` runs the whole
+/// upload/launch/download closure inline on the calling thread, so a
+/// thread-local count is exact and needs no lock.
 #[cfg(test)]
-pub(crate) static FUSED_HOST_COPIES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static FUSED_HOST_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Records one host<->device copy made by the fused chain on this thread.
+#[cfg(test)]
+pub(crate) fn count_fused_host_copy() {
+    FUSED_HOST_COPIES.with(|copies| copies.set(copies.get() + 1));
+}
+
+/// Host<->device copies the fused chain has performed on the calling thread.
+#[cfg(test)]
+pub(crate) fn fused_host_copies() -> usize {
+    FUSED_HOST_COPIES.with(|copies| copies.get())
+}
 
 /// Evaluates LibRaw's 2x2 Bayer filter bitmask at `(x, y)` (0=R, 1/3=G, 2=B).
 #[inline]
@@ -847,7 +868,7 @@ mod imp {
         gpu.with_reusable_buffers("raw-demosaic-finish-bayer", &sizes, |session| {
             session.upload(0, unsafe { bytes_of(raw_window) })?;
             #[cfg(test)]
-            super::FUSED_HOST_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::count_fused_host_copy();
             let buf_raw = session.handle(0);
             let buf_s1 = session.handle(1);
             let buf_s2 = session.handle(2);
@@ -864,7 +885,7 @@ mod imp {
 
             session.download(3, unsafe { bytes_of_mut(&mut out) })?;
             #[cfg(test)]
-            super::FUSED_HOST_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::count_fused_host_copy();
             session.mark_consumed();
             Ok(())
         })
@@ -1014,7 +1035,7 @@ mod imp {
         gpu.with_reusable_buffers("raw-demosaic-finish-xtrans", &sizes, |session| {
             session.upload(0, unsafe { bytes_of(raw_window) })?;
             #[cfg(test)]
-            super::FUSED_HOST_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::count_fused_host_copy();
             let buf_raw = session.handle(0);
             let buf_plane = session.handle(1);
             let buf_green = session.handle(2);
@@ -1041,7 +1062,7 @@ mod imp {
 
             session.download(4, unsafe { bytes_of_mut(&mut out) })?;
             #[cfg(test)]
-            super::FUSED_HOST_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::count_fused_host_copy();
             session.mark_consumed();
             Ok(())
         })
@@ -1482,11 +1503,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn fused_chain_performs_exactly_two_host_copies() {
-        use std::sync::atomic::Ordering;
-
         let (raw_w, raw_h) = (64usize, 56usize);
         let raw = vec![1800u16; raw_w * raw_h];
-        let before = FUSED_HOST_COPIES.load(Ordering::Relaxed);
+        let before = super::fused_host_copies();
         let result = demosaic_and_finish_bayer_cuda(
             &raw, raw_w, raw_h, 4, 4, 48, 40, 14, 0x9494_9494, 1024, [1.9, 1.0, 1.5],
             [10.0, 20.0], 800,
@@ -1495,7 +1514,7 @@ mod tests {
             eprintln!("skipping host-copy accounting (no CUDA device): {err}");
             return;
         }
-        let copies = FUSED_HOST_COPIES.load(Ordering::Relaxed) - before;
+        let copies = super::fused_host_copies() - before;
         assert_eq!(
             copies, 2,
             "one fused call must upload once and download once, counted {copies}"

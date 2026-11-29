@@ -199,6 +199,39 @@ fn blur_rgb(
     )
 }
 
+/// 5x5 `MORPH_RECT` close over a u8 mask: dilate (max) then erode (min).
+///
+/// Recovered vendor step for PF21026: `0x261DC90` builds a 5x5 rectangular element
+/// and `0x261F170` calls `cv::morphologyEx(op=3)`, which is `MORPH_CLOSE`. OpenCV's
+/// default border for morphology is `BORDER_CONSTANT` with the neutral element of the
+/// running operation, so the sampling window is clamped to the frame here (the ROI
+/// equivalent of never growing past the image edge).
+fn morph_close_rect_5x5(mask: &[u8], width: usize, height: usize) -> Vec<u8> {
+    if width == 0 || height == 0 || mask.len() != width * height {
+        return mask.to_vec();
+    }
+    let pass = |src: &[u8], pick_max: bool| -> Vec<u8> {
+        let mut out = vec![0u8; src.len()];
+        for y in 0..height {
+            for x in 0..width {
+                let mut acc = if pick_max { 0u8 } else { u8::MAX };
+                for dy in -2isize..=2 {
+                    let ny = (y as isize + dy).clamp(0, height as isize - 1) as usize;
+                    for dx in -2isize..=2 {
+                        let nx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
+                        let v = src[ny * width + nx];
+                        acc = if pick_max { acc.max(v) } else { acc.min(v) };
+                    }
+                }
+                out[y * width + x] = acc;
+            }
+        }
+        out
+    };
+    let dilated = pass(mask, true);
+    pass(&dilated, false)
+}
+
 fn feather_beard_mask(mask: &[u8], width: usize, height: usize) -> Vec<u8> {
     let mut out = vec![0u8; mask.len()];
     for y in 0..height {
@@ -473,17 +506,31 @@ pub(crate) fn build_pf21026_beard_inputs(
     let mut mask_a = vec![0u8; pixels];
     let mut mask_b_raw = vec![0u8; pixels];
     for p in 0..pixels {
-        let hair = smoothstep(4.0, 18.0, texture_drop[p]);
+        // Softened from `smoothstep(4.0, 18.0, ..)`: the vendor mask is one closed
+        // model response (wide, weak, |d|>=1 = 13,180 px with 60.4% of it at 1-2 LSB),
+        // ours is narrow and strong (|d|>=8 = 387 px against the vendor's 94). Dropping
+        // the toe to 3.0 lets the 1-2 LSB tail exist at all, and raising the shoulder
+        // from 18 to 24 stops weak strands from saturating the mask, which is what makes
+        // the high-amplitude core too wide. Rollback: `(4.0, 18.0)`.
+        let hair = smoothstep(3.0, 24.0, texture_drop[p]);
         clean_weight[p] = region[p] * (1.0 - 0.80 * hair);
         mask_a[p] = clamp_byte(255.0 * region[p]);
         mask_b_raw[p] = clamp_byte(255.0 * region[p] * hair);
     }
+    // The vendor consolidates its three model planes into a single `CV_8UC1` and then
+    // runs a 5x5 MORPH_RECT close over it (`0x261DC90` builds the element,
+    // `0x261F170` calls `cv::morphologyEx(op=3)` = MORPH_CLOSE) before the consumer at
+    // `0x82AAFE5` reads one byte per pixel. Without that step our mask keeps
+    // single-pixel gaps between adjacent hair ridges, so the repair lands as speckle
+    // instead of a consolidated patch. Applied before the feather so the feather only
+    // smooths an already-closed mask. Rollback: use `mask_b_raw` at both consumers.
+    let mask_b_closed = morph_close_rect_5x5(&mask_b_raw, width, height);
     let (base_r, base_g, base_b) =
         blur_rgb(&source_r, &source_g, &source_b, &clean_weight, width, height, radius);
 
     let mut repair_pixels = frame.pixels.clone();
     for p in 0..pixels {
-        if mask_b_raw[p] == 0 {
+        if mask_b_closed[p] == 0 {
             continue;
         }
         let lift = luma(base_r[p], base_g[p], base_b[p]) - source_luma[p];
@@ -496,7 +543,7 @@ pub(crate) fn build_pf21026_beard_inputs(
         repair_pixels[p * 4 + 1] = clamp_byte(source_g[p] + mix * (base_g[p] - source_g[p]));
         repair_pixels[p * 4 + 2] = clamp_byte(source_b[p] + mix * (base_b[p] - source_b[p]));
     }
-    let mask_b = feather_beard_mask(&mask_b_raw, width, height);
+    let mask_b = feather_beard_mask(&mask_b_closed, width, height);
     let repair_rgb =
         Image::new(frame.width, frame.height, repair_pixels).ok_or(Refusal::ShapeMismatch(
             "PF21026_REPAIR_RGB",

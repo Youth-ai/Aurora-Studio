@@ -593,9 +593,8 @@ impl FaceInputBundle {
     ///
     /// Owner masks are rasterized from this bundle's 194 landmarks into each
     /// row's recovered ROI, so the seven mask-only rows need no file asset.
-    /// Material rows are read from `AURORA_MAKEUP_ASSET_ROOT`; rows whose
-    /// material is unavailable are skipped, and only an all-skipped request is
-    /// refused (`MAKEUP_ASSET_ROOT_MISSING` / `MAKEUP_MATERIAL_PNG_MISSING`).
+    /// Material rows are read from `AURORA_MAKEUP_ASSET_ROOT`. Rows with
+    /// unavailable materials are omitted while valid sibling rows are retained.
     /// No static vendor template is ever substituted for an owner mask.
     pub fn attach_makeup_bundle(
         &self,
@@ -624,6 +623,20 @@ impl FaceInputBundle {
         extra: Option<&BTreeMap<String, f32>>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
+        self.attach_makeup_bundle_with_report(
+            source, rows, face_mask, extra, producer, &mut BTreeMap::new(),
+        )
+    }
+
+    pub(crate) fn attach_makeup_bundle_with_report(
+        &self,
+        source: &Image,
+        rows: &[u32],
+        face_mask: Option<&[u8]>,
+        extra: Option<&BTreeMap<String, f32>>,
+        producer: &mut ProducerInputs,
+        row_refusals: &mut BTreeMap<u32, Refusal>,
+    ) -> Result<(), Refusal> {
         self.validate_ticket(source, Some(self.job_id))?;
         if rows.is_empty() {
             return Err(Refusal::MissingInput("makeup bundle rows"));
@@ -649,7 +662,7 @@ impl FaceInputBundle {
         let root = asset_root();
         let job_id = self.job_id;
         let root_ref = root.as_deref();
-        let (input_rows, skipped_material) = assemble_constructible_rows_with_options_and_hints(
+        let (input_rows, refusals) = assemble_constructible_rows_with_options_and_hints(
             job_id,
             [source.width, source.height],
             &self.points194,
@@ -660,13 +673,13 @@ impl FaceInputBundle {
                 let Some(selected) = row_material_selection(root_ref, pf, extra)? else {
                     return Ok(None);
                 };
-                let image = load_row_material(&selected.path, job_id, pf)?;
+                let contract = row_contract(pf).ok_or(Refusal::UnknownEffect(pf))?;
+                let profile = row_profile_for_effect(pf, contract.source_effect)?;
+                let image = load_row_material(
+                    &selected.path, job_id, pf, selected.explicit || profile.requires_material,
+                )?;
                 if image.is_none() && selected.explicit {
-                    return Err(Refusal::MissingInput(
-                        row_contract(pf)
-                            .ok_or(Refusal::UnknownEffect(pf))?
-                            .material_missing,
-                    ));
+                    return Err(Refusal::MissingInput(contract.material_missing));
                 }
                 let hint = if pf == 107 {
                     read_sibling_mix_color0(&selected.path)
@@ -676,15 +689,19 @@ impl FaceInputBundle {
                 Ok(image.map(|img| (img, selected.mirror_x, hint)))
             },
         )?;
-        if !skipped_material.is_empty() {
-            log::warn!("2D makeup rows skipped for missing material: {skipped_material:?}");
+        for (pf, refusal) in refusals {
+            let refusal = match refusal {
+                Refusal::MissingInput(_) if root.is_none() => {
+                    Refusal::MissingInput(MAKEUP_ASSET_ROOT_MISSING)
+                }
+                refusal => refusal,
+            };
+            log::warn!("2D makeup PF{pf} material refused: {refusal:?}");
+            row_refusals.insert(pf, refusal);
         }
         if input_rows.is_empty() {
-            return Err(Refusal::MissingInput(if root.is_none() {
-                MAKEUP_ASSET_ROOT_MISSING
-            } else {
-                MATERIAL_PNG_MISSING
-            }));
+            return Err(planned.iter().find_map(|pf| row_refusals.get(pf).cloned())
+                .unwrap_or(Refusal::MissingInput(MATERIAL_PNG_MISSING)));
         }
 
         let mut produced = produce_owned_makeup_bundle(Some(OwnedMakeupBundleInputs {
@@ -694,8 +711,17 @@ impl FaceInputBundle {
             source_sha256: self.source_sha256,
             rows: &input_rows,
         }))?;
-        if planned.contains(&111) {
-            produced.human_catchlight = crate::portrait_look_layer::prepare(root_ref, self, extra)?;
+        if input_rows.iter().any(|row| row.pf == 111) {
+            match crate::portrait_look_layer::prepare(root_ref, self, extra) {
+                Ok(light) => produced.human_catchlight = light,
+                Err(refusal) if input_rows.len() == 1 => {
+                    row_refusals.insert(111, refusal.clone());
+                    return Err(refusal);
+                }
+                Err(refusal) => {
+                    row_refusals.insert(111, refusal);
+                }
+            }
         }
         producer.makeup_bundle = Some(produced);
         Ok(())
@@ -706,6 +732,7 @@ fn load_row_material(
     path: impl AsRef<Path>,
     job_id: u64,
     pf: u32,
+    material_required: bool,
 ) -> Result<Option<Arc<Image>>, Refusal> {
     match load_decrypted_material_png(path, job_id, pf) {
         Ok(material) => {
@@ -714,9 +741,8 @@ fn load_row_material(
                 .ok_or(Refusal::ShapeMismatch(MATERIAL_MISSING))?;
             Ok(Some(Arc::new(image)))
         }
-        Err(error) if error.code == MATERIAL_PNG_MISSING || error.code == MATERIAL_PNG_DECODE => {
-            Ok(None)
-        }
+        Err(error) if error.code == MATERIAL_PNG_MISSING => Ok(None),
+        Err(error) if error.code == MATERIAL_PNG_DECODE && !material_required => Ok(None),
         Err(error) => Err(error
             .cause
             .unwrap_or(Refusal::MissingInput(error.code))),
@@ -736,7 +762,7 @@ fn assemble_constructible_rows<M>(
     points194: &[[f32; 2]],
     selected: &[u32],
     mut load_material: M,
-) -> Result<(Vec<OwnedMakeupBundleInputRow>, Vec<u32>), Refusal>
+) -> Result<(Vec<OwnedMakeupBundleInputRow>, Vec<(u32, Refusal)>), Refusal>
 where
     M: FnMut(u32) -> Result<Option<OwnedMaterial>, Refusal>,
 {
@@ -759,7 +785,7 @@ fn assemble_constructible_rows_with_options<M>(
     face_mask: Option<&[u8]>,
     extra: Option<&BTreeMap<String, f32>>,
     mut load_material: M,
-) -> Result<(Vec<OwnedMakeupBundleInputRow>, Vec<u32>), Refusal>
+) -> Result<(Vec<OwnedMakeupBundleInputRow>, Vec<(u32, Refusal)>), Refusal>
 where
     M: FnMut(u32) -> Result<Option<(OwnedMaterial, bool)>, Refusal>,
 {
@@ -782,17 +808,24 @@ fn assemble_constructible_rows_with_options_and_hints<M>(
     face_mask: Option<&[u8]>,
     extra: Option<&BTreeMap<String, f32>>,
     mut load_material: M,
-) -> Result<(Vec<OwnedMakeupBundleInputRow>, Vec<u32>), Refusal>
+) -> Result<(Vec<OwnedMakeupBundleInputRow>, Vec<(u32, Refusal)>), Refusal>
 where
     M: FnMut(u32) -> Result<Option<(OwnedMaterial, bool, Option<[u8; 3]>)>, Refusal>,
 {
     let mut rows = Vec::with_capacity(selected.len());
-    let mut skipped_material = Vec::new();
+    let mut refusals = Vec::new();
     for &pf in selected {
         let contract = row_contract(pf).ok_or(Refusal::UnknownEffect(pf))?;
         let profile = row_profile_for_effect(pf, contract.source_effect)?;
+        let loaded = match load_material(pf) {
+            Ok(loaded) => loaded,
+            Err(refusal) => {
+                refusals.push((pf, refusal));
+                continue;
+            }
+        };
         let (material, mask_texture, mirror_x) = if profile.requires_material {
-            match load_material(pf)? {
+            match loaded {
                 Some((mut material, mirror, hint)) => {
                     if pf == 107 {
                         let (lip_rgb, explicit_override) = resolve_lipstick_tint(extra, hint)?;
@@ -810,12 +843,11 @@ where
                     (Some(material), None, mirror)
                 }
                 None => {
-                    skipped_material.push(pf);
+                    refusals.push((pf, Refusal::MissingInput(contract.material_missing)));
                     continue;
                 }
             }
         } else {
-            let loaded = load_material(pf)?;
             match loaded {
                 Some((img, mirror, _)) => (None, Some(img), mirror),
                 None => (None, None, false),
@@ -885,7 +917,7 @@ where
             filter_type,
         });
     }
-    Ok((rows, skipped_material))
+    Ok((rows, refusals))
 }
 
 /// Integer bounds of the row's draw, clipped to the frame. These become the
@@ -1479,7 +1511,12 @@ mod tests {
             rows.iter().map(|row| row.pf).collect::<Vec<_>>(),
             vec![100, 103, 105, 106, 117, 118, 30007]
         );
-        assert_eq!(skipped, vec![107, 111, 115, 116, 90032]);
+        assert_eq!(
+            skipped,
+            [107, 111, 115, 116, 90032].map(|pf| {
+                (pf, Refusal::MissingInput(row_contract(pf).unwrap().material_missing))
+            }),
+        );
         for row in rows {
             assert!(row.owner_mask.is_some(), "PF{} lost its owner mask", row.pf);
             assert!(row.material.is_none(), "PF{} gained a material", row.pf);
@@ -1488,6 +1525,29 @@ mod tests {
             assert_eq!(mask.width, row.size[0] as u32, "PF{} mask width", row.pf);
             assert_eq!(mask.height, row.size[1] as u32, "PF{} mask height", row.pf);
         }
+    }
+
+    #[test]
+    fn material_failure_keeps_ready_makeup_siblings() {
+        let points = synthetic_points194();
+        let (rows, refusals) = assemble_constructible_rows(
+            7,
+            [901, 1081],
+            &points,
+            &[100, 103, 107, 106],
+            |pf| {
+                if pf == 103 {
+                    return Err(Refusal::ValueOutOfRange("makeup style ordinal"));
+                }
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert_eq!(rows.iter().map(|row| row.pf).collect::<Vec<_>>(), [100, 106]);
+        assert_eq!(refusals, [
+            (103, Refusal::ValueOutOfRange("makeup style ordinal")),
+            (107, Refusal::MissingInput("MAKEUP_MATERIAL_PNG_MISSING:107")),
+        ]);
     }
 
     #[test]

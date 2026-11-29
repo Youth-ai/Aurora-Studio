@@ -93,7 +93,7 @@ use crate::portrait_makeup_wiring::{
 use crate::portrait_stage::{
     MakeupInput, PF108_BRIGHT_LUT_IDENTITY, PF108_WHITEN_LUT_IDENTITY, Pf101ProducerInputs,
     ProducerInputs, TeethLutIdentity, TeethMaskFormat, TeethMaskSource, TeethProducerInputs,
-    pf108_ui_percents,
+    pf108_family,
 };
 
 /// PF108's two children. They are not rows of their own.
@@ -553,10 +553,15 @@ fn teeth_family_rows(
     source: &Image,
     extra: Option<&BTreeMap<String, f32>>,
 ) -> Vec<PfInputRow> {
-    let (bright_percent, deyellow_percent) = teeth_percents(extra);
+    let (common01, bright_percent, deyellow_percent) = teeth_family(extra);
     let mut producer = ProducerInputs::default();
-    let prepared =
-        bundle.attach_pf108_inputs(source, bright_percent, deyellow_percent, &mut producer);
+    let prepared = bundle.attach_pf108_inputs(
+        source,
+        common01,
+        bright_percent,
+        deyellow_percent,
+        &mut producer,
+    );
     let verdict = match prepared {
         Err(refusal) => PfInputVerdict::MissingInput(refusal_code(&refusal)),
         Ok(()) => match producer.teeth.as_ref() {
@@ -1054,18 +1059,26 @@ fn is_eye_mask_ten(profile: &MakeupRowProfile) -> bool {
         && matches!(profile.declared_mask_channel, Some(MaskChannel::Rgb))
 }
 
-/// PF108 percentages for one document, or zero when there is no document. Never
-/// a fabricated per-child value: `pf108_ui_percents` is the one derivation the
-/// dispatcher and the renderer share.
-pub fn teeth_percents(extra: Option<&BTreeMap<String, f32>>) -> (f32, f32) {
+/// PF108's three resolved controls for one document, or `NAN` when the document
+/// is malformed. Never a fabricated value: `pf108_family` is the one derivation
+/// the dispatcher and the renderer share, and `common01` is part of it because
+/// `dz = common * deyellow` / `ea = common * bright` — an absent parent and an
+/// explicit zero parent are different documents.
+pub fn teeth_family(extra: Option<&BTreeMap<String, f32>>) -> (f32, f32, f32) {
     let empty = BTreeMap::new();
     let map = extra.unwrap_or(&empty);
-    match pf108_ui_percents(map) {
-        Ok((bright, deyellow)) => (bright, deyellow),
+    match pf108_family(map) {
+        Ok(family) => (family.common01, family.bright_ui(), family.deyellow_ui()),
         // An out-of-range document is a document problem, not a lost input; the
         // attachment below refuses it with the real code and the rows report it.
-        Err(_) => (f32::NAN, f32::NAN),
+        Err(_) => (f32::NAN, f32::NAN, f32::NAN),
     }
+}
+
+/// PF108 percentages for one document, or zero when there is no document.
+pub fn teeth_percents(extra: Option<&BTreeMap<String, f32>>) -> (f32, f32) {
+    let (_, bright, deyellow) = teeth_family(extra);
+    (bright, deyellow)
 }
 
 /// Facts about a teeth attachment that passed every check.

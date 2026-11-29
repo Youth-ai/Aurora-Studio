@@ -91,6 +91,58 @@ pub fn faceparsing_v2_wrinkle_masks_refusal() -> Refusal {
     Refusal::MissingInput(WRINKLE_FACEPARSING_MASK_MAPPING_REFUSAL)
 }
 
+/// Attenuation for the four P15 wrinkle masks (`PF21025/21069/21070/21071`).
+///
+/// The UI control enters the wrinkle law exactly once, as the mask amplitude
+/// built by `build_pf_mask`, and the composite is a linear blend towards a
+/// clamped reference, so the response is linear in the control for all four
+/// PFs. Scaling that amplitude is therefore the one knob that reaches both the
+/// CPU kernel and the CUDA P15 composite without touching the shader.
+///
+/// Unset, empty, non-numeric or out-of-range values fall back to `1.0`, which
+/// reproduces the previous code exactly. Only attenuation is accepted: the one
+/// vendor amplitude statement we have says this effect is too strong, and no
+/// evidence supports amplifying it.
+pub const WRINKLE_MASK_GAIN_ENV: &str = "AURORA_WRINKLE_GAIN";
+
+/// Accepted range is `[0.0, 1.0]`; anything else means "leave it alone".
+pub fn parse_wrinkle_mask_gain(raw: Option<&str>) -> f32 {
+    let text = match raw {
+        None => return 1.0,
+        Some(text) => text.trim(),
+    };
+    match text.parse::<f32>() {
+        Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => value,
+        _ => 1.0,
+    }
+}
+
+/// `AURORA_WRINKLE_GAIN_<PF>` wins over `AURORA_WRINKLE_GAIN`.
+///
+/// PFs outside the routed wrinkle family are always `1.0`, so the blocked and
+/// historical rows (`21024/90015/90023/90024`) keep their measured amplitude.
+pub fn wrinkle_mask_gain(pf: u32) -> f32 {
+    if !matches!(pf, 21025 | 21069 | 21070 | 21071) {
+        return 1.0;
+    }
+    let per_pf = std::env::var(format!("{WRINKLE_MASK_GAIN_ENV}_{pf}")).ok();
+    if let Some(text) = per_pf.as_deref() {
+        return parse_wrinkle_mask_gain(Some(text));
+    }
+    parse_wrinkle_mask_gain(std::env::var(WRINKLE_MASK_GAIN_ENV).ok().as_deref())
+}
+
+/// One wrinkle mask byte: `round(255 * weight * skin * gain)`, clamped.
+///
+/// `gain == 1.0` is exactly `round(weight * skin * 255.0).clamp(0.0, 255.0)`.
+pub fn wrinkle_mask_byte(weight: f32, skin: f32, gain: f32) -> u8 {
+    let value = weight * skin * 255.0 * gain;
+    if !value.is_finite() {
+        return 0;
+    }
+    value.round().clamp(0.0, 255.0) as u8
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WrinkleV1ParamSlot {
     pub param_offset: u32,
@@ -1239,5 +1291,55 @@ mod tests {
             faceparsing_v2_wrinkle_masks_refusal(),
             Refusal::MissingInput(WRINKLE_FACEPARSING_MASK_MAPPING_REFUSAL)
         );
+    }
+
+    #[test]
+    fn wrinkle_mask_gain_defaults_to_one_and_rejects_everything_else() {
+        // Default path: no knob, empty knob, junk, NaN/inf, out of range, and any
+        // PF outside the routed family must all mean "no change".
+        assert_eq!(parse_wrinkle_mask_gain(None), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("")), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("   ")), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("junk")), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("nan")), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("inf")), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("-0.2")), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("1.5")), 1.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("0.4286")), 0.4286);
+        assert_eq!(parse_wrinkle_mask_gain(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_wrinkle_mask_gain(Some("0")), 0.0);
+        assert_eq!(parse_wrinkle_mask_gain(Some("1")), 1.0);
+        // Blocked / historical rows keep their amplitude regardless of the env.
+        for pf in [0u32, 21024, 21026, 21104, 90015, 90023, 90024, 1234] {
+            assert_eq!(wrinkle_mask_gain(pf), 1.0, "PF{pf} must stay unattenuated");
+        }
+    }
+
+    #[test]
+    fn wrinkle_mask_byte_at_gain_one_is_the_pre_r34_expression() {
+        for (weight, skin) in [
+            (0.0f32, 0.0f32),
+            (0.0, 1.0),
+            (0.25, 1.0),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (0.8, 0.3),
+            (0.1234, 0.617),
+        ] {
+            let old = (weight * skin * 255.0).round().clamp(0.0, 255.0) as u8;
+            assert_eq!(wrinkle_mask_byte(weight, skin, 1.0), old);
+        }
+        // R34's measured single gain (PF21025 peak 7 LSB -> vendor 3 LSB).
+        assert_eq!(wrinkle_mask_byte(1.0, 1.0, 0.4286), 109);
+        assert_eq!(wrinkle_mask_byte(0.5, 1.0, 0.4286), 55);
+        assert_eq!(wrinkle_mask_byte(1.0, 1.0, 0.0), 0);
+        assert_eq!(wrinkle_mask_byte(f32::NAN, 1.0, 1.0), 0);
+        // Monotone in the gain: attenuation can only lower the mask.
+        let mut previous = wrinkle_mask_byte(1.0, 1.0, 0.0);
+        for step in 1..=10 {
+            let current = wrinkle_mask_byte(1.0, 1.0, step as f32 / 10.0);
+            assert!(current >= previous);
+            previous = current;
+        }
     }
 }

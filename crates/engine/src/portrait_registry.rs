@@ -998,6 +998,11 @@ macro_rules! desc {
 /// 147 unique primary PFs from `capability-registry-20261124.tsv` plus the
 /// `PF109`/`PF110` teeth sub-controls (149 descriptors).
 /// Use [`EffectDescriptor::effective_static_support`] to check product dispatch.
+///
+/// Rows the capability table never had are kept in
+/// [`MISSING_EFFECT_DESCRIPTORS`] instead, so this list keeps meaning "the rows
+/// the capability table claims" and the missing list keeps meaning "the rows we
+/// know about and do not implement".
 pub const WIRED_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     // ── Skin (40) ────────────────────────────────────────────────────
     desc!(0, Skin, "Blemish", "Spotless acne removal", "祛斑祛痘", ParamRange::normalized_01(0.0), DEPS_SKIN, StaticSupport::cpu_wired(true)),
@@ -1108,7 +1113,12 @@ pub const WIRED_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     desc!(108, Teeth, "Teeth", "Teeth whitening", "美牙/牙齿美白", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(true)),
     desc!(109, Teeth, "Teeth", "Teeth brightness", "牙齿亮白", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(true)),
     desc!(110, Teeth, "Teeth", "Teeth de-yellow", "牙齿去黄", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(true)),
-    desc!(30025, Teeth, "Teeth", "Teeth blemish removal", "牙面瑕疵去除", ParamRange::normalized_01(0.0), DEPS_TEETH_REPAIR, StaticSupport::cpu_and_cuda_wired(true)),
+    // `pc:30025` is the shipped UI control `teethBlemishRemoval`: the vendor
+    // PF30025 model (`[806921480,1940369920]`, output slots `780929437` /
+    // `3204548346`). It repairs tooth-surface blemishes; it is not the vendor's
+    // "Tooth repair" row. That row is PF90040, registered in
+    // [`MISSING_EFFECT_DESCRIPTORS`] below.
+    desc!(30025, Teeth, "Teeth", "Teeth surface blemish", "牙面瑕疵", ParamRange::normalized_01(0.0), DEPS_TEETH_REPAIR, StaticSupport::cpu_and_cuda_wired(true)),
     desc!(30026, Teeth, "Teeth", "Teeth alignment", "牙齿矫正", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::cpu_and_cuda_wired(false)),
 
     // ── Eyes (7) ────────────────────────────────────────────────────
@@ -1167,6 +1177,36 @@ pub const WIRED_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     desc!(100008, Body, "Body detail", "Breast repair", "胸部修复", ParamRange::normalized_01(0.0), DEPS_BREAST, StaticSupport::cpu_wired(false)),
 
 ];
+
+/// Registered portrait rows that are known to be *missing*, not merely unwired.
+///
+/// These are vendor effects we can name (a shipped UI key, a vendor PF) but do
+/// not implement, and that the capability table never carried — usually because
+/// another row's label covered for them. They are kept out of
+/// [`WIRED_EFFECT_DESCRIPTORS`] so that list keeps meaning "the rows the
+/// capability table claims", and they are the authoritative missing list. Every
+/// entry is stored-only: no kernel, no stage route.
+pub const MISSING_EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
+    // `pc:90040` / `teethRepair` — the vendor's "Tooth repair" row. The corpus
+    // effect (`ToothRepairing/effect.json`) is a bare callback
+    // (`Type: "ToothRepair"`, 107 B: no LUT, no parameters, no GLSL), so its
+    // pixel law is unrecovered and it must not reuse PF30025's repair chain.
+    // Before this row existed, PF30025 carried the "Tooth repair" label and
+    // 90040 was never counted anywhere.
+    desc!(90040, Teeth, "Teeth", "Tooth repair", "牙齿修复", ParamRange::normalized_01(0.0), DEPS_TEETH, StaticSupport::stored_only()),
+];
+
+/// Every known missing portrait row.
+pub const fn missing_descriptors() -> &'static [EffectDescriptor] {
+    MISSING_EFFECT_DESCRIPTORS
+}
+
+/// Look up a missing (registered but unimplemented) row by vendor PF.
+pub fn missing_descriptor_by_pf(pf: u32) -> Option<&'static EffectDescriptor> {
+    MISSING_EFFECT_DESCRIPTORS
+        .iter()
+        .find(|desc| desc.id.pf == pf)
+}
 
 /// Body sub-controls that the app exposes but that own no descriptor row.
 ///
@@ -1375,6 +1415,165 @@ pub fn capability_snapshot(ctx: &RuntimeProbeContext) -> PortraitCapabilitySnaps
     }
 }
 
+// ---------------------------------------------------------------------------
+// Reachability axis — derived from the dispatcher and from pinned refusal
+// sites, never asserted.
+//
+// `StaticSupport::wired_to_stage` is a literal `true` in *both* `cpu_wired` and
+// `cpu_and_cuda_wired`, and no descriptor uses `cpu_reference_only` /
+// `unwired_cpu_cuda` / `stored_only`. The raw field is therefore constant
+// `true` across `WIRED_EFFECT_DESCRIPTORS` and cannot express "not wired":
+// a count of wired rows is just a count of rows.
+//
+// `EffectDescriptor::effective_static_support` already replaces the raw bit
+// with the dispatcher-derived answer (`portrait_stage::bridged_effects`), so
+// `wired_to_stage` in an `EffectCapabilityEntry` *is* the route. What it still
+// cannot express is the row that the dispatcher admits and whose reached kernel
+// then refuses. The axis below separates the three states:
+//
+//   registered  — a row in `WIRED_EFFECT_DESCRIPTORS`
+//   reachable   — admitted by the dispatcher and not a forced refusal
+//   executed    — reachable plus real-photo execution evidence
+// ---------------------------------------------------------------------------
+
+/// Effects the dispatcher admits but whose reached kernel returns
+/// `Refusal::NotImplemented(<pf>)` instead of pixels.
+///
+/// **Empty on purpose (R40).** The two rows that used to live here were
+/// PF90001 and PF100005, pinned to `kernels/skin_adjust.rs:997` and
+/// `kernels/face_detail.rs:2038`. Both sites are real, and both are
+/// **off the product path**: `skin_adjust::texture_smooth_apply` has exactly
+/// one caller (`kernels/remaining_special_provider.rs:142`), and that function
+/// has no caller anywhere in the workspace; `face_detail::eye_white_purify` is
+/// only called by its own tests. The product lane for PF90001 / PF100005 is
+/// `portrait_stage::apply_cpu_effect` (`90001 =>` / `100005 =>`), which writes
+/// pixels and sets `executed = true` — proven by
+/// `portrait_stage::tests::newly_wired_portrait_effects_produce_pixels`, whose
+/// PF90001 and PF100005 assertions pass on the same tree.
+///
+/// This is the same failure mode as the retracted R-3 verdict on PF8050/PF8051
+/// (an off-path `NotImplemented` read as the shipped behaviour); those rows are
+/// tracked by [`VENDOR_RECEIPT_ONLY_PFS`] instead. Keeping a live CPU lane in
+/// this list would report `reach = Registered` for a route that executes,
+/// i.e. lie in the conservative direction.
+///
+/// Keep the list (rather than deleting it) so the source-scan gate and the
+/// taxonomy in [`Reach`] keep a slot for a genuinely forced row.
+pub const FORCED_NOT_IMPLEMENTED_PFS: &[u32] = &[];
+
+/// Effects whose vendor-receipt entry refuses unconditionally while their
+/// product lane executes.
+///
+/// The dispatcher never reaches these entries: the only callers are in
+/// `portrait_pf8050_stage_tests.rs`, so the `NotImplemented` they return
+/// describes an unwired vendor VBO/FBO/readback consumer, not the shipped
+/// behaviour. Listed here so the source-scan gate can tell an off-path refusal
+/// apart from a false wiring claim.
+pub const VENDOR_RECEIPT_ONLY_PFS: &[u32] = &[8050, 8051];
+
+/// Effects the catalogue still marks `Access::Refused` while the dispatcher
+/// routes them to a live CPU kernel.
+///
+/// The list itself lives in [`crate::portrait_stage`] next to
+/// `bridged_effects()`, because that is the layer that owns the answer to
+/// "is this PF routed?"; this re-export keeps the registry vocabulary stable.
+///
+/// Two different questions live here and used to be conflated:
+///
+/// * `Access` — "does `aurora-portrait` own a pixel consumer for this row?".
+///   For these rows the answer is still no: the vendor-faithful path needs a
+///   model output / LUT that is not recovered (`skin_color.rs:68-88`,
+///   `skin_adjust.rs:99-102`, `face_detail.rs:35/42`).
+/// * `wired_to_stage` — "does the unified dispatcher route this PF?". The
+///   answer is yes: `portrait_stage::apply_cpu_effect` has a live arm for each
+///   one and it writes pixels.
+///
+/// `bridged_effects()` used to filter on `Access::Cpu`, so the second answer was
+/// derived from the first and the registry under-reported the route. It now
+/// derives from the match arms and this list pins every row where the two
+/// answers differ, so a new divergence fails
+/// `portrait_stage::tests::bridged_effects_derive_from_the_catalogue` instead
+/// of silently disappearing.
+///
+/// PF5 looks like a member but is not: `kernels/eye_bag.rs` carries a second,
+/// *unregistered* row on the same PF (`ROW28`, `Refused`), while
+/// `crate::lookup(5).access == Access::Cpu`, so there is no divergence for it.
+pub use crate::portrait_stage::CATALOG_REFUSED_BUT_ROUTED_PFS;
+
+/// The one function that owns the off-path refusal sites above. The
+/// source-scan gate asserts every `Refusal::NotImplemented(<pf>)` literal in
+/// `portrait_stage.rs` belongs to a row that is either forced or owned by a
+/// function in this list.
+pub const OFF_PATH_REFUSAL_OWNERS: &[&str] = &["apply_pf8050_pf8051_stage"];
+
+/// Teeth sub-controls own no dispatcher route of their own: the engine resolves
+/// them into the PF108 pipeline through `portrait_stage::pf108_family`.
+pub const SUB_CONTROL_PFS: &[u32] = &[109, 110];
+
+/// Effects with real-photo execution evidence.
+///
+/// Source: `03_algorithms/reports/EV6-EV7-REAL-PHOTO-REPORT-20261127.md:116-117`
+/// — 28 rows `executed = true` on a real NEF at `max_size = 1600`. This is the
+/// only list that may be quoted as "effects that really ran"; it is evidence,
+/// not a registration claim, and it was measured on an earlier tree.
+pub const EXECUTED_PFS: &[u32] = &[
+    100, 103, 105, 106, 108, 117, 118, 8068, 8069, 8070, 21015, 21025, 21069, 21070, 21071, 30007,
+    30021, 30022, 30080, 30081, 30082, 30083, 30096, 90002, 90004, 90005, 90007, 90010,
+];
+
+/// Three-valued reachability for one registry row, computed from the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Reach {
+    /// Listed here only.
+    Registered,
+    /// A production dispatch arm exists and does not force `NotImplemented`.
+    Reachable,
+    /// `Reachable` plus real-photo execution evidence.
+    Executed,
+}
+
+/// True when `portrait_stage` has a production arm for `pf` that can hand the
+/// frame to a recovered kernel.
+///
+/// This is the same predicate `panel_commands` uses for `engine_bridge`
+/// (`is_bridged_effect`), minus the rows whose reached lane refuses.
+pub fn is_reachable(pf: u32) -> bool {
+    crate::portrait_stage::is_bridged_effect(pf) && !FORCED_NOT_IMPLEMENTED_PFS.contains(&pf)
+}
+
+/// Derived reachability of a registered row.
+pub fn reach(pf: u32) -> Reach {
+    let registered = WIRED_EFFECT_DESCRIPTORS.iter().any(|d| d.id.pf == pf);
+    if !registered || !is_reachable(pf) {
+        return Reach::Registered;
+    }
+    if EXECUTED_PFS.contains(&pf) {
+        Reach::Executed
+    } else {
+        Reach::Reachable
+    }
+}
+
+/// `(registered, reachable, executed)` over `WIRED_EFFECT_DESCRIPTORS`.
+///
+/// This triple is the only count that may be quoted as completion, and
+/// `reachable` already excludes the forced-refusal rows.
+pub fn reach_counts() -> (usize, usize, usize) {
+    let mut counts = (0usize, 0usize, 0usize);
+    for desc in WIRED_EFFECT_DESCRIPTORS {
+        counts.0 += 1;
+        match reach(desc.id.pf) {
+            Reach::Registered => {}
+            Reach::Reachable => counts.1 += 1,
+            Reach::Executed => {
+                counts.1 += 1;
+                counts.2 += 1;
+            }
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,6 +1612,41 @@ mod tests {
         );
         assert_eq!(descriptors().len(), 149);
         assert_eq!(registry.len(), descriptors().len());
+    }
+
+    #[test]
+    fn pf90040_is_registered_as_its_own_missing_row() {
+        // The vendor "Tooth repair" row had no entry anywhere, because PF30025
+        // carried its label. It is a missing row, not a capability-table row:
+        // its mechanism is an unrecovered callback.
+        let missing: Vec<u32> = missing_descriptors().iter().map(|desc| desc.id.pf).collect();
+        assert_eq!(missing, vec![90040], "the missing list is explicit");
+
+        let row = missing_descriptor_by_pf(90040).expect("PF90040 missing row");
+        assert_eq!(row.id.store_key, "pc:90040");
+        assert_eq!(row.label_en, "Tooth repair");
+        assert_eq!(row.label_zh, "牙齿修复");
+        assert_eq!(row.category, EffectCategory::Teeth);
+        assert!(
+            row.static_support.is_stored_only(),
+            "PF90040 has no kernel and no stage route, so it must be stored-only"
+        );
+        // It must be visible as *missing* through the same evaluation the
+        // capability snapshot uses, and it must not be claimable by 30025.
+        assert_eq!(
+            row.evaluate_availability(&RuntimeProbeContext::fully_ready()),
+            RuntimeAvailability::StoredOnly
+        );
+        let repair_rows: Vec<u32> = descriptors()
+            .iter()
+            .filter(|desc| desc.label_en == "Tooth repair")
+            .map(|desc| desc.id.pf)
+            .collect();
+        assert!(repair_rows.is_empty(), "no wired row may claim Tooth repair");
+        let blemish = descriptor_by_pf(30025).expect("PF30025");
+        assert_eq!(blemish.label_en, "Teeth surface blemish");
+        assert_eq!(blemish.label_zh, "牙面瑕疵");
+        assert_eq!(blemish.id.store_key, "pc:30025");
     }
 
     #[test]
@@ -1845,17 +2079,46 @@ mod tests {
                 desc.id.pf
             );
         }
-        // Catalogue refusals must stay stored-only even when the environment
-        // has every input. The engine's approximate eye resize is callable.
+        // The stored-only expectation that used to sit here was stale:
+        // `supports_effect` is now a union of eleven sources
+        // (`repair_stage::PFS`, `portrait_body_stage::supports`,
+        // `portrait_face_stage::pair`, `face_mesh_group`, `SUPPORTED_EFFECTS`,
+        // …), so every row listed below is admitted and `wired_to_stage` is
+        // correctly true for all of them. The axis that still separates them is
+        // `is_reachable`, which drops the forced-refusal rows.
         let snapshot = capability_snapshot(&RuntimeProbeContext::fully_ready());
-        for pf in [5, 30188, 30189, 30209, 90001, 90003, 100005] {
-            let entry = snapshot.by_pf(pf).unwrap();
-            assert!(!entry.static_support.wired_to_stage, "PF{pf}");
-            assert_eq!(entry.availability, RuntimeAvailability::StoredOnly, "PF{pf}");
+
+        // Admitted and producing pixels: reachable. Until R40 the
+        // `wired_to_stage` bit came out false for these because the catalogue
+        // still marks them `Access::Refused` and `bridged_effects()` filtered on
+        // access. It now derives from the dispatcher, so the flag is true and
+        // the catalogue divergence is pinned separately; asserting both keeps
+        // the two directions of the defect covered.
+        for pf in CATALOG_REFUSED_BUT_ROUTED_PFS {
+            assert!(is_reachable(*pf), "PF{pf} must stay reachable");
+            let entry = snapshot.by_pf(*pf).unwrap();
+            assert!(
+                entry.static_support.wired_to_stage,
+                "PF{pf} is routed by the dispatcher; wired_to_stage must say so"
+            );
         }
+        // Admitted but the reached kernel refuses: wired may be true (the route
+        // exists) and reachable must not be.
+        for pf in FORCED_NOT_IMPLEMENTED_PFS {
+            let entry = snapshot.by_pf(*pf).unwrap();
+            assert!(!is_reachable(*pf), "PF{pf} must not be reachable");
+            assert!(
+                !entry.static_support.wired_to_stage,
+                "PF{pf} catalogue entry must stay Refused until the kernel refuses less"
+            );
+        }
+        // Eye size: the product lane is the face-mesh branch, which executes.
+        // The `NotImplemented(8050)` in `portrait_stage.rs` belongs to the
+        // vendor-receipt entry, not to this lane.
         for pf in [8050, 8051] {
             let entry = snapshot.by_pf(pf).unwrap();
             assert!(entry.static_support.wired_to_stage, "PF{pf}");
+            assert!(is_reachable(pf), "PF{pf}");
             assert_eq!(entry.availability, RuntimeAvailability::Available, "PF{pf}");
         }
     }
@@ -1978,5 +2241,260 @@ mod tests {
         assert!(json.contains("\"schema\":\"aurora/portrait-capability-snapshot/2\""));
         assert!(json.contains("\"store_key\":\"pc:90005\""));
         assert!(json.contains("\"step\":1.0"));
+    }
+
+    // -- Reachability gates -------------------------------------------------
+    //
+    // The raw `wired_to_stage` bit is constant true across this table, so it
+    // must never be quoted as a capability count. These gates keep the derived
+    // axis honest and force a decision whenever a row stops producing pixels.
+
+    #[test]
+    fn wired_to_stage_is_constant_and_must_not_be_quoted() {
+        // Documents the defect instead of assuming it away: if a row ever gains
+        // a non-wired constructor this assertion fails, and then the raw field
+        // starts carrying information and `reach` is no longer the only correct
+        // source.
+        let wired = WIRED_EFFECT_DESCRIPTORS
+            .iter()
+            .filter(|d| d.static_support.wired_to_stage)
+            .count();
+        assert_eq!(wired, WIRED_EFFECT_DESCRIPTORS.len());
+    }
+
+    #[test]
+    fn every_wired_row_is_reachable_or_a_documented_sub_control() {
+        // `wired_to_stage` is checked on the raw field on purpose: the question
+        // is whether the *table* makes a claim the dispatcher does not keep.
+        // Rows the table claims are wired must be reachable, unless the row is
+        // a documented sub-control (PF109/110 fold into PF108) or a forced
+        // refusal listed in `FORCED_NOT_IMPLEMENTED_PFS` — the original filter
+        // forgot the second exemption and so reported its own list as red.
+        let offenders: Vec<u32> = WIRED_EFFECT_DESCRIPTORS
+            .iter()
+            .filter(|d| d.static_support.wired_to_stage)
+            .map(|d| d.id.pf)
+            .filter(|pf| {
+                !is_reachable(*pf)
+                    && !SUB_CONTROL_PFS.contains(pf)
+                    && !FORCED_NOT_IMPLEMENTED_PFS.contains(pf)
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "rows claim wired_to_stage but have no production route: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn former_forced_rows_run_on_the_product_lane() {
+        // Reversal record (R40). PF90001 and PF100005 used to be listed in
+        // `FORCED_NOT_IMPLEMENTED_PFS` on the strength of
+        // `skin_adjust.rs:997` / `face_detail.rs:2038`. Both refusal sites are
+        // off the product path (no production caller anywhere in the workspace)
+        // and the product lane writes pixels, so "forced" was a false negative:
+        // it reported `reach = Registered` for a route that executes.
+        //
+        // Anti-vacuity: the list is empty, so assert the two rows directly.
+        assert!(
+            FORCED_NOT_IMPLEMENTED_PFS.is_empty(),
+            "a forced row reappeared; re-pin it here with its product-lane evidence"
+        );
+        for pf in [90001u32, 100005] {
+            assert!(
+                descriptor_by_pf(pf).is_some(),
+                "PF{pf} must stay registered"
+            );
+            assert!(
+                crate::portrait_stage::is_bridged_effect(pf),
+                "PF{pf} must stay admitted by the dispatcher"
+            );
+            assert!(is_reachable(pf), "PF{pf} product lane executes; it is reachable");
+            assert_ne!(reach(pf), Reach::Registered, "PF{pf}");
+            // The catalogue side is untouched: the kernel crate still refuses.
+            assert_eq!(
+                aurora_portrait::lookup(pf).map(|meta| meta.access),
+                Some(aurora_portrait::Access::Refused),
+                "PF{pf} catalogue access changed; move it out of \
+                 CATALOG_REFUSED_BUT_ROUTED_PFS in the same change"
+            );
+        }
+    }
+
+    #[test]
+    fn vendor_receipt_rows_stay_reachable_on_the_product_lane() {
+        // The complement of `forced_rows_are_admitted_but_never_produce_pixels`:
+        // an off-path refusal must not be folded into the forced list, because
+        // the product lane for these rows really executes.
+        //
+        // Anti-vacuity: emptying the list must not read as a pass.
+        assert!(
+            VENDOR_RECEIPT_ONLY_PFS.contains(&8050) && VENDOR_RECEIPT_ONLY_PFS.contains(&8051),
+            "VENDOR_RECEIPT_ONLY_PFS lost a pinned off-path row"
+        );
+        for pf in VENDOR_RECEIPT_ONLY_PFS {
+            assert!(
+                descriptor_by_pf(*pf).is_some(),
+                "PF{pf} is in VENDOR_RECEIPT_ONLY_PFS but not registered"
+            );
+            assert!(
+                !FORCED_NOT_IMPLEMENTED_PFS.contains(pf),
+                "PF{pf} cannot be both forced and off-path"
+            );
+            assert!(
+                crate::portrait_stage::is_bridged_effect(*pf),
+                "PF{pf} must still be admitted by the dispatcher"
+            );
+            assert!(is_reachable(*pf), "PF{pf} product lane must stay reachable");
+        }
+    }
+
+    /// The catalogue/crate divergence documented on
+    /// [`CATALOG_REFUSED_BUT_ROUTED_PFS`] is pinned here, not merely described:
+    /// each row must still be `Refused` in the catalogue *and* still be routed
+    /// by the dispatcher.
+    ///
+    /// The moment a row is flipped to `Cpu`, this fails and the row has to leave
+    /// the list — which is the intended workflow: the flip means the kernel
+    /// crate now owns the pixel consumer, not that the route appeared.
+    #[test]
+    fn catalogue_refused_rows_are_still_refused() {
+        for pf in CATALOG_REFUSED_BUT_ROUTED_PFS {
+            let meta = aurora_portrait::lookup(*pf)
+                .unwrap_or_else(|| panic!("PF{pf} is in the catalogue list but not in the catalogue"));
+            assert_eq!(
+                meta.access,
+                aurora_portrait::Access::Refused,
+                "PF{pf} is no longer Refused; drop it from CATALOG_REFUSED_BUT_ROUTED_PFS"
+            );
+            // The divergence only exists while the arm really exists.
+            assert!(
+                crate::portrait_stage::is_bridged_effect(*pf),
+                "PF{pf} is Refused in the catalogue and also unrouted; drop it from the list"
+            );
+            // R40: `wired_to_stage` answers the dispatcher question, so it is
+            // true even while the catalogue still says `Refused`. Deriving it
+            // from `Access` is what made the registry under-report the route.
+            assert!(
+                descriptor_by_pf(*pf)
+                    .expect("row is registered")
+                    .effective_static_support()
+                    .wired_to_stage,
+                "PF{pf} is routed by the dispatcher; wired_to_stage must not say otherwise"
+            );
+        }
+    }
+
+    #[test]
+    fn executed_rows_are_all_reachable_and_registered() {        for pf in EXECUTED_PFS {
+            assert!(
+                WIRED_EFFECT_DESCRIPTORS.iter().any(|d| d.id.pf == *pf),
+                "PF{pf} has execution evidence but is not registered"
+            );
+            assert!(
+                is_reachable(*pf),
+                "PF{pf} has execution evidence but the dispatcher no longer admits it"
+            );
+        }
+    }
+
+    #[test]
+    fn reach_counts_are_ordered_and_bounded() {
+        let (registered, reachable, executed) = reach_counts();
+        assert_eq!(registered, WIRED_EFFECT_DESCRIPTORS.len());
+        assert!(executed <= reachable && reachable <= registered);
+    }
+
+    /// Every `Refusal::NotImplemented(<pf>)` literal in `portrait_stage.rs`
+    /// must belong to a row that is either forced or owned by an off-path
+    /// entry.
+    ///
+    /// This is a source scan on purpose. A branch that refuses can be
+    /// unreachable from every existing test, so no runtime assertion can see
+    /// it; the only way to catch "a new dispatch arm returns NotImplemented but
+    /// the registry still advertises the row as wired" is to read the source.
+    ///
+    /// Known limit, stated rather than papered over: the two forwarding forms
+    /// `NotImplemented(_)` and `NotImplemented(pf)` take their PF from a
+    /// catch-all arm at run time and cannot be resolved statically, so those
+    /// sites are skipped. They are the `_ =>` arms of the shared CPU kernel
+    /// dispatch and of the input-gap reporter; a row that only ever reaches
+    /// them is *not* caught here.
+    #[test]
+    fn every_stage_refusal_site_is_forced_or_off_the_product_path() {
+        const STAGE: &str = include_str!("portrait_stage.rs");
+        const MARKER: &str = "NotImplemented(";
+
+        let mut sites: BTreeSet<u32> = BTreeSet::new();
+        let mut cursor = 0usize;
+        while let Some(found) = STAGE[cursor..].find(MARKER) {
+            let start = cursor + found + MARKER.len();
+            let digits = STAGE[start..]
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(STAGE.len() - start);
+            if digits > 0 {
+                let literal: u32 = STAGE[start..start + digits]
+                    .parse()
+                    .expect("NotImplemented literal parses as u32");
+                sites.insert(literal);
+            }
+            cursor = start;
+        }
+
+        assert!(!sites.is_empty(), "the scan found no NotImplemented literal");
+        assert!(
+            sites.contains(&8050),
+            "PF8050's off-path refusal site disappeared; re-decide VENDOR_RECEIPT_ONLY_PFS"
+        );
+
+        for pf in sites {
+            let Some(desc) = descriptor_by_pf(pf) else {
+                // Sentinels used by the dispatcher's own negative tests.
+                continue;
+            };
+            if VENDOR_RECEIPT_ONLY_PFS.contains(&pf) {
+                // Off-path: the refusal exists but the product lane is a
+                // different entry, which must still be reachable.
+                assert!(
+                    is_reachable(pf),
+                    "PF{pf} is excused as off-path but its product lane is not reachable"
+                );
+                continue;
+            }
+            assert!(
+                !desc.effective_static_support().wired_to_stage,
+                "PF{pf} has a NotImplemented({pf}) site in portrait_stage.rs and is still \
+                 reported wired; add it to FORCED_NOT_IMPLEMENTED_PFS or fix the lane"
+            );
+            assert!(
+                !is_reachable(pf),
+                "PF{pf} has a NotImplemented({pf}) site but is reported reachable"
+            );
+        }
+    }
+
+    /// The off-path exemption above is only legitimate while the owning entry
+    /// has no production caller.
+    #[test]
+    fn vendor_receipt_entries_have_no_production_caller() {
+        const STAGE: &str = include_str!("portrait_stage.rs");
+        const STAGE_TESTS: &str = include_str!("portrait_pf8050_stage_tests.rs");
+
+        for owner in OFF_PATH_REFUSAL_OWNERS {
+            assert!(
+                STAGE.contains(&format!("pub fn {owner}(")),
+                "{owner} must be a public entry in portrait_stage.rs"
+            );
+            assert_eq!(
+                STAGE.matches(owner).count(),
+                1,
+                "{owner} occurs more than once in portrait_stage.rs; a second occurrence is a \
+                 call site on the product path and the off-path exemption no longer holds"
+            );
+            assert!(
+                STAGE_TESTS.matches(owner).count() > 0,
+                "{owner} is listed as off-path but no test exercises it"
+            );
+        }
     }
 }

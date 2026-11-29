@@ -391,15 +391,40 @@ mod tests {
         assert!(capabilities.windows(2).all(|pair| pair[0].pf < pair[1].pf));
         for capability in &capabilities {
             assert!(!capability.automatic, "automatic needs real-photo acceptance");
+            // `stage` is the catalogue's answer ("can the kernel crate do it?")
+            // and `engine_bridge` is the dispatcher's ("does a route exist?").
+            // R40: they are different questions, so the bridge bit follows the
+            // dispatcher alone; any row where the two answers disagree has to be
+            // declared instead of forcing them to match.
             assert_eq!(
                 capability.engine_bridge,
-                capability.stage == "cpu_stage"
-                    && crate::portrait_stage::is_bridged_effect(capability.pf),
+                crate::portrait_stage::is_bridged_effect(capability.pf),
+                "PF{} engine_bridge must follow the dispatcher",
+                capability.pf
             );
+            if capability.engine_bridge && capability.stage != "cpu_stage" {
+                assert!(
+                    crate::portrait_stage::CATALOG_REFUSED_BUT_ROUTED_PFS.contains(&capability.pf),
+                    "PF{} is bridged while its catalogue stage is {}; declare it in \
+                     CATALOG_REFUSED_BUT_ROUTED_PFS",
+                    capability.pf,
+                    capability.stage
+                );
+            }
         }
-        // Rows that only declare parameters must never claim a bridge.
-        for capability in capabilities.iter().filter(|row| row.stage != "cpu_stage") {
-            assert!(!capability.engine_bridge, "PF{}", capability.pf);
+        // Rows that only declare parameters keep their old promise: they must
+        // not claim a bridge. The loop above already enforces the general form
+        // (`bridge && stage != "cpu_stage"` requires a declared divergence), so
+        // this gate is the same statement restricted to the published stage
+        // vocabulary, and the six declared rows are still not silent.
+        for capability in capabilities.iter().filter(|row| row.stage == "parameters_only") {
+            assert!(
+                !capability.engine_bridge
+                    || crate::portrait_stage::CATALOG_REFUSED_BUT_ROUTED_PFS
+                        .contains(&capability.pf),
+                "PF{} is parameters_only yet claims a bridge; declare it",
+                capability.pf
+            );
         }
     }
 

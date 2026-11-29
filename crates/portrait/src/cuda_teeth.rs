@@ -3,8 +3,9 @@
 //! Same law as `kernels::face_detail::teeth_whitening`: a per-pixel weight from
 //! `mask_g` times `dz = common*deyellow` and `ea = common*bright`, a whiten pass
 //! then a bright pass over the 512x512x3 atlases, and the recovered
-//! threshold-table store rule. A pixel whose two weights are both `<= 0.001`
-//! keeps its source bytes; alpha is copied.
+//! threshold-table store rule. The two passes hand each other float channels;
+//! the store rule runs once, on the kernel's final value. A pixel whose two
+//! weights are both `<= 0.001` keeps its source bytes; alpha is copied.
 //!
 //! Driver, context, allocation and the 222-only PTX retry live in
 //! [`crate::cuda`]. Sessions keep the two 786,432-byte atlases resident; the

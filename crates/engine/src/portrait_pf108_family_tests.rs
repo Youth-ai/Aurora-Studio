@@ -555,4 +555,56 @@ fn pf108_child_rows_share_one_cuda_dispatch_on_windows() {
             "PF109 alone and PF110 alone drive different LUTs and must not render the same frame"
         );
     }
+
+    /// PF30013 has its own stage (classic skin mask, stage-entry reference). When
+    /// no historical-tone row was attached it must still run after a colour row
+    /// changed the frame; only an executed geometry warp may refuse it.
+    #[cfg(windows)]
+    #[test]
+    fn neutral_gray_falls_back_after_teeth_changed_the_frame() {
+        let (teeth_only, source, teeth_report) = run_family(&[("pc:108", 0.8)], true);
+        let (grey_too, _, grey_report) = run_family(&[("pc:108", 0.8), ("pc:30013", 0.5)], true);
+
+        assert!(only_teeth_row(&teeth_report).executed);
+        for (index, (mask, (now, before))) in half_mask()
+            .iter()
+            .zip(teeth_only.chunks_exact(4).zip(source.chunks_exact(4)))
+            .enumerate()
+        {
+            if *mask == 0 {
+                assert_eq!(now, before, "PF108 wrote outside its mask at pixel {index}");
+            }
+        }
+
+        let grey = grey_report
+            .effects
+            .iter()
+            .find(|row| row.pf == 30013)
+            .unwrap();
+        assert!(
+            grey.executed,
+            "PF30013 must fall back to its own stage: {:?}",
+            grey.refusal
+        );
+        assert_eq!(
+            grey.fallback_reason.as_deref(),
+            Some("PF30013 classic PortraitMasks skin plane; no FaceParsingV2 historical-tone row")
+        );
+        assert_ne!(
+            grey_too, teeth_only,
+            "PF30013 did not run on the teeth frame"
+        );
+        assert!(
+            grey_too
+                .chunks_exact(4)
+                .zip(teeth_only.chunks_exact(4))
+                .all(|(now, before)| now[3] == before[3])
+        );
+        assert!(
+            grey_too
+                .chunks_exact(4)
+                .zip(source.chunks_exact(4))
+                .all(|(now, source)| now[3] == source[3])
+        );
+    }
 }

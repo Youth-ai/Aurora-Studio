@@ -30,7 +30,7 @@ pub const META: &[EffectMeta] = &[
     EffectMeta { pf: 21015, key: "skinColorHue", label: "Skin color hue", access: Access::Cpu, inputs: &["skin mask", "TintGreen LUT", "TintMagenta LUT"] },
     EffectMeta { pf: 21105, key: "bodySkinToneUnify", label: "AI body skin unify", access: Access::Cpu, inputs: &["body/face masks", "effect passes"] },
     EffectMeta { pf: 30007, key: "eyelinerDegree_lower", label: "Lower eyeliner color makeup", access: Access::Cpu, inputs: &["EyeMaskType=4 mask (RG)", "UV", "MixColor RGBA", "Opacity percent", "degree01", "FilterType 11"] },
-    EffectMeta { pf: 30025, key: "teethBlemishRemoval", label: "Teeth blemish removal", access: Access::Cpu, inputs: &["teeth mask", "repair layer", "ROI"] },
+    EffectMeta { pf: 30025, key: "teethBlemishRemoval", label: "Teeth surface blemish", access: Access::Cpu, inputs: &["teeth mask", "repair layer", "ROI"] },
     EffectMeta { pf: 30096, key: "sediao", label: "Skin temperature", access: Access::Cpu, inputs: &["skin mask", "cold LUT", "warm LUT"] },
     EffectMeta { pf: 90003, key: "skinColorUniform", label: "Body skin color uniform", access: Access::Refused, inputs: &["native 0x15F93 value", "body mask", "ROI mask", "TradBodySkinTone curve/LUT/writeback (open)"] },
     EffectMeta { pf: 90021, key: "lipMakeupEnhance", label: "Lip makeup enhance", access: Access::Cpu, inputs: &["mouth mask", "LipsLUT", "LipDodgeLUT"] },
@@ -1104,13 +1104,22 @@ fn store_unorm8(value: f32) -> u8 {
     result.clamp(0, 255) as u8
 }
 
+/// One 3D-LUT pass: fetch the two blue slices, `mix` them and blend the result
+/// over `src` by `degree`.
+///
+/// Returns **float** channels, not `u8`: the vendor fragment chains two
+/// `Lut3D()` calls inside one shader and both return `vec3`, so the second
+/// pass reads the first pass's result without an 8-bit round trip. Quantizing
+/// here used to pin the second pass's lookup coordinates to a 1/255 grid
+/// (≈0.25 texel of the atlas) for no recovered reason. Only the final store in
+/// [`teeth_whitening`] quantizes.
 fn teeth_lut_sample(
     table: &[u8],
     r: f32,
     g: f32,
     b: f32,
     degree: f32,
-) -> [u8; 3] {
+) -> [f32; 3] {
     let blue = b * 63.0;
     let fb = blue.floor();
     let cb = blue.ceil();
@@ -1144,11 +1153,11 @@ fn teeth_lut_sample(
     let c1 = fetch(q1x, q1y);
     let c2 = fetch(q2x, q2y);
     let fraction = blue - fb;
-    let mut out = [0u8; 3];
+    let mut out = [0.0f32; 3];
     for channel in 0..3 {
         let sampled = c1[channel] * (1.0 - fraction) + c2[channel] * fraction;
         let src = [r, g, b][channel];
-        out[channel] = store_unorm8(src * (1.0 - degree) + sampled * degree);
+        out[channel] = src * (1.0 - degree) + sampled * degree;
     }
     out
 }
@@ -1180,6 +1189,20 @@ pub fn teeth_whitening(
     let deyellow = deyellow_ui / 100.0;
     let dz = common * deyellow;
     let ea = common * bright;
+    let mut output = source.clone();
+    if !(dz > 0.0 || ea > 0.0) {
+        // Zero support returns before the full-frame `combined` plane is built.
+        // The plane is `pixels * 4` bytes (97,542,144 B at 24.4 MP) and this
+        // path can never read a byte of it; nothing downstream consumed it
+        // either. `combined_mask` is empty here, and full-frame otherwise.
+        return Ok(TeethWhiteningResult {
+            output,
+            combined_mask: Vec::new(),
+            dz,
+            ea,
+            touched: 0,
+        });
+    }
     let mut combined = vec![0u8; pixels * 4];
     for i in 0..pixels {
         let mask = clamp01(mask_g[i] as f32 * INV255);
@@ -1187,10 +1210,6 @@ pub fn teeth_whitening(
         combined[i * 4 + 1] = store_unorm8(mask * ea.clamp(0.0, 1.0));
         combined[i * 4 + 2] = 0;
         combined[i * 4 + 3] = 255;
-    }
-    let mut output = source.clone();
-    if !(dz > 0.0 || ea > 0.0) {
-        return Ok(TeethWhiteningResult { output, combined_mask: combined, dz, ea, touched: 0 });
     }
     let mut touched = 0u32;
     for i in 0..pixels {
@@ -1205,15 +1224,15 @@ pub fn teeth_whitening(
         let mut b = output.pixels[base + 2] as f32 / 255.0;
         if whiten_weight > 0.001 {
             let sampled = teeth_lut_sample(whiten_lut, r, g, b, whiten_weight);
-            r = sampled[0] as f32 / 255.0;
-            g = sampled[1] as f32 / 255.0;
-            b = sampled[2] as f32 / 255.0;
+            r = sampled[0];
+            g = sampled[1];
+            b = sampled[2];
         }
         if bright_weight > 0.001 {
             let sampled = teeth_lut_sample(bright_lut, r, g, b, bright_weight);
-            r = sampled[0] as f32 / 255.0;
-            g = sampled[1] as f32 / 255.0;
-            b = sampled[2] as f32 / 255.0;
+            r = sampled[0];
+            g = sampled[1];
+            b = sampled[2];
         }
         output.pixels[base] = store_unorm8(r);
         output.pixels[base + 1] = store_unorm8(g);
@@ -3374,6 +3393,253 @@ mod tests {
         assert_eq!(
             teeth_whitening(&source, &[], &white, &white, 0.0, 0.0, 0.0).unwrap_err(),
             Refusal::ShapeMismatch("mask_g")
+        );
+    }
+
+    /// The pre-fix PF108 body: one `u8` store per LUT pass, so the second pass
+    /// reads the first pass's quantized result. Kept only so the test below can
+    /// measure exactly what removing that round trip changes.
+    fn teeth_whitening_with_intermediate_u8(
+        source: &Image,
+        mask_g: &[u8],
+        whiten_lut: &[u8],
+        bright_lut: &[u8],
+        common_ui: f32,
+        bright_ui: f32,
+        deyellow_ui: f32,
+    ) -> Image {
+        let pixels = source.pixel_count();
+        let common = common_ui / 100.0;
+        let dz = common * deyellow_ui / 100.0;
+        let ea = common * bright_ui / 100.0;
+        let mut output = source.clone();
+        if !(dz > 0.0 || ea > 0.0) {
+            return output;
+        }
+        for i in 0..pixels {
+            let mask = (mask_g[i] as f32 * INV255).clamp(0.0, 1.0);
+            let whiten_weight = store_unorm8(mask * dz.clamp(0.0, 1.0)) as f32 / 255.0;
+            let bright_weight = store_unorm8(mask * ea.clamp(0.0, 1.0)) as f32 / 255.0;
+            if whiten_weight <= 0.001 && bright_weight <= 0.001 {
+                continue;
+            }
+            let base = i * 4;
+            let mut r = output.pixels[base] as f32 / 255.0;
+            let mut g = output.pixels[base + 1] as f32 / 255.0;
+            let mut b = output.pixels[base + 2] as f32 / 255.0;
+            if whiten_weight > 0.001 {
+                let sampled = teeth_lut_sample(whiten_lut, r, g, b, whiten_weight);
+                r = store_unorm8(sampled[0]) as f32 / 255.0;
+                g = store_unorm8(sampled[1]) as f32 / 255.0;
+                b = store_unorm8(sampled[2]) as f32 / 255.0;
+            }
+            if bright_weight > 0.001 {
+                let sampled = teeth_lut_sample(bright_lut, r, g, b, bright_weight);
+                r = store_unorm8(sampled[0]) as f32 / 255.0;
+                g = store_unorm8(sampled[1]) as f32 / 255.0;
+                b = store_unorm8(sampled[2]) as f32 / 255.0;
+            }
+            output.pixels[base] = store_unorm8(r);
+            output.pixels[base + 1] = store_unorm8(g);
+            output.pixels[base + 2] = store_unorm8(b);
+        }
+        output
+    }
+
+    /// A slice-continuous synthetic 3D LUT in the vendor layout: 64 blue slices
+    /// of 8x8 quads of 64x64 texels, `R -> quad x`, `G -> quad y`, `B -> slice`.
+    ///
+    /// The value is smooth in all three axes, which is what the shipped response
+    /// surfaces look like. A fixture that is only smooth inside a slice would
+    /// make a quarter-texel shift jump across a slice discontinuity and report a
+    /// much larger delta than the removed rounding can cause.
+    fn synthetic_atlas(scale: u32) -> Vec<u8> {
+        let mut lut = vec![0u8; 512 * 512 * 3];
+        for slice in 0..64u32 {
+            let (qx, qy) = (slice % 8, slice / 8);
+            for ly in 0..64u32 {
+                for lx in 0..64u32 {
+                    let r = lx * 255 / 63;
+                    let g = ly * 255 / 63;
+                    let b = slice * 255 / 63;
+                    let (ax, ay) = ((qx * 64 + lx) as usize, (qy * 64 + ly) as usize);
+                    for channel in 0..3u32 {
+                        let value = (30 + (r * 2 + g + b) * scale / 12 + channel * 12).min(255);
+                        lut[(ay * 512 + ax) * 3 + channel as usize] = value as u8;
+                    }
+                }
+            }
+        }
+        lut
+    }
+
+    /// Fixture frame: a warm ramp, the way teeth pixels sit in a portrait.
+    fn warm_teeth_frame(width: u32, height: u32) -> Image {
+        image_from(width, height, |x, y| {
+            let step = ((x * 7 + y * 11) % 24) as u8;
+            [200 + step, 160 + step, 120 + step, 255]
+        })
+    }
+
+    /// A dense mask sweep so both weights land on every 1/255 step.
+    fn teeth_mask_sweep(width: u32, height: u32) -> Vec<u8> {
+        (0..width * height).map(|index| (index % 256) as u8).collect()
+    }
+
+    #[test]
+    fn teeth_single_pass_documents_are_bit_identical() {
+        // Removing the intermediate quantization may only matter when a second
+        // pass reads the first pass's result. Bright-only and de-yellow-only
+        // documents have exactly one pass, so every byte must match.
+        let source = warm_teeth_frame(16, 16);
+        let mask = teeth_mask_sweep(16, 16);
+        let whiten = synthetic_atlas(1);
+        let bright = synthetic_atlas(1);
+        for (common, bright_ui, deyellow_ui) in [
+            (100.0f32, 100.0f32, 0.0f32),
+            (100.0, 0.0, 100.0),
+            (70.0, 55.0, 0.0),
+            (70.0, 0.0, 55.0),
+            (30.0, 100.0, 0.0),
+        ] {
+            let new = teeth_whitening(&source, &mask, &whiten, &bright, common, bright_ui, deyellow_ui)
+                .unwrap()
+                .output;
+            let legacy = teeth_whitening_with_intermediate_u8(
+                &source,
+                &mask,
+                &whiten,
+                &bright,
+                common,
+                bright_ui,
+                deyellow_ui,
+            );
+            assert_eq!(
+                new.pixels, legacy.pixels,
+                "single-pass ui ({common},{bright_ui},{deyellow_ui}) must stay byte-identical"
+            );
+        }
+    }
+
+    /// Measures, for one atlas pair, what removing the intermediate `u8` store
+    /// changes: changed pixels, worst per-channel delta, the delta histogram and
+    /// the two invariants that must not move.
+    fn measure_two_pass_delta(
+        label: &str,
+        whiten: &[u8],
+        bright: &[u8],
+    ) -> (usize, i32, [usize; 8]) {
+        let source = warm_teeth_frame(64, 64);
+        let mask = teeth_mask_sweep(64, 64);
+        let mut histogram = [0usize; 8];
+        let mut changed_pixels = 0usize;
+        let mut worst = 0i32;
+        let mut alpha_changes = 0usize;
+        let mut outside_mask_changes = 0usize;
+        for (common, bright_ui, deyellow_ui) in [
+            (100.0f32, 70.0f32, 70.0f32),
+            (100.0, 100.0, 100.0),
+            (50.0, 60.0, 40.0),
+        ] {
+            let new = teeth_whitening(&source, &mask, whiten, bright, common, bright_ui, deyellow_ui)
+                .unwrap()
+                .output;
+            let legacy = teeth_whitening_with_intermediate_u8(
+                &source,
+                &mask,
+                whiten,
+                bright,
+                common,
+                bright_ui,
+                deyellow_ui,
+            );
+            for (index, (after, before)) in new
+                .pixels
+                .chunks_exact(4)
+                .zip(legacy.pixels.chunks_exact(4))
+                .enumerate()
+            {
+                let mut differs = false;
+                for channel in 0..3 {
+                    let delta = (after[channel] as i32 - before[channel] as i32).abs();
+                    histogram[(delta as usize).min(7)] += 1;
+                    worst = worst.max(delta);
+                    differs |= delta != 0;
+                }
+                if after[3] != before[3] {
+                    alpha_changes += 1;
+                }
+                if differs {
+                    changed_pixels += 1;
+                    if mask[index] == 0 {
+                        outside_mask_changes += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "PF108 two-pass delta [{label}]: pixels={changed_pixels} worst={worst} \
+             histogram(delta 0..=7)={histogram:?} alpha={alpha_changes} outside_mask={outside_mask_changes}"
+        );
+        assert_eq!(alpha_changes, 0, "[{label}] alpha is copied, never quantized");
+        assert_eq!(
+            outside_mask_changes, 0,
+            "[{label}] a zero mask byte keeps its source pixel"
+        );
+        (changed_pixels, worst, histogram)
+    }
+
+    #[test]
+    fn teeth_two_pass_delta_stays_inside_one_lsb() {
+        // The two-pass document is the only one that can move: pass 2 now reads a
+        // float instead of a 1/255 grid point, which shifts its atlas coordinate
+        // by about a quarter texel. On a response surface (at most a quarter of a
+        // code value per texel) that has to stay inside one code value.
+        let (changed, worst, _) =
+            measure_two_pass_delta("response surface", &synthetic_atlas(1), &synthetic_atlas(1));
+        assert!(
+            worst <= 1,
+            "response surface: removing one quantization step must stay inside one 1/255 \
+             code value, got {worst} over {changed} pixels"
+        );
+
+        // Twice the slope is still continuous, so this shows how the bound grows
+        // instead of claiming the delta is zero.
+        let (changed, worst, _) =
+            measure_two_pass_delta("doubled slope", &synthetic_atlas(2), &synthetic_atlas(2));
+        assert!(
+            worst <= 2,
+            "doubled slope: two code values per texel may move two code values, got {worst} \
+             over {changed} pixels"
+        );
+    }
+
+    #[test]
+    fn zero_support_returns_before_building_the_combined_plane() {
+        let source = warm_teeth_frame(8, 8);
+        let mask = teeth_mask_sweep(8, 8);
+        let whiten = synthetic_atlas(1);
+        let bright = synthetic_atlas(1);
+        let zero = teeth_whitening(&source, &mask, &whiten, &bright, 0.0, 70.0, 70.0).unwrap();
+        assert!(zero.combined_mask.is_empty(), "no full-frame plane for zero support");
+        assert_eq!(zero.output.pixels, source.pixels);
+        let active = teeth_whitening(&source, &mask, &whiten, &bright, 100.0, 70.0, 70.0).unwrap();
+        assert_eq!(active.combined_mask.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn pf30025_meta_does_not_advertise_tooth_repair() {
+        // `teethBlemishRemoval` is the shipped UI key of PF30025; `teethRepair`
+        // / "Tooth repair" is the vendor's PF90040 row. Advertising both on
+        // 30025 is what hid 90040 from the missing list.
+        let row = META.iter().find(|row| row.pf == 30025).expect("PF30025 row");
+        assert_eq!(row.key, "teethBlemishRemoval");
+        assert_eq!(row.label, "Teeth surface blemish");
+        assert!(
+            !META
+                .iter()
+                .any(|row| row.label == "Tooth repair" || row.label == "Teeth repair"),
+            "PF90040 is not implemented here and must not be claimed by a kernel row"
         );
     }
 

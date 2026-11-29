@@ -6,7 +6,7 @@
 //! uses `id2.G = LUT[slot20]` as the PF108 teeth support plane.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail, ensure};
 #[cfg(windows)]
@@ -19,7 +19,7 @@ use crate::NormRect;
 use crate::aimask::{Runtime, Session};
 use crate::portrait_stage::{
     PF108_BRIGHT_LUT_IDENTITY, PF108_WHITEN_LUT_IDENTITY, Pf90004ProducerInputs,
-    ProducerInputs, TeethMaskFormat, TeethMaskSource, TeethProducerInputs,
+    PortraitInferenceFailure, ProducerInputs, TeethMaskFormat, TeethMaskSource, TeethProducerInputs,
 };
 
 pub const FACE_PARSING_V2_MODEL_ID: &str = "2102828093";
@@ -378,13 +378,55 @@ pub struct FaceParsingInference {
     pub mask_provider: &'static str,
 }
 
+/// The two PF108 TeethWhitenV3 atlases: 512x512x3 RGB8 each.
+///
+/// Both halves stay behind an `Arc` so a per-job bundle clones two pointers
+/// instead of 1.5 MB of atlas bytes; the decode itself happens once per process.
+pub(crate) type TeethLuts = (Arc<Vec<u8>>, Arc<Vec<u8>>);
+
+/// The 256-entry `id2.G` requantisation table, decoded and verified once.
+fn teeth_quant_table() -> Result<&'static [u8; 256]> {
+    static TABLE: OnceLock<Result<[u8; 256], String>> = OnceLock::new();
+    match TABLE.get_or_init(|| {
+        let table = decode_hex_256(TEETH_LUT_HEX).map_err(|error| format!("{error:#}"))?;
+        if sha256_32(&table) != FACE_PARSING_V2_TEETH_LUT_SHA256 {
+            return Err("FaceParsingV2 teeth lookup identity mismatch".to_owned());
+        }
+        Ok(table)
+    }) {
+        Ok(table) => Ok(table),
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    }
+}
+
+/// The two PF108 atlases, decoded once per process.
+///
+/// Both come from compile-time asset constants (`private_asset!`), so every
+/// producer sees the same bytes. Decoding them here rather than inside
+/// `FaceParsingProducer` is what lets the teeth attachment be built from the
+/// per-job parsing planes alone, at the moment the document's PF108 family is
+/// known — and lets an inactive family skip the decode entirely.
+pub(crate) fn shared_teeth_luts() -> Result<Arc<TeethLuts>, String> {
+    static CACHE: OnceLock<Result<Arc<TeethLuts>, String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            decode_lut(WHITEN_PNG, &WHITEN_LUT_IDENTITY)
+                .and_then(|whiten| {
+                    decode_lut(BRIGHT_PNG, &BRIGHT_LUT_IDENTITY)
+                        .map(|bright| (Arc::new(whiten), Arc::new(bright)))
+                })
+                .map(Arc::new)
+                .map_err(|error| format!("{error:#}"))
+        })
+        .clone()
+}
+
 /// Loaded ONNX session and the optional TeethWhitenV3 consumer assets.
 pub struct FaceParsingProducer {
     model_path: PathBuf,
     session: Session,
     model_sha256: [u8; 32],
-    teeth_lut: [u8; 256],
-    teeth_luts: Result<(Arc<Vec<u8>>, Arc<Vec<u8>>)>,
+    teeth_luts: Result<Arc<TeethLuts>>,
     #[cfg(windows)]
     mask_gpu: Option<ModelPreprocess>,
 }
@@ -402,21 +444,19 @@ impl FaceParsingProducer {
             .len();
         let model_sha256 = sha256_file(&model_path)?;
         verify_model_identity(bytes, model_sha256)?;
-        let teeth_lut = decode_hex_256(TEETH_LUT_HEX)?;
-        ensure!(
-            sha256_32(&teeth_lut) == FACE_PARSING_V2_TEETH_LUT_SHA256,
-            "FaceParsingV2 teeth lookup identity mismatch"
-        );
+        // Fail fast on a broken quant table, then share one decode of the two
+        // atlases across every producer in this process.
+        teeth_quant_table()?;
         // Parsing is also used by skin effects, which need neither teeth LUT.
-        let teeth_luts = decode_lut(WHITEN_PNG, &WHITEN_LUT_IDENTITY).and_then(|whiten| {
-            decode_lut(BRIGHT_PNG, &BRIGHT_LUT_IDENTITY)
-                .map(|bright| (Arc::new(whiten), Arc::new(bright)))
-        });
+        let teeth_luts = shared_teeth_luts().map_err(anyhow::Error::msg);
 
-        let runtime = Runtime::get().context("ONNX Runtime is not available")?;
+        let runtime = Runtime::get()
+            .context("ONNX Runtime is not available")
+            .context(PortraitInferenceFailure)?;
         let session = runtime
             .open_session(&model_path)
-            .with_context(|| format!("open FaceParsingV2 {}", model_path.display()))?;
+            .with_context(|| format!("open FaceParsingV2 {}", model_path.display()))
+            .context(PortraitInferenceFailure)?;
         ensure!(
             session.input.dims == [1, 3, 384, 384] && session.input.element_type == 1,
             "FaceParsingV2 expects float32 [1,3,384,384], got {:?} type {}",
@@ -457,7 +497,6 @@ impl FaceParsingProducer {
             model_path,
             session,
             model_sha256,
-            teeth_lut,
             teeth_luts,
             #[cfg(windows)]
             mask_gpu,
@@ -516,18 +555,17 @@ impl FaceParsingProducer {
         ensure!(job_id != 0, "FaceParsingV2 job ticket must be nonzero");
         validate_matrix(source_to_crop)?;
         let input = prepare_input(frame, source_to_crop)?;
-        let runtime = Runtime::get().context("ONNX Runtime is not available")?;
+        let runtime = Runtime::get()
+            .context("ONNX Runtime is not available")
+            .context(PortraitInferenceFailure)?;
         let mut input = input;
-        let mut outputs = runtime.run(
-            &self.session,
-            &mut input,
-            &[
-                1,
-                3,
-                FACE_PARSING_V2_SIDE as i64,
-                FACE_PARSING_V2_SIDE as i64,
-            ],
-        )?;
+        let mut outputs = runtime
+            .run(
+                &self.session,
+                &mut input,
+                &[1, 3, FACE_PARSING_V2_SIDE as i64, FACE_PARSING_V2_SIDE as i64],
+            )
+            .context(PortraitInferenceFailure)?;
         ensure!(
             outputs.len() == 1,
             "FaceParsingV2 returned {} outputs",
@@ -552,27 +590,7 @@ impl FaceParsingProducer {
         }
         let (masks, mask_provider) = self.quantize_masks(&probability)?;
 
-        // Recovered consumer order: 17 raw slots followed by class groups
-        // (0,13,14,15,16), (2,7,11,12), (4,5), (9,10). id2.G is slot 20.
-        let groups: [(usize, &[usize]); 4] = [
-            (0, &[13, 14, 15, 16][..]),
-            (2, &[7, 11, 12][..]),
-            (4, &[5][..]),
-            (9, &[10][..]),
-        ];
-        let mut group_20 = vec![0u8; plane];
-        let group = groups[3];
-        for pixel in 0..plane {
-            let mut sum = u16::from(masks[group.0 * plane + pixel]);
-            for class in group.1 {
-                sum = sum.saturating_add(u16::from(masks[class * plane + pixel]));
-            }
-            group_20[pixel] = sum.min(255) as u8;
-        }
-        let teeth_crop = group_20
-            .into_iter()
-            .map(|value| self.teeth_lut[value as usize])
-            .collect();
+        let teeth_crop = teeth_crop_plane(&masks)?;
 
         Ok(FaceParsingInference {
             parsing: FaceParsingProducerInputs {
@@ -681,68 +699,70 @@ impl FaceParsingProducer {
     }
 
     /// Produces `parsing`, `teeth`, and the same-frame PF90004 bundle.
-    /// A zero-support teeth plane stays explicit; the caller must not treat it
-    /// as a positive PF108 selection.
+    ///
+    /// `common01` is the resolved `pc:108` weight in `0..=1`, not a percentage:
+    /// the kernel's support is `dz = common * deyellow` / `ea = common * bright`,
+    /// so an explicit zero parent is zero support even when a child is driven,
+    /// while a child-only document resolves to `common01 = 1.0`.
     pub fn produce(
         &self,
         frame: &Image,
         job_id: u64,
         source_to_crop: [[f32; 3]; 2],
+        common01: f32,
         bright_ui: f32,
         deyellow_ui: f32,
     ) -> Result<ProducerInputs> {
-        let mut inputs = self.produce_mask_inputs(frame, job_id, source_to_crop, bright_ui, deyellow_ui)?;
+        let mut inputs = self
+            .produce_mask_inputs(frame, job_id, source_to_crop, common01, bright_ui, deyellow_ui)?;
         inputs.pf90004 = Some(Self::pf90004_bundle(
             frame, inputs.parsing.as_ref().expect("canonical parsing was produced"),
         )?);
         Ok(inputs)
     }
 
+    /// Produces `parsing` plus, only for an active PF108 family, the teeth plane.
+    ///
+    /// The teeth branch asks the same predicate the dispatcher asks
+    /// ([`teeth_active`]), so an inactive family allocates no full-frame plane,
+    /// hashes nothing and contributes nothing to the cache key. A zero-support
+    /// teeth plane stays explicit for an active family; the caller must not
+    /// treat it as a positive PF108 selection.
     pub(crate) fn produce_mask_inputs(
         &self,
         frame: &Image,
         job_id: u64,
         source_to_crop: [[f32; 3]; 2],
+        common01: f32,
         bright_ui: f32,
         deyellow_ui: f32,
     ) -> Result<ProducerInputs> {
         ensure!(
-            bright_ui.is_finite()
+            common01.is_finite()
+                && bright_ui.is_finite()
                 && deyellow_ui.is_finite()
+                && (0.0..=1.0).contains(&common01)
                 && (0.0..=100.0).contains(&bright_ui)
                 && (0.0..=100.0).contains(&deyellow_ui),
-            "PF108 UI values must be finite and in 0..=100"
+            "PF108 common01 must be in 0..=1 and both UI values in 0..=100"
         );
         let inference = self.infer(frame, job_id, source_to_crop)?;
-        let crop_to_source = inverse_native(source_to_crop)?;
-        let teeth = match &self.teeth_luts {
-            Ok((whiten_lut, bright_lut)) => {
-                let mask_g = project_teeth_mask(
-                    &inference.teeth_crop,
-                    FACE_PARSING_V2_SIDE,
-                    FACE_PARSING_V2_SIDE,
-                    crop_to_source,
-                    frame.width,
-                    frame.height,
-                )?;
-                Some(TeethProducerInputs {
-                    job_id,
-                    mask_width: frame.width,
-                    mask_height: frame.height,
-                    mask_source: TeethMaskSource::FaceParsingV2Id2G,
-                    mask_format: TeethMaskFormat::U8,
-                    mask_sha256: sha256_32(&mask_g),
-                    whiten_lut_identity: PF108_WHITEN_LUT_IDENTITY,
-                    bright_lut_identity: PF108_BRIGHT_LUT_IDENTITY,
-                    mask_g: Arc::new(mask_g),
-                    bright_ui,
-                    deyellow_ui,
-                    whiten_lut: Arc::clone(whiten_lut),
-                    bright_lut: Arc::clone(bright_lut),
-                })
-            }
-            Err(error) if bright_ui > 0.0 || deyellow_ui > 0.0 => bail!("{error:#}"),
-            Err(_) => None,
+        let teeth = if teeth_active(common01, bright_ui, deyellow_ui) {
+            let luts = self
+                .teeth_luts
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            Some(teeth_bundle_with_luts(
+                frame,
+                job_id,
+                &inference.parsing,
+                common01,
+                bright_ui,
+                deyellow_ui,
+                luts,
+            )?)
+        } else {
+            None
         };
         Ok(ProducerInputs {
             parsing: Some(inference.parsing),
@@ -765,6 +785,7 @@ impl FaceParsingProducer {
         frame: &Image,
         job_id: u64,
         detected_face_roi: Option<FaceParsingRoi>,
+        common01: f32,
         bright_ui: f32,
         deyellow_ui: f32,
     ) -> Result<Arc<ProducerInputs>> {
@@ -776,10 +797,106 @@ impl FaceParsingProducer {
             frame,
             job_id,
             source_to_crop,
+            common01,
             bright_ui,
             deyellow_ui,
         )?))
     }
+}
+
+/// Recovered consumer order: 17 raw slots followed by class groups
+/// `(0,13,14,15,16)`, `(2,7,11,12)`, `(4,5)`, `(9,10)`; id2.G is slot 20.
+///
+/// One implementation feeds both inference and the on-demand PF108 plane, so an
+/// active family still hashes exactly the bytes this crate always hashed.
+fn teeth_crop_plane(masks: &[u8]) -> Result<Vec<u8>> {
+    let plane = FACE_PARSING_V2_SIDE as usize * FACE_PARSING_V2_SIDE as usize;
+    ensure!(
+        masks.len() == FACE_PARSING_V2_CLASSES * plane,
+        "FaceParsingV2 teeth class group: {} mask values, expected {}",
+        masks.len(),
+        FACE_PARSING_V2_CLASSES * plane
+    );
+    let table = teeth_quant_table()?;
+    let groups: [(usize, &[usize]); 4] = [
+        (0, &[13, 14, 15, 16][..]),
+        (2, &[7, 11, 12][..]),
+        (4, &[5][..]),
+        (9, &[10][..]),
+    ];
+    let group = groups[3];
+    let mut teeth_crop = vec![0u8; plane];
+    for pixel in 0..plane {
+        let mut sum = u16::from(masks[group.0 * plane + pixel]);
+        for class in group.1 {
+            sum = sum.saturating_add(u16::from(masks[class * plane + pixel]));
+        }
+        teeth_crop[pixel] = table[sum.min(255) as usize];
+    }
+    Ok(teeth_crop)
+}
+
+/// `Pf108Family::is_active()` in producer terms: `common01 > 0 && (bright > 0 ||
+/// deyellow > 0)`.
+///
+/// The success branch and the missing-atlas branch ask this one predicate. The
+/// old match asked "does the asset exist" on one arm and "is a child driven" on
+/// the other, so a document with every control at zero still paid for a
+/// full-frame U8 plane, a full-frame SHA-256 and a full-frame FNV hash, and
+/// changed no pixel.
+pub(crate) fn teeth_active(common01: f32, bright_ui: f32, deyellow_ui: f32) -> bool {
+    common01 > 0.0 && (bright_ui > 0.0 || deyellow_ui > 0.0)
+}
+
+/// The one PF108 teeth attachment: project `id2.G` to the frame, hash it and
+/// bind the same-job bundle.
+///
+/// The caller has already answered [`teeth_active`], so nothing here runs for an
+/// inactive family. For an active one the plane, its digest and the bundle are
+/// byte-for-byte what the same job produced before the gate existed.
+pub(crate) fn teeth_bundle_with_luts(
+    frame: &Image,
+    job_id: u64,
+    parsing: &FaceParsingProducerInputs,
+    common01: f32,
+    bright_ui: f32,
+    deyellow_ui: f32,
+    luts: &TeethLuts,
+) -> Result<TeethProducerInputs> {
+    ensure!(
+        teeth_active(common01, bright_ui, deyellow_ui),
+        "PF108 teeth plane was not requested by this document"
+    );
+    ensure!(
+        parsing.job_id == job_id,
+        "PF108 teeth plane belongs to another job"
+    );
+    let (whiten_lut, bright_lut) = luts;
+    let crop_to_source = inverse_native(parsing.source_to_crop)?;
+    let teeth_crop = teeth_crop_plane(&parsing.masks)?;
+    let mask_g = project_teeth_mask(
+        &teeth_crop,
+        FACE_PARSING_V2_SIDE,
+        FACE_PARSING_V2_SIDE,
+        crop_to_source,
+        frame.width,
+        frame.height,
+    )?;
+    Ok(TeethProducerInputs {
+        job_id,
+        mask_width: frame.width,
+        mask_height: frame.height,
+        mask_source: TeethMaskSource::FaceParsingV2Id2G,
+        mask_format: TeethMaskFormat::U8,
+        mask_sha256: sha256_32(&mask_g),
+        whiten_lut_identity: PF108_WHITEN_LUT_IDENTITY,
+        bright_lut_identity: PF108_BRIGHT_LUT_IDENTITY,
+        mask_g: Arc::new(mask_g),
+        bright_ui,
+        deyellow_ui,
+        whiten_lut: Arc::clone(whiten_lut),
+        bright_lut: Arc::clone(bright_lut),
+    })
 }
 
 fn quantize_mask_cpu(probability: &[f32]) -> Result<Vec<u8>> {
@@ -1371,7 +1488,9 @@ mod tests {
             hex(&sha256_32(&inference.parsing.masks)),
             hex(&FACE_PARSING_V2_CACHED_ORT_MASKS_SHA256),
         );
-        let producer_inputs = producer.produce(&frame, 4502, matrix, 60.0, 70.0).unwrap();
+        // `common01 = 1.0`: this fixture drives both children, so the family is
+        // active and the full-frame plane must exist exactly as before.
+        let producer_inputs = producer.produce(&frame, 4502, matrix, 1.0, 60.0, 70.0).unwrap();
         let teeth = producer_inputs.teeth.as_ref().unwrap();
         assert_eq!(teeth.mask_g.len(), frame.pixel_count());
         assert!(teeth.mask_g.iter().any(|value| *value != 0));

@@ -73,9 +73,24 @@ pub enum PlumpRasterBackend {
     Cpu,
 }
 
+/// The execution lane that actually produced a plump inference result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlumpLane {
+    /// The zero-ORT native kernels.
+    Native,
+    /// An ONNX Runtime session opened on the CUDA provider.
+    OrtCuda,
+    /// An ONNX Runtime session opened on the CPU provider.
+    OrtCpu,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlumpRasterReceipt {
     pub backend: PlumpRasterBackend,
+    pub lane: PlumpLane,
+    /// Why a CUDA-capable lane still produced CPU pixels. `None` means there was
+    /// no fallback: the CPU lane was the only one, or CUDA produced the result.
+    pub fallback: Option<Refusal>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,18 +112,40 @@ where
             value,
             receipt: PlumpRasterReceipt {
                 backend: PlumpRasterBackend::Cuda,
+                lane: PlumpLane::OrtCuda,
+                fallback: None,
             },
         }),
         Err(_) => cpu().map(|value| PlumpRasterOutcome {
             value,
             receipt: PlumpRasterReceipt {
                 backend: PlumpRasterBackend::Cpu,
+                lane: PlumpLane::OrtCpu,
+                fallback: None,
             },
         }),
     }
 }
 
-pub fn discover_plump_onnx_models() -> Result<[PlumpOnnxAsset; 3], Refusal> {
+pub const PLUMP_PRODUCT_ROUTE: Route = Route::HighRes3;
+
+const fn model_file_label(route: Route) -> &'static str {
+    match route {
+        Route::HighRes4 => "FacePlump HighRes4 (597383622) ONNX model",
+        Route::HighRes3 => "FacePlump HighRes3 (3861222348) ONNX model",
+        Route::LowRes3 => "FacePlump LowRes3 (1139333499) ONNX model",
+    }
+}
+
+const fn model_sidecar_label(route: Route) -> &'static str {
+    match route {
+        Route::HighRes4 => "FacePlump HighRes4 (597383622) ONNX SHA256 sidecar",
+        Route::HighRes3 => "FacePlump HighRes3 (3861222348) ONNX SHA256 sidecar",
+        Route::LowRes3 => "FacePlump LowRes3 (1139333499) ONNX SHA256 sidecar",
+    }
+}
+
+fn model_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(root) = std::env::var_os("AURORA_FACEPLUMP_MODEL_ROOT").filter(|root| !root.is_empty()) {
         roots.push(PathBuf::from(root));
@@ -123,27 +160,32 @@ pub fn discover_plump_onnx_models() -> Result<[PlumpOnnxAsset; 3], Refusal> {
         roots.push(cwd.join("models").join("faceplump"));
         roots.push(cwd.join("assets").join("portrait").join("faceplump"));
     }
-    let routes = [Route::HighRes4, Route::HighRes3, Route::LowRes3];
-    let mut found = Vec::with_capacity(3);
-    for route in routes {
-        let model_id = spec(route).model_id;
-        let mut selected = None;
-        for root in &roots {
-            for candidate in model_candidates(root, model_id) {
-                if candidate.is_file() {
-                    selected = Some(load_asset(route, candidate)?);
-                    break;
-                }
-            }
-            if selected.is_some() {
-                break;
+    roots
+}
+
+fn find_route_asset(route: Route, roots: &[PathBuf]) -> Result<PlumpOnnxAsset, Refusal> {
+    let model_id = spec(route).model_id;
+    for root in roots {
+        for candidate in model_candidates(root, model_id) {
+            if candidate.is_file() {
+                return load_asset(route, candidate);
             }
         }
-        found.push(selected.ok_or(Refusal::MissingInput(
-            "FacePlump ONNX model discovery",
-        ))?);
     }
-    Ok([found.remove(0), found.remove(0), found.remove(0)])
+    Err(Refusal::MissingInput(model_file_label(route)))
+}
+
+pub fn discover_plump_product_asset() -> Result<PlumpOnnxAsset, Refusal> {
+    find_route_asset(PLUMP_PRODUCT_ROUTE, &model_roots())
+}
+
+pub fn discover_plump_onnx_models() -> Result<[PlumpOnnxAsset; 3], Refusal> {
+    let roots = model_roots();
+    Ok([
+        find_route_asset(Route::HighRes4, &roots)?,
+        find_route_asset(Route::HighRes3, &roots)?,
+        find_route_asset(Route::LowRes3, &roots)?,
+    ])
 }
 
 fn model_candidates(root: &Path, model_id: u32) -> [PathBuf; 3] {
@@ -161,7 +203,7 @@ fn load_asset(route: Route, path: PathBuf) -> Result<PlumpOnnxAsset, Refusal> {
     let actual = sha256(&bytes);
     let sidecar = PathBuf::from(format!("{}.sha256", path.display()));
     let expected_text = std::fs::read_to_string(&sidecar)
-        .map_err(|_| Refusal::MissingInput("FacePlump ONNX SHA256 sidecar"))?;
+        .map_err(|_| Refusal::MissingInput(model_sidecar_label(route)))?;
     let expected = parse_sha256(expected_text.trim())
         .ok_or(Refusal::ValueOutOfRange("FacePlump ONNX SHA256 sidecar"))?;
     if actual != expected {
@@ -276,6 +318,7 @@ pub fn build_plump_producer_inputs(
     )?;
     let output = inferred.value;
     let backend = inferred.receipt.backend;
+    let raster_fallback = inferred.receipt.fallback.clone();
     let binding = SessionBinding {
         model_id: request.asset.model_id,
         route: request.asset.route,
@@ -331,6 +374,7 @@ pub fn build_plump_producer_inputs(
         full_face_descriptor,
         session: binding,
         backend,
+        raster_fallback,
         model_input: Some(model_input),
         model_output: Some(output),
         channel_map,
@@ -341,6 +385,135 @@ pub fn build_plump_producer_inputs(
     })
 }
 
+#[derive(Clone, Debug)]
+struct LastInfer<T> {
+    model_id: u32,
+    net_sha256: [u8; 32],
+    digest: [u8; 32],
+    outcome: PlumpRasterOutcome<T>,
+}
+
+static LAST_INFER: std::sync::OnceLock<std::sync::Mutex<Option<LastInfer<SessionOutput>>>> =
+    std::sync::OnceLock::new();
+
+fn cache_entry_matches<T>(
+    entry: &LastInfer<T>,
+    asset: &PlumpOnnxAsset,
+    input_digest: [u8; 32],
+) -> bool {
+    entry.model_id == asset.model_id
+        && entry.net_sha256 == asset.net_sha256
+        && entry.digest == input_digest
+}
+
+fn explicit_cpu_policy() -> bool {
+    std::env::var("AURORA_PORTRAIT_RENDER_BACKEND")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("cpu"))
+        || std::env::var_os("AURORA_PORTRAIT_FORCE_CPU").is_some()
+}
+
+#[cfg(all(windows, test))]
+fn injected_cuda_failure() -> bool {
+    super::FORCE_CUDA_FAILURE.with(std::cell::Cell::get)
+}
+
+#[cfg(not(all(windows, test)))]
+fn injected_cuda_failure() -> bool {
+    false
+}
+
+fn cuda_strictly_required() -> bool {
+    std::env::var_os("PORTRAIT_CUDA_REQUIRED").is_some()
+}
+
+fn infer_with_cached_lane<T, C, F>(
+    cached: Option<&PlumpRasterOutcome<T>>,
+    expected: PlumpLane,
+    cuda_required: bool,
+    cuda: C,
+    cpu: F,
+) -> Result<PlumpRasterOutcome<T>, Refusal>
+where
+    T: Clone,
+    C: FnOnce() -> Result<T, Refusal>,
+    F: FnOnce() -> Result<T, Refusal>,
+{
+    if let Some(previous) = cached.filter(|previous| previous.receipt.lane == expected) {
+        return Ok(previous.clone());
+    }
+    let cached_cpu = cached.filter(|previous| previous.receipt.lane == PlumpLane::OrtCpu);
+    match expected {
+        PlumpLane::Native => {
+            let value = cuda()?;
+            Ok(PlumpRasterOutcome {
+                value,
+                receipt: PlumpRasterReceipt {
+                    backend: PlumpRasterBackend::Cuda,
+                    lane: PlumpLane::Native,
+                    fallback: None,
+                },
+            })
+        }
+        PlumpLane::OrtCpu => {
+            let value = cpu()?;
+            Ok(PlumpRasterOutcome {
+                value,
+                receipt: PlumpRasterReceipt {
+                    backend: PlumpRasterBackend::Cpu,
+                    lane: PlumpLane::OrtCpu,
+                    fallback: None,
+                },
+            })
+        }
+        PlumpLane::OrtCuda => match cuda() {
+            Ok(value) => Ok(PlumpRasterOutcome {
+                value,
+                receipt: PlumpRasterReceipt {
+                    backend: PlumpRasterBackend::Cuda,
+                    lane: PlumpLane::OrtCuda,
+                    fallback: None,
+                },
+            }),
+            Err(error) => {
+                if cuda_required {
+                    return Err(error);
+                }
+                let value = match cached_cpu {
+                    Some(previous) => previous.value.clone(),
+                    None => cpu()?,
+                };
+                Ok(PlumpRasterOutcome {
+                    value,
+                    receipt: PlumpRasterReceipt {
+                        backend: PlumpRasterBackend::Cpu,
+                        lane: PlumpLane::OrtCpu,
+                        fallback: Some(error),
+                    },
+                })
+            }
+        },
+    }
+}
+
+const PLUMP_RUNTIME_ERROR: &str = "FacePlump ONNX Runtime";
+const PLUMP_CUDA_SESSION_ERROR: &str = "FacePlump ONNX CUDA session";
+const PLUMP_CPU_SESSION_ERROR: &str = "FacePlump ONNX CPU session";
+const PLUMP_CUDA_INJECTED_ERROR: &str = "FacePlump ONNX CUDA injected failure";
+const PLUMP_DISPATCH_ERROR: &str = "FacePlump ONNX dispatch";
+
+pub(super) fn retryable_inference_refusal(refusal: &Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::MissingInput(
+            PLUMP_RUNTIME_ERROR
+                | PLUMP_CUDA_SESSION_ERROR
+                | PLUMP_CPU_SESSION_ERROR
+                | PLUMP_CUDA_INJECTED_ERROR
+                | PLUMP_DISPATCH_ERROR
+        )
+    )
+}
+
 fn infer_onnx(
     asset: &PlumpOnnxAsset,
     nchw: &[f32],
@@ -348,27 +521,48 @@ fn infer_onnx(
     input_digest: [u8; 32],
     output_tensor: &'static str,
 ) -> Result<PlumpRasterOutcome<SessionOutput>, Refusal> {
-    static LAST_INFER: std::sync::OnceLock<
-        std::sync::Mutex<Option<(u32, [u8; 32], PlumpRasterOutcome<SessionOutput>)>>,
-    > = std::sync::OnceLock::new();
-    let cache = LAST_INFER.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_id, cached_digest, ref cached_out)) = *guard {
-            if cached_id == asset.model_id && cached_digest == input_digest {
-                return Ok(cached_out.clone());
-            }
-        }
-    }
-
-    let runtime = Runtime::get()
-        .ok_or(Refusal::MissingInput("FacePlump ONNX Runtime"))?;
+    let runtime = Runtime::get().ok_or(Refusal::MissingInput(PLUMP_RUNTIME_ERROR))?;
+    let native_only = runtime.is_native_only();
+    let cuda_required = cuda_strictly_required();
+    let cpu_policy = explicit_cpu_policy();
+    let expected = if native_only {
+        PlumpLane::Native
+    } else if cuda_required {
+        PlumpLane::OrtCuda
+    } else if cpu_policy {
+        PlumpLane::OrtCpu
+    } else if runtime.available_providers().contains(&Provider::Cuda) {
+        PlumpLane::OrtCuda
+    } else {
+        PlumpLane::OrtCpu
+    };
+    let injected = !native_only
+        && expected == PlumpLane::OrtCuda
+        && !cpu_policy
+        && injected_cuda_failure();
+    let cached = if injected {
+        None
+    } else {
+        let cache = LAST_INFER.get_or_init(|| std::sync::Mutex::new(None));
+        let guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .as_ref()
+            .filter(|entry| cache_entry_matches(entry, asset, input_digest))
+            .map(|entry| entry.outcome.clone())
+    };
     let cuda = || {
-        let session = if runtime.is_native_only() {
+        if injected {
+            return Err(Refusal::MissingInput(PLUMP_CUDA_INJECTED_ERROR));
+        }
+        let session = if native_only {
             runtime.open_session(&asset.path)
         } else {
             runtime.open_session_on(&asset.path, &[Provider::Cuda])
         }
-        .map_err(|_| Refusal::MissingInput("FacePlump ONNX CUDA session"))?;
+        .map_err(|_| Refusal::MissingInput(PLUMP_CUDA_SESSION_ERROR))?;
         infer_session(
             runtime,
             &session,
@@ -383,7 +577,7 @@ fn infer_onnx(
     let cpu = || {
         let session = runtime
             .open_cpu_session(&asset.path)
-            .map_err(|_| Refusal::MissingInput("FacePlump ONNX CPU session"))?;
+            .map_err(|_| Refusal::MissingInput(PLUMP_CPU_SESSION_ERROR))?;
         infer_session(
             runtime,
             &session,
@@ -395,16 +589,25 @@ fn infer_onnx(
             asset.net_sha256,
         )
     };
-    let outcome = if runtime.is_native_only() {
-        PlumpRasterOutcome {
-            value: cuda()?,
-            receipt: PlumpRasterReceipt { backend: PlumpRasterBackend::Cuda },
-        }
-    } else {
-        plump_raster_with_cpu_fallback(cuda, cpu)?
-    };
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((asset.model_id, input_digest, outcome.clone()));
+    let outcome = infer_with_cached_lane(
+        cached.as_ref(),
+        expected,
+        cuda_required && !native_only,
+        cuda,
+        cpu,
+    )?;
+    {
+        let cache = LAST_INFER.get_or_init(|| std::sync::Mutex::new(None));
+        let mut guard = match cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(LastInfer {
+            model_id: asset.model_id,
+            net_sha256: asset.net_sha256,
+            digest: input_digest,
+            outcome: outcome.clone(),
+        });
     }
     Ok(outcome)
 }
@@ -432,7 +635,7 @@ fn infer_session(
         .run(&session, &mut input, &dims)
         .map_err(|err| {
             log::warn!("FacePlump model {model_id} {:?} dispatch failed: {err:#}", session.provider());
-            Refusal::MissingInput("FacePlump ONNX dispatch")
+            Refusal::MissingInput(PLUMP_DISPATCH_ERROR)
         })?;
     if outputs.len() != 1 {
         return Err(Refusal::ShapeMismatch("FacePlump ONNX output"));
@@ -464,7 +667,7 @@ fn infer_session(
     })
 }
 
-fn pack_nchw(
+pub(super) fn pack_nchw(
     source: &Image,
     roi: Roi,
     channels: usize,
@@ -566,7 +769,7 @@ fn plump_effective_strength(slots: &[f32; 17], full_face_level: Option<u8>) -> f
     level_strength.max(slot_strength)
 }
 
-fn compose_layer(
+pub(super) fn compose_layer(
     source: &Image,
     layer: &PlumpLayer,
     encoding: ColorEncoding,
@@ -669,6 +872,56 @@ fn compose_layer(
     Ok(frame)
 }
 
+/// Recompose an already-inferred Plump layer against the current frame.
+///
+/// Reuse is only provable for the product HighRes3 route. Repack the current
+/// ROI with the exact product sampler and require its digest to equal the
+/// model input that produced `layer`. A changed sample, an invalid ROI, or any
+/// other route (LowRes3 also has three channels) is a typed refusal; no
+/// current-minus-stage delta or foreign precomposed frame is used.
+pub(super) fn recompose_plump_frame(
+    current: &Image,
+    input: &PlumpProducerInputs,
+    layer: &PlumpLayer,
+) -> Result<Image, Refusal> {
+    let model_input = input
+        .model_input
+        .as_ref()
+        .ok_or(Refusal::MissingInput("plump_model_input"))?;
+    if input.session.route != Route::HighRes3
+        || input.session.model_id != spec(Route::HighRes3).model_id
+        || model_input.shape[0] != 1
+        || model_input.shape[1] != 3
+    {
+        return Err(Refusal::ValueOutOfRange(
+            "FacePlump HighRes3 changed-frame recompose",
+        ));
+    }
+    let height = model_input.shape[2];
+    let width = model_input.shape[3];
+    let repacked = pack_nchw(current, input.roi, 3, height, width, None)?;
+    let mut raw = Vec::with_capacity(repacked.len() * 4);
+    for value in &repacked {
+        raw.extend_from_slice(&value.to_le_bytes());
+    }
+    if sha256(&raw) != model_input.digest {
+        return Err(Refusal::ValueOutOfRange(
+            "FacePlump ROI resample changed",
+        ));
+    }
+    let strength = plump_effective_strength(
+        &input.slots,
+        input.full_face_descriptor.map(|level| level as u8),
+    );
+    compose_layer(
+        current,
+        layer,
+        input.color_encoding,
+        strength,
+        input.requested_pfs.contains(&30_191),
+    )
+}
+
 fn pipeline_refusal(error: PipelineError) -> Refusal {
     match error {
         PipelineError::ShapeMismatch(name) => Refusal::ShapeMismatch(name),
@@ -744,5 +997,241 @@ mod tests {
     fn highres4_final_composite_uses_output_plane_four_as_split_mask() {
         assert_eq!(PLUMP_HIGHRES4_OUTPUT_CHANNEL_MAP.color, [0, 1, 2]);
         assert_eq!(PLUMP_HIGHRES4_OUTPUT_CHANNEL_MAP.split_mask, 3);
+    }
+
+    struct DiscoveryRoot(PathBuf);
+
+    impl DiscoveryRoot {
+        fn new(name: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "aurora-plump-discovery-{name}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for DiscoveryRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn product_discovery_requires_only_the_highres3_route() {
+        let root = DiscoveryRoot::new("product");
+        let bytes = b"faceplump highres3 payload";
+        let model = root
+            .0
+            .join(format!("{}.onnx", spec(PLUMP_PRODUCT_ROUTE).model_id));
+        let sidecar = PathBuf::from(format!("{}.sha256", model.display()));
+        std::fs::write(&model, bytes).unwrap();
+        std::fs::write(&sidecar, hex(&sha256(bytes))).unwrap();
+        let roots = [root.0.clone()];
+
+        let asset = find_route_asset(PLUMP_PRODUCT_ROUTE, &roots).unwrap();
+        assert_eq!(asset.route, PLUMP_PRODUCT_ROUTE);
+        assert_eq!(asset.model_id, 3_861_222_348);
+        assert_eq!(asset.file_sha256, sha256(bytes));
+
+        assert_eq!(
+            find_route_asset(Route::HighRes4, &roots),
+            Err(Refusal::MissingInput(
+                "FacePlump HighRes4 (597383622) ONNX model"
+            ))
+        );
+        assert!(find_route_asset(Route::HighRes3, &roots).is_ok());
+        assert_eq!(
+            find_route_asset(Route::LowRes3, &roots),
+            Err(Refusal::MissingInput(
+                "FacePlump LowRes3 (1139333499) ONNX model"
+            ))
+        );
+
+        std::fs::remove_file(&sidecar).unwrap();
+        assert_eq!(
+            find_route_asset(PLUMP_PRODUCT_ROUTE, &roots),
+            Err(Refusal::MissingInput(
+                "FacePlump HighRes3 (3861222348) ONNX SHA256 sidecar"
+            ))
+        );
+
+        for route in [Route::HighRes4, Route::HighRes3, Route::LowRes3] {
+            let id = spec(route).model_id.to_string();
+            assert!(model_file_label(route).contains(&id));
+            assert!(model_sidecar_label(route).contains(&id));
+        }
+    }
+
+    fn outcome(value: i32, lane: PlumpLane, fallback: Option<Refusal>) -> PlumpRasterOutcome<i32> {
+        PlumpRasterOutcome {
+            value,
+            receipt: PlumpRasterReceipt {
+                backend: if lane == PlumpLane::OrtCpu {
+                    PlumpRasterBackend::Cpu
+                } else {
+                    PlumpRasterBackend::Cuda
+                },
+                lane,
+                fallback,
+            },
+        }
+    }
+
+    #[test]
+    fn cached_lanes_are_retried_and_never_cross_a_policy_switch() {
+        let first = infer_with_cached_lane(
+            None,
+            PlumpLane::OrtCuda,
+            false,
+            || Err(Refusal::MissingInput("FacePlump ONNX dispatch")),
+            || Ok(10),
+        )
+        .unwrap();
+        assert_eq!(first.receipt.lane, PlumpLane::OrtCpu);
+        assert!(first.receipt.fallback.is_some(), "the CPU result records its cause");
+
+        let cached = outcome(10, PlumpLane::OrtCpu, first.receipt.fallback.clone());
+        let still_down = infer_with_cached_lane(
+            Some(&cached),
+            PlumpLane::OrtCuda,
+            false,
+            || Err(Refusal::MissingInput("still down")),
+            || panic!("a failed retry must reuse the cached CPU value"),
+        )
+        .unwrap();
+        assert_eq!((still_down.value, still_down.receipt.lane), (10, PlumpLane::OrtCpu));
+
+        let recovered = infer_with_cached_lane(
+            Some(&still_down),
+            PlumpLane::OrtCuda,
+            false,
+            || Ok(99),
+            || panic!("a recovered CUDA lane must not run the CPU fallback"),
+        )
+        .unwrap();
+        assert_eq!((recovered.value, recovered.receipt.lane), (99, PlumpLane::OrtCuda));
+        assert!(recovered.receipt.fallback.is_none());
+
+        let served = infer_with_cached_lane(
+            Some(&recovered),
+            PlumpLane::OrtCuda,
+            false,
+            || panic!("the recovered CUDA result is served from cache"),
+            || panic!("no CPU work on a CUDA cache hit"),
+        )
+        .unwrap();
+        assert_eq!(served.value, 99);
+
+        let forced_cpu = infer_with_cached_lane(
+            None,
+            PlumpLane::OrtCpu,
+            false,
+            || panic!("a forced-CPU policy does not try CUDA"),
+            || Ok::<i32, Refusal>(7),
+        )
+        .unwrap();
+        assert!(forced_cpu.receipt.fallback.is_none(), "policy CPU is not a fallback");
+        let policy_hit = infer_with_cached_lane(
+            Some(&forced_cpu),
+            PlumpLane::OrtCpu,
+            false,
+            || panic!("a policy CPU hit does not try CUDA"),
+            || panic!("a policy CPU hit does not recompute"),
+        )
+        .unwrap();
+        assert_eq!(policy_hit.value, 7);
+
+        let reopened_cuda = infer_with_cached_lane(
+            Some(&forced_cpu),
+            PlumpLane::OrtCuda,
+            false,
+            || Ok(11),
+            || panic!("a CPU entry must not short-circuit an available CUDA lane"),
+        )
+        .unwrap();
+        assert_eq!(reopened_cuda.receipt.lane, PlumpLane::OrtCuda);
+
+        let back_to_cpu = infer_with_cached_lane(
+            Some(&reopened_cuda),
+            PlumpLane::OrtCpu,
+            false,
+            || panic!("a CUDA entry must not serve a CPU policy"),
+            || Ok(12),
+        )
+        .unwrap();
+        assert_eq!((back_to_cpu.value, back_to_cpu.receipt.lane), (12, PlumpLane::OrtCpu));
+
+        let native = infer_with_cached_lane(
+            Some(&reopened_cuda),
+            PlumpLane::Native,
+            false,
+            || Ok(5),
+            || panic!("native execution never reads the ORT CPU cache"),
+        )
+        .unwrap();
+        assert_eq!((native.value, native.receipt.lane), (5, PlumpLane::Native));
+
+        let native_hit = infer_with_cached_lane(
+            Some(&native),
+            PlumpLane::Native,
+            false,
+            || panic!("a native hit does not reopen a session"),
+            || panic!("a native hit never reads CPU"),
+        )
+        .unwrap();
+        assert_eq!(native_hit.value, 5);
+
+        let back_to_ort = infer_with_cached_lane(
+            Some(&native),
+            PlumpLane::OrtCuda,
+            false,
+            || Ok(13),
+            || panic!("a native entry must not serve the ORT lane"),
+        )
+        .unwrap();
+        assert_eq!(back_to_ort.receipt.lane, PlumpLane::OrtCuda);
+
+        assert_eq!(
+            infer_with_cached_lane(
+                None,
+                PlumpLane::OrtCuda,
+                true,
+                || Err::<i32, Refusal>(Refusal::MissingInput("FacePlump ONNX CUDA session")),
+                || panic!("an explicit CUDA requirement must not fall back to CPU"),
+            ),
+            Err(Refusal::MissingInput("FacePlump ONNX CUDA session"))
+        );
+    }
+
+    fn asset(model_id: u32, net_sha256: [u8; 32]) -> PlumpOnnxAsset {
+        PlumpOnnxAsset {
+            route: PLUMP_PRODUCT_ROUTE,
+            model_id,
+            path: PathBuf::new(),
+            file_bytes: 0,
+            file_sha256: [0; 32],
+            net_sha256,
+        }
+    }
+
+    #[test]
+    fn cache_identity_covers_the_model_sha() {
+        let entry = LastInfer {
+            model_id: 7,
+            net_sha256: [1; 32],
+            digest: [9; 32],
+            outcome: outcome(1, PlumpLane::OrtCuda, None),
+        };
+        assert!(cache_entry_matches(&entry, &asset(7, [1; 32]), [9; 32]));
+        assert!(
+            !cache_entry_matches(&entry, &asset(7, [2; 32]), [9; 32]),
+            "the same model id with a different model sha must miss"
+        );
+        assert!(!cache_entry_matches(&entry, &asset(8, [1; 32]), [9; 32]));
+        assert!(!cache_entry_matches(&entry, &asset(7, [1; 32]), [8; 32]));
     }
 }

@@ -696,6 +696,243 @@ fn sample_bilinear(source: &Image, x: f32, y: f32) -> [u8; 4] {
     out
 }
 
+/// Fragment state two draws must share to ride one rasterisation. Anything that
+/// changes a fragment's output lives here, so a mismatch keeps the draws in
+/// separate writebacks instead of silently mixing vertex and fragment state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BatchKey {
+    pub(super) rules: raster::Rules,
+    pub(super) edge: raster_fragment::Edge,
+    pub(super) defines: raster_fragment::Defines,
+    pub(super) clamp: raster_fragment::Clamp,
+}
+
+/// One prepared mesh draw, owned so several draws can share one writeback.
+pub(super) struct BatchMesh {
+    pub(super) key: BatchKey,
+    pub(super) dest: Vec<[f32; 2]>,
+    pub(super) uv: Vec<[f32; 2]>,
+    pub(super) ebo: Vec<u16>,
+}
+
+pub(super) enum BatchPrep {
+    /// Controls are neutral, or the draw is a no-op: the row writes nothing.
+    Skipped,
+    /// This row's kernel is not a mesh raster (skull, Type1011, V2 warp, smile).
+    NotBatchable,
+    Mesh(BatchMesh),
+}
+
+/// Rows whose draw is a mesh raster, so a same-signature pass can serve them
+/// with one `rasterize_with_fragment` instead of one writeback per pair.
+pub(super) fn batchable_pair(pf: u32) -> bool {
+    is_eye_draw(pf) || pf == 202
+}
+
+/// Vertices one rasterisation can address through its `u16` EBO.
+pub(super) const BATCH_VERTEX_LIMIT: usize = u16::MAX as usize + 1;
+
+/// Validation half of [`apply_with_mode`] for the mesh-raster arms. The image is
+/// deliberately not read: only the draw's own state decides whether it can join
+/// a batch, which is what lets a pass compose several pairs.
+pub(super) fn prepare_batch_mesh(
+    source: &Image,
+    job_id: Option<u64>,
+    input: Option<&FaceGeometryInputs>,
+    pf: u32,
+    controls: [f32; 2],
+    digest: [u8; 32],
+) -> Result<BatchPrep, Refusal> {
+    if controls.iter().any(|value| !(-1.0..=1.0).contains(value)) {
+        return Err(Refusal::ValueOutOfRange("face geometry UI"));
+    }
+    if controls == [0.0; 2] {
+        return Ok(BatchPrep::Skipped);
+    }
+    let input = input.ok_or(Refusal::MissingInput(missing_draw(pf)))?;
+    if input.job_id == 0 || Some(input.job_id) != job_id {
+        return Err(Refusal::ValueOutOfRange("face geometry job ticket"));
+    }
+    if (input.width, input.height) != (source.width, source.height) {
+        return Err(Refusal::ShapeMismatch("face geometry frame/region"));
+    }
+    let mut draws = input.draws.iter().filter(|draw| draw.pf == pf);
+    let draw = draws
+        .next()
+        .ok_or(Refusal::MissingInput(missing_draw(pf)))?;
+    if draws.next().is_some() || draw.controls != controls {
+        return Err(Refusal::ValueOutOfRange("face geometry draw controls"));
+    }
+    if draw.source_sha256 != digest {
+        return Err(Refusal::ValueOutOfRange("face geometry frame digest"));
+    }
+    match (&draw.geometry, pf) {
+        (
+            FaceGeometry::Eye {
+                dest,
+                uv,
+                ebo,
+                rules,
+                edge,
+                defines,
+                clamp,
+            },
+            _,
+        ) if is_eye_draw(pf) => {
+            eye_geometry::accept_indices(pf, Some(ebo), dest.len())
+                .map_err(|_| Refusal::ValueOutOfRange("eye EBO"))?;
+            if defines.uv_map || defines.uv_map_ba || !clamp.factor.is_finite() {
+                return Err(Refusal::ValueOutOfRange("eye pixel fragment state"));
+            }
+            Ok(BatchPrep::Mesh(BatchMesh {
+                key: BatchKey {
+                    rules: *rules,
+                    edge: *edge,
+                    defines: *defines,
+                    clamp: *clamp,
+                },
+                dest: dest.clone(),
+                uv: uv.clone(),
+                ebo: ebo.clone(),
+            }))
+        }
+        (
+            FaceGeometry::HairLine {
+                dest,
+                uv,
+                ebo,
+                rules,
+                edge,
+                defines,
+                clamp,
+            },
+            202,
+        ) => Ok(BatchPrep::Mesh(BatchMesh {
+            key: BatchKey {
+                rules: *rules,
+                edge: *edge,
+                defines: *defines,
+                clamp: *clamp,
+            },
+            dest: dest.clone(),
+            uv: uv.clone(),
+            ebo: ebo.clone(),
+        })),
+        _ => Ok(BatchPrep::NotBatchable),
+    }
+}
+
+/// One writeback for every member of the same [`BatchKey`]. Members are
+/// concatenated in the order the caller collected them, so `Overlap::Last`
+/// still resolves to the same fragment the per-row path would have produced.
+pub(super) fn flush_batch_meshes(
+    source: &Image,
+    key: BatchKey,
+    members: &[BatchMesh],
+) -> Result<FaceGeometryRun, Refusal> {
+    let mut dest: Vec<[f32; 2]> = Vec::new();
+    let mut uv: Vec<[f32; 2]> = Vec::new();
+    let mut ebo: Vec<u16> = Vec::new();
+    for member in members {
+        if member.dest.len() != member.uv.len()
+            || member.ebo.is_empty()
+            || member.ebo.len() % 3 != 0
+            || member.ebo.iter().any(|&index| index as usize >= member.dest.len())
+            || member
+                .dest
+                .iter()
+                .chain(&member.uv)
+                .flatten()
+                .any(|value| !value.is_finite())
+        {
+            return Err(Refusal::ShapeMismatch("batched face mesh"));
+        }
+        let base = dest.len();
+        if base + member.dest.len() > BATCH_VERTEX_LIMIT {
+            return Err(Refusal::ValueOutOfRange("batched face mesh vertices"));
+        }
+        dest.extend_from_slice(&member.dest);
+        uv.extend_from_slice(&member.uv);
+        let base = base as u16;
+        ebo.extend(member.ebo.iter().map(|&index| index + base));
+    }
+    if dest.is_empty() || ebo.is_empty() {
+        return Ok(FaceGeometryRun::cpu(None));
+    }
+    let mesh = raster::Mesh {
+        dest: &dest,
+        source_uv: &uv,
+        ebo: &ebo,
+    };
+    let sampler = raster::Sampler {
+        wrap: raster::Wrap::ClampToEdge,
+    };
+    #[cfg(windows)]
+    {
+        let cuda = match super::forced_cuda_failure() {
+            Some(error) => Err(error),
+            None => MeshRaster::open().and_then(|gpu| {
+                gpu.rasterize_fragment(
+                    source,
+                    mesh,
+                    key.rules,
+                    sampler,
+                    key.edge,
+                    key.defines,
+                    key.clamp,
+                    raster::Tolerance::RESHAPE,
+                )
+            }),
+        };
+        match cuda {
+            Ok(output) => {
+                let changed = output.image != *source;
+                return Ok(FaceGeometryRun {
+                    image: changed.then_some(output.image),
+                    backend: PortraitBackend::Cuda,
+                    dispatches: vec![output.select_dispatch, output.emit_dispatch],
+                    fallback_reason: None,
+                });
+            }
+            Err(error) => {
+                let fallback = format!("CUDA face mesh batch fallback: {error:?}");
+                let image = raster::rasterize_with_fragment(
+                    source,
+                    mesh,
+                    key.rules,
+                    sampler,
+                    key.edge,
+                    key.defines,
+                    key.clamp,
+                    raster::Tolerance::RESHAPE,
+                )?;
+                let changed = image != *source;
+                return Ok(FaceGeometryRun {
+                    image: changed.then_some(image),
+                    backend: PortraitBackend::Cpu,
+                    dispatches: Vec::new(),
+                    fallback_reason: Some(fallback),
+                });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let image = raster::rasterize_with_fragment(
+            source,
+            mesh,
+            key.rules,
+            sampler,
+            key.edge,
+            key.defines,
+            key.clamp,
+            raster::Tolerance::RESHAPE,
+        )?;
+        let changed = image != *source;
+        Ok(FaceGeometryRun::cpu(changed.then_some(image)))
+    }
+}
+
 fn render_skull(
     source: &Image,
     anchor: [f32; 2],

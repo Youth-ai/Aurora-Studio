@@ -336,7 +336,7 @@ mod tests {
     fn family_counts_sum_to_effect_total() {
         let total: usize = families().iter().map(|&family| count(family)).sum();
         assert_eq!(total, 378);
-        assert_eq!(count(EffectFamily::Eye), 97);
+        assert_eq!(count(EffectFamily::Eye), 96);
         assert_eq!(count(EffectFamily::Sculpt), 80);
         assert_eq!(count(EffectFamily::Makeup), 58);
         assert_eq!(count(EffectFamily::SkinBody), 49);
@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(count(EffectFamily::Clothing), 11);
         assert_eq!(count(EffectFamily::MakeupRemoval), 10);
         assert_eq!(count(EffectFamily::LightShadow), 9);
-        assert_eq!(count(EffectFamily::Teeth), 8);
+        assert_eq!(count(EffectFamily::Teeth), 9);
         assert_eq!(count(EffectFamily::Hair), 8);
         assert_eq!(count(EffectFamily::Background), 5);
         assert_eq!(count(EffectFamily::AiRetouch), 6);
@@ -377,5 +377,38 @@ mod tests {
         assert_eq!(to_region_effects(&[(eyebrow.id, 0.5)])[0].region.kind, RegionKind::LeftEye);
         assert_eq!(to_region_effects(&[(blusher.id, 0.5)])[0].region.kind, RegionKind::Face);
         assert_eq!(to_region_effects(&[(lip.id, 0.5)])[0].region.kind, RegionKind::Mouth);
+    }
+
+    /// PF109/PF110 are the two children of PF108 (`pc:108`), so both carry the
+    /// teeth family. A de-yellow control tagged `Eye` resolves to `RegionKind::Face`
+    /// and, under the one-slot-per-region-and-family rule, silently replaces the
+    /// eye row in the face slot instead of landing on the teeth region.
+    #[test]
+    fn teeth_deyellow_subcontrol_stays_in_the_teeth_region() {
+        let kind = from_c1(110).expect("PF110 is a product-layer effect");
+        assert_eq!(kind, EffectKind::Teeth { param: "teethWhitening_deYellow" });
+        assert_eq!(kind.family(), EffectFamily::Teeth);
+        assert_eq!(region_of(kind), RegionKind::Teeth);
+
+        let deyellow = to_region_effects(&[(110, 0.7)]);
+        assert_eq!(deyellow.len(), 1);
+        assert_eq!(deyellow[0].region.kind, RegionKind::Teeth);
+        assert_eq!(deyellow[0].effect, EffectKind::Teeth { param: "teethWhitening_deYellow" });
+
+        // An unsided eye row defaults to the face slot. The teeth child must be a
+        // second slot, never an overwrite of that eye row.
+        let mixed = to_region_effects(&[(206, 0.5), (110, 0.7)]);
+        assert_eq!(mixed.len(), 2, "PF110 must not collapse into the eye face slot");
+        assert!(mixed
+            .iter()
+            .any(|slot| slot.region.kind == RegionKind::Teeth
+                && slot.effect == EffectKind::Teeth { param: "teethWhitening_deYellow" }));
+        assert!(mixed
+            .iter()
+            .any(|slot| slot.region.kind == RegionKind::Face
+                && slot.effect == EffectKind::Eye { param: "" }));
+
+        // PF109 stays the bright-LUT sibling of the same teeth family.
+        assert_eq!(from_c1(109).map(|kind| kind.family()), Some(EffectFamily::Teeth));
     }
 }

@@ -3,7 +3,8 @@
 // Source-order translation of kernels::face_detail::{teeth_whitening, teeth_lut_sample}.
 // Compile with -fmad=false. The recovered store rule is not plain rounding: it
 // compares the fraction against a 256-entry threshold table, which is kept in
-// double precision exactly as the Rust oracle does.
+// double precision exactly as the Rust oracle does. The two LUT passes hand each
+// other float channels; only the final store is quantized.
 
 __device__ __constant__ double kStoreThresholds[256] = {
     0.5605493055190891, 0.556803893763572, 0.553058541379869, 0.5493133077397943,
@@ -129,13 +130,17 @@ __device__ __forceinline__ void teeth_fetch(
   }
 }
 
+// One 3D-LUT pass: fetch the two blue slices, mix them and blend the result over
+// the source by `degree`. Returns float channels: the vendor fragment chains two
+// Lut3D() calls inside one shader and both return vec3, so no 8-bit round trip
+// sits between the passes. Only the kernel's final store is quantized.
 __device__ __forceinline__ void teeth_sample(
     const unsigned char* table,
     float r,
     float g,
     float b,
     float degree,
-    unsigned char* out) {
+    float* out) {
   float blue = t_mul(b, 63.0f);
   float fb = floorf(blue);
   float cb = ceilf(blue);
@@ -151,8 +156,7 @@ __device__ __forceinline__ void teeth_sample(
   float source[3] = {r, g, b};
   for (int channel = 0; channel < 3; ++channel) {
     float sampled = t_add(t_mul(c1[channel], t_sub(1.0f, fraction)), t_mul(c2[channel], fraction));
-    out[channel] = store_unorm8(
-        t_add(t_mul(source[channel], t_sub(1.0f, degree)), t_mul(sampled, degree)));
+    out[channel] = t_add(t_mul(source[channel], t_sub(1.0f, degree)), t_mul(sampled, degree));
   }
 }
 
@@ -186,18 +190,20 @@ extern "C" __global__ void teeth_whiten_bright_kernel(
   float b = t_div((float)source_b, 255.0f);
 
   if (whiten_weight > 0.001f || bright_weight > 0.001f) {
-    unsigned char sampled[3];
+    // Float between the two passes, exactly like the vendor fragment; the single
+    // store_unorm8 below is the only quantization.
+    float sampled[3];
     if (whiten_weight > 0.001f) {
       teeth_sample(whiten_lut, r, g, b, whiten_weight, sampled);
-      r = t_div((float)sampled[0], 255.0f);
-      g = t_div((float)sampled[1], 255.0f);
-      b = t_div((float)sampled[2], 255.0f);
+      r = sampled[0];
+      g = sampled[1];
+      b = sampled[2];
     }
     if (bright_weight > 0.001f) {
       teeth_sample(bright_lut, r, g, b, bright_weight, sampled);
-      r = t_div((float)sampled[0], 255.0f);
-      g = t_div((float)sampled[1], 255.0f);
-      b = t_div((float)sampled[2], 255.0f);
+      r = sampled[0];
+      g = sampled[1];
+      b = sampled[2];
     }
     source_r = store_unorm8(r);
     source_g = store_unorm8(g);

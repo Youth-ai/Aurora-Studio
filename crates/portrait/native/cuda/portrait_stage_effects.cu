@@ -60,6 +60,13 @@ __device__ __forceinline__ void box_blur_rgb_norm(
     *out_b = sb * inv_total;
 }
 
+// SUPERSEDED for PF90001 (R40): this entry hardcodes a box-blur radius of 4
+// while the CPU reference scales the radius with the face width, so the CPU and
+// CUDA paths disagreed by up to 8 bytes per channel. `portrait_stage` now loads
+// `pf90001_texture_smooth.ptx` (generated from `pf90001_texture_smooth.cu`),
+// which takes the radius as a kernel argument. This entry is kept because this
+// file's PTX cannot be regenerated reproducibly on the local toolchain; it has
+// no caller.
 extern "C" __global__ void pf90001_texture_smooth_kernel(
     const unsigned char* src_rgba,
     const unsigned char* skin_mask,

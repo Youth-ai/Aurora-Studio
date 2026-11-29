@@ -118,8 +118,18 @@ impl PlumpSameFrameEvidence {
         roi: Roi,
         weights: [f32; 17],
     ) -> Result<(), Refusal> {
+        self.validate_for_source_sha(source, roi, weights, sha256(&source.pixels))
+    }
+
+    fn validate_for_source_sha(
+        &self,
+        source: &Image,
+        roi: Roi,
+        weights: [f32; 17],
+        expected_source_sha256: [u8; 32],
+    ) -> Result<(), Refusal> {
         if self.source_size != [source.width, source.height]
-            || self.source_sha256 != sha256(&source.pixels)
+            || self.source_sha256 != expected_source_sha256
         {
             return Err(Refusal::ValueOutOfRange("FacePlump same-frame source"));
         }
@@ -203,6 +213,8 @@ pub struct PlumpProducerInputs {
     pub full_face_descriptor: Option<f32>,
     pub session: SessionBinding,
     pub backend: PlumpRasterBackend,
+    /// The real CUDA failure when `backend` is CPU despite a usable CUDA lane.
+    pub raster_fallback: Option<Refusal>,
     pub model_input: Option<ModelInput>,
     pub model_output: Option<SessionOutput>,
     pub channel_map: ChannelMap,
@@ -238,6 +250,7 @@ impl PlumpProducerInputs {
             full_face_descriptor,
             session: session.binding(),
             backend,
+            raster_fallback: None,
             model_input,
             model_output,
             channel_map,
@@ -264,6 +277,19 @@ pub fn apply(
     job_id: Option<u64>,
     input: Option<&PlumpProducerInputs>,
 ) -> Result<Option<PlumpGroupRun>, Refusal> {
+    apply_with_context(current, active_pfs, expected_full_face_descriptor, job_id, input, false, None, false)
+}
+
+pub(crate) fn apply_with_context(
+    current: &Image,
+    active_pfs: &BTreeSet<u32>,
+    expected_full_face_descriptor: Option<f32>,
+    job_id: Option<u64>,
+    input: Option<&PlumpProducerInputs>,
+    allow_stage_replay: bool,
+    stage_sha256: Option<[u8; 32]>,
+    roi_geometry_stable: bool,
+) -> Result<Option<PlumpGroupRun>, Refusal> {
     if active_pfs.is_empty() {
         return Ok(None);
     }
@@ -275,11 +301,25 @@ pub fn apply(
     if input.face_id == 0 {
         return Err(Refusal::ValueOutOfRange("plump face id"));
     }
-    input
+    let current_sha256 = sha256(&current.pixels);
+    let evidence = input
         .same_frame
         .as_ref()
-        .ok_or(Refusal::MissingInput("FacePlump same-frame evidence"))?
-        .validate(current, input.roi, input.slots)?;
+        .ok_or(Refusal::MissingInput("FacePlump same-frame evidence"))?;
+    let chosen_sha256 = if allow_stage_replay {
+        let stage_sha256 =
+            stage_sha256.ok_or(Refusal::MissingInput("FacePlump stage-entry digest"))?;
+        if evidence.source_sha256 != stage_sha256 {
+            return Err(Refusal::ValueOutOfRange("FacePlump same-frame source"));
+        }
+        stage_sha256
+    } else {
+        if evidence.source_sha256 != current_sha256 {
+            return Err(Refusal::ValueOutOfRange("FacePlump same-frame source"));
+        }
+        current_sha256
+    };
+    evidence.validate_for_source_sha(current, input.roi, input.slots, chosen_sha256)?;
 
     let requested_pfs = active_pfs.iter().copied().collect::<Vec<_>>();
     if input.requested_pfs != requested_pfs {
@@ -340,7 +380,7 @@ pub fn apply(
         .final_composite
         .as_ref()
         .ok_or(Refusal::MissingInput("facial_plumping_final_composite"))?;
-    validate_composite(
+    validate_composite_fields(
         current,
         input.ticket,
         input.face_id,
@@ -350,8 +390,37 @@ pub fn apply(
         composite,
         input.backend,
     )?;
+    let frame = if allow_stage_replay {
+        let stage_sha256 = chosen_sha256;
+        if composite.receipt.source_sha256 != stage_sha256 {
+            return Err(Refusal::ValueOutOfRange(
+                "plump final composite same-frame digest",
+            ));
+        }
+        // Product stage-bound replay is only safe while every executed row
+        // before Plump left the stage coordinates unchanged. The report is
+        // authoritative even when a geometry pass returns identical bytes:
+        // equal pixels do not prove equal ROI semantics.
+        if !roi_geometry_stable {
+            return Err(Refusal::ValueOutOfRange(
+                "FacePlump ROI geometry changed",
+            ));
+        }
+        if current_sha256 == stage_sha256 {
+            composite.frame.clone()
+        } else {
+            super::portrait_plump_onnx::recompose_plump_frame(current, input, &layer)?
+        }
+    } else {
+        if composite.receipt.source_sha256 != current_sha256 {
+            return Err(Refusal::ValueOutOfRange(
+                "plump final composite same-frame digest",
+            ));
+        }
+        composite.frame.clone()
+    };
     if layer.alpha_binary.bytes.iter().all(|&alpha| alpha == 0)
-        && composite.frame.pixels == current.pixels
+        && frame.pixels == current.pixels
     {
         return Err(Refusal::MissingInput("FacePlump split-mask coverage"));
     }
@@ -359,12 +428,12 @@ pub fn apply(
     Ok(Some(PlumpGroupRun {
         requested_pfs,
         backend: composite.receipt.backend,
-        image: composite.frame.clone(),
+        image: frame,
         layer,
     }))
 }
 
-fn validate_composite(
+fn validate_composite_fields(
     current: &Image,
     ticket: u64,
     face_id: u32,
@@ -380,11 +449,6 @@ fn validate_composite(
     }
     if receipt.requested_pfs != requested_pfs {
         return Err(Refusal::ValueOutOfRange("plump final composite PF set"));
-    }
-    if receipt.source_sha256 != sha256(&current.pixels) {
-        return Err(Refusal::ValueOutOfRange(
-            "plump final composite same-frame digest",
-        ));
     }
     if receipt.backend != backend {
         return Err(Refusal::ValueOutOfRange(

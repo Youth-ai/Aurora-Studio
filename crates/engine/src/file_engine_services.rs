@@ -357,7 +357,7 @@ impl<'a> RenderService<'a> {
                 // Portrait thumbnails from an older analysis source are stale.
                 let mut adj_hash = crate::aurora_store::hash_adjustments(adjustments);
                 if portrait {
-                    adj_hash ^= 0x18d7_0c7e_94b5_453e;
+                    adj_hash ^= 0x18d7_0c7e_94b5_453f;
                 }
                 (store.clone(), e.rel_path.clone(), mtime_ns, adj_hash)
             })
@@ -379,7 +379,9 @@ impl<'a> RenderService<'a> {
             false, None, false, crate::scopes::ScopeWants::default(),
         );
         let rgba = RgbaImage::new(out.width, out.height, out.rgba);
-        if let Some((store, rel_path, mtime_ns, adj_hash)) = thumb_key {
+        if !frame_has_device_fallback(out.portrait_report.as_ref())
+            && let Some((store, rel_path, mtime_ns, adj_hash)) = thumb_key
+        {
             let _ = store.thumb_cache().put(&rel_path, max_size, mtime_ns, adj_hash, &rgba);
         }
         Ok(rgba)
@@ -818,20 +820,36 @@ impl<'a> RenderService<'a> {
             &src, portrait_src, &adj, request.region, max, request.bypass,
             request.mask_overlay, false, scopes,
         );
+        let fallback_frame = frame_has_device_fallback(out.portrait_report.as_ref());
         let frame = CachedFrame {
             width: out.width,
             height: out.height,
             pixels: Arc::new(out.rgba),
             histogram: out.histogram.clone(),
         };
-        engine.state.lock().preview.insert(key, frame.clone());
-        self.disk_store_final(request, &adj, fast, &frame);
+        if !fallback_frame {
+            engine.state.lock().preview.insert(key, frame.clone());
+            self.disk_store_final(request, &adj, fast, &frame);
+        }
         let source = frame.into_image();
-        let gamut_warning = request
-            .proof_profile
-            .as_deref()
-            .and_then(|proof| self.cached_gamut_warning(key, proof, &source));
-        let (image, degraded) = { let _display = crate::compute::telemetry::span(crate::compute::telemetry::Stage::DisplayConversion); engine.profiled.lock().converted(profile_key, source, request.proof_profile.as_deref(), request.display_profile.as_deref(), (request.proof_paper_white, request.proof_black_point), rendering) };
+        let gamut_warning = request.proof_profile.as_deref().and_then(|proof| {
+            if fallback_frame {
+                crate::engine::gamut_warning(&source, Some(proof))
+            } else {
+                self.cached_gamut_warning(key, proof, &source)
+            }
+        });
+        let (image, degraded) = {
+            let _display = crate::compute::telemetry::span(crate::compute::telemetry::Stage::DisplayConversion);
+            let proof = request.proof_profile.as_deref();
+            let display = request.display_profile.as_deref();
+            let levels = (request.proof_paper_white, request.proof_black_point);
+            if fallback_frame {
+                crate::engine::with_display_profile(source, proof, display, levels, rendering)
+            } else {
+                engine.profiled.lock().converted(profile_key, source, proof, display, levels, rendering)
+            }
+        };
         let degraded = degraded.or(intent_note);
         let elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
         if perf {
@@ -1278,6 +1296,14 @@ impl<'a> ExportService<'a> {
     }
 
     pub(crate) fn start_export(&self, job: ExportJob) -> anyhow::Result<()> {
+        self.start_export_with_observer(job, None)
+    }
+
+    pub(crate) fn start_export_with_observer(
+        &self,
+        job: ExportJob,
+        render_observer: Option<std::sync::mpsc::Sender<crate::export::stages::ExportRenderObservation>>,
+    ) -> anyhow::Result<()> {
         let engine = self.engine;
         job.recipe.format.ensure_supported()?;
         job.recipe.format.supports_bit_depth(job.recipe.bit_depth)?;
@@ -1321,15 +1347,32 @@ impl<'a> ExportService<'a> {
         let use_standard = exact.is_none();
         #[cfg(not(all(windows, feature = "z6iii-raw-export")))]
         let use_standard = true;
+        anyhow::ensure!(use_standard || render_observer.is_none(), "observed export requires the standard renderer");
         let (standard, export_dims) = if use_standard {
             let adjustments = crate::styles::resolve(&engine.load_adjustments(job.image)).into_owned();
             // Native RAW is always preferred: it is the real full-resolution
             // decode. Without it the preview source is capped at SOURCE_LONG_SIDE.
-            let native = if crate::portrait_registry::has_active_portrait_effect(&adjustments) {
+            let portrait_active = crate::portrait_registry::has_active_portrait_effect(&adjustments);
+            let native = if portrait_active {
                 engine.native_portrait_source(job.image, DecodePriority::Interactive)
             } else {
                 engine.native_raw_source(job.image, None)
             };
+            anyhow::ensure!(native.is_some() || render_observer.is_none(), "observed export requires a native source");
+            // `AURORA_EXPORT_TRACE=1`: name the source branch and its resolution,
+            // so "did the portrait branch keep full resolution" is answered by the
+            // run itself instead of by reading the plan.
+            if std::env::var_os("AURORA_EXPORT_TRACE").is_some() {
+                eprintln!(
+                    "AURORA_EXPORT_SOURCE branch={} portrait_active={portrait_active} native={} \
+                     native_size={:?} reported={}x{}",
+                    if portrait_active { "native_portrait_source" } else { "native_raw_source" },
+                    native.is_some(),
+                    native.as_ref().map(|source| source.size()),
+                    info.width,
+                    info.height
+                );
+            }
             let frame_source_size = native.as_ref().map_or((info.width, info.height), |native| native.size());
             let (width, height) =
                 crate::mock::geometry::FrameMap::new(frame_source_size, &adjustments.geometry).frame_size();
@@ -1394,6 +1437,7 @@ impl<'a> ExportService<'a> {
                 outputs: Arc::clone(&outputs),
                 variant: info.variant as usize,
                 cancel: token.clone(),
+                render_observer,
             };
             let result = (|| {
                 // Every format renders into a staging folder on the target's
@@ -2924,5 +2968,69 @@ impl<'a> LibraryService<'a> {
             store.save_index(&state.catalog)?;
         }
         Ok(state.entries.iter().map(|entry| entry.info.clone()).collect())
+    }
+}
+
+fn frame_has_device_fallback(report: Option<&crate::portrait_stage::PortraitRunReport>) -> bool {
+    use crate::portrait_stage::DeviceFallback;
+    use aurora_portrait::cuda::CudaError;
+    match report.and_then(|report| report.device_fallback.as_ref()) {
+        Some(DeviceFallback::Cuda(CudaError::Driver(..))) => true,
+        Some(DeviceFallback::Cuda(CudaError::Unavailable(_))) => !cuda_fallback_expected(),
+        Some(DeviceFallback::Inference(_)) => true,
+        _ => false,
+    }
+}
+
+fn cuda_cpu_fallback_is_expected(
+    request: super::portrait_runtime_probe::DeviceRequest,
+    cuda_lane: bool,
+) -> bool {
+    !matches!(request, super::portrait_runtime_probe::DeviceRequest::Cuda) && !cuda_lane
+}
+
+fn cuda_fallback_expected() -> bool {
+    use super::portrait_runtime_probe::{DeviceRequest, device_request, host_facts};
+    let request = device_request();
+    let cuda_lane = !matches!(request, DeviceRequest::Cpu) && host_facts().native_cuda;
+    cuda_cpu_fallback_is_expected(request, cuda_lane)
+}
+
+#[cfg(test)]
+mod g095_preview_fallback_gate_tests {
+    use super::super::portrait_runtime_probe::DeviceRequest;
+    use super::*;
+    use crate::portrait_stage::{DeviceFallback, PortraitRunReport};
+    use aurora_portrait::cuda::CudaError;
+
+    fn report(device_fallback: Option<DeviceFallback>) -> PortraitRunReport {
+        PortraitRunReport {
+            device_fallback,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_frame_device_marker_is_the_only_gate() {
+        let failed = || report(Some(DeviceFallback::Cuda(CudaError::Driver("cuLaunchKernel", 719))));
+        assert!(frame_has_device_fallback(Some(&failed())));
+        let inference = report(Some(DeviceFallback::Inference(
+            aurora_portrait::Refusal::MissingInput("FacePlump ONNX dispatch"),
+        )));
+        assert!(frame_has_device_fallback(Some(&inference)));
+        assert!(!frame_has_device_fallback(Some(&report(None))));
+        assert!(!frame_has_device_fallback(None));
+    }
+
+    #[test]
+    fn a_cpu_fallback_is_expected_only_without_a_cuda_request_or_lane() {
+        assert!(cuda_cpu_fallback_is_expected(DeviceRequest::Auto, false));
+        assert!(cuda_cpu_fallback_is_expected(DeviceRequest::Cpu, false));
+        assert!(!cuda_cpu_fallback_is_expected(DeviceRequest::Auto, true));
+        assert!(!cuda_cpu_fallback_is_expected(DeviceRequest::Cuda, true));
+        assert!(
+            !cuda_cpu_fallback_is_expected(DeviceRequest::Cuda, false),
+            "an explicit CUDA request that resolved no device must not publish CPU pixels"
+        );
     }
 }
