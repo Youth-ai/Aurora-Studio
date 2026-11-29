@@ -3,7 +3,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable as _, Selectable as _, Sizable as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -36,25 +36,6 @@ fn stage_switcher(current: Stage, cx: &App) -> impl IntoElement + use<> {
             .active(stage == current)
             .on_click(move |window, cx| window.dispatch_action(Box::new(actions::SetStage(i as u8)), cx))
     }))
-}
-
-/// The command each stage leads with: full-screen culling, or the export dialog.
-fn stage_action(stage: Stage, has_image: bool) -> Option<gpui_kit::AnyElement> {
-    let button = |id: &'static str, icon: IconName, label: &'static str, action: Box<dyn gpui_kit::Action>| {
-        Button::new(id)
-            .xsmall()
-            .primary()
-            .icon(icon)
-            .label(label)
-            .disabled(!has_image)
-            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-            .into_any_element()
-    };
-    match stage {
-        Stage::Cull => Some(button("stage-cull-full", IconName::Maximize, t("Full-screen cull", "全屏选片"), Box::new(actions::CullMode))),
-        Stage::Export => Some(button("stage-export-run", IconName::Upload, t("Export…", "导出…"), Box::new(actions::OpenExportDialog))),
-        Stage::Import | Stage::Develop => None,
-    }
 }
 
 pub const CURSOR_TOOLS: [CursorTool; 15] = [
@@ -225,9 +206,9 @@ pub fn toolbar(state: &Entity<AppState>, _window: &mut Window, cx: &App) -> impl
         .bg(p.chrome)
         .border_b_1()
         .border_color(p.divider)
-        // Workflow stage, then the stage's own full-screen or main command.
+        // Workflow stage. Export has its own button in the export panel and the
+        // File menu, so the toolbar does not repeat it.
         .child(stage_switcher(stage, cx))
-        .children(stage_action(stage, has_image))
         .children(develop_tools)
         // Cull and Export: undo still takes back a rating or a recipe change.
         .when(!develop && !import, |d| d.child(sep(cx)).child(undo_group_plain(state, cx)))
@@ -247,6 +228,14 @@ pub fn toolbar(state: &Entity<AppState>, _window: &mut Window, cx: &App) -> impl
                         g.child(view_toggle("tb-survey", IconName::Columns2, t("Compare selected side by side", "并排比较所选图像"), "N", view.multi, |s| {
                             s.prefs.view.multi = !s.prefs.view.multi
                         }))
+                    })
+                    .when(cull, |g| {
+                        g.child(
+                            IconBtn::new("tb-cull-full", IconName::Maximize, t("Full-screen cull", "全屏选片"))
+                                .shortcut(if cfg!(target_os = "macos") { "⌘⌥C" } else { "Ctrl+Alt+C" })
+                                .disabled(!has_image)
+                                .on_click(|window, cx| window.dispatch_action(Box::new(actions::CullMode), cx)),
+                        )
                     })
                     .child(view_toggle("tb-focus", IconName::Focus, t("Focus mask", "焦点蒙版"), "", view.focus_mask, |s| s.prefs.view.focus_mask = !s.prefs.view.focus_mask))
                     .when(develop, |g| {

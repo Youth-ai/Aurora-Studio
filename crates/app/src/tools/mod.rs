@@ -10,6 +10,7 @@ pub mod layers;
 pub mod lens;
 pub mod library;
 pub mod metadata;
+pub mod node_summary;
 pub mod nodes;
 pub mod output;
 pub mod portrait;
@@ -83,7 +84,7 @@ pub fn floatable(id: &str) -> Option<&'static str> {
 pub fn render_floating(id: &str, state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     use gpui_kit::IntoElement as _;
     match id {
-        "nodes" => Some(layers::node_panel(state, window, cx).into_any_element()),
+        "nodes" => Some(layers::node_panel(state, true, window, cx).into_any_element()),
         _ => render_panel(id, state, window, cx),
     }
 }

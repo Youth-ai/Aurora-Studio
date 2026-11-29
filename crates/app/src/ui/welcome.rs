@@ -190,14 +190,14 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
         .child(motion::stagger(
             "welcome-act-0",
             0,
-            action("welcome-new-session", IconName::FolderPlus, t("New Session…", "新建会话…"), t("A folder that keeps its photos, edits and output together.", "照片、调整与输出都放在一个文件夹里。"), None, busy, cx)
+            action("welcome-new-session", IconName::Film, t("New Session…", "新建会话…"), t("A folder that keeps its photos, edits and output together.", "照片、调整与输出都放在一个文件夹里。"), None, busy, cx)
                 .when(!busy, |d| d.on_click(move |_, _, cx| prompt_and_create(st_new_session.clone(), true, handle, cx))),
             6.0,
         ))
         .child(motion::stagger(
             "welcome-act-1",
             1,
-            action("welcome-new-catalog", IconName::Database, t("New Catalog…", "新建图库…"), t("One library for photos from many folders.", "把多个文件夹的照片管理在一个图库里。"), None, busy, cx)
+            action("welcome-new-catalog", IconName::Database, t("New Catalog…", "新建目录…"), t("One library for photos from many folders.", "把多个文件夹的照片管理在一个图库里。"), None, busy, cx)
                 .when(!busy, |d| d.on_click(move |_, _, cx| prompt_and_create(st_new_catalog.clone(), false, handle, cx))),
             6.0,
         ))
@@ -207,8 +207,8 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
             action(
                 "welcome-catalog",
                 IconName::Library,
-                t("Open Capture One Catalog…", "打开 Capture One 目录…"),
-                t("Read a .cocatalog, session or Lightroom .lrcat without changing it.", "只读打开 .cocatalog 目录、会话或 Lightroom .lrcat。"),
+                t("Open Catalog or Session…", "打开目录或会话…"),
+                t("An Aurora catalog or session; Capture One and Lightroom ones open read-only.", "Aurora 目录或会话；Capture One、Lightroom 的只读打开。"),
                 contract::C1_CATALOG.chip(),
                 busy,
                 cx,
@@ -238,7 +238,7 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
     let mut list = v_flex().gap_0p5();
     for (i, path) in recent.iter().enumerate() {
         let exists = path.exists();
-        let is_catalog = source::is_catalog(path);
+        let (kind, origin) = source::classify_cached(path);
         let name = source::display_name(path);
         let parent = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
         let st_open = state.clone();
@@ -259,11 +259,11 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
                     .size(px(32.0))
                     .flex_shrink_0()
                     .rounded(px(8.0))
-                    .bg(if exists { p.accent.opacity(0.14) } else { p.well })
+                    .bg(if exists { crate::tools::library::library_tint(kind, cx).opacity(0.14) } else { p.well })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(Icon::new(if is_catalog { IconName::Library } else { IconName::Folder }).small().text_color(if exists { p.accent } else { p.text_disabled })),
+                    .child(Icon::new(kind.icon()).small().text_color(if exists { crate::tools::library::library_tint(kind, cx) } else { p.text_disabled })),
             )
             .child(
                 v_flex()
@@ -272,6 +272,7 @@ pub fn render(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> An
                     .child(div().text_sm().text_color(if exists { p.text } else { p.text_disabled }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
                     .child(div().text_xs().text_color(p.text_subtle).overflow_hidden().whitespace_nowrap().text_ellipsis().child(parent)),
             )
+            .when(exists, |d| d.child(crate::tools::library::library_chip(kind, origin, cx)))
             .when(!exists, |d| d.child(div().text_xs().text_color(p.text_disabled).child(t("Not found", "已不存在"))))
             .when(i == 0 && exists, |d| d.child(div().text_xs().text_color(p.text_subtle).child(t("Last opened", "上次打开"))))
             .child(

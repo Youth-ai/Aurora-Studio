@@ -676,6 +676,23 @@ pub fn is_aurora_catalog_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(AURORA_CATALOG_EXT))
 }
 
+/// The kind recorded in `<root>/.aurora/aurora.db`, read without creating,
+/// migrating or writing anything, so a list of recent libraries can say what
+/// each one is. `None` when there is no database or it cannot be read.
+pub fn peek_library_kind(root: &Path) -> Option<LibraryKind> {
+    let db = root.join(AURORA_META_DIR).join(AURORA_DB_FILE);
+    if !db.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let kind: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'library_kind'", [], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    kind.map(|k| LibraryKind::from_str(&k))
+}
+
 fn infer_kind_from_path(root: &Path) -> LibraryKind {
     if is_aurora_session_path(root) {
         LibraryKind::Session
@@ -848,6 +865,20 @@ mod tests {
         assert!(profile.trash_dir.as_ref().unwrap().is_dir());
         assert!(dir.join(".aurora/aurora.db").is_file());
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn peeking_a_library_kind_reads_without_creating_anything() {
+        let root = temp_dir("peek");
+        let (session, catalog, plain) = (root.join("s"), root.join("c"), root.join("f"));
+        drop(AuroraDb::create_session(&session, None).unwrap());
+        drop(AuroraDb::create_catalog(&catalog, None).unwrap());
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(peek_library_kind(&session), Some(LibraryKind::Session));
+        assert_eq!(peek_library_kind(&catalog), Some(LibraryKind::Catalog));
+        assert_eq!(peek_library_kind(&plain), None);
+        assert!(!plain.join(AURORA_META_DIR).exists(), "a peek leaves an unopened folder untouched");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

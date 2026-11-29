@@ -357,7 +357,7 @@ pub mod portrait {
 }
 
 pub use aurora_store::{
-    is_aurora_catalog_path, is_aurora_session_path, AuroraDb, DiskThumbCache, FavoriteFolder,
+    is_aurora_catalog_path, is_aurora_session_path, peek_library_kind, AuroraDb, DiskThumbCache, FavoriteFolder,
     LibraryKind, LibraryProfile, SessionFolderRole, AURORA_CATALOG_EXT, AURORA_META_DIR,
     AURORA_SESSION_EXT,
 };

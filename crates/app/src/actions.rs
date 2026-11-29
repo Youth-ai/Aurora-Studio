@@ -33,6 +33,7 @@ actions!(
         OpenFolder,
         OpenCatalog,
         NewSession,
+        NewCatalog,
         SyncXmp,
         ExportSelected,
         OpenExportDialog,
@@ -167,6 +168,10 @@ pub fn shortcuts() -> Vec<Shortcut> {
     // and Merge Panorama stay on Control+H / Control+M there.
     add("quit", "Exit", "退出", file, &["secondary-q"], Box::new(Quit));
     add("import", "Import images", "导入图像", file, &["secondary-shift-i"], Box::new(Import));
+    add("new-catalog", "New catalog…", "新建目录…", file, &[], Box::new(NewCatalog));
+    add("new-session", "New session…", "新建会话…", file, &[], Box::new(NewSession));
+    add("open-catalog", "Open catalog or session…", "打开目录或会话…", file, &["secondary-o"], Box::new(OpenCatalog));
+    add("open-folder", "Open folder…", "打开文件夹…", file, &["secondary-shift-o"], Box::new(OpenFolder));
     add("export-selected", "Process selected", "处理所选", file, &["secondary-d"], Box::new(ExportSelected));
     add("export", "Export…", "导出…", file, &["secondary-shift-d"], Box::new(OpenExportDialog));
     add("print", "Print…", "打印…", file, &["secondary-p"], Box::new(Print));
@@ -363,10 +368,12 @@ fn all_menus(workspaces: &[String], recent: &[String]) -> Vec<Menu> {
             items: vec![
                 MenuItem::action(t("Import Images…", "导入图像…"), Import),
                 MenuItem::separator(),
+                MenuItem::action(t("New Catalog…", "新建目录…"), NewCatalog),
+                MenuItem::action(t("New Session…", "新建会话…"), NewSession),
+                MenuItem::separator(),
+                MenuItem::action(t("Open Catalog or Session…", "打开目录或会话…"), OpenCatalog),
                 MenuItem::action(t("Open Folder…", "打开文件夹…"), OpenFolder),
-                MenuItem::action(t("Open Capture One Catalog… (partial)", "打开 Capture One 目录…（部分）"), OpenCatalog),
                 MenuItem::submenu(Menu { name: t("Open Recent", "打开最近").into(), items: recent_items, disabled: false }),
-                MenuItem::action(t("New Session… (unavailable)", "新建会话…（后端未接）"), NewSession),
                 MenuItem::action(t("Sync XMP Metadata (unavailable)", "同步 XMP 元数据（后端未接）"), SyncXmp),
                 MenuItem::separator(),
                 MenuItem::action(t("Export Selected", "导出所选"), ExportSelected),
