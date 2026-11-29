@@ -314,4 +314,105 @@ mod tests {
         let json = serde_json::to_string(&some).unwrap();
         assert_eq!(serde_json::from_str::<HeifInfo>(&json).unwrap(), some);
     }
+
+    #[test]
+    fn import_hash_and_hierarchical_keywords_work() {
+        let h = import_hash(1_700_000_000, "DSC_0001.NEF", 24_500_123);
+        assert_eq!(h, "1700000000:dsc_0001.nef:24500123");
+
+        let nodes = vec![
+            KeywordNode {
+                path: vec!["Portrait".into(), "Studio".into()],
+                synonyms: vec!["Indoor".into()],
+                include_on_export: true,
+                include_parents: true,
+                include_synonyms: true,
+            },
+            KeywordNode {
+                path: vec!["Internal".into()],
+                synonyms: vec![],
+                include_on_export: false,
+                include_parents: false,
+                include_synonyms: false,
+            },
+        ];
+        let flat = expand_hierarchical_keywords(&nodes, KeywordExportMode::Flatten);
+        assert_eq!(flat, vec!["Portrait", "Studio", "Indoor"]);
+        let hier = expand_hierarchical_keywords(&nodes, KeywordExportMode::LightroomHierarchical);
+        assert_eq!(hier, vec!["Portrait|Studio", "Indoor"]);
+    }
+}
+
+/// Computes Lightroom's composite `importHash` (`<fileTime>:<fileName>:<fileSize>`).
+pub fn import_hash(mtime_secs: i64, file_name: &str, size_bytes: u64) -> String {
+    format!("{mtime_secs}:{}:{size_bytes}", file_name.trim().to_ascii_lowercase())
+}
+
+/// LR-style four-set folder synchronization diff.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SynchronizeDiff {
+    pub new_on_disk: Vec<PathBuf>,
+    pub missing: Vec<ImageId>,
+    pub sidecars_changed: Vec<ImageId>,
+    pub need_metadata_sync: Vec<ImageId>,
+}
+
+/// LR-style keyword export modes (`flat` / `flatten` / `legacyHierarchical` / `lightroomHierarchical`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeywordExportMode {
+    Flat,
+    #[default]
+    Flatten,
+    LegacyHierarchical,
+    LightroomHierarchical,
+}
+
+/// Hierarchical keyword entry with export-control flags and synonyms.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeywordNode {
+    pub path: Vec<String>,
+    pub synonyms: Vec<String>,
+    pub include_on_export: bool,
+    pub include_parents: bool,
+    pub include_synonyms: bool,
+}
+
+/// Expands hierarchical keyword nodes into exported keyword strings according to `mode`.
+pub fn expand_hierarchical_keywords(nodes: &[KeywordNode], mode: KeywordExportMode) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |val: String| {
+        if !val.is_empty() && !out.contains(&val) {
+            out.push(val);
+        }
+    };
+    for node in nodes {
+        if !node.include_on_export || node.path.is_empty() {
+            continue;
+        }
+        match mode {
+            KeywordExportMode::Flat => {
+                if let Some(leaf) = node.path.last() {
+                    push_unique(leaf.clone());
+                }
+            }
+            KeywordExportMode::Flatten => {
+                if node.include_parents {
+                    for seg in &node.path {
+                        push_unique(seg.clone());
+                    }
+                } else if let Some(leaf) = node.path.last() {
+                    push_unique(leaf.clone());
+                }
+            }
+            KeywordExportMode::LegacyHierarchical | KeywordExportMode::LightroomHierarchical => {
+                push_unique(node.path.join("|"));
+            }
+        }
+        if node.include_synonyms {
+            for syn in &node.synonyms {
+                push_unique(syn.clone());
+            }
+        }
+    }
+    out
 }

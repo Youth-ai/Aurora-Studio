@@ -180,15 +180,68 @@ impl std::error::Error for LibraryNotFound {}
 #[cfg(windows)]
 impl Library {
     fn load() -> Result<Self> {
-        let dir = std::env::var_os("AURORA_JXL_DIR")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow!("AURORA_JXL_DIR is not set"))?;
-        let path = dir.join("libjxl.dll");
-        if !path.is_file() {
-            bail!("libjxl.dll not found: {}", path.display());
+        if let Some(lib_path) = std::env::var_os("AURORA_JXL_LIB") {
+            let path = PathBuf::from(lib_path);
+            if !path.is_file() {
+                bail!("AURORA_JXL_LIB not found: {}", path.display());
+            }
+            return Self::load_windows_path(&path);
         }
+        if let Some(dir) = std::env::var_os("AURORA_JXL_DIR") {
+            let dir = PathBuf::from(dir);
+            for name in ["libjxl.dll", "jxl.dll"] {
+                let path = dir.join(name);
+                if path.is_file() {
+                    return Self::load_windows_path(&path);
+                }
+            }
+            bail!("libjxl.dll not found: {}", dir.join("libjxl.dll").display());
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("libjxl.dll"));
+            candidates.push(dir.join("jxl.dll"));
+        }
+        candidates.push(PathBuf::from("libjxl.dll"));
+        candidates.push(PathBuf::from("jxl.dll"));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Blackmagic Design\DaVinci Resolve\jxl.dll",
+        ));
+
+        let mut errors = Vec::new();
+        for candidate in candidates {
+            let path_like = candidate.is_absolute() || candidate.components().count() > 1;
+            if path_like && !candidate.is_file() {
+                continue;
+            }
+            match Self::load_windows_path(&candidate) {
+                Ok(lib) => return Ok(lib),
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+        if errors.is_empty() {
+            bail!("AURORA_JXL_DIR is not set and no libjxl.dll/jxl.dll was found");
+        }
+        bail!("failed to load libjxl: {}", errors.join("; "))
+    }
+
+    fn load_windows_path(path: &Path) -> Result<Self> {
         let path_wide: Vec<u16> = wide(path.as_os_str());
-        let handle = unsafe { LoadLibraryW(path_wide.as_ptr()) };
+        let handle = if path.is_absolute() || path.components().count() > 1 {
+            // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+            // so sibling dependencies like jxl_cms.dll / jxl_threads.dll resolve.
+            let h = unsafe { LoadLibraryExW(path_wide.as_ptr(), std::ptr::null_mut(), 0x1100) };
+            if h.is_null() {
+                unsafe { LoadLibraryW(path_wide.as_ptr()) }
+            } else {
+                h
+            }
+        } else {
+            unsafe { LoadLibraryW(path_wide.as_ptr()) }
+        };
         if handle.is_null() {
             bail!("failed to load {}", path.display());
         }
@@ -768,6 +821,7 @@ fn wide(value: &OsStr) -> Vec<u16> {
 #[cfg(windows)]
 unsafe extern "system" {
     fn LoadLibraryW(path: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn FreeLibrary(library: *mut c_void) -> c_int;
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
 }
@@ -783,6 +837,354 @@ unsafe extern "C" {
 
 #[cfg(unix)]
 const RTLD_NOW: c_int = 2;
+#[repr(C)]
+struct JxlEncoder {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct JxlEncoderFrameSettings {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct JxlColorEncoding {
+    // `JxlColorEncoding` in libjxl is ~76 bytes; keep generous zeroed storage
+    // populated exclusively via `JxlColorEncodingSetToSRGB`.
+    raw: [u8; 256],
+}
+
+const JXL_TRUE: c_int = 1;
+const JXL_FALSE: c_int = 0;
+const JXL_ENC_NEED_MORE_OUTPUT: Status = 2;
+const JXL_TYPE_UINT8: u32 = 2;
+const JXL_TYPE_UINT16: u32 = 3;
+
+type EncCreateFn = unsafe extern "C" fn(*const c_void) -> *mut JxlEncoder;
+type EncDestroyFn = unsafe extern "C" fn(*mut JxlEncoder);
+type EncInitBasicInfoFn = unsafe extern "C" fn(*mut BasicInfo);
+type EncSetBasicInfoFn = unsafe extern "C" fn(*mut JxlEncoder, *const BasicInfo) -> Status;
+type EncColorToSrgbFn = unsafe extern "C" fn(*mut JxlColorEncoding, c_int);
+type EncSetColorEncodingFn = unsafe extern "C" fn(*mut JxlEncoder, *const JxlColorEncoding) -> Status;
+type EncSetIccFn = unsafe extern "C" fn(*mut JxlEncoder, *const u8, usize) -> Status;
+type EncUseContainerFn = unsafe extern "C" fn(*mut JxlEncoder, c_int) -> Status;
+type EncUseBoxesFn = unsafe extern "C" fn(*mut JxlEncoder) -> Status;
+type EncAddBoxFn =
+    unsafe extern "C" fn(*mut JxlEncoder, *const c_char, *const u8, usize, c_int) -> Status;
+type EncFrameSettingsCreateFn =
+    unsafe extern "C" fn(*mut JxlEncoder, *const JxlEncoderFrameSettings) -> *mut JxlEncoderFrameSettings;
+type EncDistanceFromQualityFn = unsafe extern "C" fn(f32) -> f32;
+type EncSetFrameDistanceFn = unsafe extern "C" fn(*mut JxlEncoderFrameSettings, f32) -> Status;
+type EncSetFrameLosslessFn = unsafe extern "C" fn(*mut JxlEncoderFrameSettings, c_int) -> Status;
+type EncAddImageFrameFn = unsafe extern "C" fn(
+    *const JxlEncoderFrameSettings,
+    *const PixelFormat,
+    *const c_void,
+    usize,
+) -> Status;
+type EncCloseInputFn = unsafe extern "C" fn(*mut JxlEncoder);
+type EncProcessOutputFn = unsafe extern "C" fn(*mut JxlEncoder, *mut *mut u8, *mut usize) -> Status;
+
+struct EncoderSymbols {
+    create: EncCreateFn,
+    destroy: EncDestroyFn,
+    init_basic_info: EncInitBasicInfoFn,
+    set_basic_info: EncSetBasicInfoFn,
+    color_to_srgb: EncColorToSrgbFn,
+    set_color_encoding: EncSetColorEncodingFn,
+    set_icc_profile: EncSetIccFn,
+    use_container: EncUseContainerFn,
+    use_boxes: EncUseBoxesFn,
+    add_box: EncAddBoxFn,
+    frame_settings_create: EncFrameSettingsCreateFn,
+    distance_from_quality: EncDistanceFromQualityFn,
+    set_frame_distance: EncSetFrameDistanceFn,
+    set_frame_lossless: EncSetFrameLosslessFn,
+    add_image_frame: EncAddImageFrameFn,
+    close_input: EncCloseInputFn,
+    process_output: EncProcessOutputFn,
+}
+
+impl Library {
+    fn encoder_symbols(&self) -> Result<EncoderSymbols> {
+        unsafe {
+            Ok(EncoderSymbols {
+                create: self.symbol("JxlEncoderCreate")?,
+                destroy: self.symbol("JxlEncoderDestroy")?,
+                init_basic_info: self.symbol("JxlEncoderInitBasicInfo")?,
+                set_basic_info: self.symbol("JxlEncoderSetBasicInfo")?,
+                color_to_srgb: self.symbol("JxlColorEncodingSetToSRGB")?,
+                set_color_encoding: self.symbol("JxlEncoderSetColorEncoding")?,
+                set_icc_profile: self.symbol("JxlEncoderSetICCProfile")?,
+                use_container: self.symbol("JxlEncoderUseContainer")?,
+                use_boxes: self.symbol("JxlEncoderUseBoxes")?,
+                add_box: self.symbol("JxlEncoderAddBox")?,
+                frame_settings_create: self.symbol("JxlEncoderFrameSettingsCreate")?,
+                distance_from_quality: self.symbol("JxlEncoderDistanceFromQuality")?,
+                set_frame_distance: self.symbol("JxlEncoderSetFrameDistance")?,
+                set_frame_lossless: self.symbol("JxlEncoderSetFrameLossless")?,
+                add_image_frame: self.symbol("JxlEncoderAddImageFrame")?,
+                close_input: self.symbol("JxlEncoderCloseInput")?,
+                process_output: self.symbol("JxlEncoderProcessOutput")?,
+            })
+        }
+    }
+}
+
+struct Encoder<'library> {
+    handle: *mut JxlEncoder,
+    symbols: &'library EncoderSymbols,
+}
+
+impl<'library> Encoder<'library> {
+    fn new(symbols: &'library EncoderSymbols) -> Result<Self> {
+        let handle = unsafe { (symbols.create)(std::ptr::null()) };
+        if handle.is_null() {
+            bail!("failed to allocate libjxl encoder");
+        }
+        Ok(Self { handle, symbols })
+    }
+}
+
+impl Drop for Encoder<'_> {
+    fn drop(&mut self) {
+        unsafe { (self.symbols.destroy)(self.handle) };
+    }
+}
+
+/// Checks that the runtime `libjxl` loads and exposes the encoder API.
+pub fn probe_encoder() -> Result<()> {
+    let library = Library::load()?;
+    let symbols = library.encoder_symbols()?;
+    let _encoder = Encoder::new(&symbols)?;
+    Ok(())
+}
+
+/// Whether a runtime `libjxl` encoder is available on this machine.
+pub fn encoder_available() -> bool {
+    probe_encoder().is_ok()
+}
+
+/// Encodes 8-bit sRGB/ICC RGBA pixels into a JPEG XL byte stream.
+pub fn encode_rgba8_to_vec(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+    xmp: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .context("jxl: image dimensions overflow")?;
+    if rgba.len() != expected {
+        bail!("jxl: 8-bit RGBA buffer size mismatch");
+    }
+    encode_raw_to_vec(
+        rgba,
+        width,
+        height,
+        8,
+        JXL_TYPE_UINT8,
+        quality,
+        icc,
+        exif,
+        xmp,
+    )
+}
+
+/// Encodes 16-bit native-endian RGBA pixels into a JPEG XL byte stream.
+pub fn encode_rgba16_to_vec(
+    rgba16: &[u16],
+    width: u32,
+    height: u32,
+    quality: u8,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+    xmp: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .context("jxl: image dimensions overflow")?;
+    if rgba16.len() != expected {
+        bail!("jxl: 16-bit RGBA buffer size mismatch");
+    }
+    let bytes = unsafe {
+        slice::from_raw_parts(rgba16.as_ptr().cast::<u8>(), std::mem::size_of_val(rgba16))
+    };
+    encode_raw_to_vec(
+        bytes,
+        width,
+        height,
+        16,
+        JXL_TYPE_UINT16,
+        quality,
+        icc,
+        exif,
+        xmp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_raw_to_vec(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    data_type: u32,
+    quality: u8,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+    xmp: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    if width == 0 || height == 0 {
+        bail!("jxl: image dimensions must be non-zero");
+    }
+    let library = Library::load()?;
+    let symbols = library.encoder_symbols()?;
+    let encoder = Encoder::new(&symbols)?;
+
+    let has_icc = icc.is_some_and(|b| !b.is_empty());
+    let quality = quality.clamp(1, 100);
+    let lossless = quality >= 100;
+
+    let mut info: BasicInfo = unsafe { std::mem::zeroed() };
+    unsafe { (symbols.init_basic_info)(&mut info) };
+    info.xsize = width;
+    info.ysize = height;
+    info.bits_per_sample = bit_depth;
+    info.exponent_bits_per_sample = 0;
+    info.num_color_channels = 3;
+    info.num_extra_channels = 1;
+    info.alpha_bits = bit_depth;
+    info.alpha_exponent_bits = 0;
+    // Lossless mode requires encoding in the original color space (no XYB transform).
+    info.uses_original_profile = if has_icc || lossless { JXL_TRUE } else { JXL_FALSE };
+
+    check(
+        unsafe { (symbols.set_basic_info)(encoder.handle, &info) },
+        "set JXL basic info",
+    )?;
+
+    if let Some(icc) = icc.filter(|b| !b.is_empty()) {
+        check(
+            unsafe { (symbols.set_icc_profile)(encoder.handle, icc.as_ptr(), icc.len()) },
+            "set JXL ICC profile",
+        )?;
+    } else {
+        let mut color_encoding = JxlColorEncoding { raw: [0; 256] };
+        unsafe { (symbols.color_to_srgb)(&mut color_encoding, JXL_FALSE) };
+        check(
+            unsafe { (symbols.set_color_encoding)(encoder.handle, &color_encoding) },
+            "set JXL sRGB color encoding",
+        )?;
+    }
+
+    let has_boxes = exif.is_some_and(|b| !b.is_empty()) || xmp.is_some_and(|b| !b.is_empty());
+    if has_boxes {
+        check(
+            unsafe { (symbols.use_container)(encoder.handle, JXL_TRUE) },
+            "enable JXL container",
+        )?;
+        check(
+            unsafe { (symbols.use_boxes)(encoder.handle) },
+            "enable JXL metadata boxes",
+        )?;
+        if let Some(exif) = exif.filter(|b| !b.is_empty()) {
+            let tiff = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+            let mut payload = Vec::with_capacity(4 + tiff.len());
+            payload.extend_from_slice(&0u32.to_be_bytes());
+            payload.extend_from_slice(tiff);
+            check(
+                unsafe {
+                    (symbols.add_box)(
+                        encoder.handle,
+                        b"Exif".as_ptr().cast::<c_char>(),
+                        payload.as_ptr(),
+                        payload.len(),
+                        JXL_FALSE,
+                    )
+                },
+                "add JXL Exif box",
+            )?;
+        }
+        if let Some(xmp) = xmp.filter(|b| !b.is_empty()) {
+            check(
+                unsafe {
+                    (symbols.add_box)(
+                        encoder.handle,
+                        b"xml ".as_ptr().cast::<c_char>(),
+                        xmp.as_ptr(),
+                        xmp.len(),
+                        JXL_FALSE,
+                    )
+                },
+                "add JXL XMP box",
+            )?;
+        }
+    }
+
+    let settings = unsafe { (symbols.frame_settings_create)(encoder.handle, std::ptr::null()) };
+    if settings.is_null() {
+        bail!("failed to create JXL frame settings");
+    }
+
+    if lossless {
+        check(
+            unsafe { (symbols.set_frame_lossless)(settings, JXL_TRUE) },
+            "enable JXL lossless mode",
+        )?;
+    } else {
+        let distance = unsafe { (symbols.distance_from_quality)(f32::from(quality)) }.clamp(0.0, 25.0);
+        check(
+            unsafe { (symbols.set_frame_distance)(settings, distance) },
+            "set JXL frame distance",
+        )?;
+    }
+
+    let pixel_format = PixelFormat {
+        num_channels: 4,
+        data_type,
+        endianness: NATIVE_ENDIAN,
+        align: 0,
+    };
+    check(
+        unsafe {
+            (symbols.add_image_frame)(
+                settings,
+                &pixel_format,
+                pixels.as_ptr().cast::<c_void>(),
+                pixels.len(),
+            )
+        },
+        "add JXL image frame",
+    )?;
+    unsafe { (symbols.close_input)(encoder.handle) };
+
+    let mut out = vec![0u8; 64 * 1024];
+    let mut written = 0usize;
+    loop {
+        let mut next_out = unsafe { out.as_mut_ptr().add(written) };
+        let mut avail_out = out.len() - written;
+        let status = unsafe { (symbols.process_output)(encoder.handle, &mut next_out, &mut avail_out) };
+        written = out.len() - avail_out;
+        match status {
+            SUCCESS => {
+                out.truncate(written);
+                return Ok(out);
+            }
+            JXL_ENC_NEED_MORE_OUTPUT => {
+                let new_len = out.len().saturating_mul(2).max(written + 64 * 1024);
+                out.resize(new_len, 0);
+            }
+            other => bail!("failed to process JXL encoder output: status {other:#x}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{decode_cop, dimensions, resolve_original};
@@ -1080,6 +1482,50 @@ mod tests {
         assert_eq!((image.width(), image.height()), (8, 8));
         assert_eq!(header, Some((8, 8)));
         assert!(image.pixels().all(|pixel| pixel.0[3] == 255));
+        Ok(())
+    }
+
+    #[test]
+    fn encode_roundtrip_8bit_and_16bit_when_available() -> Result<()> {
+        let _guard = env_guard();
+        if !super::encoder_available() {
+            eprintln!("skipped: libjxl encoder unavailable");
+            return Ok(());
+        }
+        let dir = temp_dir("encode-roundtrip");
+        fs::create_dir_all(&dir)?;
+
+        let rgba8: Vec<u8> = (0..8 * 6)
+            .flat_map(|i| [(i * 5 % 256) as u8, (i * 11 % 256) as u8, 128, 255])
+            .collect();
+        let jxl8 = super::encode_rgba8_to_vec(&rgba8, 8, 6, 90, None, None, None)?;
+        assert!(jxl8.starts_with(&[0xff, 0x0a]) || jxl8.starts_with(b"\0\0\0\x0cJXL "));
+        let p8 = dir.join("lossy8.jxl");
+        fs::write(&p8, &jxl8)?;
+        assert_eq!(dimensions(&p8), Some((8, 6)));
+        let dec8 = decode_cop(&p8)?;
+        assert_eq!((dec8.width(), dec8.height()), (8, 6));
+
+        let rgba16: Vec<u16> = (0..8 * 6)
+            .flat_map(|i| [(i as u16 * 1000), (i as u16 * 500), 32768, 65535])
+            .collect();
+        let jxl16 = super::encode_rgba16_to_vec(
+            &rgba16,
+            8,
+            6,
+            100,
+            None,
+            Some(b"II*\0\x08\0\0\0"),
+            Some(b"<x:xmpmeta/>"),
+        )?;
+        assert!(jxl16.starts_with(b"\0\0\0\x0cJXL "), "container expected for Exif/XMP");
+        let p16 = dir.join("lossless16.jxl");
+        fs::write(&p16, &jxl16)?;
+        assert_eq!(dimensions(&p16), Some((8, 6)));
+        let dec16 = decode_cop(&p16)?;
+        assert_eq!((dec16.width(), dec16.height()), (8, 6));
+
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

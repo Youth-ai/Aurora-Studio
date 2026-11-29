@@ -351,8 +351,7 @@ fn run(
             let options = HdrOptions {
                 align: request.alignment,
                 deghost: request.deghost,
-                deghost_reference: None,
-                auto_tone: false,
+                ..HdrOptions::default()
             };
             crate::hdr::fuse_with_options(&frames, &stops, &options)
                 .map_err(|error| MergeError::new(MergeErrorCode::Blend, error.to_string()))
@@ -360,8 +359,7 @@ fn run(
         MergeKind::Panorama => {
             let options = PanoramaOptions {
                 projection: request.projection,
-                boundary_warp: 0.0,
-                auto_crop: true,
+                ..PanoramaOptions::default()
             };
             crate::pano::stitch_with_options(&frames, &options)
                 .map_err(|error| MergeError::new(MergeErrorCode::Blend, error.to_string()))

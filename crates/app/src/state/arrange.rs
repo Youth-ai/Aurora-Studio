@@ -219,6 +219,58 @@ impl AppState {
         self.notify(msg, cx);
     }
 
+    /// LR-style visual similarity auto-stacking for unstacked images.
+    pub fn auto_stack_visual(&mut self, min_similarity: f32, cx: &mut Context<Self>) {
+        let candidates: Vec<ImageId> = self
+            .library
+            .images
+            .iter()
+            .map(|i| i.id)
+            .filter(|id| self.stack_of(*id).is_none())
+            .collect();
+        let mut embedded: Vec<(ImageId, Vec<f32>)> = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let adj = self.editor.edits.get(&id).map(|e| e.adj.clone()).unwrap_or_default();
+            if let Ok(thumb) = self.engine.thumbnail(id, &adj, 256) {
+                let emb = aurora_engine::compute_visual_embedding(
+                    &thumb.pixels,
+                    thumb.width,
+                    thumb.height,
+                );
+                embedded.push((id, emb));
+            }
+        }
+        let mut used = vec![false; embedded.len()];
+        let mut made = 0usize;
+        for i in 0..embedded.len() {
+            if used[i] {
+                continue;
+            }
+            let mut group = vec![embedded[i].0];
+            used[i] = true;
+            for j in (i + 1)..embedded.len() {
+                if !used[j]
+                    && aurora_engine::cosine_similarity(&embedded[i].1, &embedded[j].1)
+                        >= min_similarity
+                {
+                    used[j] = true;
+                    group.push(embedded[j].0);
+                }
+            }
+            if group.len() > 1 {
+                self.library.stacks.push(Stack { ids: group });
+                made += 1;
+            }
+        }
+        self.save_arrangement();
+        let msg = if made == 0 {
+            t("No visually similar images to stack", "未发现视觉足够相似的图像可堆叠").to_string()
+        } else {
+            format!("{} {made} {}", t("Made", "已生成"), t("visual stacks", "个视觉堆叠"))
+        };
+        self.notify(msg, cx);
+    }
+
     /// Opens or closes the current image's stack, or all stacks.
     pub fn toggle_stacks_open(&mut self, cx: &mut Context<Self>) {
         match self.library.current.and_then(|c| self.stack_of(c)).map(|s| s.pick()) {

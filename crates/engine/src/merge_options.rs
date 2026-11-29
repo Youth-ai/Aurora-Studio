@@ -30,6 +30,29 @@ impl DeghostMode {
     }
 }
 
+/// Deghosting strength levels matching Lightroom's 4-step selector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeghostLevel {
+    Off,
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl DeghostLevel {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+}
+
 /// How the frames of an HDR merge are combined.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HdrOptions {
@@ -37,16 +60,24 @@ pub struct HdrOptions {
     pub align: bool,
     /// Off / Auto / Manual deghosting.
     pub deghost: DeghostMode,
+    /// 4-step deghosting intensity when deghosting is enabled.
+    pub deghost_level: DeghostLevel,
     /// Frame index kept for `DeghostMode::Manual`; out of range falls back to
     /// the median-exposure frame.
     pub deghost_reference: Option<usize>,
-    /// Set a starting tone on the merged result.
+    /// Set a starting tone on the merged result (HDR -> SDR auto tone).
     pub auto_tone: bool,
 }
 
 impl Default for HdrOptions {
     fn default() -> Self {
-        Self { align: true, deghost: DeghostMode::Auto, deghost_reference: None, auto_tone: true }
+        Self {
+            align: true,
+            deghost: DeghostMode::Auto,
+            deghost_level: DeghostLevel::Medium,
+            deghost_reference: None,
+            auto_tone: true,
+        }
     }
 }
 
@@ -61,10 +92,12 @@ pub enum Projection {
     Cylindrical,
     Spherical,
     Panini,
+    Auto,
 }
 
 impl Projection {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
         Self::Perspective,
         Self::Cylindrical,
         Self::Spherical,
@@ -86,7 +119,7 @@ impl Projection {
     /// The C1 `IC_WarpType` value this projection writes back.
     pub fn warp_type(self) -> i32 {
         match self {
-            Self::Perspective => 1,
+            Self::Perspective | Self::Auto => 1,
             Self::Cylindrical => 3,
             Self::Spherical => 4,
             Self::Panini => 5,
@@ -102,10 +135,17 @@ pub struct PanoramaOptions {
     pub boundary_warp: f32,
     /// Crop to the largest rectangle with no empty corners.
     pub auto_crop: bool,
+    /// Fill transparent border regions left after projection/warp.
+    pub fill_edges: bool,
 }
 
 impl Default for PanoramaOptions {
     fn default() -> Self {
-        Self { projection: Projection::Perspective, boundary_warp: 0.0, auto_crop: true }
+        Self {
+            projection: Projection::Auto,
+            boundary_warp: 0.0,
+            auto_crop: true,
+            fill_edges: false,
+        }
     }
 }

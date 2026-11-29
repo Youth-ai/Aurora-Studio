@@ -3012,6 +3012,14 @@ fn render_sized(
                     } else if !adj.spots.is_empty() {
                         super::spots::apply_spots(&mut rgba, out_w, out_h, adj, src.size());
                     }
+                    if adj.dereflect.enabled && adj.dereflect.amount != 0 {
+                        crate::dereflect::apply_dereflect_rgba8(
+                            &mut rgba,
+                            out_w,
+                            out_h,
+                            &adj.dereflect,
+                        );
+                    }
                     if !adj.retouch.is_empty() {
                         apply_retouch(&mut rgba, out_w, out_h, adj, &map, region, scale);
                     }
@@ -3663,6 +3671,9 @@ fn render_sized(
             );
         } else if !adj.spots.is_empty() {
             super::spots::apply_spots(&mut rgba, out_w, out_h, adj, src.size());
+        }
+        if adj.dereflect.enabled && adj.dereflect.amount != 0 {
+            crate::dereflect::apply_dereflect_rgba8(&mut rgba, out_w, out_h, &adj.dereflect);
         }
     }
     // Capture One runs its retouch chain after clone/heal and before the tone

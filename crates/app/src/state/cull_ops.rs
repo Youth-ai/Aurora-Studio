@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use aurora_engine::{CollectionKind, ImageId};
+use aurora_engine::{CollectionKind, CullFilterCriteria, CullScore, ImageId};
 use gpui_kit::Context;
 
 use super::AppState;
@@ -117,6 +117,70 @@ impl AppState {
         let album = self.create_collection(None, CollectionKind::Album, Some(name), cx);
         self.add_to_album(album, &ids, cx);
         self.set_active_collection(prev, cx);
+    }
+
+    /// Evaluates Assisted Culling scores for visible images not yet scored.
+    pub fn evaluate_cull_scores(&mut self, cx: &mut Context<Self>) {
+        let targets: Vec<ImageId> = self
+            .visible_images()
+            .into_iter()
+            .map(|i| i.id)
+            .filter(|id| !self.cull_scores.contains_key(id))
+            .collect();
+        for id in targets {
+            let adj = self.editor.edits.get(&id).map(|e| e.adj.clone()).unwrap_or_default();
+            let Ok(thumb) = self.engine.thumbnail(id, &adj, 320) else {
+                continue;
+            };
+            let eyes = self.eyes.get(&id).copied();
+            let score = aurora_engine::evaluate_cull_score(
+                &thumb.pixels,
+                thumb.width,
+                thumb.height,
+                eyes,
+            );
+            self.cull_scores.insert(id, score);
+        }
+        cx.notify();
+    }
+
+    /// Selects visible images flagged as rejects by AI culling criteria,
+    /// respecting manual `user_select` overrides.
+    pub fn select_ai_rejects(&mut self, criteria: CullFilterCriteria, cx: &mut Context<Self>) {
+        self.evaluate_cull_scores(cx);
+        let ids: Vec<ImageId> = self
+            .visible_images()
+            .into_iter()
+            .map(|i| i.id)
+            .filter(|id| !self.library.trash.contains(id))
+            .filter(|id| {
+                self.cull_scores
+                    .get(id)
+                    .is_some_and(|s| s.is_rejected_by(&criteria))
+            })
+            .collect();
+        if ids.is_empty() {
+            self.notify(t("AI Culling: no rejects found", "AI 选片：未发现废片"), cx);
+            return;
+        }
+        let count = ids.len();
+        let first = ids[0];
+        self.library.selection = ids.into_iter().collect::<BTreeSet<_>>();
+        if self.library.current.is_none_or(|c| !self.library.selection.contains(&c)) {
+            self.set_current(first, cx);
+        }
+        self.notify(format!("{} {count} {}", t("Selected", "已选中"), t("AI-flagged rejects", "张 AI 建议废片")), cx);
+    }
+
+    /// Records a manual `userSelect` override for the current image's culling score.
+    pub fn set_cull_user_override(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if let Some(id) = self.library.current {
+            self.cull_scores
+                .entry(id)
+                .or_insert_with(CullScore::default)
+                .user_select = Some(keep);
+            cx.notify();
+        }
     }
 }
 

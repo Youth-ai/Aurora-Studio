@@ -13,12 +13,15 @@ use gpui_kit::component::{
 use gpui_kit::{App, Entity, ParentElement, Styled, Window, div, prelude::FluentBuilder as _, px};
 
 use crate::i18n::t;
-use crate::planned::{projection_label, DeghostMode, HdrOptions, PanoramaOptions, Projection};
+use crate::planned::{
+    projection_label, DeghostLevel, DeghostMode, HdrOptions, PanoramaOptions, Projection,
+};
 use crate::state::{AppState, MergeKind};
 use crate::theme::pal;
 use crate::widgets::{ParamSlider, Segmented, row, select, switch_row};
 
 const DEGHOST: [(&str, &str); 3] = [("Off", "关"), ("Auto", "自动"), ("Manual", "手动")];
+const DEGHOST_LEVELS: [(&str, &str); 3] = [("Low", "低"), ("Med", "中"), ("High", "高")];
 
 fn deghost_index(mode: DeghostMode) -> usize {
     match mode {
@@ -50,7 +53,7 @@ pub fn open(state: &Entity<AppState>, kind: MergeKind, window: &mut Window, cx: 
         let (h, o) = (*hdr.borrow(), *pano.borrow());
         let options = match kind {
             MergeKind::Hdr => {
-                let (a, b, c) = (hdr.clone(), hdr.clone(), hdr.clone());
+                let (a, b, c, d) = (hdr.clone(), hdr.clone(), hdr.clone(), hdr.clone());
                 v_flex()
                     .child(switch_row("hdr-align", t("Align frames", "对齐帧"), h.align, move |v, window, _| {
                         a.borrow_mut().align = v;
@@ -68,13 +71,35 @@ pub fn open(state: &Entity<AppState>, kind: MergeKind, window: &mut Window, cx: 
                         }),
                         cx,
                     ))
+                    .when(h.deghost != DeghostMode::Off, |col| {
+                        let idx = match h.deghost_level {
+                            DeghostLevel::Low => 0,
+                            DeghostLevel::High => 2,
+                            _ => 1,
+                        };
+                        col.child(row(
+                            t("Amount", "去鬼影强度"),
+                            DEGHOST_LEVELS
+                                .iter()
+                                .fold(Segmented::new("hdr-deghost-lvl", idx), |s, (en, zh)| s.text(t(en, zh)))
+                                .on_select(move |i, window, _| {
+                                    d.borrow_mut().deghost_level = match i {
+                                        0 => DeghostLevel::Low,
+                                        2 => DeghostLevel::High,
+                                        _ => DeghostLevel::Medium,
+                                    };
+                                    window.refresh();
+                                }),
+                            cx,
+                        ))
+                    })
                     .child(switch_row("hdr-tone", t("Auto tone", "自动色调"), h.auto_tone, move |v, window, _| {
                         c.borrow_mut().auto_tone = v;
                         window.refresh();
                     }, cx))
             }
             MergeKind::Panorama => {
-                let (a, b, c) = (pano.clone(), pano.clone(), pano.clone());
+                let (a, b, c, d) = (pano.clone(), pano.clone(), pano.clone(), pano.clone());
                 v_flex()
                     .child(row(
                         t("Projection", "投影"),
@@ -88,6 +113,10 @@ pub fn open(state: &Entity<AppState>, kind: MergeKind, window: &mut Window, cx: 
                         b.borrow_mut().boundary_warp = v;
                         window.refresh();
                     }))
+                    .child(switch_row("pano-fill", t("Fill edges", "填充边缘"), o.fill_edges, move |v, window, _| {
+                        d.borrow_mut().fill_edges = v;
+                        window.refresh();
+                    }, cx))
                     .child(switch_row("pano-crop", t("Auto crop", "自动裁剪"), o.auto_crop, move |v, window, _| {
                         c.borrow_mut().auto_crop = v;
                         window.refresh();

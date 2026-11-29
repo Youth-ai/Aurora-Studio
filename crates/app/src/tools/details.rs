@@ -313,37 +313,63 @@ fn grain_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
 fn spots_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
     let s = state.read(cx);
     let spots = s.adj().spots.clone();
+    let dereflect = s.adj().dereflect;
     let active = s.cursor == CursorTool::Spot;
     let p = pal(cx).clone();
     let (st, st2) = (state.clone(), state.clone());
+    let (st_dust, st_dr_on, st_dr_amt) = (state.clone(), state.clone(), state.clone());
     let size = s.prefs.panels.brush_size;
     let clone = s.prefs.panels.spot_clone;
     let anchored = s.editor.spot_anchor.is_some();
     ToolPanel::new(state, "spots", t("Spot Removal", "污点去除"))
         .status(crate::contract::SPOTS)
-        .modified(!spots.is_empty())
+        .modified(!spots.is_empty() || dereflect.enabled)
         .badge(format!("{}", spots.len()))
-        .on_reset(move |_, cx| st.update(cx, |s, cx| s.edit(t("Remove all spots", "移除所有污点"), |a| a.spots.clear(), cx)))
+        .on_reset(move |_, cx| {
+            st.update(cx, |s, cx| {
+                s.edit(
+                    t("Remove all spots", "移除所有污点"),
+                    |a| {
+                        a.spots.clear();
+                        a.dereflect = DereflectParams::default();
+                    },
+                    cx,
+                )
+            })
+        })
         .child(
-            h_flex().px_3().pb_1().gap_1p5().child(
-                Button::new("spot-tool")
-                    .xsmall()
-                    .map(|b| if active { b.primary() } else { b.outline() })
-                    .icon(Icon::new(IconName::Bandage))
-                    .label(if !active {
-                        t("Heal & clone tool", "修复与仿制工具")
-                    } else if clone {
-                        if anchored { t("Click target", "单击目标点") } else { t("Click source", "单击源点") }
-                    } else {
-                        t("Click image to add", "单击图像添加")
-                    })
-                    .on_click(move |_, _, cx| {
-                        st2.update(cx, |s, cx| {
-                            let next = if s.cursor == CursorTool::Spot { CursorTool::Select } else { CursorTool::Spot };
-                            s.set_cursor(next, cx)
+            h_flex()
+                .px_3()
+                .pb_1()
+                .gap_1p5()
+                .child(
+                    Button::new("spot-tool")
+                        .xsmall()
+                        .map(|b| if active { b.primary() } else { b.outline() })
+                        .icon(Icon::new(IconName::Bandage))
+                        .label(if !active {
+                            t("Heal & clone tool", "修复与仿制工具")
+                        } else if clone {
+                            if anchored { t("Click target", "单击目标点") } else { t("Click source", "单击源点") }
+                        } else {
+                            t("Click image to add", "单击图像添加")
                         })
-                    }),
-            ),
+                        .on_click(move |_, _, cx| {
+                            st2.update(cx, |s, cx| {
+                                let next = if s.cursor == CursorTool::Spot { CursorTool::Select } else { CursorTool::Spot };
+                                s.set_cursor(next, cx)
+                            })
+                        }),
+                )
+                .child(
+                    Button::new("spot-ai-dust")
+                        .xsmall()
+                        .outline()
+                        .label(t("AI Dust", "AI 去灰尘"))
+                        .on_click(move |_, _, cx| {
+                            st_dust.update(cx, |s, cx| s.detect_dust_for_current(cx))
+                        }),
+                ),
         )
         .child(
             h_flex().px_3().pb_1().gap_1().child(
@@ -433,4 +459,36 @@ fn spots_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use<> {
                     st.update(cx, |s, cx| s.edit(t("Remove spot", "移除污点"), |a| a.spots.retain(|s| s.id != id), cx))
                 }))
         }))
+        .child(switch_row(
+            "dereflect-on",
+            t("Reflection removal", "去玻璃反光"),
+            dereflect.enabled,
+            move |v, _, cx| {
+                st_dr_on.update(cx, |s, cx| {
+                    s.edit(t("Reflection removal", "去玻璃反光"), |a| a.dereflect.enabled = v, cx)
+                })
+            },
+            cx,
+        ))
+        .when(dereflect.enabled, |panel| {
+            panel.child(
+                ParamSlider::new(
+                    "dereflect-amt",
+                    t("Amount", "强度"),
+                    dereflect.amount as f32,
+                    -100.0,
+                    100.0,
+                )
+                .default_value(100.0)
+                .on_change(move |v, _, cx| {
+                    st_dr_amt.update(cx, |s, cx| {
+                        s.edit(
+                            t("Reflection amount", "反光强度"),
+                            |a| a.dereflect.amount = v.round() as i32,
+                            cx,
+                        )
+                    })
+                }),
+            )
+        })
 }

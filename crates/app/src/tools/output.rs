@@ -254,18 +254,61 @@ fn recipe_panel(state: &Entity<AppState>, window: &mut Window, cx: &mut App) -> 
             select(
                 format!("osharp-{rid}"),
                 vec![
-                    (OutputSharpening::Disabled, t("Disabled", "关闭").into()),
-                    (OutputSharpening::Screen, t("For Screen", "用于屏幕").into()),
-                    (OutputSharpening::Print, t("For Print", "用于打印").into()),
+                    (0u8, t("Disabled", "关闭").into()),
+                    (1u8, t("Screen", "屏幕").into()),
+                    (2u8, t("Matte Paper", "哑光纸").into()),
+                    (3u8, t("Glossy Paper", "光面纸").into()),
                 ],
-                r.output_sharpening,
+                match (r.output_sharpening, r.output_sharpen_media) {
+                    (OutputSharpening::Disabled, _) => 0u8,
+                    (_, Some(OutputSharpenMedia::Screen)) | (OutputSharpening::Screen, None) => 1u8,
+                    (_, Some(OutputSharpenMedia::MattePaper)) | (OutputSharpening::Print, None) => 2u8,
+                    (_, Some(OutputSharpenMedia::GlossyPaper)) => 3u8,
+                },
                 {
                     let st = state.clone();
-                    move |v, _, cx| edit_recipe(&st, cx, |r| r.output_sharpening = v)
+                    move |v, _, cx| {
+                        edit_recipe(&st, cx, |r| match v {
+                            0 => {
+                                r.output_sharpening = OutputSharpening::Disabled;
+                            }
+                            1 => {
+                                r.output_sharpening = OutputSharpening::Screen;
+                                r.output_sharpen_media = Some(OutputSharpenMedia::Screen);
+                            }
+                            2 => {
+                                r.output_sharpening = OutputSharpening::Print;
+                                r.output_sharpen_media = Some(OutputSharpenMedia::MattePaper);
+                            }
+                            _ => {
+                                r.output_sharpening = OutputSharpening::Print;
+                                r.output_sharpen_media = Some(OutputSharpenMedia::GlossyPaper);
+                            }
+                        })
+                    }
                 },
             ),
             cx,
         ))
+        .when(r.output_sharpening != OutputSharpening::Disabled, |d| {
+            d.child(row(
+                t("Amount", "锐化强度"),
+                select(
+                    format!("osharp-lvl-{rid}"),
+                    vec![
+                        (OutputSharpenLevel::Low, t("Low", "低").into()),
+                        (OutputSharpenLevel::Standard, t("Standard", "标准").into()),
+                        (OutputSharpenLevel::High, t("High", "高").into()),
+                    ],
+                    r.output_sharpen_level,
+                    {
+                        let st = state.clone();
+                        move |v, _, cx| edit_recipe(&st, cx, |r| r.output_sharpen_level = v)
+                    },
+                ),
+                cx,
+            ))
+        })
         .child(caption(t("File Name", "文件名"), cx))
         .child(row(t("Format", "格式"), naming_field, cx))
         .child(caption(t("Location", "位置"), cx))

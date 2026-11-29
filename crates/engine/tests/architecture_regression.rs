@@ -521,13 +521,20 @@ fn a5_export_plan_explicitly_rejects_invalid_bit_depth_zero_size_and_bad_directo
     ));
     assert_eq!(std::fs::read(&regular_file).unwrap(), b"not-a-directory");
 
-    // 4) Unsupported format & invalid scale parameter.
-    let mut unsupported = ProcessRecipe::default();
-    unsupported.format = ExportFormat::JpegXl;
-    assert!(matches!(
-        ExportPlan::from_recipe(&unsupported, (1000, 800), &geom),
-        Err(ExportPlanError::UnsupportedFormat { format: ExportFormat::JpegXl, .. })
-    ));
+    // 4) Runtime-gated format & invalid scale parameter.
+    let mut jxl_recipe = ProcessRecipe::default();
+    jxl_recipe.format = ExportFormat::JpegXl;
+    jxl_recipe.destination = Some(ws.path().to_path_buf());
+    if ExportFormat::JpegXl.is_supported() {
+        let plan = ExportPlan::from_recipe(&jxl_recipe, (1000, 800), &geom)
+            .expect("supported JpegXl with valid directory should plan cleanly");
+        assert_eq!(plan.output_size, (1000, 800));
+    } else {
+        assert!(matches!(
+            ExportPlan::from_recipe(&jxl_recipe, (1000, 800), &geom),
+            Err(ExportPlanError::UnsupportedFormat { format: ExportFormat::JpegXl, .. })
+        ));
+    }
 
     let mut bad_scale = ProcessRecipe::default();
     bad_scale.scale = ScaleMode::Dimensions;

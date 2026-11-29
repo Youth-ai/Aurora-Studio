@@ -72,7 +72,18 @@ pub fn render(state: &Entity<AppState>, viewer: &Entity<Viewer>, _window: &mut W
         .on_click(move |_, _, cx| st_rej.update(cx, |s, cx| s.cull_rate(-1, cx)))
         .child(t("Reject", "拒绝"));
 
-    let (st_a, st_u, st_exit) = (state.clone(), state.clone(), state.clone());
+    let (st_a, st_u, st_ai, st_exit) = (state.clone(), state.clone(), state.clone(), state.clone());
+    let score_label = s
+        .library
+        .current
+        .and_then(|id| s.cull_scores.get(&id))
+        .map(|sc| {
+            format!(
+                "{} {:.0}%",
+                t("Sharp", "清晰度"),
+                sc.subject_sharpness * 100.0
+            )
+        });
     let top = div().absolute().top(px(18.0)).left_0().right_0().flex().justify_center().child(
         pill()
             .items_center()
@@ -82,6 +93,14 @@ pub fn render(state: &Entity<AppState>, viewer: &Entity<Viewer>, _window: &mut W
             .child(div().w(px(1.0)).h(px(16.0)).bg(hexa(0xffffff, 0.15)))
             .child(toggle("cull-auto", t("Auto-advance", "自动前进"), "A", cull.auto_advance, move |_, cx| st_a.update(cx, |s, cx| s.toggle_cull_auto_advance(cx))))
             .child(toggle("cull-unrated", t("Unrated only", "仅未评级"), "U", cull.unrated_only, move |_, cx| st_u.update(cx, |s, cx| s.toggle_cull_unrated(cx))))
+            .child(toggle("cull-ai-reject", t("AI Rejects", "AI 筛废片"), "F", false, move |_, cx| {
+                st_ai.update(cx, |s, cx| {
+                    s.select_ai_rejects(aurora_engine::CullFilterCriteria::default(), cx)
+                })
+            }))
+            .when_some(score_label, |d, lbl| {
+                d.child(div().text_xs().text_color(hexa(0xffffff, 0.65)).child(lbl))
+            })
             .child(div().text_xs().text_color(hexa(0xffffff, 0.55)).child(format!("{} {rated} · {} {rejected}", t("rated", "已评"), t("rejected", "拒绝"))))
             .child(
                 div()

@@ -562,6 +562,8 @@ pub struct AppState {
     pub ai_unavailable: HashSet<AiMaskKind>,
     /// Closed-eye results for this session, shown on the thumbnails.
     pub eyes: HashMap<ImageId, EyeReport>,
+    /// Per-image Assisted Culling quality scores (sharpness / exposure / doc / eyes).
+    pub cull_scores: HashMap<ImageId, aurora_engine::CullScore>,
     /// Images whose thumbnail the engine could not make.
     pub thumb_failed: HashSet<ImageId>,
     /// What this window has open.
@@ -706,6 +708,7 @@ impl AppState {
             open_error: None,
             speed: None,
             metadata_rev: 0,
+            cull_scores: HashMap::new(),
             slideshow: None,
             cull: None,
             prev_cursor: CursorTool::Select,
@@ -728,6 +731,43 @@ impl AppState {
 
     pub fn current_info(&self) -> Option<&ImageInfo> {
         self.library.current_info()
+    }
+
+    /// Runs `dust.onnx` on the current image and appends detected sensor dust
+    /// spots to `adj.spots` as a single undoable edit.
+    pub fn detect_dust_for_current(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.library.current else {
+            return;
+        };
+        let adj = self.adj().clone();
+        let thumb = match self.engine.thumbnail(id, &adj, 1280) {
+            Ok(img) => img,
+            Err(err) => {
+                self.notify(format!("{}: {err}", t("Dust detection failed", "灰尘检测失败")), cx);
+                return;
+            }
+        };
+        let conf = aurora_engine::dustdetect::min_confidence();
+        match aurora_engine::dustdetect::detect_dust(&thumb.pixels, thumb.width, thumb.height, conf) {
+            Ok(found) if found.is_empty() => {
+                self.notify(t("No sensor dust detected", "未检测到明显传感器灰尘"), cx);
+            }
+            Ok(found) => {
+                let count = found.len();
+                self.edit(t("AI Dust Detection", "AI 灰尘检测"), |a| {
+                    let mut next_id = a.spots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                    for mut sp in found {
+                        sp.id = next_id;
+                        next_id += 1;
+                        a.spots.push(sp);
+                    }
+                }, cx);
+                self.notify(format!("{} {count} {}", t("Detected", "检测到"), t("dust spots", "处灰尘")), cx);
+            }
+            Err(err) => {
+                self.notify(format!("{}: {err}", t("Dust model unavailable", "灰尘模型不可用")), cx);
+            }
+        }
     }
 
     /// Images passing the filter, in sort order.
@@ -1227,6 +1267,16 @@ impl AppState {
                 changed.push(id);
             }
         }
+        if changed.len() > 1 {
+            let gid = self.editor.next_undo_group();
+            for &id in &changed {
+                if let Some(edit) = self.editor.edits.get(&id)
+                    && let Some(idx) = edit.undo.len().checked_sub(1)
+                {
+                    self.editor.batch_undo_map.insert((id, idx), gid);
+                }
+            }
+        }
         self.after_commit_many_inner(changed, cx.as_deref_mut());
         self.preview_state.preview.before_dirty = true;
         if let Some(cx) = cx {
@@ -1340,9 +1390,39 @@ impl AppState {
         let Some(id) = self.library.current else { return };
         let Some(edit) = self.editor.edits.get_mut(&id) else { return };
         if let Some((label, prev)) = edit.undo.pop() {
+            let undo_idx = edit.undo.len();
             let now = std::mem::replace(&mut edit.adj, prev);
             edit.redo.push((label.clone(), now));
-            self.after_commit_inner(id, cx.as_deref_mut());
+            let redo_idx = edit.redo.len() - 1;
+            let mut committed = vec![id];
+            if let Some(gid) = self.editor.batch_undo_map.remove(&(id, undo_idx)) {
+                self.editor.batch_redo_map.insert((id, redo_idx), gid);
+                let peers: Vec<ImageId> = self
+                    .editor
+                    .batch_undo_map
+                    .iter()
+                    .filter(|(_, g)| **g == gid)
+                    .map(|((pid, _), _)| *pid)
+                    .collect();
+                for pid in peers {
+                    if let Some(pedit) = self.editor.edits.get(&pid)
+                        && let Some(top_idx) = pedit.undo.len().checked_sub(1)
+                        && self.editor.batch_undo_map.get(&(pid, top_idx)) == Some(&gid)
+                    {
+                        self.editor.batch_undo_map.remove(&(pid, top_idx));
+                        if let Some(pedit) = self.editor.edits.get_mut(&pid)
+                            && let Some((plabel, pprev)) = pedit.undo.pop()
+                        {
+                            let pnow = std::mem::replace(&mut pedit.adj, pprev);
+                            pedit.redo.push((plabel, pnow));
+                            let predo_idx = pedit.redo.len() - 1;
+                            self.editor.batch_redo_map.insert((pid, predo_idx), gid);
+                            committed.push(pid);
+                        }
+                    }
+                }
+            }
+            self.after_commit_many_inner(committed, cx.as_deref_mut());
             if let Some(cx) = cx {
                 self.request_render(RenderQuality::Final, cx);
                 self.notify(format!("{} {label}", t("Undo", "撤销")), cx);
@@ -1360,9 +1440,39 @@ impl AppState {
         let Some(id) = self.library.current else { return };
         let Some(edit) = self.editor.edits.get_mut(&id) else { return };
         if let Some((label, next)) = edit.redo.pop() {
+            let redo_idx = edit.redo.len();
             let now = std::mem::replace(&mut edit.adj, next);
             edit.undo.push((label.clone(), now));
-            self.after_commit_inner(id, cx.as_deref_mut());
+            let undo_idx = edit.undo.len() - 1;
+            let mut committed = vec![id];
+            if let Some(gid) = self.editor.batch_redo_map.remove(&(id, redo_idx)) {
+                self.editor.batch_undo_map.insert((id, undo_idx), gid);
+                let peers: Vec<ImageId> = self
+                    .editor
+                    .batch_redo_map
+                    .iter()
+                    .filter(|(_, g)| **g == gid)
+                    .map(|((pid, _), _)| *pid)
+                    .collect();
+                for pid in peers {
+                    if let Some(pedit) = self.editor.edits.get(&pid)
+                        && let Some(top_idx) = pedit.redo.len().checked_sub(1)
+                        && self.editor.batch_redo_map.get(&(pid, top_idx)) == Some(&gid)
+                    {
+                        self.editor.batch_redo_map.remove(&(pid, top_idx));
+                        if let Some(pedit) = self.editor.edits.get_mut(&pid)
+                            && let Some((plabel, pnext)) = pedit.redo.pop()
+                        {
+                            let pnow = std::mem::replace(&mut pedit.adj, pnext);
+                            pedit.undo.push((plabel, pnow));
+                            let pundo_idx = pedit.undo.len() - 1;
+                            self.editor.batch_undo_map.insert((pid, pundo_idx), gid);
+                            committed.push(pid);
+                        }
+                    }
+                }
+            }
+            self.after_commit_many_inner(committed, cx.as_deref_mut());
             if let Some(cx) = cx {
                 self.request_render(RenderQuality::Final, cx);
                 self.notify(format!("{} {label}", t("Redo", "重做")), cx);
@@ -1388,6 +1498,41 @@ impl AppState {
             }
         }, cx);
         self.notify(t("Adjustments applied to selection", "已将调整应用到所选图像"), cx);
+    }
+
+    /// LR-style direct Sync Settings: syncs `clip_groups` from the active image
+    /// directly onto all other selected images with grouped undo.
+    pub fn sync_adjustments(&mut self, cx: &mut Context<Self>) {
+        if self.library.selection.len() < 2 {
+            self.notify(t("Select at least two images to sync", "请至少选择两张图像进行同步"), cx);
+            return;
+        }
+        let groups: Vec<ClipGroup> = self.editor.clip_groups.iter().copied().collect();
+        if groups.is_empty() {
+            self.notify(t("Choose at least one tool to sync", "请至少选择一个要同步的工具"), cx);
+            return;
+        }
+        let src = self.adj().clone();
+        self.edit_selected(t("Sync adjustments", "同步调整"), move |a| {
+            for g in &groups {
+                g.copy(a, &src);
+            }
+        }, cx);
+        self.notify(t("Synced adjustments across selection", "已将调整同步到所选图像"), cx);
+    }
+
+    pub fn toggle_auto_sync(&mut self, cx: &mut Context<Self>) {
+        if self.library.selection.len() < 2 {
+            self.editor.auto_sync = false;
+            self.notify(t("Auto Sync requires multi-selection", "自动同步需要多选图像"), cx);
+            return;
+        }
+        self.editor.auto_sync = !self.editor.auto_sync;
+        if self.editor.auto_sync {
+            self.sync_adjustments(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Undoes or redoes until `undo_len` steps remain on the undo stack.

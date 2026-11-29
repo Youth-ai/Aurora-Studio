@@ -36,6 +36,13 @@ pub struct EditorState {
     pub clipboard: Option<AdjustmentSet>,
     /// Tools the adjustments clipboard copies and applies.
     pub clip_groups: BTreeSet<ClipGroup>,
+    /// When enabled, edits on the active image sync across multi-selection.
+    pub auto_sync: bool,
+    undo_group_seq: u64,
+    /// Maps `(image_id, undo_index)` -> shared batch `group_id` for grouped undo.
+    pub(crate) batch_undo_map: HashMap<(ImageId, usize), u64>,
+    /// Maps `(image_id, redo_index)` -> shared batch `group_id` for grouped redo.
+    pub(crate) batch_redo_map: HashMap<(ImageId, usize), u64>,
 }
 
 impl Default for EditorState {
@@ -48,11 +55,20 @@ impl Default for EditorState {
             spot_anchor: None,
             clipboard: None,
             clip_groups: ClipGroup::ALL.iter().copied().filter(|g| !g.is_composition()).collect(),
+            auto_sync: false,
+            undo_group_seq: 1,
+            batch_undo_map: HashMap::new(),
+            batch_redo_map: HashMap::new(),
         }
     }
 }
 
 impl EditorState {
+    pub(crate) fn next_undo_group(&mut self) -> u64 {
+        let id = self.undo_group_seq;
+        self.undo_group_seq += 1;
+        id
+    }
     /// The editor for a catalog whose edits are already loaded.
     pub fn with_edits(edits: HashMap<ImageId, Edit>) -> Self {
         Self { edits, ..Default::default() }

@@ -52,10 +52,11 @@ pub fn source_status(engine: &dyn ImageEngine, image: ImageId) -> Option<String>
     engine.source_status(image)
 }
 
-pub use aurora_engine::{DeghostMode, HdrOptions, PanoramaOptions, Projection};
+pub use aurora_engine::{DeghostLevel, DeghostMode, HdrOptions, PanoramaOptions, Projection};
 
 pub fn projection_label(projection: Projection) -> &'static str {
     match projection {
+        Projection::Auto => t("Auto", "自动"),
         Projection::Spherical => t("Spherical", "球面"),
         Projection::Cylindrical => t("Cylindrical", "圆柱"),
         Projection::Perspective => t("Perspective", "透视"),

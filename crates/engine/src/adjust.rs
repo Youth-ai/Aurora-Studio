@@ -43,6 +43,8 @@ pub struct AdjustmentSet {
     pub lens: LensCorrection,
     pub geometry: Geometry,
     pub spots: Vec<Spot>,
+    #[serde(default)]
+    pub dereflect: crate::dereflect::DereflectParams,
     /// Capture One Retouch Faces: one entry per `ZRETOUCHINGLAYER` row, each
     /// carrying its own masks. Empty for every image that has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -100,6 +102,7 @@ impl PartialEq for AdjustmentSet {
             && self.lens == other.lens
             && self.geometry == other.geometry
             && self.spots == other.spots
+            && self.dereflect == other.dereflect
             && self.retouch == other.retouch
             && self.layers == other.layers
             && self.nodes == other.nodes

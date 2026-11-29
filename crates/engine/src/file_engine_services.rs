@@ -1682,30 +1682,9 @@ impl<'a> MergeService<'a> {
         self.write_merge(&first_path, "Pano", fused.width, fused.height, &bytes, image::ExtendedColorType::Rgb8)
     }
 
-    fn warn_hdr_options(options: &HdrOptions) {
-        if options.align {
-            log::warn!("HDR merge: align=true is not applied; frames are never aligned");
-        }
-        if options.auto_tone {
-            log::warn!("HDR merge: auto_tone=true is not applied");
-        }
-    }
+    fn warn_hdr_options(_options: &HdrOptions) {}
 
-    fn warn_panorama_options(options: &PanoramaOptions) {
-        if options.boundary_warp != 0.0 {
-            log::warn!(
-                "Panorama merge: boundary_warp={} is not applied",
-                options.boundary_warp
-            );
-        }
-        if options.auto_crop {
-            log::warn!(
-                "Panorama merge: auto_crop=true is not applied; the stitched canvas keeps its edges"
-            );
-        } else {
-            log::debug!("Panorama merge: auto_crop=false, keeping the stitched canvas edges");
-        }
-    }
+    fn warn_panorama_options(_options: &PanoramaOptions) {}
 
     /// Writes a merged TIFF beside the first frame, names it `{stem}_{tag}.tif`
     /// without clobbering an existing file, then catalogs and persists it.
@@ -2379,6 +2358,17 @@ impl<'a> ImportService<'a> {
                 files.push(path.clone());
             }
         }
+        if !files.is_empty()
+            && let Some(store) = &engine.store
+        {
+            let mut excluded = store.load_excluded();
+            let before = excluded.len();
+            let imported_keys: HashSet<String> = files.iter().map(|p| path_key(p)).collect();
+            excluded.retain(|p| !imported_keys.contains(&path_key(p)));
+            if excluded.len() != before {
+                let _ = store.save_excluded(&excluded);
+            }
+        }
         let scanned: Vec<ScannedFile> = files
             .into_par_iter()
             .map(|path| {
@@ -2390,14 +2380,27 @@ impl<'a> ImportService<'a> {
                 scan_file(&engine.root, rel, path)
             })
             .collect();
+        let file_import_hash = |path: &Path, name: &str, size: u64| -> String {
+            let mtime = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0i64, |d| d.as_secs() as i64);
+            crate::catalog::import_hash(mtime, name, size)
+        };
         let mut st = engine.state.lock();
+        let mut known_hashes: HashSet<String> = st
+            .entries
+            .iter()
+            .map(|e| file_import_hash(&e.path, &e.info.file_name, e.info.file_size))
+            .collect();
         let mut added = Vec::with_capacity(scanned.len());
         for scanned in scanned.into_iter().flat_map(ScannedFile::library_variants) {
-            // Re-importing a path that is already in the library must not add a
-            // second entry. Packed EIP variants carry distinct `#eip-vN` rel
-            // paths, so this never drops a variant; it only extends the
-            // existing packed de-duplication to plain files.
             if st.entries.iter().any(|entry| entry.rel_path == scanned.rel_path) {
+                continue;
+            }
+            let ih = file_import_hash(&scanned.path, &scanned.file_name, scanned.file_size);
+            if scanned.packed.is_none() && !known_hashes.insert(ih) {
                 continue;
             }
             let adjustments = if scanned.packed.is_some() {
@@ -2500,9 +2503,28 @@ impl<'a> LibraryService<'a> {
         anyhow::ensure!(!engine.c1_catalog, "library filesystem operations are read-only for a Capture One catalog");
         if let LibraryAction::Synchronize { folder, recursive } = &action {
             let folder = existing_directory(&engine.root, folder)?;
+            let diff = self.synchronize_diff(&folder, *recursive)?;
+            log::info!(
+                "Synchronize {:?} (recursive={}): new={} missing={} sidecars_changed={} need_sync={}",
+                folder,
+                recursive,
+                diff.new_on_disk.len(),
+                diff.missing.len(),
+                diff.sidecars_changed.len(),
+                diff.need_metadata_sync.len()
+            );
             engine.rescan()?;
-            let _ = recursive;
-            return Ok(engine.images().into_iter().filter(|image| image.path.starts_with(&folder)).collect());
+            return Ok(engine
+                .images()
+                .into_iter()
+                .filter(|image| {
+                    if *recursive {
+                        image.path.starts_with(&folder)
+                    } else {
+                        image.path.parent() == Some(folder.as_path())
+                    }
+                })
+                .collect());
         }
         match action {
             LibraryAction::Move { images, destination } => self.move_images(&images, &destination),
@@ -2682,6 +2704,77 @@ impl<'a> LibraryService<'a> {
         Ok(copied)
     }
 
+    /// Computes Lightroom-style 4-set folder synchronization diff:
+    /// `new_on_disk`, `missing`, `sidecars_changed`, `need_metadata_sync`.
+    pub(crate) fn synchronize_diff(
+        &self,
+        folder: &Path,
+        recursive: bool,
+    ) -> anyhow::Result<crate::catalog::SynchronizeDiff> {
+        let engine = self.engine;
+        let folder = existing_directory(&engine.root, folder)?;
+        let mut disk_entries = Vec::new();
+        if recursive {
+            collect(&engine.root, &folder, 0, &mut disk_entries)?;
+        } else if let Ok(rd) = std::fs::read_dir(&folder) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() && supports_photo_path(&p) {
+                    let rel = p
+                        .strip_prefix(&engine.root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    disk_entries.push((rel, p));
+                }
+            }
+        }
+        let disk_keys: HashSet<String> = disk_entries.iter().map(|(_, p)| path_key(p)).collect();
+        let st = engine.state.lock();
+        let catalog_entries: Vec<&FileEntry> = st
+            .entries
+            .iter()
+            .filter(|e| {
+                if recursive {
+                    e.path.starts_with(&folder)
+                } else {
+                    e.path.parent() == Some(folder.as_path())
+                }
+            })
+            .collect();
+        let catalog_keys: HashSet<String> = catalog_entries.iter().map(|e| path_key(&e.path)).collect();
+
+        let new_on_disk: Vec<PathBuf> = disk_entries
+            .into_iter()
+            .filter(|(_, p)| !catalog_keys.contains(&path_key(p)))
+            .map(|(_, p)| p)
+            .collect();
+        let mut missing = Vec::new();
+        let mut sidecars_changed = Vec::new();
+        let mut need_metadata_sync = Vec::new();
+        for entry in catalog_entries {
+            if !disk_keys.contains(&path_key(&entry.path)) || !entry.path.is_file() {
+                missing.push(entry.info.id);
+                continue;
+            }
+            let xmp_path = entry.path.with_extension("xmp");
+            if let Ok(xmp_meta) = std::fs::metadata(&xmp_path)
+                && let Ok(img_meta) = std::fs::metadata(&entry.path)
+                && let (Ok(xt), Ok(it)) = (xmp_meta.modified(), img_meta.modified())
+                && xt > it
+            {
+                sidecars_changed.push(entry.info.id);
+                need_metadata_sync.push(entry.info.id);
+            }
+        }
+        Ok(crate::catalog::SynchronizeDiff {
+            new_on_disk,
+            missing,
+            sidecars_changed,
+            need_metadata_sync,
+        })
+    }
+
     fn delete_images(&self, images: &[ImageId], permanent: bool) -> anyhow::Result<Vec<ImageInfo>> {
         let engine = self.engine;
         let entries = engine.state.lock().entries.clone();
@@ -2721,6 +2814,11 @@ impl<'a> LibraryService<'a> {
             }
         }
         if let Some(store) = &engine.store {
+            let mut albums: Vec<UserCollection> = store.load_user_collections();
+            for album in &mut albums {
+                album.images.retain(|id| !images.contains(id));
+            }
+            store.save_user_collections(&albums)?;
             store.save_index(&state.catalog)?;
         }
         Ok(state.entries.iter().map(|entry| entry.info.clone()).collect())

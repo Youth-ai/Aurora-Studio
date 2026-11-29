@@ -873,13 +873,19 @@ mod tests {
     #[test]
     fn start_export_rejects_an_unimplemented_format_before_queueing() {
         let engine = MockEngine::new();
+        let Some(unsupported) = crate::output::ExportFormat::ALL
+            .into_iter()
+            .find(|f| !f.is_supported())
+        else {
+            return;
+        };
         let mut recipe = crate::output::ProcessRecipe::default();
-        recipe.format = crate::output::ExportFormat::JpegXl;
+        recipe.format = unsupported;
         let job = ExportJob { job_id: 9001, image: engine.images()[0].id, recipe };
 
         let err = engine.start_export(job).unwrap_err();
 
-        assert!(err.to_string().contains("JPEG XL"), "{err}");
+        assert!(err.to_string().contains(unsupported.label()), "{err}");
         assert!(engine.state.lock().jobs.is_empty(), "the job was queued anyway");
     }
 

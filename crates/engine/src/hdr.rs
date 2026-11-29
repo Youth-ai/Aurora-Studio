@@ -12,8 +12,8 @@
 use anyhow::{bail, Result};
 use rayon::prelude::*;
 
-use crate::mock::process::linear_to_srgb;
-use crate::{DeghostMode, Exif, HdrOptions, Source};
+use crate::mock::process::{linear_to_srgb, Plane};
+use crate::{DeghostLevel, DeghostMode, Exif, HdrOptions, Source};
 
 /// Width of the well-exposedness bell, in linear light.
 const SIGMA: f32 = 0.2;
@@ -74,10 +74,11 @@ pub fn fuse_with_options(
     if frames.len() == 1 && stops.len() == 1 {
         let first = frames[0];
         let (width, height) = first.size();
-        return Ok(FusedFrame { width, height, rgb: first.levels[0].data.clone() });
-    }
-    if options.deghost == DeghostMode::Off {
-        return fuse_with(frames, stops, false);
+        let mut fused = FusedFrame { width, height, rgb: first.levels[0].data.clone() };
+        if options.auto_tone {
+            crate::auto_sdr::apply_auto_sdr(&mut fused);
+        }
+        return Ok(fused);
     }
     let Some(first) = frames.first() else {
         bail!("HDR merge needs at least one frame");
@@ -90,6 +91,7 @@ pub fn fuse_with_options(
         let (w, h) = frames.iter().find(|f| f.size() != (width, height)).unwrap().size();
         bail!("HDR merge frames must share one size: {width}x{height} vs {w}x{h}");
     }
+
     let middle = middle_exposure(stops);
     let reference = match options.deghost {
         DeghostMode::Manual => {
@@ -99,35 +101,261 @@ pub fn fuse_with_options(
     };
     let reference_stops = stops[reference];
     let gains: Vec<f32> = stops.iter().map(|s| 2f32.powf(reference_stops - s)).collect();
-    let planes: Vec<&crate::mock::process::Plane> = frames.iter().map(|f| &f.levels[0]).collect();
-    let reference_pixel = &planes[reference].data;
+
+    // 1) Optional hand-held frame alignment against `reference`.
+    let aligned_owned: Vec<Option<Vec<[f32; 3]>>> = if options.align {
+        align_frames_to_reference(frames, &gains, reference)
+    } else {
+        (0..frames.len()).map(|_| None).collect()
+    };
+    let aligned_data: Vec<&[[f32; 3]]> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| aligned_owned[i].as_deref().unwrap_or(f.levels[0].data.as_slice()))
+        .collect();
+
+    // 2) LR-style multi-stage deghosting mask (variance -> seeds -> expand -> soften).
+    let effective_level = if options.deghost == DeghostMode::Off {
+        DeghostLevel::Off
+    } else {
+        options.deghost_level
+    };
+    let deghost_alpha = compute_deghost_mask(&aligned_data, &gains, width, height, effective_level);
+
+    let reference_pixel = aligned_data[reference];
     let reference_gain = gains[reference];
-    let deghost = options.deghost != DeghostMode::Off;
+    let planes: Vec<&Plane> = frames.iter().map(|f| &f.levels[0]).collect();
     let rgb: Vec<[f32; 3]> = (0..(width as usize) * (height as usize))
         .into_par_iter()
         .map(|i| {
             let (x, y) = (i as u32 % width, i as u32 / width);
-            if deghost && pixel_moves(&planes, &gains, i) {
-                return reference_pixel[i].map(|v| (v * reference_gain).clamp(0.0, 1.0));
-            }
             let mut acc = [0.0f32; 3];
             let mut sum = 0.0f32;
-            for (plane, &gain) in planes.iter().zip(&gains) {
-                let pixel = plane.data[i];
-                let weight = weight(plane, x, y);
+            for ((plane, data), &gain) in planes.iter().zip(&aligned_data).zip(&gains) {
+                let pixel = data[i];
+                let w = weight(plane, x, y);
                 for k in 0..3 {
-                    acc[k] += pixel[k].clamp(0.0, 1.0) * gain * weight;
+                    acc[k] += pixel[k].max(0.0) * gain * w;
                 }
-                sum += weight;
+                sum += w;
             }
-            if sum > 0.0 {
-                acc.map(|v| (v / sum).clamp(0.0, 1.0))
+            let blended = if sum > 0.0 {
+                acc.map(|v| v / sum)
             } else {
                 [0.0; 3]
+            };
+            let alpha = deghost_alpha.as_ref().map_or(0.0, |m| m[i]);
+            let out = if alpha > 0.0 {
+                let ref_px = reference_pixel[i].map(|v| (v.max(0.0) * reference_gain));
+                [
+                    blended[0] * (1.0 - alpha) + ref_px[0] * alpha,
+                    blended[1] * (1.0 - alpha) + ref_px[1] * alpha,
+                    blended[2] * (1.0 - alpha) + ref_px[2] * alpha,
+                ]
+            } else {
+                blended
+            };
+            if options.auto_tone {
+                out
+            } else {
+                out.map(|v| v.clamp(0.0, 1.0))
             }
         })
         .collect();
-    Ok(FusedFrame { width, height, rgb })
+    let mut fused = FusedFrame { width, height, rgb };
+    if options.auto_tone {
+        crate::auto_sdr::apply_auto_sdr(&mut fused);
+    }
+    Ok(fused)
+}
+
+fn align_frames_to_reference(
+    frames: &[&Source],
+    gains: &[f32],
+    reference: usize,
+) -> Vec<Option<Vec<[f32; 3]>>> {
+    let ref_plane = &frames[reference].levels[0];
+    let ref_gain = gains[reference];
+    let (w, h) = (ref_plane.width as usize, ref_plane.height as usize);
+    if w < 16 || h < 16 {
+        return (0..frames.len()).map(|_| None).collect();
+    }
+    let scale = (w.max(h) as f32 / 256.0).max(1.0);
+    let sw = ((w as f32 / scale).round() as usize).max(8);
+    let sh = ((h as f32 / scale).round() as usize).max(8);
+    let downsample_luma = |plane: &Plane, gain: f32| -> Vec<f32> {
+        let mut out = vec![0.0f32; sw * sh];
+        for y in 0..sh {
+            let sy = ((y as f32 + 0.5) * h as f32 / sh as f32).min((h - 1) as f32) as usize;
+            for x in 0..sw {
+                let sx = ((x as f32 + 0.5) * w as f32 / sw as f32).min((w - 1) as f32) as usize;
+                let v = (luma(plane.data[sy * w + sx]) * gain).clamp(0.0, 1.0);
+                out[y * sw + x] = v.powf(0.45);
+            }
+        }
+        out
+    };
+    let ref_small = downsample_luma(ref_plane, ref_gain);
+    let max_dx = ((sw as f32 * 0.08).round() as isize).clamp(2, 16);
+    let max_dy = ((sh as f32 * 0.08).round() as isize).clamp(2, 16);
+
+    frames
+        .par_iter()
+        .enumerate()
+        .map(|(idx, src)| {
+            if idx == reference {
+                return None;
+            }
+            let cur_plane = &src.levels[0];
+            let cur_small = downsample_luma(cur_plane, gains[idx]);
+            let mut best_shift = (0isize, 0isize);
+            let mut best_mad = f32::INFINITY;
+            for dy in -max_dy..=max_dy {
+                for dx in -max_dx..=max_dx {
+                    let mut sum = 0.0f32;
+                    let mut count = 0usize;
+                    let y0 = 1isize.max(1 - dy);
+                    let y1 = (sh as isize - 1).min(sh as isize - 1 - dy);
+                    let x0 = 1isize.max(1 - dx);
+                    let x1 = (sw as isize - 1).min(sw as isize - 1 - dx);
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let a = ref_small[(y as usize) * sw + (x as usize)];
+                            let b = cur_small[((y + dy) as usize) * sw + ((x + dx) as usize)];
+                            sum += (a - b).abs();
+                            count += 1;
+                        }
+                    }
+                    if count > 0 {
+                        let mad = sum / count as f32;
+                        if mad < best_mad {
+                            best_mad = mad;
+                            best_shift = (dx, dy);
+                        }
+                    }
+                }
+            }
+            let full_dx = (best_shift.0 as f32 * scale).round() as isize;
+            let full_dy = (best_shift.1 as f32 * scale).round() as isize;
+            if full_dx == 0 && full_dy == 0 {
+                return None;
+            }
+            let mut shifted = vec![[0.0f32; 3]; w * h];
+            for y in 0..h {
+                let sy = (y as isize + full_dy).clamp(0, h as isize - 1) as usize;
+                for x in 0..w {
+                    let sx = (x as isize + full_dx).clamp(0, w as isize - 1) as usize;
+                    shifted[y * w + x] = cur_plane.data[sy * w + sx];
+                }
+            }
+            Some(shifted)
+        })
+        .collect()
+}
+
+/// LR 12-stage-style deghosting mask: gamma-encoded stack variance ->
+/// seed threshold -> weak-threshold region expansion -> softened blend mask.
+fn compute_deghost_mask(
+    planes: &[&[[f32; 3]]],
+    gains: &[f32],
+    width: u32,
+    height: u32,
+    level: DeghostLevel,
+) -> Option<Vec<f32>> {
+    let strong_thresh = match level {
+        DeghostLevel::Off => return None,
+        DeghostLevel::Low => 0.14f32,
+        DeghostLevel::Medium => 0.085f32,
+        DeghostLevel::High => 0.048f32,
+    };
+    let weak_thresh = strong_thresh * 0.6;
+    let (w, h) = (width as usize, height as usize);
+    let len = w * h;
+    if len == 0 || planes.len() < 2 {
+        return None;
+    }
+
+    // 1. PrepSourcesForDeghost + ComputeStackVariance (max deviation from median in gamma 0.45 domain).
+    let dev: Vec<f32> = (0..len)
+        .into_par_iter()
+        .map(|i| {
+            let mut lumas: Vec<f32> = planes
+                .iter()
+                .zip(gains)
+                .map(|(p, &g)| (luma(p[i]) * g).clamp(0.0, 1.0).powf(0.45))
+                .collect();
+            lumas.sort_by(f32::total_cmp);
+            let mid = if lumas.len() % 2 == 1 {
+                lumas[lumas.len() / 2]
+            } else {
+                0.5 * (lumas[lumas.len() / 2 - 1] + lumas[lumas.len() / 2])
+            };
+            lumas.iter().map(|&v| (v - mid).abs()).fold(0.0f32, f32::max)
+        })
+        .collect();
+
+    // 2. ThresholdVariance -> strong seeds, then ExpandDeghostSeeds into weak domain.
+    let mut mask: Vec<u8> = dev.iter().map(|&d| u8::from(d > strong_thresh)).collect();
+    let mut next = mask.clone();
+    for _ in 0..2 {
+        for y in 0..h {
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            for x in 0..w {
+                let idx = y * w + x;
+                if mask[idx] == 1 || dev[idx] <= weak_thresh {
+                    next[idx] = mask[idx];
+                    continue;
+                }
+                let x0 = x.saturating_sub(1);
+                let x1 = (x + 1).min(w - 1);
+                let mut touched = false;
+                'nbr: for ny in y0..=y1 {
+                    for nx in x0..=x1 {
+                        if mask[ny * w + nx] == 1 {
+                            touched = true;
+                            break 'nbr;
+                        }
+                    }
+                }
+                next[idx] = u8::from(touched);
+            }
+        }
+        std::mem::swap(&mut mask, &mut next);
+    }
+
+    if !mask.contains(&1) {
+        return None;
+    }
+
+    // 3. SoftenDeghostEdges: 3x3 separable box blur for smooth transition.
+    let mut horiz = vec![0.0f32; len];
+    horiz.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let src = &mask[y * w..(y + 1) * w];
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut sum = 0.0f32;
+            for sx in x0..=x1 {
+                sum += src[sx] as f32;
+            }
+            row[x] = sum / (x1 - x0 + 1) as f32;
+        }
+    });
+    let mut soft = vec![0.0f32; len];
+    soft.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let cnt = (y1 - y0 + 1) as f32;
+        for x in 0..w {
+            let mut sum = 0.0f32;
+            for sy in y0..=y1 {
+                sum += horiz[sy * w + x];
+            }
+            row[x] = (sum / cnt).clamp(0.0, 1.0);
+        }
+    });
+    Some(soft)
 }
 
 /// True when one frame's exposure-normalised luminance is too far from the
@@ -382,7 +610,7 @@ mod tests {
         let off = fuse_with_options(
             &frames,
             &stops,
-            &HdrOptions { deghost: DeghostMode::Off, ..HdrOptions::default() },
+            &HdrOptions { deghost: DeghostMode::Off, auto_tone: false, ..HdrOptions::default() },
         )
         .unwrap();
         assert_eq!(legacy.rgb, off.rgb);
@@ -395,7 +623,7 @@ mod tests {
         let fused = fuse_with_options(
             &frames,
             &[-1.0, 0.0, 1.0],
-            &HdrOptions { deghost: DeghostMode::Auto, ..HdrOptions::default() },
+            &HdrOptions { deghost: DeghostMode::Auto, auto_tone: false, ..HdrOptions::default() },
         )
         .unwrap();
         let block = fused.rgb[8 * 16 + 8];
@@ -411,6 +639,7 @@ mod tests {
         let options = HdrOptions {
             deghost: DeghostMode::Manual,
             deghost_reference: Some(0),
+            auto_tone: false,
             ..HdrOptions::default()
         };
         let fused = fuse_with_options(&frames, &[-1.0, 0.0, 1.0], &options).unwrap();
@@ -423,7 +652,7 @@ mod tests {
         let auto = fuse_with_options(
             &frames,
             &[-1.0, 0.0, 1.0],
-            &HdrOptions { deghost: DeghostMode::Auto, ..HdrOptions::default() },
+            &HdrOptions { deghost: DeghostMode::Auto, auto_tone: false, ..HdrOptions::default() },
         )
         .unwrap();
         assert_eq!(fallback.rgb, auto.rgb);
@@ -436,7 +665,7 @@ mod tests {
             let fused = fuse_with_options(
                 &[&src],
                 &[0.0],
-                &HdrOptions { deghost: mode, ..HdrOptions::default() },
+                &HdrOptions { deghost: mode, auto_tone: false, ..HdrOptions::default() },
             )
             .unwrap();
             assert_eq!(fused.rgb, src.levels[0].data);
@@ -451,7 +680,25 @@ mod tests {
         let frames = [&dark, &middle, &bright];
         let stops = [-1.0, 0.0, 1.0];
         let legacy = fuse_with(&frames, &stops, false).unwrap();
-        let auto = fuse_with_options(&frames, &stops, &HdrOptions::default()).unwrap();
+        let auto = fuse_with_options(
+            &frames,
+            &stops,
+            &HdrOptions { auto_tone: false, ..HdrOptions::default() },
+        )
+        .unwrap();
         assert_eq!(legacy.rgb, auto.rgb);
+    }
+
+    #[test]
+    fn auto_tone_remaps_dynamic_range_cleanly() {
+        let (dark, middle, bright) = moving_bracket();
+        let frames = [&dark, &middle, &bright];
+        let toned = fuse_with_options(
+            &frames,
+            &[-1.0, 0.0, 1.0],
+            &HdrOptions { auto_tone: true, ..HdrOptions::default() },
+        )
+        .unwrap();
+        assert!(toned.rgb.iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }

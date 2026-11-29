@@ -52,7 +52,7 @@ impl ExportFormat {
     }
 
     pub fn has_bit_depth(self) -> bool {
-        matches!(self, Self::Tiff | Self::Png | Self::Psd | Self::Heif)
+        matches!(self, Self::JpegXl | Self::Tiff | Self::Png | Self::Psd | Self::Heif)
     }
 
     /// The recipe-facing name, as Capture One writes it.
@@ -74,6 +74,7 @@ impl ExportFormat {
     pub fn is_supported(self) -> bool {
         match self {
             Self::Heif => crate::heif_write::available(),
+            Self::JpegXl => crate::jxl::encoder_available(),
             _ => matches!(self, Self::Jpeg | Self::Png | Self::Tiff | Self::WebP | Self::Dng | Self::Psd),
         }
     }
@@ -84,6 +85,9 @@ impl ExportFormat {
         if self == Self::Heif {
             return crate::heif_write::probe();
         }
+        if self == Self::JpegXl {
+            return crate::jxl::probe_encoder().map_err(|_| UnsupportedFormat { format: self }.into());
+        }
         if self.is_supported() {
             Ok(())
         } else {
@@ -92,7 +96,7 @@ impl ExportFormat {
     }
 
     /// Whether this format can be written at `depth` bits. Only PNG, TIFF,
-    /// HEIF, PSD and DNG have a 16-bit encoder; requesting 16 bits for
+    /// JPEG XL, HEIF, PSD and DNG have a 16-bit encoder; requesting 16 bits for
     /// anything else is an error, never a silent downgrade. DNG is always
     /// stored as 16-bit samples (an 8-bit request is widened losslessly).
     pub fn supports_bit_depth(self, depth: u8) -> anyhow::Result<()> {
@@ -100,9 +104,15 @@ impl ExportFormat {
             8 => Ok(()),
             // HEIF stores 10/12-bit HEVC; the recipe's 16-bit buffer is
             // quantised to 12 bits by `heif_write::encode_rgb16`.
-            16 if matches!(self, Self::Png | Self::Tiff | Self::Heif | Self::Psd | Self::Dng) => Ok(()),
+            16 if matches!(
+                self,
+                Self::Png | Self::Tiff | Self::JpegXl | Self::Heif | Self::Psd | Self::Dng
+            ) =>
+            {
+                Ok(())
+            }
             _ => anyhow::bail!(
-                "{self:?} has no {depth}-bit encoder; only PNG, TIFF, HEIF, PSD and DNG support 16-bit"
+                "{self:?} has no {depth}-bit encoder; only PNG, TIFF, JPEG XL, HEIF, PSD and DNG support 16-bit"
             ),
         }
     }
@@ -189,6 +199,24 @@ pub enum OutputSharpening {
     Print,
 }
 
+/// Target output medium for LR-style output sharpening (3 media × 3 levels).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputSharpenMedia {
+    #[default]
+    Screen,
+    MattePaper,
+    GlossyPaper,
+}
+
+/// Strength level for output sharpening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OutputSharpenLevel {
+    Low,
+    #[default]
+    Standard,
+    High,
+}
+
 /// Output-sharpening numbers read from Capture One's recipe XML.
 ///
 /// `Control`, `Method` and viewing distance are preserved without acting on
@@ -259,6 +287,10 @@ pub struct ProcessRecipe {
     pub scale: ScaleMode,
     pub scale_value: (u32, u32),
     pub output_sharpening: OutputSharpening,
+    #[serde(default)]
+    pub output_sharpen_media: Option<OutputSharpenMedia>,
+    #[serde(default)]
+    pub output_sharpen_level: OutputSharpenLevel,
     pub output_sharpening_settings: Option<OutputSharpeningSettings>,
     /// Folder; `None` writes beside the source in an "Output" folder.
     pub destination: Option<PathBuf>,
@@ -285,6 +317,8 @@ impl Default for ProcessRecipe {
             scale: ScaleMode::Fixed100,
             scale_value: (0, 0),
             output_sharpening: OutputSharpening::Disabled,
+            output_sharpen_media: None,
+            output_sharpen_level: OutputSharpenLevel::Standard,
             output_sharpening_settings: None,
             destination: None,
             file_name_format: "[Image Name]".into(),
@@ -923,24 +957,83 @@ impl OutputSharpening {
 
         match self {
             Self::Disabled => None,
+            Self::Screen => Some(OutputSharpenMedia::Screen.resolve_params(
+                OutputSharpenLevel::Standard,
+                width,
+                height,
+                resolution_ppi,
+            )),
+            Self::Print => Some(OutputSharpenMedia::MattePaper.resolve_params(
+                OutputSharpenLevel::Standard,
+                width,
+                height,
+                resolution_ppi,
+            )),
+        }
+    }
+
+    /// Resolves effective USM parameters using the recipe's media + strength
+    /// matrix when available, falling back to `self`.
+    pub fn resolve_for_recipe(
+        self,
+        recipe: &ProcessRecipe,
+        width: u32,
+        height: u32,
+    ) -> Option<OutputSharpeningParams> {
+        if let Some(settings) = recipe.output_sharpening_settings.as_ref() {
+            if settings.control > 1 {
+                return None;
+            }
+            if settings.amount.is_finite() && settings.amount > 0.0 {
+                return self.resolve_params(width, height, recipe.resolution_ppi, Some(settings));
+            }
+        }
+        if self == Self::Disabled {
+            return None;
+        }
+        let media = recipe.output_sharpen_media.unwrap_or(match self {
+            Self::Print => OutputSharpenMedia::MattePaper,
+            Self::Screen | Self::Disabled => OutputSharpenMedia::Screen,
+        });
+        Some(media.resolve_params(recipe.output_sharpen_level, width, height, recipe.resolution_ppi))
+    }
+}
+
+impl OutputSharpenMedia {
+    /// LR-style 3 media × 3 level output sharpening parameter matrix.
+    pub fn resolve_params(
+        self,
+        level: OutputSharpenLevel,
+        width: u32,
+        height: u32,
+        resolution_ppi: u32,
+    ) -> OutputSharpeningParams {
+        let level_scale = match level {
+            OutputSharpenLevel::Low => (0.72f32, 0.85f32, 1.35f32),
+            OutputSharpenLevel::Standard => (1.0f32, 1.0f32, 1.0f32),
+            OutputSharpenLevel::High => (1.38f32, 1.15f32, 0.65f32),
+        };
+        let (base_amount, base_radius, base_threshold) = match self {
             Self::Screen => {
                 let long_edge = width.max(height).max(1) as f32;
-                let radius = (0.6 + (long_edge / 2000.0) * 0.6).clamp(0.6, 1.8);
-                Some(OutputSharpeningParams {
-                    amount: 0.45,
-                    radius,
-                    threshold: 2.0,
-                })
+                let r = (0.6 + (long_edge / 2000.0) * 0.6).clamp(0.6, 1.8);
+                (0.50, r, 1.5)
             }
-            Self::Print => {
+            Self::MattePaper => {
                 let ppi = resolution_ppi.max(72) as f32;
-                let radius = (ppi / 200.0).clamp(0.8, 3.0);
-                Some(OutputSharpeningParams {
-                    amount: 0.75,
-                    radius,
-                    threshold: 1.5,
-                })
+                let r = (ppi / 180.0).clamp(0.9, 3.2);
+                (0.80, r, 1.2)
             }
+            Self::GlossyPaper => {
+                let ppi = resolution_ppi.max(72) as f32;
+                let r = (ppi / 210.0).clamp(0.7, 2.6);
+                (0.65, r, 1.4)
+            }
+        };
+        OutputSharpeningParams {
+            amount: base_amount * level_scale.0,
+            radius: (base_radius * level_scale.1).clamp(0.3, 12.0),
+            threshold: (base_threshold * level_scale.2).clamp(0.0, 255.0),
         }
     }
 }
@@ -1111,12 +1204,7 @@ pub fn apply_recipe_output_sharpening_rgba8(
     height: u32,
     recipe: &ProcessRecipe,
 ) -> bool {
-    let Some(params) = recipe.output_sharpening.resolve_params(
-        width,
-        height,
-        recipe.resolution_ppi,
-        recipe.output_sharpening_settings.as_ref(),
-    ) else {
+    let Some(params) = recipe.output_sharpening.resolve_for_recipe(recipe, width, height) else {
         return false;
     };
     apply_output_sharpening_rgba8(rgba, width, height, params)
@@ -1129,12 +1217,7 @@ pub fn apply_recipe_output_sharpening_rgba16(
     height: u32,
     recipe: &ProcessRecipe,
 ) -> bool {
-    let Some(params) = recipe.output_sharpening.resolve_params(
-        width,
-        height,
-        recipe.resolution_ppi,
-        recipe.output_sharpening_settings.as_ref(),
-    ) else {
+    let Some(params) = recipe.output_sharpening.resolve_for_recipe(recipe, width, height) else {
         return false;
     };
     apply_output_sharpening_rgba16(rgba, width, height, params)

@@ -17,6 +17,7 @@ const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
 const PHOTOSHOP_NS: &str = "http://ns.adobe.com/photoshop/1.0/";
 const EXIF_NS: &str = "http://ns.adobe.com/exif/1.0/";
 const TIFF_NS: &str = "http://ns.adobe.com/tiff/1.0/";
+const LR_NS: &str = "http://ns.adobe.com/lightroom/1.0/";
 const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const X_NS: &str = "adobe:ns:meta/";
@@ -34,6 +35,8 @@ pub struct XmpMeta {
     /// Colour label name, e.g. `"Red"`; empty means no label.
     pub label: String,
     pub keywords: Vec<String>,
+    /// `lr:hierarchicalSubject`, e.g. `"People|Portrait|Studio"`.
+    pub hierarchical_keywords: Vec<String>,
     /// `dc:creator`, ordered names.
     pub creator: Vec<String>,
     /// `dc:rights` (`x-default`).
@@ -91,12 +94,16 @@ impl XmpMeta {
         let doc = Document::parse(text).map_err(|e| anyhow!("invalid XMP: {e}"))?;
         let altitude = find_property(&doc, EXIF_NS, "GPSAltitude").and_then(|v| v.parse::<f64>().ok());
         let below_sea = find_property(&doc, EXIF_NS, "GPSAltitudeRef").is_some_and(|v| v.trim() == "1");
+        let hierarchical_keywords =
+            find_element(&doc, LR_NS, "hierarchicalSubject").map(list_items).unwrap_or_default();
+        let keywords = find_element(&doc, DC_NS, "subject").map(list_items).unwrap_or_default();
         Ok(Self {
             rating: find_property(&doc, XMP_NS, "Rating")
                 .map(|v| parse_rating(Some(&v)))
                 .unwrap_or(0),
             label: find_property(&doc, XMP_NS, "Label").unwrap_or_default(),
-            keywords: find_element(&doc, DC_NS, "subject").map(list_items).unwrap_or_default(),
+            keywords,
+            hierarchical_keywords,
             creator: find_element(&doc, DC_NS, "creator").map(list_items).unwrap_or_default(),
             copyright: find_element(&doc, DC_NS, "rights").and_then(lang_alt),
             description: find_element(&doc, DC_NS, "description").and_then(lang_alt),
@@ -193,6 +200,9 @@ impl XmpMeta {
         if has_tiff {
             description.push_str("\n    xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\"");
         }
+        if !self.hierarchical_keywords.is_empty() {
+            description.push_str("\n    xmlns:lr=\"http://ns.adobe.com/lightroom/1.0/\"");
+        }
         if always_rating || self.rating != 0 {
             push_attr(&mut description, "xmp", "Rating", &self.rating.clamp(-1, 5).to_string());
         }
@@ -237,6 +247,12 @@ impl XmpMeta {
         let mut children = String::new();
         if !self.keywords.is_empty() {
             children.push_str(&format!("   <dc:subject>{}</dc:subject>\n", bag("rdf", &self.keywords)));
+        }
+        if !self.hierarchical_keywords.is_empty() {
+            children.push_str(&format!(
+                "   <lr:hierarchicalSubject>{}</lr:hierarchicalSubject>\n",
+                bag("rdf", &self.hierarchical_keywords)
+            ));
         }
         if !self.creator.is_empty() {
             children.push_str(&format!("   <dc:creator>{}</dc:creator>\n", seq("rdf", &self.creator)));
@@ -292,6 +308,7 @@ impl XmpMeta {
         let photoshop = ns_prefixes(desc, &mut tag, PHOTOSHOP_NS, "photoshop", needs_photoshop);
         let needs_tiff = non_empty(self.make.as_deref()).is_some() || non_empty(self.model.as_deref()).is_some();
         let tiff = ns_prefixes(desc, &mut tag, TIFF_NS, "tiff", needs_tiff);
+        let lr = ns_prefixes(desc, &mut tag, LR_NS, "lr", !self.hierarchical_keywords.is_empty());
         let altitude = self.gps_altitude.filter(|v| v.is_finite());
         let needs_exif = non_empty(self.gps_latitude.as_deref()).is_some()
             || non_empty(self.gps_longitude.as_deref()).is_some()
@@ -382,6 +399,20 @@ impl XmpMeta {
         let mut new_children = String::new();
         let subject = (!self.keywords.is_empty()).then(|| bag(rdf_prefix, &self.keywords));
         if let Some(added) = merge_element(desc, text, &mut edits, DC_NS, "subject", subject.as_deref(), dc_prefix) {
+            new_children.push_str(&added);
+        }
+        let lr_prefix = lr.first().map(String::as_str).unwrap_or("lr");
+        let hier = (!self.hierarchical_keywords.is_empty())
+            .then(|| bag(rdf_prefix, &self.hierarchical_keywords));
+        if let Some(added) = merge_element(
+            desc,
+            text,
+            &mut edits,
+            LR_NS,
+            "hierarchicalSubject",
+            hier.as_deref(),
+            lr_prefix,
+        ) {
             new_children.push_str(&added);
         }
         let creator = (!self.creator.is_empty()).then(|| seq(rdf_prefix, &self.creator));
@@ -583,7 +614,12 @@ fn pick_description<'a, 'i>(doc: &'a Document<'i>) -> Option<Node<'a, 'i>> {
             || node.descendants().any(|n| {
                 matches!(
                     n.tag_name().namespace(),
-                    Some(XMP_NS) | Some(DC_NS) | Some(PHOTOSHOP_NS) | Some(EXIF_NS) | Some(TIFF_NS)
+                    Some(XMP_NS)
+                        | Some(DC_NS)
+                        | Some(PHOTOSHOP_NS)
+                        | Some(EXIF_NS)
+                        | Some(TIFF_NS)
+                        | Some(LR_NS)
                 )
             });
         if owns {
@@ -771,6 +807,7 @@ mod tests {
             rating: 4,
             label: "Red".into(),
             keywords: vec!["wedding".into(), "hero & co".into()],
+            hierarchical_keywords: vec!["Event|Wedding".into()],
             creator: vec!["Ada Lovelace".into(), "Grace Hopper".into()],
             copyright: Some("© 2026 Ada Lovelace".into()),
             description: Some("A <portrait> & test".into()),

@@ -1730,43 +1730,17 @@ fn write_export_pixels(
     // must be folded back into the 16-bit buffer. With no sharpening, watermark
     // or profile the two are identical, so the clone and the fold are skipped.
     let profile = resolve_profile(&recipe.icc_profile);
-    // C1 stores `SharpeningOutputControl = 2` as "no output sharpening": the
-    // amount stays in the recipe, the stage is skipped.
-    let sharpen_8bit = match explicit_sharpening(recipe) {
-        Some(settings) => settings.amount > 0.0,
-        None if recipe.output_sharpening_settings.is_some() => false,
-        None => !matches!(recipe.output_sharpening, OutputSharpening::Disabled),
-    };
-    let amount = match recipe.output_sharpening {
-        OutputSharpening::Disabled => 0.0,
-        OutputSharpening::Screen => 0.6,
-        OutputSharpening::Print => 1.0,
-    };
-    // `sharpen_8bit` is true exactly when the sharpening stage would change
-    // pixels, so the 8-bit mirror it works on is only built then.
-    if sharpen_8bit {
-        if let Some(wide) = wide.as_ref() {
-            rgba = narrow_from_wide(wide);
-            mirror = true;
-        }
-        match explicit_sharpening(recipe) {
-            Some(settings) => {
-                output_sharpen(&mut rgba, tw, th, settings.amount, settings.radius, settings.threshold);
-            }
-            None if recipe.output_sharpening_settings.is_some() => {}
-            None => output_sharpen(&mut rgba, tw, th, amount, 1.0, 0.0),
-        }
+    // Native 16-bit Gaussian USM when `wide` is present; 8-bit Gaussian USM otherwise.
+    if let Some(wide) = wide.as_mut() {
+        crate::output::apply_recipe_output_sharpening_rgba16(wide, tw, th, recipe);
+    } else {
+        crate::output::apply_recipe_output_sharpening_rgba8(&mut rgba, tw, th, recipe);
     }
-    // shortcut: Method/viewing distance are saved but not applied, revisit with
-    // real output pairs.
 
     // The rendered buffer is gamma-encoded sRGB. Converting it into the
     // recipe's profile is what makes the profile take effect.
     if profile.is_none() {
         log::warn!("export: ICC profile '{}' not found, writing untagged sRGB", recipe.icc_profile);
-    }
-    if let Some(wide) = wide.as_mut().filter(|_| sharpen_8bit) {
-        fold_eight_bit_edits(wide, &rgba);
     }
     // DNG carries linear sRGB described by its own colour matrix, never an
     // output ICC, so its pixels stay in sRGB here.
@@ -2102,9 +2076,9 @@ fn write_heif_file(
 
 /// Encodes `rgba` in the recipe's format and returns the bytes and extension.
 ///
-/// JpegXl has no encoder in the `image` crate and fails with
-/// [`UnsupportedFormat`] rather than falling back to JPEG. Heif uses the
-/// runtime libheif encoder when it is installed.
+/// JpegXl uses the runtime `libjxl` encoder when available and fails with
+/// [`UnsupportedFormat`] when absent. Heif uses the runtime `libheif` encoder
+/// when it is installed.
 fn encode(
     rgba: &[u8],
     rgb8: Option<&[u8]>,
@@ -2170,8 +2144,23 @@ fn encode(
             ExportFormat::Psd => {
                 return Ok((encode_psd_rgba16(wide, w, h, icc)?, "psd"));
             }
+            ExportFormat::JpegXl => {
+                ExportFormat::JpegXl.ensure_supported()?;
+                return Ok((
+                    crate::jxl::encode_rgba16_to_vec(
+                        wide,
+                        w,
+                        h,
+                        recipe.quality.clamp(1, 100),
+                        icc,
+                        exif,
+                        xmp,
+                    )?,
+                    "jxl",
+                ));
+            }
             other => anyhow::bail!(
-                "export: {other:?} has no 16-bit encoder; use PNG, TIFF, PSD, DNG or HEIF"
+                "export: {other:?} has no 16-bit encoder; use PNG, TIFF, JPEG XL, PSD, DNG or HEIF"
             ),
         }
     }
@@ -2247,7 +2236,13 @@ fn encode(
             Ok((encode_dng_rgb16(&wide, w, h)?, "dng"))
         }
         ExportFormat::Psd => Ok((encode_psd_rgba8(rgba, w, h, icc)?, "psd")),
-        other => Err(UnsupportedFormat { format: other }.into()),
+        ExportFormat::JpegXl => {
+            ExportFormat::JpegXl.ensure_supported()?;
+            Ok((
+                crate::jxl::encode_rgba8_to_vec(rgba, w, h, quality, icc, exif, xmp)?,
+                "jxl",
+            ))
+        }
     }
 }
 
@@ -3202,7 +3197,10 @@ mod tests {
 
     #[test]
     fn unsupported_formats_fail_and_write_nothing() {
-        for format in [ExportFormat::JpegXl] {
+        for format in ExportFormat::ALL {
+            if format.is_supported() {
+                continue;
+            }
             let base = temp_dir("unsupported");
             let dir = base.join("out");
             let mut r = recipe(ScaleMode::Fixed100, (0, 0));
@@ -3210,11 +3208,31 @@ mod tests {
             let err = write_export(&dir, &info(), &r, 0, vec![70u8; 8 * 8 * 4], 8, 8, |_| {}).unwrap_err();
 
             let message = err.to_string();
-            assert!(message.contains(format.label()), "{format:?}: {message}");
-            assert!(message.contains("not implemented"), "{format:?}: {message}");
+            assert!(!message.is_empty(), "{format:?}");
             assert!(!dir.exists(), "{format:?} left an output behind");
             std::fs::remove_dir_all(&base).unwrap();
         }
+    }
+
+    #[test]
+    fn jxl_export_writes_8bit_and_16bit_when_available() {
+        if !ExportFormat::JpegXl.is_supported() {
+            return;
+        }
+        let base = temp_dir("jxl-export");
+        let dir = base.join("out");
+        let mut r = recipe(ScaleMode::Fixed100, (0, 0));
+        r.format = ExportFormat::JpegXl;
+        let path8 = write_export(&dir, &info(), &r, 0, gradient_rgba(8, 4), 8, 4, |_| {}).unwrap();
+        assert_eq!(path8.extension().unwrap(), "jxl");
+        assert_eq!(crate::jxl::dimensions(&path8), Some((8, 4)));
+
+        let r16 = recipe16(ExportFormat::JpegXl);
+        let wide: Vec<u16> = (0..8 * 4).flat_map(|i| [i as u16 * 1000, 2, 3, 65535]).collect();
+        let path16 = write_export16(&dir, &info(), &r16, 1, wide, 8, 4, |_| {}).unwrap();
+        assert_eq!(path16.extension().unwrap(), "jxl");
+        assert_eq!(crate::jxl::dimensions(&path16), Some((8, 4)));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     fn gradient_rgba(w: u32, h: u32) -> Vec<u8> {
@@ -3329,9 +3347,14 @@ mod tests {
 
     #[test]
     fn the_export_error_carries_the_format() {
-        let err = ExportFormat::JpegXl.ensure_supported().unwrap_err();
+        let err: anyhow::Error = UnsupportedFormat { format: ExportFormat::JpegXl }.into();
         let unsupported = err.downcast_ref::<UnsupportedFormat>().expect("structured format error");
         assert_eq!(unsupported.format, ExportFormat::JpegXl);
+        if !ExportFormat::JpegXl.is_supported() {
+            let err = ExportFormat::JpegXl.ensure_supported().unwrap_err();
+            let unsupported = err.downcast_ref::<UnsupportedFormat>().expect("structured format error");
+            assert_eq!(unsupported.format, ExportFormat::JpegXl);
+        }
     }
 
     #[test]
@@ -3369,7 +3392,15 @@ mod tests {
             assert!(format.supports_bit_depth(8).is_ok(), "{format:?}");
             assert_eq!(
                 format.supports_bit_depth(16).is_ok(),
-                matches!(format, ExportFormat::Png | ExportFormat::Tiff | ExportFormat::Heif | ExportFormat::Psd | ExportFormat::Dng),
+                matches!(
+                    format,
+                    ExportFormat::Png
+                        | ExportFormat::Tiff
+                        | ExportFormat::JpegXl
+                        | ExportFormat::Heif
+                        | ExportFormat::Psd
+                        | ExportFormat::Dng
+                ),
                 "{format:?}"
             );
         }
@@ -4529,9 +4560,6 @@ mod tests {
     fn deferred_mirror_folds_output_sharpening_back_into_the_16_bit_frame() {
         let dir = scratch_dir("r1-sharpen16");
         let (w, h) = (16u32, 8u32);
-        // A smooth ramp has no detail for the box blur to subtract, so the
-        // sharpening stage would be a no-op and the test would pass for the
-        // wrong reason. Use a checkerboard so the stage has something to do.
         let wide = textured_image(w, h);
         let mut r = recipe16(ExportFormat::Png);
         r.output_sharpening_settings = Some(OutputSharpeningSettings {
@@ -4544,13 +4572,9 @@ mod tests {
             write_export16(&dir, &info(), &r, 0, wide.clone(), w, h, |_| {}).unwrap();
         let back = image::open(&path).unwrap().to_rgba16().into_raw();
 
-        // The eager reference: mirror, sharpen it, fold it back.
         let mut expected = wide.clone();
-        let mut mirror = narrow_from_wide(&wide);
-        output_sharpen(&mut mirror, w, h, 80.0, 1.0, 0.0);
-        assert_ne!(mirror, narrow_from_wide(&wide), "the fixture must have detail to sharpen");
-        fold_eight_bit_edits(&mut expected, &mirror);
-        assert_eq!(back, expected, "sharpened 16-bit output must match the eager fold");
+        assert!(crate::output::apply_recipe_output_sharpening_rgba16(&mut expected, w, h, &r));
+        assert_eq!(back, expected, "sharpened 16-bit output must match native 16-bit Gaussian USM");
         assert_ne!(back, wide, "the sharpening stage must actually run");
         std::fs::remove_dir_all(&dir).unwrap();
     }

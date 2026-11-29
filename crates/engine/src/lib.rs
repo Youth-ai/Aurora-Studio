@@ -46,7 +46,9 @@ pub mod camera_params;
 mod ca_fix;
 mod batch;
 mod catalog;
+pub mod cleanup_score;
 mod closedeyes;
+pub mod dereflect;
 /// Stable pixel/compute contracts shared by CPU, CUDA and Metal adapters.
 pub mod contracts;
 /// Translation from the in-crate GPU runtime vocabulary to `contracts`.
@@ -77,6 +79,7 @@ mod exif;
 mod file_engine;
 pub mod param_contract;
 pub mod auto_exposure;
+pub mod auto_sdr;
 pub mod fcrv_index;
 mod filmcurve;
 pub mod face_parsing;
@@ -359,7 +362,9 @@ pub use c1_banding::BandingRange;
 pub use batch::*;
 pub use catalog::*;
 pub use exif::read_exif;
+pub use cleanup_score::*;
 pub use closedeyes::{any_eye_closed, detect_eyes, EyeBox, EyeReport};
+pub use dereflect::*;
 pub use engine::*;
 pub use file_engine::{
     supports_photo_path, FileEngine, ImportErrorKind, QueuedDocumentResult, QueuedSaveOutcome, QueuedSaveSummary,

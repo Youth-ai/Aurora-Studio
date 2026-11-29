@@ -212,7 +212,8 @@ fn clipboard_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use
     let groups = s.editor.clip_groups.clone();
     let clip = s.editor.clipboard.clone();
     let source = clip.clone().unwrap_or_else(|| s.adj().clone());
-    let (st_all, st_none, st_copy, st_apply) = (state.clone(), state.clone(), state.clone(), state.clone());
+    let (st_all, st_none, st_copy, st_apply, st_sync) =
+        (state.clone(), state.clone(), state.clone(), state.clone(), state.clone());
     let n = s.library.selection.len();
     ToolPanel::new(state, "clipboard", t("Adjustments Clipboard", "调整剪贴板"))
         .badge(if clip.is_some() { t("Copied", "已拷贝") } else { t("Empty", "空") })
@@ -229,6 +230,13 @@ fn clipboard_panel(state: &Entity<AppState>, cx: &App) -> impl IntoElement + use
                         .icon(Icon::new(IconName::ClipboardPaste))
                         .label(format!("{} ({n})", t("Apply", "应用")))
                         .on_click(move |_, _, cx| st_apply.update(cx, |s, cx| s.apply_adjustments(cx))),
+                )
+                .child(
+                    Button::new("clip-sync")
+                        .xsmall()
+                        .outline()
+                        .label(t("Sync", "同步"))
+                        .on_click(move |_, _, cx| st_sync.update(cx, |s, cx| s.sync_adjustments(cx))),
                 )
                 .child(div().flex_1())
                 .child(Button::new("clip-all").xsmall().ghost().label(t("All", "全选")).on_click(move |_, _, cx| {
