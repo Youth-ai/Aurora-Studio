@@ -10,8 +10,8 @@
 //! [`Store::save_xmp`] or [`Store::save_metadata`]. Rating, label and keywords
 //! live in both places: `save_metadata` keeps them in step, and loading prefers
 //! the sidecar when somebody edited it after Portrait's last write. Adjustments
-//! never touch XMP. Every write is atomic (write `.tmp`, then rename) so a
-//! crash cannot leave a half-written file.
+//! never touch XMP. Every write is atomic (write `.tmp`, `sync_all`, then
+//! rename) so a crash cannot leave a half-written file.
 
 use std::fmt;
 use std::fs;
@@ -651,7 +651,11 @@ fn fnv1a_hex(value: &str) -> String {
 
 /// Publishes one complete file by renaming a same-directory temporary. Independent
 /// writers (including separate desktop instances) must never share a temporary.
-/// This guarantees atomic visibility, not power-loss durability or conflict merging.
+/// The bytes are flushed with `sync_all` before the rename and the parent
+/// directory is synced afterwards on Unix, so the published file survives a
+/// crash. Windows has no directory fsync through `std`; NTFS journaling makes
+/// the rename durable once the file itself is flushed. This guarantees atomic
+/// visibility and power-loss durability, not conflict merging.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::{ErrorKind, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -667,12 +671,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("creating a temporary beside {}", path.display())),
         }
     };
-    let written = file.write_all(bytes);
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    // Windows cannot rename an open file; close the handle before publishing.
     drop(file);
-    if let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) {
+    if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(StoreError::Io(e).into());
     }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Io(e).into());
+    }
+    // Best effort: the bytes are already published, so a failed directory sync
+    // weakens the crash guarantee but must not make the caller retry a write
+    // that actually succeeded. `sync_parent` is a no-op off Unix.
+    crate::output::sync_parent(&tmp);
     Ok(())
 }
 

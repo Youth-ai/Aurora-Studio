@@ -1,7 +1,8 @@
 //! XMP sidecars: the Portrait rating triplet plus IPTC, GPS and EXIF capture data.
 //!
 //! The sidecar is `<image stem>.xmp` next to the image. It is written only when
-//! a caller asks for it, atomically (`.tmp` then rename), and every property
+//! a caller asks for it, atomically and durably (`.tmp`, `sync_all`, then
+//! rename via `store::write_atomic`), and every property
 //! Portrait does not own is copied through byte for byte, so a Capture One or
 //! Lightroom packet keeps its `crs:`, `photoshop:` and `tiff:` data.
 
@@ -125,7 +126,9 @@ impl XmpMeta {
         })
     }
 
-    /// Writes the sidecar of `image`, merging into an existing packet.
+    /// Writes the sidecar of `image`, merging into an existing packet. The
+    /// bytes go through `store::write_atomic`, so the new packet is durable
+    /// before it becomes visible at the sidecar path.
     pub fn save(&self, image: &Path) -> Result<PathBuf> {
         let path = Self::sidecar_path(image);
         if in_c1_bundle(&path) {
