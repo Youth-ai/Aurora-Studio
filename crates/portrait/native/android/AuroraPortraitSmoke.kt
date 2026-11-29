@@ -34,18 +34,14 @@
  *   Little-endian: u32 count, then per stage {u32 kind, f32 a, f32 b,
  *   u32 lut_len, u32 lut_size} followed by lut_len LUT bytes.
  *
- *   The native parser (aurora_jni.cpp load_stage_stream / aurora_jni.c
- *   parse_stages) advances a 16-byte stride per record, while the serializer
- *   above writes a 20-byte header. For a SINGLE stage with lut_len == 0 the two
- *   agree exactly (24 bytes total) and every field lands where the parser reads
- *   it. Multi-stage or LUT-bearing streams would misalign by 4 bytes per
- *   record; this smoke therefore deliberately uses exactly one LUT-less stage
- *   so the exercised path is the one that actually matches.
- *
- *   (Separately, AuroraPortraitBridge.serializeStages uses java.io.
- *   DataOutputStream, which writes BIG-endian, while the native parser reads
- *   LITTLE-endian. That production serializer is out of scope for this shell
- *   and is not modified here; see the lane report.)
+ *   The record header is 20 bytes and the native parser
+ *   (aurora_jni.cpp load_stage_stream) advances exactly that stride. Earlier
+ *   revisions disagreed here — the Kotlin writer used java.io.DataOutputStream
+ *   (big-endian) while the parser read little-endian, and the parser advanced a
+ *   16-byte stride — so a multi-stage or LUT-bearing stream was misparsed. Both
+ *   sides now share the layout, and [AuroraPortraitSmoke] proves it at run time
+ *   through `nativeStageStreamProbe` with a multi-stage LUT-bearing stream
+ *   before it processes a frame.
  *
  * EVIDENCE LEVEL: build wiring plus call bridging only. Compiling, linking and
  * running require the Android NDK, the Rust staticlib (libaurora_portrait.a)
@@ -86,6 +82,8 @@ internal object AuroraCodes {
     const val BACKEND_NNRT = 4
 
     const val STAGE_BRIGHTNESS = 0
+    const val STAGE_LUT1D = 5
+    const val STAGE_LUT3D = 6
 }
 
 /**
@@ -154,7 +152,66 @@ class AuroraPortraitSession private constructor() {
         @JvmStatic external fun nativeAdpfUpdate(handle: Long, status: Int, headroom: Float)
         @JvmStatic external fun nativeAdpfReportWork(handle: Long, workNs: Long)
         @JvmStatic external fun nativeAdpfDestroy(handle: Long)
+
+        // ---- stage-stream ABI probe (Kotlin writer <-> native parser) ------
+        @JvmStatic external fun nativeStageStreamProbe(packed: ByteArray, out: LongArray): Int
+
+        // ---- Vulkan object-flow self-test (G02) ----------------------------
+        @JvmStatic external fun nativeVulkanSelfTest(
+            spirv: ByteArray?, localSizeX: Int, out: LongArray,
+        ): Int
+        @JvmStatic external fun nativeVulkanDeviceName(): String
     }
+}
+
+/**
+ * Mirror of `AuroraVulkanReceipt` in AuroraPortraitBridge.kt, under a smoke-only
+ * name so the two files never declare the same top-level symbol. Kept local so
+ * this shell compiles with no other project sources on the classpath; the
+ * numbers come from android_qnn_vulkan.rs and must match the bridge.
+ */
+internal object SmokeVulkanReceipt {
+    const val ABI = 1L
+    const val SLOTS = 14
+    const val SLOT_ABI = 0
+    const val SLOT_STATUS = 1
+    const val SLOT_STAGE = 2
+    const val SLOT_VK_RESULT = 3
+    const val SLOT_ARCHITECTURE = 4
+    const val SLOT_SUBGROUP_SIZE = 5
+    const val SLOT_MAX_WORKGROUP = 6
+    const val SLOT_MAX_SHARED_MEM = 7
+    const val SLOT_DISPATCH_COUNT = 8
+    const val SLOT_SUBMIT_OK = 9
+    const val SLOT_FENCE_SIGNALED = 10
+    const val SLOT_HW_ACQUIRES = 11
+    const val SLOT_HW_RELEASES = 12
+    const val SLOT_FLAGS = 13
+
+    const val FLAG_SHADER_MODULE = 1L shl 0
+    const val FLAG_PIPELINE_LAYOUT = 1L shl 1
+    const val FLAG_PIPELINE = 1L shl 2
+    const val FLAG_DESCRIPTOR_SET = 1L shl 4
+    const val FLAG_COMMAND_RECORDED = 1L shl 5
+    const val FLAG_SUBMITTED = 1L shl 6
+    const val FLAG_FENCE_WAITED = 1L shl 7
+
+    const val VK_SUCCESS = 0L
+
+    private const val REQUIRED_FLAGS = FLAG_SHADER_MODULE or FLAG_PIPELINE_LAYOUT or
+        FLAG_PIPELINE or FLAG_DESCRIPTOR_SET or FLAG_COMMAND_RECORDED or
+        FLAG_SUBMITTED or FLAG_FENCE_WAITED
+
+    /** `true` only when the receipt reports the full object flow and a fence. */
+    fun isComplete(receipt: LongArray): Boolean =
+        receipt.size >= SLOTS &&
+            receipt[SLOT_ABI] == ABI &&
+            receipt[SLOT_STATUS] == 0L &&
+            receipt[SLOT_VK_RESULT] == VK_SUCCESS &&
+            (receipt[SLOT_FLAGS] and REQUIRED_FLAGS) == REQUIRED_FLAGS &&
+            receipt[SLOT_DISPATCH_COUNT] > 0 &&
+            receipt[SLOT_SUBMIT_OK] > 0 &&
+            receipt[SLOT_FENCE_SIGNALED] > 0
 }
 
 // ---------------------------------------------------------------------------
@@ -264,8 +321,19 @@ object AuroraPortraitSmoke {
      *
      * @param width  synthetic RGBA width  (must be > 0)
      * @param height synthetic RGBA height (must be > 0)
+     * @param vulkanSpirv     compiled fused-pixel module for this device, or an
+     *                        empty array to report the Vulkan self-test as not
+     *                        run. A non-empty module must be a multiple of 4
+     *                        bytes.
+     * @param vulkanLocalSizeX that module's `localSizeX` (64 for the Adreno
+     *                        source, 32 for the wave32 source).
      */
-    fun runSmokeCheck(width: Int = 8, height: Int = 8): SmokeReport {
+    fun runSmokeCheck(
+        width: Int = 8,
+        height: Int = 8,
+        vulkanSpirv: ByteArray = ByteArray(0),
+        vulkanLocalSizeX: Int = 32,
+    ): SmokeReport {
         require(width > 0 && height > 0) { "synthetic frame must be non-empty" }
 
         val steps = mutableListOf<SmokeStep>()
@@ -312,6 +380,20 @@ object AuroraPortraitSmoke {
                 }
             }
             step("capabilities", capsOk, true, capsDetail)
+
+            // 2b) Stage-stream ABI: a multi-stage, LUT-bearing stream must be
+            //     decoded exactly as written. This is the check that the Kotlin
+            //     writer (little-endian, 20-byte record) and the native parser
+            //     agree; a byte-order or stride mismatch fails here instead of
+            //     silently corrupting a frame later.
+            val lut1d = ByteArray(768) { (it % 256).toByte() }
+            val abiStages = listOf(
+                SmokeStage(AuroraCodes.STAGE_BRIGHTNESS, 0.1f, 0f, null, 0),
+                SmokeStage(3 /* temperature */, 0.2f, -0.05f, null, 0),
+                SmokeStage(AuroraCodes.STAGE_LUT1D, 0f, 0f, lut1d, 0),
+            )
+            val (abiOk, abiDetail) = probeStageStream(packStageStream(abiStages), abiStages)
+            step("stage_stream.abi", abiOk, true, abiDetail)
 
             // 3) Declare backends. Only the CPU reference baseline is claimed
             //    available; hardware backends are declared unavailable because
@@ -368,6 +450,21 @@ object AuroraPortraitSmoke {
             step(
                 "process.image_alias", aliasCode == AuroraCodes.STATUS_OK, false,
                 "code=$aliasCode",
+            )
+
+            // 5c) Multi-stage process call: three stages including a LUT1D.
+            //     This is the case the old 16-byte-stride parser mis-read; it is
+            //     diagnostic because the CPU reference path is what must gate
+            //     the run.
+            val multiPacked = packStageStream(abiStages)
+            val multiDst = ByteArray(src.size)
+            val multiCode = AuroraPortraitSession.nativeProcessRgba8(
+                handle, width, height, multiPacked, src, multiDst,
+                AuroraCodes.MODE_AUTO_FALLBACK, 0L,
+            )
+            step(
+                "process.multi_stage", multiCode == AuroraCodes.STATUS_OK, false,
+                "code=$multiCode stages=${abiStages.size} bytes=${multiPacked.size}",
             )
 
             // 6) Receipt: prove the call actually consumed the frame.
@@ -446,6 +543,47 @@ object AuroraPortraitSmoke {
                     "maxThreadsPerGroup=${budgetOut[3]}",
             )
             notes += "statusName($processCode)=${AuroraPortraitSession.nativeStatusName(processCode)}"
+
+            // 9) Vulkan object flow (G02), diagnostic only.
+            //    The self-test needs a compiled SPIR-V module for this device;
+            //    this shell carries none, so it calls the entry point with the
+            //    caller-supplied module when there is one. Without a module the
+            //    native side reports stage 0 / VK_NOT_READY, which is recorded
+            //    truthfully and never counted as GPU execution.
+            val deviceName = try {
+                AuroraPortraitSession.nativeVulkanDeviceName()
+            } catch (t: Throwable) {
+                notes += "vulkanDeviceName failed: ${t.javaClass.simpleName}: ${t.message}"
+                ""
+            }
+            if (deviceName.isNotEmpty()) {
+                notes += "vulkan device: $deviceName"
+            }
+            val vulkanReceipt = LongArray(SmokeVulkanReceipt.SLOTS)
+            val vulkanCode = try {
+                AuroraPortraitSession.nativeVulkanSelfTest(
+                    vulkanSpirv, vulkanLocalSizeX, vulkanReceipt,
+                )
+            } catch (t: Throwable) {
+                notes += "vulkanSelfTest threw: ${t.javaClass.simpleName}: ${t.message}"
+                -1
+            }
+            val vulkanComplete = vulkanCode == AuroraCodes.STATUS_OK &&
+                SmokeVulkanReceipt.isComplete(vulkanReceipt)
+            step(
+                "vulkan.object_flow", vulkanComplete, false,
+                "code=$vulkanCode stage=${vulkanReceipt[SmokeVulkanReceipt.SLOT_STAGE]} " +
+                    "vkResult=${vulkanReceipt[SmokeVulkanReceipt.SLOT_VK_RESULT]} " +
+                    "flags=0x${vulkanReceipt[SmokeVulkanReceipt.SLOT_FLAGS].toString(16)} " +
+                    "dispatch=${vulkanReceipt[SmokeVulkanReceipt.SLOT_DISPATCH_COUNT]} " +
+                    "fence=${vulkanReceipt[SmokeVulkanReceipt.SLOT_FENCE_SIGNALED]}",
+            )
+            notes += if (vulkanComplete) {
+                "vulkan object flow completed; GPU pixel execution is still NOT claimed " +
+                    "(single-invocation self-test, no parity check)"
+            } else {
+                "vulkan object flow did not complete; no GPU execution is claimed"
+            }
         } catch (t: Throwable) {
             // Includes UnsatisfiedLinkError / ExceptionInInitializerError from a
             // failed System.loadLibrary. Report it; do not pretend it passed.
@@ -475,8 +613,13 @@ object AuroraPortraitSmoke {
     }
 
     /** Like [runSmokeCheck] but throws when the run did not pass. */
-    fun runOrThrow(width: Int = 8, height: Int = 8): SmokeReport {
-        val report = runSmokeCheck(width, height)
+    fun runOrThrow(
+        width: Int = 8,
+        height: Int = 8,
+        vulkanSpirv: ByteArray = ByteArray(0),
+        vulkanLocalSizeX: Int = 32,
+    ): SmokeReport {
+        val report = runSmokeCheck(width, height, vulkanSpirv, vulkanLocalSizeX)
         check(report.ok) { report.summary() }
         return report
     }
@@ -501,18 +644,93 @@ object AuroraPortraitSmoke {
     }
 
     /**
-     * Little-endian stage stream for exactly one LUT-less stage (24 bytes).
-     * Layout matches the native parser for the single-stage case:
-     *   [count][kind][a][b][lut_len=0][lut_size=0]
+     * Little-endian stage stream for one stage.
+     *
+     * The 20-byte record is the ABI: {u32 kind, f32 a, f32 b, u32 lut_len,
+     * u32 lut_size}, preceded by a u32 count. [packStageStream] builds the
+     * general form; this helper keeps the single-stage call sites readable.
      */
-    private fun packSingleStage(kind: Int, a: Float, b: Float): ByteArray {
-        val buf = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putInt(1)      // stage count
-        buf.putInt(kind)   // kind
-        buf.putFloat(a)    // a
-        buf.putFloat(b)    // b
-        buf.putInt(0)      // lut_len
-        buf.putInt(0)      // lut_size
-        return buf.array()
+    private fun packSingleStage(kind: Int, a: Float, b: Float): ByteArray =
+        packStageStream(listOf(SmokeStage(kind, a, b, null, 0)))
+
+    /**
+     * Little-endian stage stream for any number of stages, LUT bytes included.
+     * Written independently of AuroraPortraitBridge.serializeStages so the probe
+     * cross-checks two implementations, not one against itself.
+     */
+    private fun packStageStream(stages: List<SmokeStage>): ByteArray {
+        var size = 4
+        for (stage in stages) {
+            val lut = stage.lut
+            // Same contract as the production writer and the native parser: a
+            // LUT payload must be a multiple of 4 bytes.
+            require(lut == null || lut.size % 4 == 0) {
+                "stage LUT byte count ${lut?.size} must be a multiple of 4"
+            }
+            size += 20 + (lut?.size ?: 0)
+        }
+        val buffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+        buffer.putInt(stages.size)
+        for (stage in stages) {
+            buffer.putInt(stage.kind)
+            buffer.putFloat(stage.a)
+            buffer.putFloat(stage.b)
+            buffer.putInt(stage.lut?.size ?: 0)
+            buffer.putInt(stage.lutSize)
+            stage.lut?.let { buffer.put(it) }
+        }
+        return buffer.array()
+    }
+
+    /** Independent ABI check: the native parser must decode what we wrote. */
+    private fun probeStageStream(
+        packed: ByteArray,
+        expected: List<SmokeStage>,
+    ): Pair<Boolean, String> {
+        val out = LongArray(4 + expected.size * 4)
+        val code = try {
+            AuroraPortraitSession.nativeStageStreamProbe(packed, out)
+        } catch (t: Throwable) {
+            return false to "${t.javaClass.simpleName}: ${t.message}"
+        }
+        if (code != AuroraCodes.STATUS_OK) return false to "code=$code"
+        if (out[0].toInt() != AuroraCodes.STATUS_OK) return false to "status=${out[0]}"
+        if (out[3].toInt() != 20) return false to "native header=${out[3]} expected=20"
+        if (out[1].toInt() != expected.size) {
+            return false to "count=${out[1]} expected=${expected.size}"
+        }
+        var consumed = 4L
+        for (stage in expected) consumed += 20 + (stage.lut?.size ?: 0)
+        if (out[2] != consumed) return false to "consumed=${out[2]} expected=$consumed"
+        for (index in expected.indices) {
+            val base = 4 + index * 4
+            val want = expected[index]
+            val gotKind = out[base].toInt()
+            val gotA = Float.fromBits(out[base + 1].toInt())
+            val gotLutLen = out[base + 2].toInt()
+            val gotLutSize = out[base + 3].toInt()
+            if (gotKind != want.kind) {
+                return false to "stage[$index].kind=$gotKind expected=${want.kind}"
+            }
+            if (gotA != want.a) {
+                return false to "stage[$index].a=$gotA expected=${want.a}"
+            }
+            if (gotLutLen != (want.lut?.size ?: 0)) {
+                return false to "stage[$index].lutLen=$gotLutLen expected=${want.lut?.size ?: 0}"
+            }
+            if (gotLutSize != want.lutSize) {
+                return false to "stage[$index].lutSize=$gotLutSize expected=${want.lutSize}"
+            }
+        }
+        return true to "stages=${expected.size} consumed=$consumed header=20"
     }
 }
+
+/** Minimal stage description for the smoke stream, independent of the bridge. */
+internal data class SmokeStage(
+    val kind: Int,
+    val a: Float,
+    val b: Float,
+    val lut: ByteArray?,
+    val lutSize: Int,
+)

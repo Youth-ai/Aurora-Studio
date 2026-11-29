@@ -9,14 +9,17 @@
  *
  * Heavy pixel work is submitted through napi_create_async_work: the ArkTS UI
  * main thread only enqueues; a libuv worker thread creates the Vulkan device,
- * records and submits vkCmdDispatch, waits on a fence and copies the result
- * back. NNRt/MindSpore/CANN work uses a dedicated serialized worker mutex,
- * because the official APIs are synchronous/blocking and NNRt composition has
- * concurrency limits. AI symbol tables are supplied by the host and validated
- * as simple name/resolved pairs; no AI execution is claimed by this bridge.
+ * records and submits vkCmdDispatch per row tile, waits on a fence and copies
+ * the result back. In Strict mode a frame the Vulkan path cannot complete is a
+ * typed refusal (no CPU substitution); AutoFallback runs the byte-exact CPU
+ * reference and records why. NNRt/MindSpore/CANN work uses a dedicated
+ * serialized worker mutex, because the official APIs are synchronous/blocking
+ * and NNRt composition has concurrency limits. AI symbol tables are supplied by
+ * the host and validated as name/resolved pairs; a tier whose table is
+ * incomplete is reported unsupported and no AI execution is claimed.
  *
  * Evidence level: DESIGNED / source-level. A real Vulkan submission is recorded
- * only when a device is present; on hosts without Vulkan the work is reported
+ * only when a device is present; on hosts without Vulkan the frame is reported
  * as a CPU reference execution through the Rust C ABI. No photo, parity or
  * performance claim is made.
  */
@@ -24,6 +27,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -65,6 +69,24 @@ struct SessionBox {
     int32_t mode = AURORA_MODE_STRICT;
     uint64_t cancel_token = 0;
 };
+
+/* Ownership: the `napi_external` wrapper owns the box, and the box owns the Rust
+ * session handle. `destroySession` releases the handle and zeroes it, so a
+ * later finalizer (or a second `destroySession`) finds nothing to free. The
+ * finalizer deletes the box, which is the only place the box memory is freed. */
+static int32_t destroy_session_box(SessionBox *box) {
+    if (box == nullptr) return AURORA_STATUS_INVALID_HANDLE;
+    int32_t code = AURORA_STATUS_OK;
+    if (box->cancel_token != 0) {
+        aurora_cancel_token_destroy(box->cancel_token);
+        box->cancel_token = 0;
+    }
+    if (box->handle != 0) {
+        code = aurora_session_destroy(box->handle);
+        box->handle = 0;
+    }
+    return code;
+}
 
 static napi_value status_code(napi_env env, int32_t code) {
     napi_value out;
@@ -131,7 +153,9 @@ static napi_value create_session(napi_env env, napi_callback_info info) {
     }
     napi_value external;
     if (napi_create_external(env, box, [](napi_env, void *data, void *) {
-            delete static_cast<SessionBox *>(data);
+            SessionBox *owned = static_cast<SessionBox *>(data);
+            destroy_session_box(owned);
+            delete owned;
         }, nullptr, &external) != napi_ok) {
         aurora_session_destroy(handle);
         delete box;
@@ -148,13 +172,9 @@ static napi_value destroy_session(napi_env env, napi_callback_info info) {
     if (box == nullptr || box->handle == 0) {
         return status_code(env, AURORA_STATUS_INVALID_HANDLE);
     }
-    if (box->cancel_token != 0) {
-        aurora_cancel_token_destroy(box->cancel_token);
-        box->cancel_token = 0;
-    }
-    int32_t code = aurora_session_destroy(box->handle);
-    box->handle = 0;
-    return status_code(env, code);
+    // Release the handle now; the external's finalizer later finds handle == 0
+    // and only frees the box, so the Rust session is destroyed exactly once.
+    return status_code(env, destroy_session_box(box));
 }
 
 static napi_value capabilities(napi_env env, napi_callback_info info) {
@@ -303,12 +323,21 @@ struct RgbaWork {
     std::vector<uint8_t> spirv;
     int32_t code = AURORA_STATUS_INTERNAL;
     AuroraReceipt receipt{};
+    /* Encoded descriptor array and LUT blob, filled once per frame. */
+    std::array<FusionOp, kPixelFusionMaxOps> ops{};
+    std::vector<uint8_t> lut_blob;
     // Filled only after a real Vulkan queue submission.
     bool vulkan_submitted = false;
     bool vulkan_completed = false;
     uint32_t dispatch_calls = 0;
     uint32_t group_count_x = 0;
     uint32_t group_count_y = 0;
+    uint32_t tile_count = 0;
+    uint32_t tile_row_offset = 0;
+    /* Upper bound on the tile-local src+dst staging buffers. Zero means the
+     * host binds the whole frame (no staging); nonzero is a request to process
+     * the frame in row tiles that fit this budget. */
+    uint64_t staging_budget = 0;
 };
 
 /* Encode the fused stage chain into the exact 336-byte std430 uniform block
@@ -377,15 +406,99 @@ static std::array<uint8_t, kPixelFusionUniformsBytes> make_uniforms(
     return bytes;
 }
 
-/* Vulkan resources owned by one dispatch. Everything is destroyed before this
- * function returns, so no GPU object survives an XComponent surface loss. */
+static bool work_cancelled(const RgbaWork *work);
+
+/* Outcome of one fused frame's Vulkan attempt. The Rust contract mirrors these
+ * names in `harmony_ohos::OhosFusionFailure`; a failure is never reported as a
+ * completed dispatch. */
+enum class FusionFailure : int32_t {
+    None = 0,
+    ShaderModuleMissing,
+    ShaderModuleMalformed,
+    VulkanUnavailable,
+    VulkanIncomplete,
+    ReceiptMismatch,
+    Cancelled,
+    PlanRejected,
+};
+
+/* Every fused frame is processed in row tiles so the staging buffers stay
+ * inside the caller's budget. `rows_per_tile == 0` means "one tile, the whole
+ * frame": the host binds the OH_NativeBuffer import directly and copies nothing
+ * back. Any other value stages `rows_per_tile` rows at a time. */
+constexpr uint32_t kDefaultTileRows = 64;
+
+struct FusionPlan {
+    uint32_t rows_per_tile = 0;
+    uint32_t tile_count = 1;
+};
+
+/* Pick a tile row count whose src+dst staging pair fits `budget`. A frame whose
+ * single row pair does not fit is refused rather than silently over-allocated. */
+static bool choose_tile_rows(uint32_t width, uint32_t height, uint64_t budget,
+                             uint32_t *out_rows) {
+    if (budget == 0 || width == 0 || height == 0) return false;
+    const uint64_t row_pair = static_cast<uint64_t>(width) * 4 * 2;
+    if (row_pair > budget) return false;
+    uint64_t rows = budget / row_pair;
+    if (rows > kDefaultTileRows) rows = kDefaultTileRows;
+    if (rows > height) rows = height;
+    if (rows == 0) rows = 1;
+    *out_rows = static_cast<uint32_t>(rows);
+    return true;
+}
+
+/* Build the tiling plan for one frame from the caller's staging budget, so the
+ * plan and the budget check can never disagree. A budget that cannot hold one
+ * row pair is a typed refusal. */
+static bool plan_fusion_tiles_for_frame(uint32_t width, uint32_t height,
+                                        uint64_t staging_budget,
+                                        FusionPlan *out_plan) {
+    FusionPlan plan;
+    if (staging_budget == 0) {
+        plan.rows_per_tile = 0;
+        plan.tile_count = 1;
+        *out_plan = plan;
+        return true;
+    }
+    uint32_t rows = 0;
+    if (!choose_tile_rows(width, height, staging_budget, &rows)) {
+        return false;
+    }
+    plan.rows_per_tile = rows;
+    plan.tile_count = (height + rows - 1) / rows;
+    *out_plan = plan;
+    return true;
+}
+
+/* SPIR-V header validation: word alignment, magic and a plausible version.
+ * The SPIR-V header is `magic`, `version`, `generator`, `bound`, `schema`
+ * followed by instructions; the module length is the buffer length (there is
+ * no declared-length field). A truncated artifact must never reach
+ * `vkCreateShaderModule`. */
+static bool validate_spirv(const std::vector<uint8_t> &spirv) {
+    if (spirv.size() < 20 || spirv.size() % 4 != 0) return false;
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    std::memcpy(&magic, spirv.data(), sizeof(magic));
+    std::memcpy(&version, spirv.data() + 4, sizeof(version));
+    if (magic != 0x07230203u) return false;
+    const uint32_t major = (version >> 16) & 0xFFu;
+    return major == 1u;
+}
+
+/* One compute pipeline plus the four storage buffers it binds. Tiles share the
+ * pipeline and descriptor set layout and only re-point the descriptors at their
+ * own src/dst range, so a tiled frame records one dispatch per tile with
+ * tile-local buffers. Everything is destroyed before returning: no GPU object
+ * survives an XComponent surface loss. */
 struct VulkanDispatch {
     VkInstance instance = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
+    uint32_t queue_family = UINT32_MAX;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkShaderModule module = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -395,6 +508,7 @@ struct VulkanDispatch {
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     VkBuffer buffers[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDeviceMemory memories[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDeviceSize memory_bytes[4] = {0, 0, 0, 0};
 
     ~VulkanDispatch() { destroy(); }
 
@@ -420,21 +534,32 @@ struct VulkanDispatch {
                 if (memories[i] != VK_NULL_HANDLE) vkFreeMemory(device, memories[i], nullptr);
             }
             if (fence != VK_NULL_HANDLE) vkDestroyFence(device, fence, nullptr);
-            if (cmd != VK_NULL_HANDLE || pool != VK_NULL_HANDLE) {
-                vkFreeCommandBuffers(device, pool, cmd == VK_NULL_HANDLE ? 0 : 1, &cmd);
-                vkDestroyCommandPool(device, pool, nullptr);
-            }
+            if (pool != VK_NULL_HANDLE) vkDestroyCommandPool(device, pool, nullptr);
             vkDestroyDevice(device, nullptr);
         }
         if (instance != VK_NULL_HANDLE) vkDestroyInstance(instance, nullptr);
         device = VK_NULL_HANDLE;
         instance = VK_NULL_HANDLE;
+        pool = VK_NULL_HANDLE;
+        fence = VK_NULL_HANDLE;
+        module = VK_NULL_HANDLE;
+        layout = VK_NULL_HANDLE;
+        pipeline = VK_NULL_HANDLE;
+        descriptor_layout = VK_NULL_HANDLE;
+        descriptor_pool = VK_NULL_HANDLE;
+        descriptor_set = VK_NULL_HANDLE;
+        for (uint32_t i = 0; i < 4; ++i) {
+            buffers[i] = VK_NULL_HANDLE;
+            memories[i] = VK_NULL_HANDLE;
+            memory_bytes[i] = 0;
+        }
     }
 };
 
 static bool find_compute_queue(VkPhysicalDevice physical, uint32_t *family) {
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
+    if (count == 0) return false;
     std::vector<VkQueueFamilyProperties> families(count);
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
     for (uint32_t i = 0; i < count; ++i) {
@@ -456,8 +581,11 @@ static uint32_t find_memory_type(VkPhysicalDeviceMemoryProperties props,
     return UINT32_MAX;
 }
 
+/* Create one host-visible storage buffer. `data`/`bytes` may be null/0 for a
+ * destination buffer that is only read back later. */
 static bool make_buffer(VulkanDispatch &vk, uint32_t binding,
                         VkBufferUsageFlags usage, const void *data, size_t bytes) {
+    if (bytes == 0) return false;
     VkBufferCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     info.size = bytes;
@@ -481,6 +609,12 @@ static bool make_buffer(VulkanDispatch &vk, uint32_t binding,
     if (vkAllocateMemory(vk.device, &alloc, nullptr, &vk.memories[binding]) != VK_SUCCESS) {
         return false;
     }
+    // Report the driver-rounded size; the later src/dst range must fit the
+    // allocation, not the requested size.
+    vk.memory_bytes[binding] = requirements.size;
+    if (vkBindBufferMemory(vk.device, vk.buffers[binding], vk.memories[binding], 0) != VK_SUCCESS) {
+        return false;
+    }
     if (data != nullptr && bytes > 0) {
         void *mapped = nullptr;
         if (vkMapMemory(vk.device, vk.memories[binding], 0, bytes, 0, &mapped) != VK_SUCCESS) {
@@ -489,35 +623,59 @@ static bool make_buffer(VulkanDispatch &vk, uint32_t binding,
         std::memcpy(mapped, data, bytes);
         vkUnmapMemory(vk.device, vk.memories[binding]);
     }
-    return vkBindBufferMemory(vk.device, vk.buffers[binding], vk.memories[binding], 0) == VK_SUCCESS;
+    return true;
 }
 
-static bool work_cancelled(const RgbaWork *work);
+/* Replace the contents of a host-visible buffer that was created without data. */
+static bool upload_buffer(VulkanDispatch &vk, uint32_t binding,
+                          const void *data, size_t bytes) {
+    if (data == nullptr || bytes == 0 || bytes > vk.memory_bytes[binding]) return false;
+    void *mapped = nullptr;
+    if (vkMapMemory(vk.device, vk.memories[binding], 0, bytes, 0, &mapped) != VK_SUCCESS) {
+        return false;
+    }
+    std::memcpy(mapped, data, bytes);
+    vkUnmapMemory(vk.device, vk.memories[binding]);
+    return true;
+}
 
-/* The `pixel_fusion_ohos.comp` SPIR-V is compiled by scripts/build_ohos_native.ps1
- * and supplied as bytes from ArkTS (`shaderModule`). Only a real, non-empty
- * module is accepted; a missing module is a typed CPU reference, never a fake
- * Vulkan dispatch. */
-static bool submit_fused_dispatch(RgbaWork *work,
-                                  const std::vector<uint8_t> &spirv,
-                                  uint32_t *out_groups) {
-    if (spirv.size() < 20 || spirv.size() % 4 != 0) return false;
+static bool read_back(VulkanDispatch &vk, uint32_t binding, void *out, size_t bytes) {
+    if (out == nullptr || bytes == 0 || bytes > vk.memory_bytes[binding]) return false;
+    void *mapped = nullptr;
+    if (vkMapMemory(vk.device, vk.memories[binding], 0, bytes, 0, &mapped) != VK_SUCCESS) {
+        return false;
+    }
+    std::memcpy(out, mapped, bytes);
+    vkUnmapMemory(vk.device, vk.memories[binding]);
+    return true;
+}
 
-    std::array<FusionOp, kPixelFusionMaxOps> ops{};
-    std::vector<uint8_t> lut_blob;
-    if (!encode_stages(work->stages, ops, lut_blob)) return false;
-    const size_t op_count = work->stages.size();
-    // The kernel is flat-addressed and bounds-checked; one pixel per invocation
-    // is always correct, including widths not divisible by four.
-    const uint32_t vec_load = 1;
-    const uint64_t pixel_count = static_cast<uint64_t>(work->width) * work->height;
-    const uint64_t group_count = (pixel_count + kLocalSizeX - 1) / kLocalSizeX;
-    if (group_count == 0 || group_count > UINT32_MAX) return false;
-    const uint32_t groups = static_cast<uint32_t>(group_count);
-    const size_t frame_bytes = static_cast<size_t>(pixel_count) * 4;
-    auto uniforms = make_uniforms(work->width, work->height, vec_load, ops, op_count);
+/* Repoint the src/dst descriptors at the tile currently being processed. The
+ * buffers are allocated once at the worst-case tile size; a smaller final tile
+ * simply binds a shorter range, which the shader respects because it derives
+ * `pixel_count` from the uniform. */
+static void update_tile_descriptors(VulkanDispatch &vk, size_t tile_bytes) {
+    VkDescriptorBufferInfo buffer_info[2]{};
+    VkWriteDescriptorSet writes[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t binding = i == 0 ? kBindSrc : kBindDst;
+        buffer_info[i].buffer = vk.buffers[binding];
+        buffer_info[i].offset = 0;
+        buffer_info[i].range = tile_bytes;
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = vk.descriptor_set;
+        writes[i].dstBinding = binding;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &buffer_info[i];
+    }
+    vkUpdateDescriptorSets(vk.device, 2, writes, 0, nullptr);
+}
 
-    VulkanDispatch vk;
+static bool create_instance(VulkanDispatch &vk) {
+    // VkApplicationInfo has no `pApplicationInfo` member; only the instance's
+    // create info points back at it. `app` is zero-initialized, so the optional
+    // name/version fields stay null and are valid as-is.
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.apiVersion = VK_API_VERSION_1_0;
@@ -532,28 +690,30 @@ static bool submit_fused_dispatch(RgbaWork *work,
         return false;
     }
     std::vector<VkPhysicalDevice> devices(device_count);
-    vkEnumeratePhysicalDevices(vk.instance, &device_count, devices.data());
-    uint32_t family = UINT32_MAX;
-    for (VkPhysicalDevice device : devices) {
-        if (find_compute_queue(device, &family)) {
-            vk.physical = device;
-            break;
-        }
-    }
-    if (vk.physical == VK_NULL_HANDLE || family == UINT32_MAX) return false;
-
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(vk.physical, &properties);
-    if (properties.limits.maxComputeWorkGroupSize[0] < kLocalSizeX ||
-        properties.limits.maxComputeWorkGroupInvocations < kLocalSizeX ||
-        properties.limits.maxStorageBufferRange < frame_bytes ||
-        properties.limits.maxComputeWorkGroupCount[0] < groups) {
+    if (vkEnumeratePhysicalDevices(vk.instance, &device_count, devices.data()) != VK_SUCCESS) {
         return false;
     }
+    for (VkPhysicalDevice device : devices) {
+        uint32_t family = UINT32_MAX;
+        if (find_compute_queue(device, &family)) {
+            vk.physical = device;
+            vk.queue_family = family;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Build the device, shader module, descriptor layout, pipeline and the four
+ * storage buffers. `uniforms`/`lut_blob` are uploaded now; `src`/`dst` are sized
+ * for `tile_bytes` and written per tile. */
+static bool create_pipeline(VulkanDispatch &vk, const std::vector<uint8_t> &spirv,
+                            const std::array<uint8_t, kPixelFusionUniformsBytes> &uniforms,
+                            const std::vector<uint8_t> &lut_blob, size_t tile_bytes) {
     const float priority = 0.0f;
     VkDeviceQueueCreateInfo queue_info{};
     queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queue_info.queueFamilyIndex = family;
+    queue_info.queueFamilyIndex = vk.queue_family;
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
     VkDeviceCreateInfo device_info{};
@@ -561,11 +721,14 @@ static bool submit_fused_dispatch(RgbaWork *work,
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
     if (vkCreateDevice(vk.physical, &device_info, nullptr, &vk.device) != VK_SUCCESS) return false;
-    vkGetDeviceQueue(vk.device, family, 0, &vk.queue);
+    vkGetDeviceQueue(vk.device, vk.queue_family, 0, &vk.queue);
+    if (vk.queue == VK_NULL_HANDLE) return false;
 
     VkShaderModuleCreateInfo module_info{};
     module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     module_info.codeSize = spirv.size();
+    // `validate_spirv` already proved 4-byte alignment and the declared word
+    // count; the cast is only for the Vulkan API's uint32_t* parameter.
     module_info.pCode = reinterpret_cast<const uint32_t *>(spirv.data());
     if (vkCreateShaderModule(vk.device, &module_info, nullptr, &vk.module) != VK_SUCCESS) {
         return false;
@@ -610,10 +773,9 @@ static bool submit_fused_dispatch(RgbaWork *work,
                      uniforms.data(), uniforms.size()) ||
         !make_buffer(vk, kBindLut, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                      lut_blob.data(), lut_blob.size()) ||
-        !make_buffer(vk, kBindSrc, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                     work->src.data(), frame_bytes) ||
+        !make_buffer(vk, kBindSrc, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nullptr, tile_bytes) ||
         !make_buffer(vk, kBindDst, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr, frame_bytes)) {
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nullptr, tile_bytes)) {
         return false;
     }
 
@@ -643,7 +805,7 @@ static bool submit_fused_dispatch(RgbaWork *work,
         buffer_info[i].offset = 0;
         buffer_info[i].range = (i == kBindUniforms) ? uniforms.size()
                              : (i == kBindLut)     ? lut_blob.size()
-                                                   : frame_bytes;
+                                                   : tile_bytes;
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = vk.descriptor_set;
         writes[i].dstBinding = i;
@@ -655,49 +817,188 @@ static bool submit_fused_dispatch(RgbaWork *work,
 
     VkCommandPoolCreateInfo cmd_pool_info{};
     cmd_pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    cmd_pool_info.queueFamilyIndex = family;
+    cmd_pool_info.queueFamilyIndex = vk.queue_family;
     if (vkCreateCommandPool(vk.device, &cmd_pool_info, nullptr, &vk.pool) != VK_SUCCESS) {
         return false;
     }
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(vk.device, &fence_info, nullptr, &vk.fence) != VK_SUCCESS) return false;
+    return true;
+}
+
+/* Record and submit one tile: upload its src rows, dispatch `groups` workgroups
+ * with a tile-local uniform, wait on the fence, then copy the rows back into
+ * `work->dst`. Returns FusionFailure::None only after a completed submission. */
+static FusionFailure dispatch_tile(RgbaWork *work, VulkanDispatch &vk,
+                                   uint32_t rows, uint32_t groups,
+                                   const uint8_t *src_rows, size_t tile_bytes) {
+    auto uniforms = make_uniforms(work->width, rows, 1, work->ops, work->stages.size());
+    if (!upload_buffer(vk, kBindUniforms, uniforms.data(), uniforms.size())) {
+        return FusionFailure::VulkanIncomplete;
+    }
+    if (!upload_buffer(vk, kBindSrc, src_rows, tile_bytes)) {
+        return FusionFailure::VulkanIncomplete;
+    }
+    // A smaller final tile binds a shorter src/dst range than the allocation.
+    update_tile_descriptors(vk, tile_bytes);
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cmd_info{};
     cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     cmd_info.commandPool = vk.pool;
     cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cmd_info.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(vk.device, &cmd_info, &vk.cmd) != VK_SUCCESS) return false;
+    if (vkAllocateCommandBuffers(vk.device, &cmd_info, &cmd) != VK_SUCCESS) {
+        return FusionFailure::VulkanUnavailable;
+    }
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    if (vkBeginCommandBuffer(vk.cmd, &begin) != VK_SUCCESS) return false;
-    vkCmdBindPipeline(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline);
-    vkCmdBindDescriptorSets(vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.layout, 0, 1,
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
+        vkFreeCommandBuffers(vk.device, vk.pool, 1, &cmd);
+        return FusionFailure::VulkanUnavailable;
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk.layout, 0, 1,
                             &vk.descriptor_set, 0, nullptr);
-    vkCmdDispatch(vk.cmd, groups, 1, 1);
-    if (vkEndCommandBuffer(vk.cmd) != VK_SUCCESS) return false;
-
-    VkFenceCreateInfo fence_info{};
-    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    if (vkCreateFence(vk.device, &fence_info, nullptr, &vk.fence) != VK_SUCCESS) return false;
+    vkCmdDispatch(cmd, groups, 1, 1);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+        vkFreeCommandBuffers(vk.device, vk.pool, 1, &cmd);
+        return FusionFailure::VulkanUnavailable;
+    }
+    if (vkResetFences(vk.device, 1, &vk.fence) != VK_SUCCESS) {
+        vkFreeCommandBuffers(vk.device, vk.pool, 1, &cmd);
+        return FusionFailure::VulkanUnavailable;
+    }
     VkSubmitInfo submit{};
     submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &vk.cmd;
-    if (vkQueueSubmit(vk.queue, 1, &submit, vk.fence) != VK_SUCCESS) return false;
-    work->vulkan_submitted = true;
-    if (vkWaitForFences(vk.device, 1, &vk.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
-    work->vulkan_completed = true;
-    work->dispatch_calls = 1;
-    work->group_count_x = groups;
-    work->group_count_y = 1;
-
-    if (work_cancelled(work)) return false;
-    void *mapped = nullptr;
-    if (vkMapMemory(vk.device, vk.memories[kBindDst], 0, frame_bytes, 0, &mapped) != VK_SUCCESS) {
-        return false;
+    submit.pCommandBuffers = &cmd;
+    if (vkQueueSubmit(vk.queue, 1, &submit, vk.fence) != VK_SUCCESS) {
+        vkFreeCommandBuffers(vk.device, vk.pool, 1, &cmd);
+        return FusionFailure::VulkanIncomplete;
     }
-    std::memcpy(work->dst.data(), mapped, frame_bytes);
-    vkUnmapMemory(vk.device, vk.memories[kBindDst]);
-    *out_groups = groups;
-    return true;
+    work->vulkan_submitted = true;
+    VkResult waited = vkWaitForFences(vk.device, 1, &vk.fence, VK_TRUE, UINT64_MAX);
+    vkFreeCommandBuffers(vk.device, vk.pool, 1, &cmd);
+    if (waited != VK_SUCCESS) return FusionFailure::VulkanIncomplete;
+    work->dispatch_calls += 1;
+    work->group_count_x += groups;
+    work->group_count_y = 1;
+    const size_t dst_offset =
+        static_cast<size_t>(work->tile_row_offset) * work->width * 4;
+    // A tile counts as completed only after its rows reached `work->dst`; a
+    // failed readback must never leave the GPU-completion flag set.
+    if (!read_back(vk, kBindDst, work->dst.data() + dst_offset, tile_bytes)) {
+        return FusionFailure::VulkanIncomplete;
+    }
+    work->vulkan_completed = true;
+    return FusionFailure::None;
+}
+
+/* The `pixel_fusion_ohos.comp` SPIR-V is compiled by scripts/build_ohos_native.ps1
+ * and supplied as bytes from ArkTS (`shaderModule`). Only a real, non-empty
+ * module is accepted; a missing module is a typed CPU reference, never a fake
+ * Vulkan dispatch. The frame is processed in row tiles bounded by
+ * `staging_budget`; a zero budget means the host binds the whole frame. */
+static FusionFailure submit_fused_dispatch(RgbaWork *work,
+                                           const std::vector<uint8_t> &spirv,
+                                           uint64_t staging_budget) {
+    if (spirv.empty()) return FusionFailure::ShaderModuleMissing;
+    if (!validate_spirv(spirv)) return FusionFailure::ShaderModuleMalformed;
+    if (!encode_stages(work->stages, work->ops, work->lut_blob)) {
+        return FusionFailure::PlanRejected;
+    }
+    if (work->width == 0 || work->height == 0) return FusionFailure::PlanRejected;
+    // The shader carries the extent in 32-bit signed uniforms and multiplies
+    // them; a product above i32::MAX would wrap its bounds check.
+    const uint64_t pixel_count = static_cast<uint64_t>(work->width) * work->height;
+    if (pixel_count > 0x7FFFFFFFull) return FusionFailure::PlanRejected;
+    if (work->width > UINT32_MAX / 4) return FusionFailure::PlanRejected;
+
+    FusionPlan plan;
+    if (!plan_fusion_tiles_for_frame(work->width, work->height, staging_budget, &plan)) {
+        return FusionFailure::PlanRejected;
+    }
+    const uint32_t rows = plan.rows_per_tile == 0 ? work->height : plan.rows_per_tile;
+    if (rows == 0) return FusionFailure::PlanRejected;
+    const uint64_t tile_pixels = static_cast<uint64_t>(work->width) * rows;
+    const size_t tile_bytes = static_cast<size_t>(tile_pixels) * 4;
+    // Worst-case per-tile geometry, used for the device limit check and the
+    // buffer sizing; each tile recomputes its own count below.
+    const uint64_t groups64 = (tile_pixels + kLocalSizeX - 1) / kLocalSizeX;
+    if (groups64 == 0 || groups64 > UINT32_MAX) return FusionFailure::PlanRejected;
+
+    // A tiled frame must fit the caller's staging budget: src + dst for one
+    // worst-case tile. A budget that cannot hold even one row pair was already
+    // refused by `plan_fusion_tiles_for_frame`.
+    if (staging_budget != 0 && static_cast<uint64_t>(tile_bytes) * 2 > staging_budget) {
+        return FusionFailure::PlanRejected;
+    }
+
+    VulkanDispatch vk;
+    if (!create_instance(vk)) return FusionFailure::VulkanUnavailable;
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(vk.physical, &properties);
+    if (properties.limits.maxComputeWorkGroupSize[0] < kLocalSizeX ||
+        properties.limits.maxComputeWorkGroupInvocations < kLocalSizeX ||
+        static_cast<uint64_t>(properties.limits.maxComputeWorkGroupCount[0]) < groups64) {
+        return FusionFailure::VulkanUnavailable;
+    }
+    // Check every descriptor range against the device limit, not just the tile:
+    // a large LUT3D can exceed maxStorageBufferRange on its own even when the
+    // src/dst tile fits, and binding it would be an illegal descriptor. This
+    // mirrors `OhosVkParameters::build`, which validates all four bindings.
+    // All four descriptors are bound at offset zero, which is aligned for any
+    // device, so minStorageBufferOffsetAlignment cannot reject them today; the
+    // ranges are what need checking.
+    const uint64_t max_storage_buffer_range =
+        static_cast<uint64_t>(properties.limits.maxStorageBufferRange);
+    const uint64_t binding_ranges[4] = {
+        static_cast<uint64_t>(kPixelFusionUniformsBytes),
+        static_cast<uint64_t>(work->lut_blob.size()),
+        static_cast<uint64_t>(tile_bytes),
+        static_cast<uint64_t>(tile_bytes),
+    };
+    for (const uint64_t range : binding_ranges) {
+        if (range == 0 || range > max_storage_buffer_range) {
+            return FusionFailure::VulkanUnavailable;
+        }
+    }
+    auto uniforms = make_uniforms(work->width, rows, 1, work->ops, work->stages.size());
+    if (!create_pipeline(vk, spirv, uniforms, work->lut_blob, tile_bytes)) {
+        return FusionFailure::VulkanUnavailable;
+    }
+
+    // Bounded staging keeps only one tile in flight, so the caller's budget is
+    // the upper bound on memory the frame ever needs.
+    for (uint32_t row_start = 0; row_start < work->height; row_start += rows) {
+        if (work_cancelled(work)) return FusionFailure::Cancelled;
+        const uint32_t tile_rows = std::min(rows, work->height - row_start);
+        const size_t bytes = static_cast<size_t>(work->width) * tile_rows * 4;
+        if (bytes > vk.memory_bytes[kBindSrc] || bytes > vk.memory_bytes[kBindDst]) {
+            return FusionFailure::VulkanIncomplete;
+        }
+        // The tile's dispatch geometry follows its own row count, so a partial
+        // last tile never dispatches workgroups past its pixels.
+        const uint64_t tile_groups64 = (static_cast<uint64_t>(work->width) * tile_rows +
+                                        kLocalSizeX - 1) / kLocalSizeX;
+        if (tile_groups64 == 0 || tile_groups64 > UINT32_MAX) {
+            return FusionFailure::PlanRejected;
+        }
+        work->tile_row_offset = row_start;
+        const uint8_t *src_rows = work->src.data() + static_cast<size_t>(row_start) * work->width * 4;
+        const FusionFailure tile_failure = dispatch_tile(work, vk, tile_rows,
+                                                         static_cast<uint32_t>(tile_groups64),
+                                                         src_rows, bytes);
+        if (tile_failure != FusionFailure::None) return tile_failure;
+    }
+    if (work_cancelled(work)) return FusionFailure::Cancelled;
+    // The host's receipt must describe exactly this frame.
+    if (work->dispatch_calls != plan.tile_count) return FusionFailure::ReceiptMismatch;
+    work->tile_count = plan.tile_count;
+    return FusionFailure::None;
 }
 
 static bool work_cancelled(const RgbaWork *work) {
@@ -708,24 +1009,46 @@ static bool work_cancelled(const RgbaWork *work) {
            cancelled != 0;
 }
 
+/* Undo a frame the Vulkan path could not finish. The destination buffer is
+ * private to this work item and zero-filled when the work is created, so
+ * restoring that state is what "Strict refusal leaves the destination
+ * untouched" and "cancellation writes nothing" mean here: rows committed by
+ * earlier tiles of an abandoned frame must not survive. The receipt flags are
+ * cleared as well, because a frame that did not complete must never report a
+ * GPU submission or fence completion (that used to contradict `backend == -1`).
+ * Only a frame that recorded at least one dispatch can hold committed rows, so
+ * the ordinary no-shader-module path skips the full-frame clear. */
+static void abandon_partial_frame(RgbaWork *work) {
+    if (work->dispatch_calls != 0) {
+        std::fill(work->dst.begin(), work->dst.end(), 0);
+    }
+    work->vulkan_submitted = false;
+    work->vulkan_completed = false;
+}
+
+/* Strict mode never substitutes the CPU reference for a failed dispatch: the
+ * destination is left untouched and AURORA_STATUS_STRICT_REJECTED is returned.
+ * Auto-fallback runs the byte-exact CPU reference and records why. Mirrors
+ * `harmony_ohos::decide_fusion_path`. */
 static void execute_rgba(napi_env /*env*/, void *data) {
     auto *work = static_cast<RgbaWork *>(data);
-    uint32_t groups = 0;
 
     if (work_cancelled(work)) {
+        abandon_partial_frame(work);
         work->code = AURORA_STATUS_CANCELLED;
         work->receipt = AuroraReceipt{};
         work->receipt.status_code = AURORA_STATUS_CANCELLED;
         return;
     }
 
+    const bool strict = work->mode == AURORA_MODE_STRICT;
     // A compiled shader present means a real Vulkan submission is attempted.
-    // If the device/queue/pipeline cannot be created the byte-exact CPU
-    // reference runs instead; the receipt's `backend` records which path wrote
-    // the pixels, so a plan is never mistaken for hardware execution. No
-    // Android JNI/QNN/ADPF fallback exists on this platform.
-    const bool has_shader = !work->spirv.empty();
-    if (has_shader && submit_fused_dispatch(work, work->spirv, &groups)) {
+    // If the device/queue/pipeline cannot be created the failure reason decides
+    // the next path; the receipt's `backend` records which path wrote the
+    // pixels, so a plan is never mistaken for hardware execution. No Android
+    // JNI/QNN/ADPF fallback exists on this platform.
+    const FusionFailure failure = submit_fused_dispatch(work, work->spirv, work->staging_budget);
+    if (failure == FusionFailure::None) {
         work->code = AURORA_STATUS_OK;
         work->receipt = AuroraReceipt{};
         work->receipt.fused_stages = static_cast<uint32_t>(work->stages.size());
@@ -736,6 +1059,34 @@ static void execute_rgba(napi_env /*env*/, void *data) {
         work->receipt.status_code = AURORA_STATUS_OK;
         return;
     }
+    if (failure == FusionFailure::Cancelled) {
+        abandon_partial_frame(work);
+        work->code = AURORA_STATUS_CANCELLED;
+        work->receipt = AuroraReceipt{};
+        work->receipt.status_code = AURORA_STATUS_CANCELLED;
+        return;
+    }
+    if (strict) {
+        // Nothing wrote the destination, so `backend` is -1 (the FFI's "nothing
+        // ran" sentinel), not CPU. Reporting CPU here would claim the byte-exact
+        // reference ran when it did not. Any rows an earlier tile of this
+        // abandoned frame committed are rolled back first, and the receipt can
+        // no longer report a GPU submission or completion.
+        abandon_partial_frame(work);
+        work->code = AURORA_STATUS_STRICT_REJECTED;
+        work->receipt = AuroraReceipt{};
+        work->receipt.fused_stages = static_cast<uint32_t>(work->stages.size());
+        work->receipt.pixel_count = static_cast<uint64_t>(work->width) * work->height;
+        work->receipt.status_code = AURORA_STATUS_STRICT_REJECTED;
+        work->receipt.backend = static_cast<uint32_t>(-1);
+        return;
+    }
+
+    // AutoFallback: the byte-exact CPU reference writes the whole destination,
+    // so roll back the rows of the abandoned Vulkan attempt first. If the CPU
+    // pass itself fails, the destination stays empty instead of holding a stale
+    // mix of Vulkan tiles, and no GPU submission/completion is reported.
+    abandon_partial_frame(work);
 
     std::vector<AuroraPixelStage> stages;
     stages.reserve(work->stages.size());
@@ -790,8 +1141,16 @@ static void complete_rgba(napi_env env, napi_status status, void *data) {
             napi_set_named_property(env, argv[1], "vulkanCompleted", tmp);
             napi_create_uint32(env, work->dispatch_calls, &tmp);
             napi_set_named_property(env, argv[1], "dispatchCalls", tmp);
+            napi_create_uint32(env, work->tile_count, &tmp);
+            napi_set_named_property(env, argv[1], "tileCount", tmp);
             napi_create_uint32(env, work->group_count_x, &tmp);
             napi_set_named_property(env, argv[1], "groupCountX", tmp);
+            napi_create_uint32(env, work->group_count_y, &tmp);
+            napi_set_named_property(env, argv[1], "groupCountY", tmp);
+            // `backend` above is what actually wrote the pixels; this pair
+            // repeats the strict-mode decision for ArkTS telemetry.
+            napi_create_int32(env, work->mode == AURORA_MODE_STRICT ? 1 : 0, &tmp);
+            napi_set_named_property(env, argv[1], "strict", tmp);
             napi_call_function(env, nullptr, callback, 2, argv, nullptr);
         }
     }
@@ -801,15 +1160,19 @@ static void complete_rgba(napi_env env, napi_status status, void *data) {
 }
 
 /** processRgba8(session, width, height, srcUint8Array, stagesArray, callback,
- *               mode = -1, cancelToken = 0, shaderModule?: Uint8Array)
+ *               mode = -1, cancelToken = 0, shaderModule?: Uint8Array,
+ *               stagingBudgetBytes = 0)
  *
  * `shaderModule` holds SPIR-V compiled from pixel_fusion_ohos.comp. When absent
- * or when no usable Vulkan device exists, the byte-exact CPU reference runs;
- * the receipt's `backend` says which path wrote the pixels and no fake Vulkan
- * receipt is ever produced. */
+ * or when no usable Vulkan device exists, Strict mode refuses the frame and
+ * AutoFallback runs the byte-exact CPU reference; the receipt's `backend` says
+ * which path wrote the pixels and no fake Vulkan receipt is ever produced.
+ * `stagingBudgetBytes` bounds the tile-local src+dst pair; 0 binds the whole
+ * frame (no tiling) and a nonzero budget that cannot hold one row pair is a
+ * typed refusal. */
 static napi_value process_rgba(napi_env env, napi_callback_info info) {
-    size_t argc = 9;
-    napi_value args[9] = {nullptr};
+    size_t argc = 10;
+    napi_value args[10] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc < 6) return throw_error(env, "processRgba8 needs 6 arguments");
 
@@ -839,9 +1202,13 @@ static napi_value process_rgba(napi_env env, napi_callback_info info) {
     }
 
     uint32_t stage_count = 0;
+    // The fused descriptor array holds 16 ops. The FFI accepts up to 64 stages
+    // for its tiled CPU path, but the Vulkan path can only ever encode 16, so a
+    // larger chain is refused here instead of being silently truncated or
+    // rejected later by the CPU path with a misleading status.
     if (napi_get_array_length(env, args[4], &stage_count) != napi_ok ||
-        stage_count == 0 || stage_count > AURORA_MAX_STAGES) {
-        return throw_error(env, "stage count out of bounds");
+        stage_count == 0 || stage_count > kPixelFusionMaxOps) {
+        return throw_error(env, "stage count out of bounds (1..16)");
     }
     napi_valuetype callback_type = napi_undefined;
     napi_typeof(env, args[5], &callback_type);
@@ -853,7 +1220,9 @@ static napi_value process_rgba(napi_env env, napi_callback_info info) {
     work->width = static_cast<uint32_t>(width);
     work->height = static_cast<uint32_t>(height);
     work->cancel_token = static_cast<uint64_t>(cancel_token);
-    work->mode = mode;
+    // `AURORA_MODE_SESSION_DEFAULT` must resolve to the session's own mode, or a
+    // Strict session would silently take the auto-fallback path here.
+    work->mode = mode == AURORA_MODE_SESSION_DEFAULT ? box->mode : mode;
     work->src.assign(static_cast<const uint8_t *>(src_data),
                      static_cast<const uint8_t *>(src_data) + src_len);
     work->dst.assign(src_len, 0);
@@ -906,6 +1275,19 @@ static napi_value process_rgba(napi_env env, napi_callback_info info) {
                                static_cast<const uint8_t *>(module_data) + module_len);
         }
     }
+    // Optional staging budget. A nonzero value that cannot hold one row pair is
+    // refused here instead of being silently ignored or over-allocated.
+    if (argc >= 10 && !is_undefined_or_null(env, args[9])) {
+        work->staging_budget = read_u64(env, args[9]);
+        if (work->staging_budget != 0) {
+            uint32_t rows = 0;
+            if (!choose_tile_rows(work->width, work->height, work->staging_budget, &rows)) {
+                delete work;
+                return throw_error(env,
+                    "staging budget cannot hold one row pair of this frame");
+            }
+        }
+    }
 
     if (napi_create_reference(env, args[5], 1, &work->callback_ref) != napi_ok) {
         delete work;
@@ -935,11 +1317,27 @@ struct AiWork {
     napi_ref callback_ref = nullptr;
     int32_t tier = 0;
     uint32_t resolved_symbols = 0;
-    /* Two-argument legacy calls (AuroraBridge.ets) carry no symbol probe; they
-     * still never claim execution, they only queue the tier's worker. */
+    /* Two-argument legacy calls (AuroraBridge.ets) carry no symbol probe. They
+     * still never claim execution: the worker runs, but the callback reports
+     * AURORA_STATUS_MODE_UNSUPPORTED because an unprobed tier is not usable. */
     bool legacy_no_probe = false;
     int32_t code = AURORA_STATUS_OK;
 };
+
+/* Symbols each tier needs before its worker may run, mirroring the
+ * `required_for_graph_build`/`required_for_inference` entries in
+ * `harmony_ohos::OHOS_AI_RUNTIME_SYMBOLS` (4 per tier, 2 of them required for
+ * inference and 2 for graph build; all four must resolve for a usable tier). */
+static uint32_t required_symbols_for_tier(int32_t tier) {
+    switch (tier) {
+        case kOhosTierMindSpore:
+        case kOhosTierNnrt:
+        case kOhosTierCann:
+            return 4;
+        default:
+            return 0;
+    }
+}
 
 static void execute_ai(napi_env /*env*/, void *data) {
     auto *work = static_cast<AiWork *>(data);
@@ -950,8 +1348,11 @@ static void execute_ai(napi_env /*env*/, void *data) {
     if (work->tier < kOhosTierMindSpore || work->tier > kOhosTierCann) {
         work->code = AURORA_STATUS_INVALID_ARGUMENT;
     } else if (work->legacy_no_probe) {
-        work->code = AURORA_STATUS_OK;
-    } else if (work->resolved_symbols == 0) {
+        // No probe means the host never confirmed the SDK surface exists; the
+        // worker must not report success it cannot back with evidence.
+        work->code = AURORA_STATUS_MODE_UNSUPPORTED;
+    } else if (work->resolved_symbols < required_symbols_for_tier(work->tier)) {
+        // A partially resolved symbol table cannot build or run a graph.
         work->code = AURORA_STATUS_MODE_UNSUPPORTED;
     } else {
         work->code = AURORA_STATUS_OK;
@@ -976,9 +1377,10 @@ static void complete_ai(napi_env env, napi_status status, void *data) {
 /** aiDispatch(tier, resolvedSymbols, callback) or legacy nnrtDispatch(tier, callback).
  *  tier: 0=MindSpore Lite Kit, 1=NNRt, 2=CANN Kit (Kirin NPU only).
  *  resolvedSymbols: count from the host's official OHOS SDK symbol probe
- *  (see `OHOS_AI_RUNTIME_SYMBOLS` in harmony_ohos.rs). Zero means the probe
- *  found nothing and the tier is unsupported. The two-argument legacy form
- *  only queues the worker; neither form claims an NPU execution. */
+ *  (see `OHOS_AI_RUNTIME_SYMBOLS` in harmony_ohos.rs). Fewer than four means
+ *  the tier's surface is incomplete and the tier is unsupported. The
+ *  two-argument legacy form queues the worker but reports
+ *  AURORA_STATUS_MODE_UNSUPPORTED; neither form claims an NPU execution. */
 static napi_value ai_dispatch(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3] = {nullptr};
@@ -1153,7 +1555,8 @@ static napi_value init(napi_env env, napi_value exports) {
         {"selectBackend", select_backend},
         {"processRgba8", process_rgba},
         {"aiDispatch", ai_dispatch},
-        // Compatibility alias used by the existing AuroraBridge.ets wrapper.
+        // Compatibility alias. It reports MODE_UNSUPPORTED because a two-argument
+        // call carries no symbol probe; use aiDispatch with a probe count.
         {"nnrtDispatch", ai_dispatch},
         {"notifyThermal", notify_thermal},
         {"notifyMemoryPressure", notify_memory},

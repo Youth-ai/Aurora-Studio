@@ -8,15 +8,16 @@ use std::time::Instant;
 use crate::autotune::{AdapterProbeRecord, BackendTiming, CandidateSpec, ExecutionMode, VerificationStatus};
 use crate::compute_backend::{
     BufferId, ChainDispatchReceipt, ChainDispatchStep, ComputeBackend, ComputeError,
-    ComputeMemoryBudget, CpuComputeBackend, DeviceBufferHandle, DeviceResourceOwner,
-    ExecutionReceipt, MemoryPressureLevel, PixelStageFusion, UnifiedDispatchReceipt,
+    ComputeMemoryBudget, CpuComputeBackend, DeviceBufferHandle, DeviceGeneration,
+    DeviceResourceOwner, ExecutionReceipt, MemoryPressureLevel, PixelStageFusion,
+    UnifiedDispatchReceipt,
 };
 use crate::cuda_backend::{self, CudaComputeBackend, FusionLaunchConfig};
 use crate::device::{Backend, DeviceProbe, AUTO_GPU_PRIORITY};
 use crate::hip_backend::{HipComputeBackend, HIP_CANDIDATES};
 use crate::metal_backend::{MetalComputeBackend, APPLE_CANDIDATES};
 use crate::simd_ops::{execute_fused_simd, SimdCapabilities};
-use crate::sycl_openvino_backend::{probe_level_zero, INTEL_CANDIDATES};
+use crate::sycl_openvino_backend::{probe_level_zero, SyclComputeBackend, INTEL_CANDIDATES};
 #[cfg(feature = "wgpu-backend")]
 use crate::wgpu_compute::{self as wgpu_backend, WgpuBackendSelector, WgpuComputeBackend};
 use crate::Image;
@@ -521,16 +522,41 @@ fn elapsed_ns(started: &Instant) -> u64 {
 ///
 /// The launch grid is derived from the receipt's pixel count using the router's
 /// linear work-group shape, so one record shape is logged for CUDA, WGPU and CPU.
+/// When a backend reports its real launch geometry, use
+/// [`to_unified_receipt_with_launch`] instead; this entry point keeps the
+/// logical, backend-independent shape.
 pub fn to_unified_receipt(
     receipt: &ExecutionReceipt,
     timing: &BackendTiming,
     owner: DeviceResourceOwner,
     fallback_reason: Option<String>,
 ) -> UnifiedDispatchReceipt {
+    to_unified_receipt_with_launch(receipt, timing, owner, fallback_reason, None)
+}
+
+/// Builds a [`UnifiedDispatchReceipt`] that preserves a backend's measured
+/// transfer bytes and, when available, its real launch geometry.
+///
+/// `launch` is `(grid, block)`. A backend that does not expose a launch record
+/// (CPU, Metal, HIP, SYCL) passes `None` and the receipt falls back to the
+/// router's logical linear shape, which is explicitly *not* execution evidence.
+pub fn to_unified_receipt_with_launch(
+    receipt: &ExecutionReceipt,
+    timing: &BackendTiming,
+    owner: DeviceResourceOwner,
+    fallback_reason: Option<String>,
+    launch: Option<([u32; 3], [u32; 3])>,
+) -> UnifiedDispatchReceipt {
+    let (grid, block) = launch.unwrap_or_else(|| {
+        (
+            pixel_fusion_grid(receipt.pixel_count),
+            PIXEL_FUSION_ROUTER_BLOCK,
+        )
+    });
     UnifiedDispatchReceipt::new(
         owner,
-        pixel_fusion_grid(receipt.pixel_count),
-        PIXEL_FUSION_ROUTER_BLOCK,
+        grid,
+        block,
         timing.h2d_bytes,
         timing.d2h_bytes,
         timing.wall_ns,
@@ -540,6 +566,13 @@ pub fn to_unified_receipt(
 
 /// Stateful cross-platform router that caches live backend contexts and
 /// dispatches [`PixelStageFusion`] under strict or auto-fallback policies.
+///
+/// Every accelerator slot is *long-lived*: the device context, stream/queue,
+/// compiled module and device buffer pool are opened once, on first use, and
+/// then reused by every later dispatch, chain and buffer-to-buffer route. That
+/// is what makes a warm preview cheap and what makes a [`BufferId`] issued by
+/// one route meaningful to the next. A slot is dropped only by
+/// [`FusionRouter::rebuild_after_device_loss`].
 pub struct FusionRouter {
     cuda: Option<CudaComputeBackend>,
     cuda_probed: bool,
@@ -551,6 +584,16 @@ pub struct FusionRouter {
     wgpu_dx12: Option<WgpuComputeBackend>,
     #[cfg(feature = "wgpu-backend")]
     wgpu_dx12_probed: bool,
+    /// Native Apple Metal device, command queue, compiled pipeline and buffer
+    /// pool, opened once on first use.
+    metal: Option<MetalSlot>,
+    metal_probed: bool,
+    /// AMD HIP runtime, module, stream and device pool, opened once.
+    hip: Option<HipComputeBackend>,
+    hip_probed: bool,
+    /// Intel Level Zero context, module, queue and USM pool, opened once.
+    sycl: Option<SyclComputeBackend>,
+    sycl_probed: bool,
     cpu: CpuComputeBackend,
     /// Shared VRAM / host-staging budget used by [`Self::reclaim_under_pressure`].
     memory_budget: ComputeMemoryBudget,
@@ -559,6 +602,41 @@ pub struct FusionRouter {
 impl Default for FusionRouter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// SAFETY: the router lives behind a process-wide `Mutex`, so every use is
+// serialised and no two threads touch a backend at once. It holds raw driver
+// handles that are `!Send` by themselves — Metal `MTLBuffer` Objective-C
+// objects, the HIP stream, the Level Zero queue and the CUDA device/pinned/
+// stream handles. Each belongs to a process-wide context that is already
+// `Send + Sync` (`MetalContext`, the HIP runtime, `LevelZeroContext`, the CUDA
+// domain), and every access binds that context on the calling thread. Moving
+// the router therefore moves no live device work across threads; it is the same
+// argument the individual backend types make for their own handles.
+unsafe impl Send for FusionRouter {}
+
+/// Router-owned Metal slot.
+///
+/// On Apple targets `MetalComputeBackend` holds resident `MTLBuffer` handles
+/// (`apple::Owned`) whose raw Objective-C pointers make the backend `!Send`;
+/// on other hosts the backend happens to be `Send`. To keep the router's
+/// thread-safety story identical on every platform, the slot is pinned to
+/// `!Send` with a `PhantomData<*mut ()>`. [`FusionRouter`] then carries the one
+/// explicit `Send` impl, whose argument covers every backend it owns.
+struct MetalSlot {
+    backend: MetalComputeBackend,
+    /// Never read: it exists only to pin the auto-trait answer.
+    #[allow(dead_code, reason = "pins the slot to !Send; see the type doc")]
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+impl MetalSlot {
+    fn new(backend: MetalComputeBackend) -> Self {
+        Self {
+            backend,
+            _not_send: std::marker::PhantomData,
+        }
     }
 }
 
@@ -575,6 +653,12 @@ impl FusionRouter {
             wgpu_dx12: None,
             #[cfg(feature = "wgpu-backend")]
             wgpu_dx12_probed: false,
+            metal: None,
+            metal_probed: false,
+            hip: None,
+            hip_probed: false,
+            sycl: None,
+            sycl_probed: false,
             cpu: CpuComputeBackend::new(),
             memory_budget: ComputeMemoryBudget::default(),
         }
@@ -617,6 +701,48 @@ impl FusionRouter {
         self.wgpu_dx12
             .as_mut()
             .ok_or(ComputeError::BackendUnavailable("WGPU DX12 adapter unavailable"))
+    }
+
+    /// Opens the native Metal context once and keeps it.
+    ///
+    /// The returned instance owns the `MTLDevice`, command queue, compiled
+    /// `pixel_fusion` pipeline and the resident buffer pool, so a second call
+    /// reuses the same device instead of recompiling the kernel. The failure is
+    /// cached too: a host without Metal is probed once, not on every frame.
+    fn ensure_metal(&mut self) -> Result<&mut MetalComputeBackend, ComputeError> {
+        if !self.metal_probed {
+            self.metal_probed = true;
+            self.metal = MetalComputeBackend::open().ok().map(MetalSlot::new);
+        }
+        self.metal
+            .as_mut()
+            .map(|slot| &mut slot.backend)
+            .ok_or(ComputeError::BackendUnavailable(
+                "Metal device or pixel_fusion pipeline unavailable",
+            ))
+    }
+
+    /// Opens the AMD HIP runtime, loads the module and keeps the stream and
+    /// device pool alive between dispatches.
+    fn ensure_hip(&mut self) -> Result<&mut HipComputeBackend, ComputeError> {
+        if !self.hip_probed {
+            self.hip_probed = true;
+            self.hip = HipComputeBackend::new().open().ok();
+        }
+        self.hip.as_mut().ok_or(ComputeError::BackendUnavailable(
+            "HIP runtime, device or compiled module unavailable",
+        ))
+    }
+
+    /// Opens the Intel Level Zero context once and keeps the queue and USM pool.
+    fn ensure_sycl(&mut self) -> Result<&mut SyclComputeBackend, ComputeError> {
+        if !self.sycl_probed {
+            self.sycl_probed = true;
+            self.sycl = SyclComputeBackend::open().ok();
+        }
+        self.sycl.as_mut().ok_or(ComputeError::BackendUnavailable(
+            "SYCL/Level Zero device or compiled kernel unavailable",
+        ))
     }
 
     fn dispatch_cpu_simd(
@@ -672,16 +798,16 @@ impl FusionRouter {
                     "CUDA device or PTX unavailable",
                 ))?;
                 let (out, receipt) = cuda.dispatch_pixel_fusion(image, fusion)?;
-                let wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                // Report the backend's own measurement (phases, LUT-inclusive
+                // H2D/D2H) instead of re-deriving transfer bytes here.
+                let mut timing = cuda.last_timing();
+                if timing.wall_ns == 0 {
+                    timing.wall_ns = elapsed_ns(&started);
+                }
                 Ok(RoutedFusionOutcome {
                     image: out,
                     receipt,
-                    timing: BackendTiming {
-                        wall_ns,
-                        h2d_bytes: image.pixels.len() as u64,
-                        d2h_bytes: image.pixels.len() as u64,
-                        ..BackendTiming::default()
-                    },
+                    timing,
                     fallback_reason: None,
                 })
             }
@@ -716,7 +842,7 @@ impl FusionRouter {
                 })
             }
             Backend::Metal => {
-                let mut metal = MetalComputeBackend::open()?;
+                let metal = self.ensure_metal()?;
                 let (out, receipt) = metal.dispatch_pixel_fusion(image, fusion)?;
                 let wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 Ok(RoutedFusionOutcome {
@@ -730,7 +856,7 @@ impl FusionRouter {
                 })
             }
             Backend::Hip => {
-                let mut hip = HipComputeBackend::new().open()?;
+                let hip = self.ensure_hip()?;
                 let (out, receipt) = hip.dispatch_pixel_fusion(image, fusion)?;
                 let wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 Ok(RoutedFusionOutcome {
@@ -744,7 +870,7 @@ impl FusionRouter {
                 })
             }
             Backend::Sycl => {
-                let mut sycl = crate::sycl_openvino_backend::SyclComputeBackend::open()?;
+                let sycl = self.ensure_sycl()?;
                 let (out, receipt) = sycl.dispatch_pixel_fusion(image, fusion)?;
                 let wall_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 Ok(RoutedFusionOutcome {
@@ -770,10 +896,12 @@ impl FusionRouter {
 
     /// Mutable access to the router-owned backend instance for `backend`.
     ///
-    /// Only backends with a router-owned, persistent buffer pool resolve here:
-    /// CPU, CUDA, WGPU Vulkan and WGPU DX12. Metal, HIP and SYCL instances are
-    /// constructed per dispatch in [`Self::dispatch_pixel_fusion`] and have no
-    /// stable pool whose [`BufferId`]s could later be routed.
+    /// Every backend the router can dispatch on resolves here with a stable
+    /// instance: CPU, CUDA, WGPU Vulkan/DX12, Metal, HIP and SYCL. The instance
+    /// is the same one [`Self::dispatch_pixel_fusion`] uses, so a [`BufferId`]
+    /// allocated through this handle is still valid on the next dispatch, chain
+    /// or buffer-to-buffer route, and its device context, stream/queue, module,
+    /// pipeline and buffer pool are not rebuilt per call.
     pub fn persistent_backend(
         &mut self,
         backend: Backend,
@@ -806,14 +934,73 @@ impl FusionRouter {
             Backend::Vulkan | Backend::Dx12 => Err(ComputeError::BackendUnavailable(
                 "wgpu-backend feature is disabled",
             )),
-            Backend::Metal | Backend::Hip | Backend::Sycl => {
-                Err(ComputeError::BackendUnavailable(
-                    "backend has no router-owned persistent buffer pool",
-                ))
+            Backend::Metal => {
+                let metal: &mut dyn ComputeBackend = self.ensure_metal()?;
+                Ok(metal)
+            }
+            Backend::Hip => {
+                let hip: &mut dyn ComputeBackend = self.ensure_hip()?;
+                Ok(hip)
+            }
+            Backend::Sycl => {
+                let sycl: &mut dyn ComputeBackend = self.ensure_sycl()?;
+                Ok(sycl)
             }
             Backend::OpenCl | Backend::Npu => Err(ComputeError::BackendUnavailable(
                 "pixel_fusion has no OpenCL/NPU dispatcher",
             )),
+        }
+    }
+
+    /// Device generation of the router-owned instance for `backend`, when that
+    /// backend exposes one.
+    ///
+    /// CUDA, CPU, HIP and SYCL publish their current generation; Metal does not
+    /// have an accessor, so Metal handles are only checked for owner/usage here
+    /// and the Metal chain path re-validates the generation before launching.
+    fn backend_generation(&self, backend: Backend) -> Option<DeviceGeneration> {
+        match backend {
+            Backend::Cpu => Some(self.cpu.generation()),
+            Backend::Cuda => self.cuda.as_ref().map(CudaComputeBackend::generation),
+            Backend::Hip => self.hip.as_ref().map(HipComputeBackend::generation),
+            Backend::Sycl => self.sycl.as_ref().map(SyclComputeBackend::generation),
+            _ => None,
+        }
+    }
+
+    /// Transfer telemetry the backend recorded for its most recent dispatch.
+    ///
+    /// Only backends that publish a [`BackendTiming`] are reported; `None` means
+    /// the router must not claim measured H2D/D2H bytes.
+    fn last_backend_timing(&self, backend: Backend) -> Option<BackendTiming> {
+        match backend {
+            Backend::Cuda => self.cuda.as_ref().map(CudaComputeBackend::last_timing),
+            #[cfg(feature = "wgpu-backend")]
+            Backend::Vulkan => self
+                .wgpu_vulkan
+                .as_ref()
+                .and_then(WgpuComputeBackend::last_timing),
+            #[cfg(feature = "wgpu-backend")]
+            Backend::Dx12 => self
+                .wgpu_dx12
+                .as_ref()
+                .and_then(WgpuComputeBackend::last_timing),
+            _ => None,
+        }
+    }
+
+    /// Real launch `(grid, block)` the backend recorded for its most recent
+    /// dispatch, when it exposes one.
+    fn last_backend_launch(&self, backend: Backend) -> Option<([u32; 3], [u32; 3])> {
+        match backend {
+            Backend::Cuda => {
+                let dispatch = self.cuda.as_ref()?.last_dispatch()?;
+                Some((
+                    [dispatch.grid.0.max(1), dispatch.grid.1.max(1), 1],
+                    [dispatch.block.0.max(1), dispatch.block.1.max(1), 1],
+                ))
+            }
+            _ => None,
         }
     }
 
@@ -862,21 +1049,34 @@ impl FusionRouter {
             ))?;
 
         let started = Instant::now();
-        let handle = self.persistent_backend(backend)?;
-        let owner = DeviceResourceOwner::new(handle.backend(), handle.device_index());
+        let owner = {
+            let handle = self.persistent_backend(backend)?;
+            DeviceResourceOwner::new(handle.backend(), handle.device_index())
+        };
+        // Keep the borrow of the backend handle inside the call so the measured
+        // telemetry below can be read from the router afterwards.
+        let dispatched = self
+            .persistent_backend(backend)?
+            .dispatch_pixel_fusion_buffer(src, dst, width, height, fusion);
 
-        match handle.dispatch_pixel_fusion_buffer(src, dst, width, height, fusion) {
+        match dispatched {
             Ok(receipt) => {
-                // The buffers were already resident, so no host transfer is
-                // attributed to this dispatch.
-                let timing = BackendTiming {
-                    wall_ns: elapsed_ns(&started),
-                    ..BackendTiming::default()
-                };
-                Ok(to_unified_receipt(&receipt, &timing, owner, None))
+                // Preserve what the backend actually measured. A first-resident
+                // upload or an eviction flush makes the transfer bytes non-zero
+                // even though the buffers are "resident", and CUDA launches a
+                // 2-D block rather than the router's logical linear shape.
+                let mut timing = self.last_backend_timing(backend).unwrap_or_default();
+                if timing.wall_ns == 0 {
+                    timing.wall_ns = elapsed_ns(&started);
+                }
+                let launch = self.last_backend_launch(backend);
+                Ok(to_unified_receipt_with_launch(
+                    &receipt, &timing, owner, None, launch,
+                ))
             }
             Err(err) if mode == ExecutionMode::Strict => Err(err),
             Err(err) => {
+                let handle = self.persistent_backend(backend)?;
                 let source = handle.download_buffer(src)?;
                 if source.len() != byte_len {
                     return Err(ComputeError::BufferSizeMismatch {
@@ -920,10 +1120,12 @@ impl FusionRouter {
     /// per-operator host readback.
     ///
     /// Every step's source/destination must belong to `backend`'s persistent
-    /// pool and to the current device generation. In [`ExecutionMode::Strict`]
-    /// a backend without a native chain implementation fails explicitly; in
-    /// [`ExecutionMode::AutoFallback`] the chain may run via the verified CPU
-    /// path with a `fallback_reason` recorded on the receipt.
+    /// pool, carry the current device generation (for backends that publish one)
+    /// and describe exactly `width * height * 4` bytes. The router rejects a
+    /// stale generation or a mis-sized handle before the backend is called. In
+    /// [`ExecutionMode::Strict`] a backend without a native chain implementation
+    /// fails explicitly; in [`ExecutionMode::AutoFallback`] the chain may run via
+    /// the verified CPU path with a `fallback_reason` recorded on the receipt.
     pub fn dispatch_chain_resident(
         &mut self,
         backend: Backend,
@@ -933,16 +1135,26 @@ impl FusionRouter {
         if steps.is_empty() {
             return Err(ComputeError::EmptyPipeline);
         }
-        let handle = self.persistent_backend(backend)?;
-        let owner = DeviceResourceOwner::new(handle.backend(), handle.device_index());
+        let owner = {
+            let handle = self.persistent_backend(backend)?;
+            DeviceResourceOwner::new(handle.backend(), handle.device_index())
+        };
+        let generation = self.backend_generation(backend);
         for step in steps {
             if step.fusion.is_empty() {
                 return Err(ComputeError::EmptyPipeline);
             }
-            Self::validate_resident_handle(&step.src, &owner, false)?;
-            Self::validate_resident_handle(&step.dst, &owner, true)?;
+            let expected = (step.width as usize)
+                .checked_mul(step.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or(ComputeError::InvalidParameter(
+                    "chain dispatch byte length overflow",
+                ))?;
+            Self::validate_resident_handle(&step.src, &owner, generation, expected, false)?;
+            Self::validate_resident_handle(&step.dst, &owner, generation, expected, true)?;
         }
 
+        let handle = self.persistent_backend(backend)?;
         match handle.dispatch_chain_buffer(steps) {
             Ok(mut receipt) => {
                 receipt.owner = owner;
@@ -953,9 +1165,12 @@ impl FusionRouter {
             }
             Err(err) if mode == ExecutionMode::Strict => Err(err),
             Err(err) => {
-                // Fallback drains each stage to host and back once for the
-                // whole chain, not once per operator — one round trip at most.
+                // Fallback drains the chain input to the host once and then
+                // uploads each stage result, so the only device-to-host transfer
+                // is that initial download; the per-stage uploads are H2D and
+                // must not be reported as readbacks.
                 let mut current: Vec<u8> = handle.download_buffer(steps[0].src.id)?;
+                let host_readback = current.len() as u64;
                 let mut fused_stages = 0usize;
                 let mut pixel_count = 0usize;
                 let mut bytes_read = 0u64;
@@ -992,8 +1207,8 @@ impl FusionRouter {
                     memory_passes: steps.len(),
                     bytes_read,
                     bytes_written,
-                    d2h_bytes: bytes_read + bytes_written,
-                    readbacks: bytes_read + bytes_written,
+                    d2h_bytes: host_readback,
+                    readbacks: host_readback,
                     token: None,
                     fallback_reason: Some(format!(
                         "{} has no native resident chain dispatch ({err}); fused on the host CPU",
@@ -1007,12 +1222,28 @@ impl FusionRouter {
     fn validate_resident_handle(
         handle: &DeviceBufferHandle,
         expected_owner: &DeviceResourceOwner,
+        expected_generation: Option<DeviceGeneration>,
+        expected_bytes: usize,
         writable: bool,
     ) -> Result<(), ComputeError> {
         if handle.owner != *expected_owner {
             return Err(ComputeError::InvalidParameter(
                 "chain buffer handle belongs to another device",
             ));
+        }
+        if let Some(generation) = expected_generation {
+            if handle.generation != generation {
+                return Err(ComputeError::StaleSubmission(format!(
+                    "chain buffer {} belongs to an older device generation",
+                    handle.id.0
+                )));
+            }
+        }
+        if handle.byte_len != expected_bytes {
+            return Err(ComputeError::BufferSizeMismatch {
+                expected: expected_bytes,
+                actual: handle.byte_len,
+            });
         }
         if writable && !handle.usage.is_writable() {
             return Err(ComputeError::InvalidParameter(
@@ -1045,15 +1276,89 @@ impl FusionRouter {
     /// work in flight is never disturbed. After device loss all stale handles
     /// and tokens are discarded and the device generation is bumped before the
     /// backend is rebuilt, so no dead resource can be replayed.
+    ///
+    /// Every long-lived accelerator slot that is already open contributes the
+    /// device bytes its backend exposes (CUDA resident groups and mirrors,
+    /// HIP/SYCL device pools and resident leases) plus idle host staging, and
+    /// every open slot is trimmed when the watermark is crossed.
+    ///
+    /// Metal is the exception: `MetalComputeBackend` exposes neither its
+    /// resident `MTLBuffer` bytes nor a way to trim them, so only its host
+    /// staging is counted and trimmed here. Those surfaces are freed through
+    /// `release_buffer`, not by this pressure path. Closed slots cost nothing
+    /// and are not opened just to trim them.
     pub fn reclaim_under_pressure(&mut self) -> MemoryPressureLevel {
-        let cpu_used = self.cpu.pool_stats().pooled_bytes as u64
+        // CPU resident leases are host memory, not VRAM: count them once, in
+        // the staging figure, instead of also inflating the device figure.
+        let mut cpu_used = self.cpu.pool_stats().pooled_bytes as u64
             + self.cpu.resident_registry().resident_bytes();
-        let vram_used = self.cpu.resident_registry().resident_bytes();
+        let mut vram_used = 0u64;
+
+        // CUDA's `pool_stats` mixes its host free list with the resident device
+        // groups and mirrors; `resident_stats` isolates the device part, so the
+        // remainder is host staging and the device bytes are not double-counted.
+        if let Some(cuda) = self.cuda.as_ref() {
+            let pooled = cuda.pool_stats().pooled_bytes as u64;
+            let device = cuda.resident_stats().device_buffer_bytes as u64;
+            cpu_used += pooled.saturating_sub(device);
+            vram_used += device;
+            vram_used += cuda.resident_registry().resident_bytes();
+        }
+        if let Some(hip) = self.hip.as_ref() {
+            // `pool_stats` is the host staging pool; the device pool and the
+            // resident leases live in VRAM.
+            cpu_used += hip.pool_stats().pooled_bytes as u64;
+            vram_used += hip.device_pool_stats().pooled_bytes as u64;
+            vram_used += hip.resident_registry().resident_bytes();
+        }
+        if let Some(sycl) = self.sycl.as_ref() {
+            cpu_used += sycl.pool_stats().pooled_bytes as u64;
+            vram_used += sycl.device_pool_stats().pooled_bytes as u64;
+            vram_used += sycl.resident_registry().resident_bytes();
+        }
+        if let Some(metal) = self.metal.as_ref() {
+            // `pool_stats` reports the host free list. `MetalComputeBackend`
+            // does not expose its resident `MTLBuffer` table, so those device
+            // bytes cannot be counted from the router; the pressure path still
+            // trims the host pool.
+            cpu_used += metal.backend.pool_stats().pooled_bytes as u64;
+        }
+        #[cfg(feature = "wgpu-backend")]
+        {
+            for backend in [self.wgpu_vulkan.as_ref(), self.wgpu_dx12.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                cpu_used += backend.pool_stats().pooled_bytes as u64;
+            }
+        }
+
         let level = self.memory_budget.classify(vram_used, cpu_used);
         self.memory_budget.pressure_level = level;
 
         if level.triggers_reclaim() {
             let _ = self.cpu.reclaim_memory();
+            if let Some(cuda) = self.cuda.as_mut() {
+                let _ = cuda.reclaim_memory();
+            }
+            if let Some(metal) = self.metal.as_mut() {
+                metal.backend.trim_pool();
+            }
+            if let Some(hip) = self.hip.as_mut() {
+                let _ = hip.reclaim_memory();
+            }
+            if let Some(sycl) = self.sycl.as_mut() {
+                let _ = sycl.reclaim_memory();
+            }
+            #[cfg(feature = "wgpu-backend")]
+            {
+                for backend in [self.wgpu_vulkan.as_mut(), self.wgpu_dx12.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    backend.trim_pool();
+                }
+            }
         }
         level
     }
@@ -1062,7 +1367,9 @@ impl FusionRouter {
     ///
     /// Generation-scoped handles, submissions and stale resident leases are
     /// dropped, and GPU contexts are closed so the next dispatch reopens them
-    /// from scratch. The budget and pressure policy are preserved.
+    /// from scratch. The budget and pressure policy are preserved. Every
+    /// long-lived slot is cleared, including the Metal/HIP/SYCL contexts that
+    /// are now owned by the router.
     pub fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
         let budget = self.memory_budget;
         self.cpu.rebuild_after_device_loss()?;
@@ -1077,6 +1384,12 @@ impl FusionRouter {
             self.wgpu_dx12 = None;
             self.wgpu_dx12_probed = false;
         }
+        self.metal = None;
+        self.metal_probed = false;
+        self.hip = None;
+        self.hip_probed = false;
+        self.sycl = None;
+        self.sycl_probed = false;
         Ok(())
     }
 
@@ -1328,15 +1641,20 @@ mod tests {
         let mut router = FusionRouter::new();
         let fusion = router_test_fusion();
 
-        // Metal/HIP/SYCL have no router-owned pool, so a BufferId can never be
-        // replayed there in either mode.
+        // Metal/HIP/SYCL now own a long-lived router instance, so a route either
+        // resolves that instance (and then refuses the unknown `BufferId`) or
+        // reports the device unavailable. Either way it must never execute on
+        // the CPU or invent a result.
         for backend in [Backend::Metal, Backend::Hip, Backend::Sycl] {
             for mode in [ExecutionMode::Strict, ExecutionMode::AutoFallback] {
                 let err = router
                     .dispatch_buffer_to_buffer(backend, BufferId(1), BufferId(2), 4, 4, &fusion, mode)
                     .unwrap_err();
                 assert!(
-                    matches!(err, ComputeError::BackendUnavailable(_)),
+                    matches!(
+                        err,
+                        ComputeError::BackendUnavailable(_) | ComputeError::BufferNotFound(_)
+                    ),
                     "{backend} in {mode:?}: {err}"
                 );
             }
@@ -1380,6 +1698,74 @@ mod tests {
                 "{mode:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn chain_route_rejects_stale_generation_and_wrong_byte_len() {
+        let mut router = FusionRouter::new();
+        let fusion = router_test_fusion();
+        let (width, height) = (4u32, 4u32);
+        let bytes = (width as usize) * (height as usize) * 4;
+        let image = router_test_image(width, height);
+
+        let (src_handle, dst_handle, generation) = {
+            // `buffer_handle` and `generation` are inherent CPU methods, so use
+            // the concrete slot rather than the trait object.
+            let backend = &mut router.cpu;
+            let src = backend
+                .allocate_buffer(bytes, BufferUsage::StorageRead)
+                .unwrap();
+            let dst = backend
+                .allocate_buffer(bytes, BufferUsage::StorageWrite)
+                .unwrap();
+            backend.upload_buffer(src, &image.pixels).unwrap();
+            (
+                backend.buffer_handle(src).unwrap(),
+                backend.buffer_handle(dst).unwrap(),
+                backend.generation(),
+            )
+        };
+
+        // A handle stamped by an older context generation is refused at the
+        // router boundary, before the backend is called.
+        let mut stale = src_handle;
+        stale.generation = DeviceGeneration(generation.0.wrapping_add(1));
+        let steps = [ChainDispatchStep::new(
+            stale,
+            dst_handle,
+            width,
+            height,
+            fusion.clone(),
+        )];
+        let err = router
+            .dispatch_chain_resident(Backend::Cpu, &steps, ExecutionMode::Strict)
+            .unwrap_err();
+        assert!(
+            matches!(err, ComputeError::StaleSubmission(_)),
+            "stale generation must be rejected: {err}"
+        );
+
+        // A handle whose byte_len disagrees with `width * height * 4` is refused
+        // with the exact expected/actual sizes.
+        let mut wrong = src_handle;
+        wrong.byte_len = bytes - 4;
+        let steps = [ChainDispatchStep::new(
+            wrong,
+            dst_handle,
+            width,
+            height,
+            fusion,
+        )];
+        let err = router
+            .dispatch_chain_resident(Backend::Cpu, &steps, ExecutionMode::Strict)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ComputeError::BufferSizeMismatch {
+                expected: bytes,
+                actual: bytes - 4,
+            }
+        );
     }
 
     #[test]
@@ -1557,6 +1943,102 @@ mod tests {
     }
 
     #[test]
+    fn persistent_backend_is_one_long_lived_instance_per_device() {
+        let mut router = FusionRouter::new();
+
+        // The CPU slot is a field, so resolving it must hand back that exact
+        // instance, never a fresh one.
+        let cpu_before = &router.cpu as *const CpuComputeBackend;
+        router.persistent_backend(Backend::Cpu).unwrap();
+        let cpu_after = &router.cpu as *const CpuComputeBackend;
+        assert!(std::ptr::eq(cpu_before, cpu_after));
+
+        // Each accelerator slot resolves identically on every call and keeps a
+        // single live instance: `Some` after the first successful call, and the
+        // same (cached) refusal when the device is absent.
+        for backend in [Backend::Cuda, Backend::Metal, Backend::Hip, Backend::Sycl] {
+            let first = router.persistent_backend(backend).map(|_| ());
+            let second = router.persistent_backend(backend).map(|_| ());
+            assert_eq!(first, second, "{backend} must resolve identically on every call");
+
+            let opened = match backend {
+                Backend::Cuda => router.cuda.is_some(),
+                Backend::Metal => router.metal.is_some(),
+                Backend::Hip => router.hip.is_some(),
+                Backend::Sycl => router.sycl.is_some(),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                opened,
+                first.is_ok(),
+                "{backend} must hold a live slot exactly when it resolves"
+            );
+        }
+    }
+
+    #[test]
+    fn reclaim_never_opens_a_closed_accelerator_slot() {
+        let mut router = FusionRouter::new();
+        // Give the CPU pool something to reclaim so pressure is genuinely
+        // triggered; with a zero ceiling any non-zero usage is critical.
+        let buffer = router
+            .persistent_backend(Backend::Cpu)
+            .unwrap()
+            .allocate_buffer(4096, BufferUsage::StorageRead)
+            .unwrap();
+        router
+            .persistent_backend(Backend::Cpu)
+            .unwrap()
+            .release_buffer(buffer)
+            .unwrap();
+        router.set_memory_budget(ComputeMemoryBudget::new(0, 0));
+        assert_eq!(
+            router.reclaim_under_pressure(),
+            MemoryPressureLevel::Critical
+        );
+        // Reclaiming must not be the reason a driver is opened: an untouched
+        // slot costs nothing and stays closed.
+        assert!(router.cuda.is_none());
+        assert!(router.metal.is_none());
+        assert!(router.hip.is_none());
+        assert!(router.sycl.is_none());
+        assert!(!router.cuda_probed);
+        assert!(!router.metal_probed);
+        assert!(!router.hip_probed);
+        assert!(!router.sycl_probed);
+    }
+
+    #[test]
+    fn rebuild_after_device_loss_clears_every_long_lived_slot() {
+        let mut router = FusionRouter::new();
+        // Resolve every slot once so each probe runs and caches its outcome.
+        for backend in [
+            Backend::Cuda,
+            Backend::Metal,
+            Backend::Hip,
+            Backend::Sycl,
+        ] {
+            let _ = router.persistent_backend(backend);
+        }
+        assert!(router.cuda_probed && router.metal_probed);
+        assert!(router.hip_probed && router.sycl_probed);
+
+        router.rebuild_after_device_loss().unwrap();
+        // The contexts are gone and the probes are reset, so the next use
+        // reopens from scratch rather than replaying a dead context.
+        assert!(router.cuda.is_none() && !router.cuda_probed);
+        assert!(router.metal.is_none() && !router.metal_probed);
+        assert!(router.hip.is_none() && !router.hip_probed);
+        assert!(router.sycl.is_none() && !router.sycl_probed);
+
+        // The rebuilt CPU slot is still the same instance field.
+        let before = &router.cpu as *const CpuComputeBackend;
+        router.persistent_backend(Backend::Cpu).unwrap();
+        let after = &router.cpu as *const CpuComputeBackend;
+        assert!(std::ptr::eq(before, after));
+    }
+
+    #[test]
     fn strict_mode_never_hops_to_cpu_on_resident_route() {
         let mut router = FusionRouter::new();
         let fusion = router_test_fusion();
@@ -1565,8 +2047,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, ComputeError::EmptyPipeline);
 
-        // Even with AutoFallback a chain on a non-persistent backend is
-        // refused: no resident pool means no valid DeviceBufferHandle.
+        // An empty chain is refused before any backend is resolved, in either
+        // mode. Metal now has a long-lived router slot, so the refusal here is
+        // about the empty chain, not about the backend.
         let err = router
             .dispatch_chain_resident(Backend::Metal, &[], ExecutionMode::AutoFallback)
             .unwrap_err();

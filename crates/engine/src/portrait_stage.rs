@@ -4827,6 +4827,187 @@ pub fn bridged_effects() -> Vec<u32> {
     pfs
 }
 
+// ---------------------------------------------------------------------------
+// H06: per-effect acceptance matrix
+// ---------------------------------------------------------------------------
+//
+// Two independent questions, kept apart on purpose:
+//
+// 1. Do the CPU and GPU lanes of this build agree with each other?
+// 2. Does this build agree with the *original product* on the same photo?
+//
+// The second is the only one that proves画质一致. It needs a vendor baseline
+// image that this repository does not ship, so every row here answers
+// [`VendorSameImage::Unverified`] and none may be reported as a pass. A row
+// only ever leaves `Unverified` when a real same-photo baseline is compared.
+//
+// The matrix is data: the desktop acceptance view and the tests read it. In a
+// release build the code itself never branches on it, so the module carries
+// `allow(dead_code)` rather than pretending the table is wired into dispatch.
+#[allow(dead_code)]
+mod acceptance {
+/// Evidence that a row's CPU and GPU lanes agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuGpuParity {
+    /// A test compares this row's CPU output with its GPU output byte for byte.
+    ByteExact { test: &'static str },
+    /// The GPU primitive this row sits on is proven byte-exact, but the row
+    /// itself cannot be run end to end without a private asset, so the
+    /// row-level comparison has not happened.
+    PrimitiveOnly {
+        test: &'static str,
+        missing: &'static str,
+    },
+    /// No GPU adapter exists for this row in this build; there is nothing to
+    /// compare, and CPU is the only lane.
+    NoGpuAdapter,
+}
+
+impl CpuGpuParity {
+    /// True only for a row-level byte comparison. `PrimitiveOnly` deliberately
+    /// does not count: proving the rasteriser is not proving PF205.
+    pub fn is_row_level_byte_exact(self) -> bool {
+        matches!(self, Self::ByteExact { .. })
+    }
+}
+
+/// Evidence that a row matches the original product on the same photo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VendorSameImage {
+    /// A same-photo comparison against the vendor output passed.
+    Verified { baseline: &'static str },
+    /// No vendor baseline is available. This is **not** a pass.
+    Unverified { reason: &'static str },
+}
+
+impl VendorSameImage {
+    pub fn is_verified(self) -> bool {
+        matches!(self, Self::Verified { .. })
+    }
+}
+
+/// One row of the H06 acceptance matrix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PortraitAcceptanceRow {
+    pub pf: u32,
+    /// CPU entry point the dispatcher calls.
+    pub cpu_consumer: &'static str,
+    /// GPU kernel/adapter name, when one exists.
+    pub gpu_consumer: Option<&'static str>,
+    pub cpu_gpu: CpuGpuParity,
+    pub vendor_same_image: VendorSameImage,
+    /// Stored bounds and neutral, from `aurora_portrait::vendor_slot_binding`.
+    pub store_min: f32,
+    pub store_max: f32,
+    pub store_neutral: f32,
+}
+
+/// The phase-5/6 acceptance rows. Order is by PF for a stable diff.
+pub static ACCEPTANCE_MATRIX: &[PortraitAcceptanceRow] = &[
+    PortraitAcceptanceRow {
+        pf: 5,
+        cpu_consumer: "kernels::eye_bag::compose_image_pf5 (repair_stage::apply)",
+        gpu_consumer: None,
+        cpu_gpu: CpuGpuParity::NoGpuAdapter,
+        vendor_same_image: VendorSameImage::Unverified {
+            reason: "no vendor dark-circle residual baseline on the same photo; the residual \
+                     plane comes from a same-job model output this repository does not ship",
+        },
+        store_min: 0.0,
+        store_max: 1.0,
+        store_neutral: 0.0,
+    },
+    PortraitAcceptanceRow {
+        pf: 205,
+        cpu_consumer: "kernels::face_geometry::chin_length_parts (radial_group_parts)",
+        gpu_consumer: Some("raster::rasterize_with_fragment via cuda_mesh::MeshRaster"),
+        cpu_gpu: CpuGpuParity::PrimitiveOnly {
+            test: "cuda_face_mesh::cuda_fragment_matches_cpu_pass_by_pass_and_chained",
+            missing: "private-assets/portrait/face-reshape/parts.f32le parts 21/22",
+        },
+        vendor_same_image: VendorSameImage::Unverified {
+            reason: "no vendor chin-length baseline on the same photo; the row also refuses \
+                     until the authorized face-reshape table supplies parts 21/22",
+        },
+        store_min: 0.0,
+        store_max: 1.0,
+        store_neutral: 0.5,
+    },
+    PortraitAcceptanceRow {
+        pf: 90080,
+        cpu_consumer: "kernels::skin_color::oil_shine_mask_blend (repair_stage::apply)",
+        gpu_consumer: Some("cuda_oil_shine_blend::Blend"),
+        cpu_gpu: CpuGpuParity::ByteExact {
+            test: "cuda_oil_shine_blend::active_degrees_match_the_cpu_reference",
+        },
+        vendor_same_image: VendorSameImage::Unverified {
+            reason: "no vendor oil-shine baseline on the same photo; the effect plane and mask \
+                     are same-job producer outputs",
+        },
+        store_min: 0.0,
+        store_max: 1.0,
+        store_neutral: 0.0,
+    },
+    PortraitAcceptanceRow {
+        pf: 90118,
+        cpu_consumer: "kernels::skin_color::shared_min_mask_composite (repair_stage::lip_line)",
+        gpu_consumer: Some("cuda_lip_line::LipLineGpu"),
+        cpu_gpu: CpuGpuParity::ByteExact {
+            test: "cuda_lip_line::cpu_gpu_full_tile_byte_parity",
+        },
+        vendor_same_image: VendorSameImage::Unverified {
+            reason: "no vendor lip-line baseline on the same photo; repair tile and masks are \
+                     same-job producer outputs",
+        },
+        store_min: 0.0,
+        store_max: 1.0,
+        store_neutral: 0.0,
+    },
+    PortraitAcceptanceRow {
+        pf: 90131,
+        cpu_consumer: "kernels::hair_body::white_hair (repair_stage::apply)",
+        gpu_consumer: None,
+        cpu_gpu: CpuGpuParity::NoGpuAdapter,
+        vendor_same_image: VendorSameImage::Unverified {
+            reason: "no vendor white-hair baseline on the same photo; the raw hair mask and \
+                     repair image are same-job producer outputs",
+        },
+        store_min: 0.0,
+        store_max: 1.0,
+        store_neutral: 0.0,
+    },
+];
+
+/// Acceptance row for `pf`, or `None` when the row is not in the matrix yet.
+#[allow(dead_code)] // read by the desktop acceptance view and by tests
+pub fn acceptance_row(pf: u32) -> Option<&'static PortraitAcceptanceRow> {
+    ACCEPTANCE_MATRIX.iter().find(|row| row.pf == pf)
+}
+
+/// The whole matrix, for a host that renders the acceptance table.
+#[allow(dead_code)] // read by the desktop acceptance view
+pub fn acceptance_matrix() -> &'static [PortraitAcceptanceRow] {
+    ACCEPTANCE_MATRIX
+}
+
+/// A row is "product complete" only when it is both CPU/GPU byte-exact and
+/// vendor-verified. The two axes never collapse into one boolean anywhere else.
+#[allow(dead_code)] // read by the desktop acceptance view and by tests
+pub fn acceptance_is_complete(row: &PortraitAcceptanceRow) -> bool {
+    row.cpu_gpu.is_row_level_byte_exact() && row.vendor_same_image.is_verified()
+}
+
+} // mod acceptance
+
+// Re-exported so a host (desktop acceptance view) can read the matrix without
+// duplicating it. `portrait_stage` is a private module, so this re-export is
+// crate-internal for now; the tests below read it directly.
+#[allow(unused_imports)]
+pub use acceptance::{
+    acceptance_is_complete, acceptance_matrix, acceptance_row, CpuGpuParity,
+    PortraitAcceptanceRow, VendorSameImage, ACCEPTANCE_MATRIX,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FaceMeshGroup {
     pub(crate) left: u32,
@@ -8065,6 +8246,30 @@ fn apply_portrait_effects_impl(
                     }
                 }
             }
+        }
+        let requested_device = crate::file_engine::portrait_runtime_probe::device_request();
+        if !matches!(
+            requested_device,
+            crate::file_engine::portrait_runtime_probe::DeviceRequest::Auto
+                | crate::file_engine::portrait_runtime_probe::DeviceRequest::Cpu
+        ) {
+            let refusal = Refusal::MissingInput(
+                "strict GPU mode: requested accelerator unavailable; CPU fallback refused",
+            );
+            let reason = format!(
+                "strict GPU mode ({requested_device:?}): requested accelerator unavailable"
+            );
+            run.backend = PortraitBackend::Skipped;
+            run.executed = false;
+            run.skipped = true;
+            run.fallback_reason = Some(match run.fallback_reason.take() {
+                Some(previous) => format!("{previous}; {reason}"),
+                None => reason,
+            });
+            run.skip_reason = Some(PortraitSkipReason::InputRefused(refusal.clone()));
+            run.refusal = Some(refusal);
+            report.effects.push(run);
+            continue;
         }
         // FIX-01: `try_fusion_router_effect` refuses all masked skin LUT
         // effects; no FusionRouter dispatch or receipt is emitted here.
@@ -13732,6 +13937,9 @@ fn apply_skin_radiance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The re-exported helpers come in through the glob above; naming the two
+    // parity enums explicitly keeps the matrix assertions readable.
+    use super::{CpuGpuParity, VendorSameImage};
 
     #[test]
     fn pf205_routes_one_control_through_the_facial_refine_radial_group() {
@@ -20398,5 +20606,156 @@ mod tests {
                 .all(|run| run.refusal.is_none() || !run.executed),
             "a neutral document must not report an executed row with a refusal"
         );
+    }
+
+    // ---- H06 acceptance matrix -------------------------------------------
+
+    #[test]
+    fn acceptance_matrix_covers_the_phase_rows_once_each() {
+        let mut seen = std::collections::BTreeSet::new();
+        for row in acceptance_matrix() {
+            assert!(
+                seen.insert(row.pf),
+                "PF{} appears twice in the matrix",
+                row.pf
+            );
+            assert!(
+                !row.cpu_consumer.is_empty(),
+                "PF{} has no CPU consumer",
+                row.pf
+            );
+            assert!(
+                row.store_min.is_finite()
+                    && row.store_max.is_finite()
+                    && row.store_min <= row.store_max,
+                "PF{} store bounds are not finite/ordered",
+                row.pf
+            );
+            assert!(
+                (row.store_min..=row.store_max).contains(&row.store_neutral),
+                "PF{} neutral {} is outside [{}..={}]",
+                row.pf,
+                row.store_neutral,
+                row.store_min,
+                row.store_max
+            );
+            match &row.vendor_same_image {
+                VendorSameImage::Unverified { reason } => assert!(
+                    !reason.is_empty(),
+                    "PF{} unverified row has no reason",
+                    row.pf
+                ),
+                VendorSameImage::Verified { baseline } => assert!(
+                    !baseline.is_empty(),
+                    "PF{} verified row has no baseline",
+                    row.pf
+                ),
+            }
+            match &row.cpu_gpu {
+                CpuGpuParity::ByteExact { test } | CpuGpuParity::PrimitiveOnly { test, .. } => {
+                    assert!(!test.is_empty(), "PF{} parity row has no test name", row.pf);
+                }
+                CpuGpuParity::NoGpuAdapter => {}
+            }
+        }
+        for pf in [5u32, 205, 90080, 90118, 90131] {
+            assert!(
+                acceptance_row(pf).is_some(),
+                "PF{pf} is missing from the matrix"
+            );
+        }
+        assert_eq!(
+            acceptance_row(9999),
+            None,
+            "an unlisted PF must not resolve"
+        );
+    }
+
+    #[test]
+    fn acceptance_store_bounds_match_the_verified_param_rows() {
+        use aurora_portrait::vendor_slot_binding::{param_semantics, ValueTransform};
+
+        for row in acceptance_matrix() {
+            let semantics = param_semantics(row.pf)
+                .unwrap_or_else(|| panic!("PF{} has no verified parameter row", row.pf));
+            assert_eq!(semantics.min, row.store_min, "PF{} store min", row.pf);
+            assert_eq!(semantics.max, row.store_max, "PF{} store max", row.pf);
+            assert_eq!(semantics.neutral, row.store_neutral, "PF{} neutral", row.pf);
+        }
+
+        // The one row whose upper half is a different, refusing branch: the
+        // registry range stops at the neutral, and the matrix must say so.
+        assert_eq!(
+            aurora_portrait::vendor_slot_binding::param_semantics(8069)
+                .unwrap()
+                .transform,
+            ValueTransform::CenteredSignedPercent
+        );
+    }
+
+    #[test]
+    fn cpu_gpu_and_vendor_axes_never_collapse() {
+        // Primitive-level proof is not row-level proof.
+        let primitive = CpuGpuParity::PrimitiveOnly {
+            test: "t",
+            missing: "m",
+        };
+        assert!(!primitive.is_row_level_byte_exact());
+        assert!(CpuGpuParity::ByteExact { test: "t" }.is_row_level_byte_exact());
+        assert!(!CpuGpuParity::NoGpuAdapter.is_row_level_byte_exact());
+
+        // No vendor baseline is a pass, ever.
+        assert!(!VendorSameImage::Unverified { reason: "r" }.is_verified());
+        assert!(VendorSameImage::Verified { baseline: "b" }.is_verified());
+
+        // A byte-exact CPU/GPU row is still not "product complete" while the
+        // vendor axis is unverified — this is the mistake the matrix prevents.
+        let byte_exact_unverified = PortraitAcceptanceRow {
+            pf: 90080,
+            cpu_consumer: "c",
+            gpu_consumer: Some("g"),
+            cpu_gpu: CpuGpuParity::ByteExact { test: "t" },
+            vendor_same_image: VendorSameImage::Unverified { reason: "r" },
+            store_min: 0.0,
+            store_max: 1.0,
+            store_neutral: 0.0,
+        };
+        assert!(!acceptance_is_complete(&byte_exact_unverified));
+    }
+
+    #[test]
+    fn no_row_claims_vendor_parity_without_a_baseline() {
+        // This repository ships no same-photo vendor baseline, so every row is
+        // UNVERIFIED on the vendor axis and none is product-complete.
+        for row in acceptance_matrix() {
+            assert!(
+                matches!(row.vendor_same_image, VendorSameImage::Unverified { .. }),
+                "PF{} claims a vendor baseline this repository does not ship",
+                row.pf
+            );
+            assert!(!row.vendor_same_image.is_verified(), "PF{} vendor pass", row.pf);
+            assert!(!acceptance_is_complete(row), "PF{} reported complete", row.pf);
+        }
+    }
+
+    #[test]
+    fn gpu_consumer_presence_agrees_with_the_parity_verdict() {
+        for row in acceptance_matrix() {
+            match (row.gpu_consumer, row.cpu_gpu) {
+                (None, CpuGpuParity::NoGpuAdapter) => {}
+                (None, other) => panic!(
+                    "PF{} has no GPU consumer but reports {other:?}",
+                    row.pf
+                ),
+                (Some(_), CpuGpuParity::NoGpuAdapter) => panic!(
+                    "PF{} has a GPU consumer but claims no adapter",
+                    row.pf
+                ),
+                (Some(_), _) => {}
+            }
+            if let CpuGpuParity::ByteExact { test } = row.cpu_gpu {
+                assert!(!test.is_empty(), "PF{} byte-exact row has no test name", row.pf);
+            }
+        }
     }
 }

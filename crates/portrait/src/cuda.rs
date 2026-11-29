@@ -9,6 +9,17 @@
 //! an unloadable kernel, a short buffer or a non-square ROI is a typed refusal.
 //! Producing pixels on the CPU is never reported as GPU success: [`Dispatch`]
 //! names the kernel and geometry that actually ran.
+//!
+//! Two host-side audits sit in front of the driver:
+//!
+//! * **E01** — [`audit_ptx`] compares the image's `.version`, `.target sm_XX`
+//!   and `.address_size` with the driver's `cuDriverGetVersion` and the device's
+//!   compute capability, so a too-new image is a named refusal instead of the
+//!   driver's opaque `CUresult 222`. Re-stamping the header is bounded by the
+//!   ISA floor the image's own `.target` implies ([`isa_floor_for_sm`]).
+//! * **E02** — [`Event`] plus the stream-aware pending bookkeeping let a replay
+//!   on a non-blocking stream be drained by `cuStreamSynchronize` on that
+//!   stream rather than a process-wide `cuCtxSynchronize`.
 
 use crate::kernels::facial_smooth as cpu;
 use crate::{Image, Refusal};
@@ -223,6 +234,20 @@ pub fn driver_memory_info() -> Result<DeviceMemoryInfo, CudaError> {
     driver::memory_info()
 }
 
+/// E02: stream-level counters, `(stream_syncs, pipeline_stream_present)`.
+///
+/// Both are zero on a build without the Windows driver layer, where no stream
+/// can exist.
+#[cfg(windows)]
+pub fn driver_stream_metrics() -> (usize, usize) {
+    driver::stream_metrics()
+}
+
+#[cfg(not(windows))]
+pub fn driver_stream_metrics() -> (usize, usize) {
+    (0, 0)
+}
+
 #[cfg(all(windows, test))]
 pub(crate) fn test_driver_counts() -> [usize; 3] {
     [
@@ -388,17 +413,232 @@ pub fn driver_ptx_isa(driver_version: i32) -> (u32, u32) {
     ((version / 1000).saturating_sub(4), (version % 1000) / 10)
 }
 
+// ---------------------------------------------------------------------------
+// E01: PTX version, SM range and driver version gate
+// ---------------------------------------------------------------------------
+//
+// Three independent facts decide whether a checked-in PTX image can run:
+//
+// 1. the PTX ISA `.version` (syntax level the JIT must understand),
+// 2. the `.target sm_XX` (hardware the instruction forms were generated for),
+// 3. the driver's `cuDriverGetVersion` (which of the two it can handle).
+//
+// The driver reports all three failures as the same opaque `CUresult`
+// (222/209), which reads like a broken install on a perfectly healthy older
+// card. The audit below turns each of them into a distinct, static reason
+// *before* `cuModuleLoadDataEx` is called, and it refuses to re-stamp a header
+// below the ISA the image's own `.target` implies.
+
+/// Oldest PTX ISA this build can honestly re-stamp an image down to.
+///
+/// Every image under `native/cuda/` is CUDA 13.4 output (ISA 9.4) whose bodies
+/// use instruction forms that existed well before ISA 6.0, so lowering the
+/// header to the driver's own ISA is sound at or above this floor. Below it the
+/// rewrite would be a guess, and a guess must not turn into a JIT failure on
+/// the user's GPU.
+pub const MIN_RESTAMP_ISA: (u32, u32) = (6, 0);
+
+/// Oldest CUDA driver this build supports, in `cuDriverGetVersion` units.
+///
+/// CUDA 11.0 is the release the recovered kernels' ISA surface was checked
+/// against; below it the PTX floor above is not reachable.
+pub const MIN_DRIVER_VERSION: i32 = 11_000;
+
+/// Static refusal reason for a PTX image whose `.target sm_XX` cannot be read.
+///
+/// A readable `.version` without a `.target` cannot be floored to any
+/// architecture, so the audit refuses instead of guessing.
+pub const PTX_NO_TARGET_REASON: &str = "ptx image has no readable .target sm_XX";
+
+/// `.target sm_XX` a PTX image was built for.
+///
+/// `sm_90a`-style architecture-specific targets report their numeric part.
+pub fn ptx_target_sm(ptx: &str) -> Option<u32> {
+    let rest = ptx.split(".target ").nth(1)?;
+    let token = rest
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next()?;
+    let digits = token.strip_prefix("sm_")?;
+    let digits = digits.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    digits.parse().ok()
+}
+
+/// `.address_size` a PTX image declares.
+pub fn ptx_address_size(ptx: &str) -> Option<u32> {
+    ptx.split(".address_size ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// `sm_XX` ordinal of a compute capability: `(8, 9)` -> `89`.
+pub fn compute_cap_sm(compute_cap: (i32, i32)) -> u32 {
+    (compute_cap.0.max(0) as u32) * 10 + compute_cap.1.max(0) as u32
+}
+
+/// CUDA version named by a `cuDriverGetVersion` number: `13030` -> `(13, 3)`.
+pub fn driver_cuda_version(driver_version: i32) -> (u32, u32) {
+    let version = driver_version.max(0) as u32;
+    (version / 1000, (version % 1000) / 10)
+}
+
+/// Oldest PTX ISA whose instruction set covers `.target sm_XX`.
+///
+/// Callers must only ask about a target they actually parsed: an absent
+/// `.target` is not "SM 0" and must be refused, not floored to
+/// [`MIN_RESTAMP_ISA`] (see [`audit_ptx`] / [`restamp_ptx`]).
+pub fn isa_floor_for_sm(sm: u32) -> (u32, u32) {
+    match sm {
+        0..=51 => (4, 0),
+        52..=59 => (4, 2),
+        60..=62 => (5, 0),
+        70..=72 => (6, 0),
+        75 => (6, 3),
+        80 => (7, 0),
+        86 => (7, 1),
+        87 => (7, 2),
+        89 => (7, 8),
+        90..=99 => (8, 0),
+        // Blackwell (`sm_100` and later) needs ISA 8.7, introduced with CUDA
+        // 12.8; 8.6 is below the architecture's own floor.
+        100..=119 => (8, 7),
+        _ => (8, 7),
+    }
+}
+
+/// Verdict of the PTX / device / driver audit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtxVerdict {
+    /// Hand the image to the driver exactly as it is.
+    Native,
+    /// Rewrite `.version` down to `to` before loading.
+    Restamped { from: (u32, u32), to: (u32, u32) },
+    /// The header is unreadable, so the driver's own error is the honest
+    /// answer; the loader must not invent a refusal for it.
+    Unparsed,
+    /// Refuse before touching the driver. `reason` is the static message the
+    /// loader reports, so an older card sees a cause instead of `CUresult 222`.
+    Refused(&'static str),
+}
+
+/// What the loader decided for one PTX image on one host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtxAudit {
+    /// `.version` declared by the image (`None` when unreadable).
+    pub image_isa: Option<(u32, u32)>,
+    /// `.target sm_XX` declared by the image.
+    pub image_target_sm: Option<u32>,
+    /// `.address_size` declared by the image.
+    pub image_address_size: Option<u32>,
+    pub driver_version: i32,
+    /// Highest ISA [`driver_ptx_isa`] allows for `driver_version`.
+    pub driver_isa: (u32, u32),
+    /// Device SM reported by the driver, when it could be read.
+    pub device_sm: Option<u32>,
+    pub verdict: PtxVerdict,
+}
+
+impl PtxAudit {
+    /// Static reason the image is refused, if it is.
+    pub const fn refusal(self) -> Option<&'static str> {
+        match self.verdict {
+            PtxVerdict::Refused(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// ISA the JIT will actually see: the image's own level, or the re-stamped
+    /// one.
+    pub const fn loaded_isa(self) -> Option<(u32, u32)> {
+        match self.verdict {
+            PtxVerdict::Native | PtxVerdict::Unparsed => self.image_isa,
+            PtxVerdict::Restamped { to, .. } => Some(to),
+            PtxVerdict::Refused(_) => None,
+        }
+    }
+}
+
+/// Audits one PTX image against a driver version and a device SM.
+///
+/// Pure: no driver call and no allocation, so a report can be produced for a
+/// host that has no CUDA install at all. `compute_cap.0 < 1` means the SM could
+/// not be read and the device half of the gate stays open.
+pub fn audit_ptx(image: &str, driver_version: i32, compute_cap: (i32, i32)) -> PtxAudit {
+    let image_isa = ptx_isa(image);
+    let image_target_sm = ptx_target_sm(image);
+    let image_address_size = ptx_address_size(image);
+    let driver_isa = driver_ptx_isa(driver_version);
+    let device_sm = (compute_cap.0 >= 1).then(|| compute_cap_sm(compute_cap));
+    let mut audit = PtxAudit {
+        image_isa,
+        image_target_sm,
+        image_address_size,
+        driver_version,
+        driver_isa,
+        device_sm,
+        verdict: PtxVerdict::Unparsed,
+    };
+    // An unreadable header is not evidence of an incompatible image; the JIT
+    // error that follows names the real problem.
+    let Some(isa) = image_isa else {
+        return audit;
+    };
+    if image_address_size.is_some_and(|size| size != 64) {
+        audit.verdict = PtxVerdict::Refused("ptx image is not a 64-bit image");
+        return audit;
+    }
+    // E01's contract is "do not guess when the floor cannot be proven". Without
+    // a readable `.target` there is no architecture floor to honour, so a
+    // re-stamp could silently drop a high-SM image below what its JIT accepts.
+    // Refuse instead of falling back to `MIN_RESTAMP_ISA`.
+    let Some(target_sm) = image_target_sm else {
+        audit.verdict = PtxVerdict::Refused(PTX_NO_TARGET_REASON);
+        return audit;
+    };
+    // PTX is forward compatible only: an image generated for a newer SM cannot
+    // be JIT-compiled for an older one.
+    if let Some(device) = device_sm
+        && device < target_sm
+    {
+        audit.verdict = PtxVerdict::Refused("ptx .target is newer than this device's SM");
+        return audit;
+    }
+    if isa <= driver_isa {
+        audit.verdict = PtxVerdict::Native;
+        return audit;
+    }
+    let floor = isa_floor_for_sm(target_sm).max(MIN_RESTAMP_ISA);
+    if driver_version < MIN_DRIVER_VERSION || driver_isa < floor {
+        audit.verdict = PtxVerdict::Refused("cuda driver is older than the PTX ISA this image needs");
+        return audit;
+    }
+    audit.verdict = PtxVerdict::Restamped {
+        from: isa,
+        to: driver_isa,
+    };
+    audit
+}
+
 /// Re-stamps the ISA header down to `target`.
 ///
 /// The driver's JIT refuses a PTX image newer than its own CUDA version, and a
-/// toolkit newer than the driver is common on Windows. Every instruction the
-/// P15 kernels use predates ISA 7.0, so re-stamping is sound for this image;
-/// callers still verify pixels against the CPU lane. Returns `None` when the
-/// image is already at or below `target`.
+/// toolkit newer than the driver is common on Windows. Re-stamping is only
+/// sound down to the floor the image's own `.target` implies (see
+/// [`isa_floor_for_sm`] and [`MIN_RESTAMP_ISA`]); below it this returns `None`
+/// so [`audit_ptx`] can refuse instead of handing the JIT a guessed header.
+/// Returns `None` when the image is already at or below `target`, or when its
+/// `.target sm_XX` cannot be read (no floor to prove, so no rewrite).
 pub fn restamp_ptx(ptx: &str, target: (u32, u32)) -> Option<String> {
-    // shortcut: only the bundled P15 image is GPU-checked; rebuild changed PTX with a matching toolkit.
+    // shortcut: only images whose bodies were audited may be lowered; rebuild
+    // changed PTX with a matching toolkit instead of widening this.
     let current = ptx_isa(ptx)?;
-    if current <= target || target.0 < 1 {
+    // Without a readable `.target` there is no architecture floor to honour, so
+    // this refuses rather than falling back to the global `MIN_RESTAMP_ISA`.
+    let target_sm = ptx_target_sm(ptx)?;
+    let floor = isa_floor_for_sm(target_sm).max(MIN_RESTAMP_ISA);
+    if current <= target || target < floor {
         return None;
     }
     let header = format!(".version {}.{}", current.0, current.1);
@@ -531,8 +771,7 @@ pub mod runtime_bridge {
 mod driver {
     use super::{
         ChainStage, CudaError, DeviceMemoryInfo, Dispatch, DriverMetrics, GraphMetrics,
-        GraphRecordError, Image, PTX, Pass, Refusal, Uniforms, cpu, driver_ptx_isa, ptx_isa,
-        restamp_ptx,
+        GraphRecordError, Image, PTX, Pass, Refusal, Uniforms, cpu, ptx_isa,
     };
     use crate::cuda_job_upload::{
         JobBufferPlan, JobBufferRole, JobContentKey, JobShapeKey, JobUploadReceipt,
@@ -645,9 +884,19 @@ mod driver {
     type CuFunction = *mut c_void;
     type CuPtr = u64;
     type CuStream = *mut c_void;
+    type CuEvent = *mut c_void;
     type CuGraph = *mut c_void;
     type CuGraphExec = *mut c_void;
     type CuGraphNode = *mut c_void;
+
+    /// `CUDA_SUCCESS`.
+    const CUDA_SUCCESS: CuResult = 0;
+    /// `CUDA_ERROR_NOT_READY`: `cuEventQuery` on an event that has not fired.
+    const CUDA_ERROR_NOT_READY: CuResult = 600;
+    /// `CU_EVENT_DEFAULT`: timing enabled, so `cuEventElapsedTime` works.
+    const CU_EVENT_DEFAULT: u32 = 0;
+    /// `CU_EVENT_DISABLE_TIMING`: cheaper event for pure ordering.
+    const CU_EVENT_DISABLE_TIMING: u32 = 2;
 
     /// `CUDA_KERNEL_NODE_PARAMS`.
     ///
@@ -721,6 +970,17 @@ mod driver {
         stream_create: Option<unsafe extern "system" fn(*mut CuStream, u32) -> CuResult>,
         stream_destroy: Option<unsafe extern "system" fn(CuStream) -> CuResult>,
         stream_sync: Option<unsafe extern "system" fn(CuStream) -> CuResult>,
+        /// E02: cross-stream ordering without a full host wait.
+        stream_wait_event: Option<unsafe extern "system" fn(CuStream, CuEvent, u32) -> CuResult>,
+        /// E02: events used for stream-scoped waits and device-time sampling.
+        /// Absent on very old drivers; every caller falls back to a stream or
+        /// context synchronisation.
+        event_create: Option<unsafe extern "system" fn(*mut CuEvent, u32) -> CuResult>,
+        event_destroy: Option<unsafe extern "system" fn(CuEvent) -> CuResult>,
+        event_record: Option<unsafe extern "system" fn(CuEvent, CuStream) -> CuResult>,
+        event_sync: Option<unsafe extern "system" fn(CuEvent) -> CuResult>,
+        event_query: Option<unsafe extern "system" fn(CuEvent) -> CuResult>,
+        event_elapsed: Option<unsafe extern "system" fn(*mut f32, CuEvent, CuEvent) -> CuResult>,
         /// Optional CUDA Graph entry points (CUDA 10+). A driver without them
         /// only loses graph replay; every other path is unchanged.
         graph_create: Option<unsafe extern "system" fn(*mut CuGraph, u32) -> CuResult>,
@@ -747,6 +1007,9 @@ mod driver {
         >,
         graph_launch: Option<unsafe extern "system" fn(CuGraphExec, CuStream) -> CuResult>,
         graph_exec_destroy: Option<unsafe extern "system" fn(CuGraphExec) -> CuResult>,
+        /// `cuGraphUpload` (CUDA 11.4+): move the executable's device work to
+        /// the GPU ahead of the first replay. Purely a latency optimisation.
+        graph_upload: Option<unsafe extern "system" fn(CuGraphExec, CuStream) -> CuResult>,
         launch: unsafe extern "system" fn(
             CuFunction,
             u32,
@@ -836,6 +1099,13 @@ mod driver {
                 stream_create: sym_opt!("cuStreamCreate", "cuStreamCreate"),
                 stream_destroy: sym_opt!("cuStreamDestroy_v2", "cuStreamDestroy"),
                 stream_sync: sym_opt!("cuStreamSynchronize", "cuStreamSynchronize"),
+                stream_wait_event: sym_opt!("cuStreamWaitEvent", "cuStreamWaitEvent"),
+                event_create: sym_opt!("cuEventCreate", "cuEventCreate"),
+                event_destroy: sym_opt!("cuEventDestroy_v2", "cuEventDestroy"),
+                event_record: sym_opt!("cuEventRecord", "cuEventRecord"),
+                event_sync: sym_opt!("cuEventSynchronize", "cuEventSynchronize"),
+                event_query: sym_opt!("cuEventQuery", "cuEventQuery"),
+                event_elapsed: sym_opt!("cuEventElapsedTime", "cuEventElapsedTime"),
                 graph_create: sym_opt!("cuGraphCreate", "cuGraphCreate"),
                 graph_destroy: sym_opt!("cuGraphDestroy", "cuGraphDestroy"),
                 // Loaded by its only exported spelling: a `_v2` form with a
@@ -851,6 +1121,7 @@ mod driver {
                 graph_instantiate: sym_opt!("cuGraphInstantiate_v2", "cuGraphInstantiate"),
                 graph_launch: sym_opt!("cuGraphLaunch", "cuGraphLaunch"),
                 graph_exec_destroy: sym_opt!("cuGraphExecDestroy", "cuGraphExecDestroy"),
+                graph_upload: sym_opt!("cuGraphUpload", "cuGraphUpload"),
                 launch: sym!("cuLaunchKernel"),
             })
         }
@@ -975,6 +1246,20 @@ mod driver {
         ctx: usize,
         modules: Vec<LoadedModule>,
         pending: bool,
+        /// Device SM as the driver reported it; `(0, 0)` when the attribute read
+        /// failed, which the E01 audit treats as "unreadable", never as SM 0.
+        compute_cap: (i32, i32),
+        driver_version: i32,
+        /// E02: true while the domain knows of work queued on a single explicit
+        /// stream. Only then can a host read wait on that stream instead of the
+        /// whole context.
+        pipeline_pending: bool,
+        /// The explicit stream that pending work is on, as a raw address
+        /// (`0` = none). Stored as `usize`, not `*mut c_void`, so the domain
+        /// stays `Send`.
+        pipeline_stream: usize,
+        /// `cuStreamSynchronize` calls the async path actually made.
+        stream_syncs: usize,
         composite_buffers: Vec<CachedComposite>,
         lut_buffers: Vec<CachedLutBuffers>,
         generic_staging: Vec<CachedStaging>,
@@ -983,8 +1268,6 @@ mod driver {
         skin_luts: Vec<CachedLut>,
         teeth_luts: Vec<CachedLut>,
         name: String,
-        compute_cap: (i32, i32),
-        driver_version: i32,
     }
 
     #[cfg(test)]
@@ -1127,6 +1410,11 @@ mod driver {
                 ctx: ctx as usize,
                 modules: Vec::new(),
                 pending: false,
+                compute_cap: (0, 0),
+                driver_version: version,
+                pipeline_pending: false,
+                pipeline_stream: 0,
+                stream_syncs: 0,
                 composite_buffers: Vec::new(),
                 lut_buffers: Vec::new(),
                 generic_staging: Vec::new(),
@@ -1135,8 +1423,6 @@ mod driver {
                 skin_luts: Vec::new(),
                 teeth_luts: Vec::new(),
                 name: String::new(),
-                compute_cap: (0, 0),
-                driver_version: version,
             };
             let mut name_buf = [0 as c_char; 256];
             let mut major = 0;
@@ -1198,12 +1484,23 @@ mod driver {
             if let Some(module) = self.modules.iter().find(|module| module.image == image) {
                 return Ok(*module);
             }
+            // E01: the three failure modes the driver reports as the same
+            // opaque CUresult are separated here, before the image is handed to
+            // the JIT. A `.target` newer than the device, or a driver older than
+            // the image's ISA floor, is a typed refusal that names the cause.
+            let audit = super::audit_ptx(image, self.driver_version, self.compute_cap);
+            if let Some(reason) = audit.refusal() {
+                super::runtime_bridge::note_failure(image, &CudaError::Unavailable(reason));
+                return Err(CudaError::Unavailable(reason));
+            }
             // A toolkit newer than the driver used to make the first load a
             // guaranteed error-222 round trip before the same text was loaded
             // again at a supported ISA. Re-stamping the header up front keeps
             // the cold path to one module load per image.
-            let target = driver_ptx_isa(self.driver_version);
-            let downgraded = restamp_ptx(image, target);
+            let downgraded = match audit.verdict {
+                super::PtxVerdict::Restamped { to, .. } => super::restamp_ptx(image, to),
+                _ => None,
+            };
             let preferred = downgraded.as_deref().unwrap_or(image);
             let module = Self::load_module(&self.api, preferred)?;
             let (isa, loaded) = (
@@ -1226,6 +1523,11 @@ mod driver {
         }
 
         fn synchronize_pending(&mut self) -> Result<(), CudaError> {
+            // E02: work queued on the domain's own stream is not ordered
+            // against the legacy default stream, so it must be drained first
+            // (by a stream wait, not a context-wide stall) before any caller
+            // reads host memory or the context is synchronised.
+            self.drain_pipeline()?;
             if self.pending {
                 count_context_sync();
                 let image = self.modules.last().map_or(PTX, |module| module.image);
@@ -1237,6 +1539,68 @@ mod driver {
                 super::runtime_bridge::emit(super::runtime_bridge::GpuEvent::Synchronized);
             }
             Ok(())
+        }
+
+        /// Waits for exactly the domain stream, never the whole context.
+        ///
+        /// A context synchronisation also stalls unrelated work queued by other
+        /// providers in this process; a stream wait does not. When the driver
+        /// has no `cuStreamSynchronize`, the pending flag is promoted so the
+        /// next [`Self::synchronize_pending`] drains it with the context call.
+        /// Records work queued on one explicit stream.
+        ///
+        /// Only one stream can be drained without a context-wide sync. A second
+        /// distinct stream makes the pending set unprovable, so it degrades to
+        /// the context synchronisation instead of waiting on half the work.
+        fn note_stream_launch(&mut self, stream: CuStream) {
+            let stream = stream as usize;
+            if self.pipeline_pending && self.pipeline_stream != stream {
+                self.pipeline_pending = false;
+                self.pipeline_stream = 0;
+                self.pending = true;
+                return;
+            }
+            self.pipeline_pending = true;
+            self.pipeline_stream = stream;
+        }
+
+        /// Waits for exactly the recorded stream, never the whole context.
+        ///
+        /// A context synchronisation also stalls unrelated work queued by other
+        /// providers in this process; a stream wait does not. When the driver
+        /// has no `cuStreamSynchronize`, the pending flag is promoted so the
+        /// next [`Self::synchronize_pending`] drains it with the context call.
+        fn drain_pipeline(&mut self) -> Result<(), CudaError> {
+            if !self.pipeline_pending {
+                return Ok(());
+            }
+            let stream = self.pipeline_stream;
+            let Some(sync) = self.api.stream_sync.filter(|_| stream != 0) else {
+                self.pipeline_pending = false;
+                self.pipeline_stream = 0;
+                self.pending = true;
+                return Ok(());
+            };
+            self.pipeline_pending = false;
+            self.pipeline_stream = 0;
+            self.stream_syncs += 1;
+            unsafe { check(sync(stream as CuStream), "cuStreamSynchronize") }.map_err(|error| {
+                // The wait failed, so the work may still be in flight: hand the
+                // drain to the context path rather than pretending it retired.
+                self.pending = true;
+                super::runtime_bridge::note_failure(
+                    self.modules.last().map_or(PTX, |module| module.image),
+                    &error,
+                );
+                error
+            })
+        }
+
+        /// True when async copies and a stream wait are all available.
+        fn pipeline_available(&self) -> bool {
+            self.api.copy_in_async.is_some()
+                && self.api.copy_out_async.is_some()
+                && self.api.stream_sync.is_some()
         }
 
         fn composite_buffers(
@@ -1548,6 +1912,8 @@ mod driver {
     impl Drop for Domain {
         fn drop(&mut self) {
             let _ = self.synchronize_pending();
+            // No stream is owned here: `pipeline_stream` only ever names a
+            // caller's stream, so destroying it here would be a double free.
             for group in std::mem::take(&mut self.composite_buffers) {
                 let _ = self.free_group(group.buffers);
             }
@@ -1672,6 +2038,13 @@ mod driver {
             unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.bytes) }
         }
 
+        /// Raw address of the page-locked block, for a driver call that takes a
+        /// bare host pointer.
+        #[allow(dead_code)] // for a caller that hands the address to its own driver call
+        pub fn as_ptr(&self) -> *mut c_void {
+            self.ptr
+        }
+
         pub fn copy_from(&mut self, data: &[u8]) {
             assert!(data.len() <= self.bytes, "pinned buffer too small");
             unsafe {
@@ -1684,6 +2057,17 @@ mod driver {
             unsafe {
                 ptr::copy_nonoverlapping(self.ptr as *const u8, out.as_mut_ptr(), out.len());
             }
+        }
+
+        /// [`Self::copy_to`] with a `Result` instead of an assert, for the
+        /// download path where a short caller slice is bad input, not a bug.
+        #[allow(dead_code)] // for the async readback path
+        pub fn try_copy_to(&self, out: &mut [u8]) -> Result<(), Refusal> {
+            if out.len() > self.bytes {
+                return Err(Refusal::ShapeMismatch("pinned readback"));
+            }
+            self.copy_to(out);
+            Ok(())
         }
     }
 
@@ -1756,9 +2140,65 @@ mod driver {
                 let mut domain = domain
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if domain.bind().is_ok()
-                    && let Some(destroy) = domain.api.stream_destroy
-                {
+                if domain.bind().is_ok() {
+                    // Work may still be queued on this very stream; drain it
+                    // before the handle disappears so a later read cannot wait
+                    // on a destroyed stream.
+                    if domain.pipeline_pending && domain.pipeline_stream == self.ptr as usize {
+                        let _ = domain.drain_pipeline();
+                    }
+                    if let Some(destroy) = domain.api.stream_destroy {
+                        unsafe {
+                            let _ = destroy(self.ptr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl Stream<'_> {
+        /// Raw `CUstream` for a driver call that needs the handle itself.
+        pub fn handle(&self) -> u64 {
+            self.ptr as u64
+        }
+    }
+
+    /// One `CUevent` used to order two streams without stopping the host.
+    ///
+    /// E02: a non-blocking replay stream and the legacy-stream copies around it
+    /// are only ordered by an explicit wait. `cuStreamWaitEvent` queues that
+    /// wait on the device, so the host thread never blocks; `cuEventSynchronize`
+    /// is only needed when the caller must read the result.
+    pub(crate) struct Event<'a> {
+        ptr: CuEvent,
+        api: Api,
+        owner: std::marker::PhantomData<&'a Nvidia>,
+    }
+
+    // SAFETY: the event is driver-owned; every access happens while the
+    // process-wide domain mutex is held and the context is current.
+    unsafe impl Send for Event<'_> {}
+
+    impl Event<'_> {
+        pub fn handle(&self) -> u64 {
+            self.ptr as u64
+        }
+    }
+
+    impl Drop for Event<'_> {
+        fn drop(&mut self) {
+            let Some(destroy) = self.api.event_destroy else {
+                return;
+            };
+            if let Ok(domain) = domain() {
+                let mut domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if domain.bind().is_ok() {
+                    // An event that a queued wait still references must not be
+                    // destroyed until that work retired.
+                    let _ = domain.synchronize_pending();
                     unsafe {
                         let _ = destroy(self.ptr);
                     }
@@ -1815,6 +2255,9 @@ mod driver {
         api: Api,
         ptr: usize,
         nodes: usize,
+        /// E02: the executable has been handed to `cuGraphUpload`, so the first
+        /// replay does not also pay for moving its device work to the GPU.
+        uploaded: bool,
     }
 
     // SAFETY: the executable holds only driver-owned state. Every access in
@@ -1826,6 +2269,13 @@ mod driver {
     impl GraphExec {
         pub(crate) fn node_count(&self) -> usize {
             self.nodes
+        }
+
+        /// True once [`Nvidia::graph_upload`] moved this executable's work to
+        /// the device.
+        #[allow(dead_code)] // read by the replay receipt and the A/B report
+        pub(crate) fn is_uploaded(&self) -> bool {
+            self.uploaded
         }
     }
 
@@ -2009,6 +2459,7 @@ mod driver {
             api: recording.api,
             ptr: exec as usize,
             nodes: recording.nodes,
+            uploaded: false,
         })
     }
 
@@ -2088,7 +2539,7 @@ mod driver {
         /// caller must replay it against the same buffers it recorded with.
         pub(crate) fn graph_launch(
             &self,
-            exec: &GraphExec,
+            exec: &mut GraphExec,
             stream: &Stream<'_>,
         ) -> Result<(), CudaError> {
             let domain = domain()?;
@@ -2096,6 +2547,10 @@ mod driver {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             domain.bind()?;
+            // E02: a replay is queued on the caller's stream. Mark the domain
+            // pending so a later host read drains exactly that work; the flag
+            // covers both the legacy default stream and a dedicated one because
+            // `synchronize_pending` drains the pipeline stream first.
             let launch = domain
                 .api
                 .graph_launch
@@ -2111,8 +2566,169 @@ mod driver {
                 error
             })?;
             GRAPH_LAUNCHES.fetch_add(1, Ordering::Relaxed);
-            domain.pending = true;
+            // E02: the replay is queued on the caller's stream, which is not
+            // ordered against the legacy default stream. Recording *which*
+            // stream lets a later host read wait on that stream instead of
+            // stalling the whole context.
+            domain.note_stream_launch(stream.ptr);
             Ok(())
+        }
+
+        /// Moves a graph executable's device work to the GPU ahead of the first
+        /// replay (`cuGraphUpload`, CUDA 11.4+).
+        ///
+        /// Optional by design: a driver without the entry point only loses the
+        /// warm-up, and the first replay then pays the transfer itself. The
+        /// call is queued on `stream`, so it is ordered before a replay queued
+        /// on the same stream.
+        pub(crate) fn graph_upload(
+            &self,
+            exec: &mut GraphExec,
+            stream: &Stream<'_>,
+        ) -> Result<bool, CudaError> {
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let Some(upload) = domain.api.graph_upload else {
+                return Ok(false);
+            };
+            unsafe {
+                check(
+                    upload(exec.ptr as CuGraphExec, stream.ptr),
+                    "cuGraphUpload",
+                )
+            }
+            .map_err(|error| {
+                super::runtime_bridge::note_failure(self.image, &error);
+                error
+            })?;
+            exec.uploaded = true;
+            domain.note_stream_launch(stream.ptr);
+            Ok(true)
+        }
+
+        /// Records `event` after all work already queued on `stream`.
+        pub fn event_record(
+            &self,
+            event: &Event<'_>,
+            stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let record = domain
+                .api
+                .event_record
+                .ok_or(CudaError::Unavailable("cuEventRecord"))?;
+            unsafe { check(record(event.ptr, stream.ptr), "cuEventRecord") }
+        }
+
+        /// Queues `stream` behind `event` without blocking the host thread.
+        ///
+        /// This is the cross-stream ordering primitive: a legacy-stream upload
+        /// waits for a replayed graph, or a replay stream waits for the copy
+        /// that produced its inputs, with no `cuCtxSynchronize` in between.
+        pub fn stream_wait_event(
+            &self,
+            stream: &Stream<'_>,
+            event: &Event<'_>,
+        ) -> Result<(), CudaError> {
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let wait = domain
+                .api
+                .stream_wait_event
+                .ok_or(CudaError::Unavailable("cuStreamWaitEvent"))?;
+            // flags = 0: no spin, no per-thread default-stream special case.
+            unsafe { check(wait(stream.ptr, event.ptr, 0), "cuStreamWaitEvent") }
+        }
+
+        /// Blocks the host until `event` has fired.
+        pub fn event_sync(&self, event: &Event<'_>) -> Result<(), CudaError> {
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let sync = domain
+                .api
+                .event_sync
+                .ok_or(CudaError::Unavailable("cuEventSynchronize"))?;
+            unsafe { check(sync(event.ptr), "cuEventSynchronize") }
+        }
+
+        /// Non-blocking completion check: `Ok(true)` when `event` has fired.
+        pub fn event_ready(&self, event: &Event<'_>) -> Result<bool, CudaError> {
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let query = domain
+                .api
+                .event_query
+                .ok_or(CudaError::Unavailable("cuEventQuery"))?;
+            match unsafe { query(event.ptr) } {
+                CUDA_SUCCESS => Ok(true),
+                CUDA_ERROR_NOT_READY => Ok(false),
+                code => Err(CudaError::Driver("cuEventQuery", code)),
+            }
+        }
+
+        /// Device-side milliseconds between two recorded events.
+        ///
+        /// Unlike `Instant::now` around a synchronous call, this measures only
+        /// the work between the two markers, so queueing and host latency do not
+        /// leak into the number.
+        pub fn event_elapsed_ms(
+            &self,
+            start: &Event<'_>,
+            end: &Event<'_>,
+        ) -> Result<f32, CudaError> {
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let elapsed = domain
+                .api
+                .event_elapsed
+                .ok_or(CudaError::Unavailable("cuEventElapsedTime"))?;
+            let mut millis = 0.0f32;
+            unsafe { check(elapsed(&mut millis, start.ptr, end.ptr), "cuEventElapsedTime")? };
+            Ok(millis)
+        }
+
+        /// Creates one event for stream ordering or device timing.
+        pub fn create_event(&self, timing: bool) -> Result<Event<'_>, CudaError> {
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let create = domain
+                .api
+                .event_create
+                .ok_or(CudaError::Unavailable("cuEventCreate"))?;
+            let flags = if timing {
+                CU_EVENT_DEFAULT
+            } else {
+                CU_EVENT_DISABLE_TIMING
+            };
+            let mut ptr: CuEvent = ptr::null_mut();
+            unsafe { check(create(&mut ptr, flags), "cuEventCreate")? };
+            Ok(Event {
+                ptr,
+                api: domain.api,
+                owner: std::marker::PhantomData,
+            })
         }
     }
 
@@ -3386,6 +4002,44 @@ mod driver {
             downloaded
         }
 
+        /// D2H copy from `buffer` starting at `offset` bytes.
+        ///
+        /// E03: a native-inference slot lives at a byte offset inside one arena
+        /// allocation, so an output readback addresses the slot rather than
+        /// staging the whole arena through a second device copy.
+        pub fn download_buffer_at(
+            &self,
+            buffer: &DeviceBuffer<'_>,
+            offset: usize,
+            data: &mut [u8],
+        ) -> Result<(), CudaError> {
+            graph_record_violation("host readback");
+            if offset > buffer.bytes || data.len() > buffer.bytes - offset {
+                return Err(CudaError::Refused(Refusal::ShapeMismatch(
+                    "device readback range",
+                )));
+            }
+            let src = buffer
+                .ptr
+                .checked_add(offset as u64)
+                .ok_or(CudaError::Refused(Refusal::ShapeMismatch("device address")))?;
+            let domain = domain()?;
+            let mut domain = domain
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            domain.bind()?;
+            let downloaded = unsafe {
+                check(
+                    (domain.api.copy_out)(data.as_mut_ptr() as *mut c_void, src, data.len()),
+                    "cuMemcpyDtoH",
+                )
+            };
+            if downloaded.is_ok() {
+                domain.pending = false;
+            }
+            downloaded
+        }
+
         /// Allocates page-locked host memory. `Unavailable` means the driver
         /// has no `cuMemAllocHost`; callers then keep the pageable path.
         #[allow(dead_code)] // consumed by `nr_gpu`
@@ -3468,6 +4122,33 @@ mod driver {
             data: &[u8],
             stream: &Stream<'_>,
         ) -> Result<(), CudaError> {
+            self.upload_async_at(buffer, 0, data, stream)
+        }
+
+        /// H2D copy of `data.len()` bytes into `buffer` at `offset` on `stream`.
+        ///
+        /// E02: the source must be pinned (or registered) host memory, else the
+        /// driver stages it through a bounce buffer and the copy is no longer
+        /// asynchronous. The range is checked before the driver sees it, so a
+        /// short buffer is a typed refusal rather than a device-side overrun.
+        #[allow(dead_code)] // consumed by `nr_gpu`
+        pub fn upload_async_at(
+            &self,
+            buffer: &DeviceBuffer<'_>,
+            offset: usize,
+            data: &[u8],
+            stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            if offset > buffer.bytes || data.len() > buffer.bytes - offset {
+                return Err(CudaError::Refused(Refusal::ShapeMismatch("device upload range")));
+            }
+            if data.is_empty() {
+                return Ok(());
+            }
+            let dst = buffer
+                .ptr
+                .checked_add(offset as u64)
+                .ok_or(CudaError::Refused(Refusal::ShapeMismatch("device address")))?;
             let domain = domain()?;
             let mut domain = domain
                 .lock()
@@ -3479,10 +4160,35 @@ mod driver {
                 .ok_or(CudaError::Unavailable("cuMemcpyHtoDAsync"))?;
             unsafe {
                 check(
-                    copy(buffer.ptr, data.as_ptr() as *const c_void, data.len(), stream.ptr),
+                    copy(dst, data.as_ptr() as *const c_void, data.len(), stream.ptr),
                     "cuMemcpyHtoDAsync",
                 )
             }
+            .map_err(|error| {
+                super::runtime_bridge::note_failure(self.image, &error);
+                error
+            })?;
+            HOST_TO_DEVICE_BYTES.fetch_add(data.len(), Ordering::Relaxed);
+            super::runtime_bridge::emit(super::runtime_bridge::GpuEvent::Uploaded {
+                image: self.image,
+                bytes: data.len(),
+            });
+            Ok(())
+        }
+
+        /// [`Self::upload_async`] straight from page-locked host memory.
+        ///
+        /// The pointer is the pinned block itself, so no host-side copy is made
+        /// between the caller's fill and the DMA.
+        #[allow(dead_code)] // consumed by `nr_gpu`
+        pub fn upload_pinned_async(
+            &self,
+            buffer: &DeviceBuffer<'_>,
+            data: &PinnedBuffer<'_>,
+            stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            let slice = data.as_slice();
+            self.upload_async_at(buffer, 0, slice, stream)
         }
 
         /// D2H copy into pinned (or registered) host memory on `stream`.
@@ -3522,6 +4228,29 @@ mod driver {
                     "cuMemcpyDtoHAsync",
                 )
             }
+            .map_err(|error| {
+                super::runtime_bridge::note_failure(self.image, &error);
+                error
+            })?;
+            DEVICE_TO_HOST_BYTES.fetch_add(data.len(), Ordering::Relaxed);
+            super::runtime_bridge::emit(super::runtime_bridge::GpuEvent::Downloaded {
+                image: self.image,
+                bytes: data.len(),
+            });
+            Ok(())
+        }
+
+        /// [`Self::download_async`] into a page-locked buffer.
+        ///
+        /// The device copy stays asynchronous; the caller synchronizes `stream`
+        /// and then reads the pinned bytes with [`PinnedBuffer::copy_to`].
+        pub fn download_pinned_async(
+            &self,
+            buffer: &DeviceBuffer<'_>,
+            data: &mut PinnedBuffer<'_>,
+            stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            self.download_async_at(buffer, 0, data.as_mut_slice(), stream)
         }
 
         /// Waits for every async copy and kernel queued on `stream`.
@@ -3536,7 +4265,32 @@ mod driver {
                 .api
                 .stream_sync
                 .ok_or(CudaError::Unavailable("cuStreamSynchronize"))?;
-            unsafe { check(sync(stream.ptr), "cuStreamSynchronize") }
+            domain.stream_syncs += 1;
+            let synced = unsafe { check(sync(stream.ptr), "cuStreamSynchronize") }.map_err(|error| {
+                super::runtime_bridge::note_failure(self.image, &error);
+                error
+            });
+            // E02: this wait already drained the recorded stream, so the next
+            // host read must not pay for the same drain a second time.
+            if synced.is_ok()
+                && domain.pipeline_pending
+                && domain.pipeline_stream == stream.ptr as usize
+            {
+                domain.pipeline_pending = false;
+                domain.pipeline_stream = 0;
+            }
+            synced
+        }
+
+        /// True when the driver exposes the async transfer surface: pinned H2D
+        /// and D2H copies plus a stream wait.
+        pub fn pipeline_available(&self) -> bool {
+            domain().is_ok_and(|domain| {
+                domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pipeline_available()
+            })
         }
 
         /// [`Nvidia::launch_raw`] on an explicit stream.
@@ -3559,7 +4313,9 @@ mod driver {
                     params,
                     stream.ptr,
                 )?;
-                domain.pending = true;
+                // E02: the launch is on an explicit stream; a later host read
+                // drains it with a stream wait rather than the whole context.
+                domain.note_stream_launch(stream.ptr);
                 Ok(dispatch)
             })
         }
@@ -4178,6 +4934,22 @@ mod driver {
         }
     }
 
+    /// E02: stream-level counters that never touch the device.
+    ///
+    /// `stream_syncs` counts the waits the async path made on an explicit
+    /// stream instead of the whole context, and the second value says whether
+    /// the driver exposes the async surface at all.
+    pub(super) fn stream_metrics() -> (usize, usize) {
+        let domain = match DOMAIN.get() {
+            Some(Ok(domain)) => domain,
+            _ => return (0, 0),
+        };
+        let domain = domain
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (domain.stream_syncs, usize::from(domain.pipeline_available()))
+    }
+
     pub(super) fn memory_info() -> Result<DeviceMemoryInfo, CudaError> {
         let domain = domain()?;
         let mut domain = domain
@@ -4201,6 +4973,8 @@ mod driver {
 
 #[cfg(windows)]
 pub use driver::DeviceBuffer;
+#[cfg(windows)]
+pub use driver::Event;
 #[cfg(windows)]
 pub(crate) use driver::GraphExec;
 #[cfg(windows)]
@@ -4274,6 +5048,15 @@ mod no_driver {
             Err(unavailable())
         }
 
+        pub fn download_buffer_at(
+            &self,
+            _buffer: &DeviceBuffer<'_>,
+            _offset: usize,
+            _data: &mut [u8],
+        ) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
         pub fn upload_async(
             &self,
             _buffer: &DeviceBuffer<'_>,
@@ -4290,6 +5073,38 @@ mod no_driver {
             _stream: &Stream<'_>,
         ) -> Result<(), CudaError> {
             Err(unavailable())
+        }
+
+        pub fn upload_async_at(
+            &self,
+            _buffer: &DeviceBuffer<'_>,
+            _offset: usize,
+            _data: &[u8],
+            _stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn upload_pinned_async(
+            &self,
+            _buffer: &DeviceBuffer<'_>,
+            _data: &PinnedBuffer<'_>,
+            _stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn download_pinned_async(
+            &self,
+            _buffer: &DeviceBuffer<'_>,
+            _data: &mut PinnedBuffer<'_>,
+            _stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn pipeline_available(&self) -> bool {
+            false
         }
 
         pub fn download_async_at(
@@ -4368,14 +5183,76 @@ mod no_driver {
         pub(crate) fn node_count(&self) -> usize {
             0
         }
+
+        #[allow(dead_code)] // read by the replay receipt on Windows only
+        pub(crate) fn is_uploaded(&self) -> bool {
+            false
+        }
+    }
+
+    /// Non-Windows stand-in: no event can be created, so the type carries no
+    /// handle and no destructor.
+    pub struct Event<'a> {
+        _owner: PhantomData<&'a ()>,
+    }
+
+    impl Event<'_> {
+        pub fn handle(&self) -> u64 {
+            0
+        }
     }
 
     impl Nvidia {
         pub(crate) fn graph_launch(
             &self,
-            _exec: &GraphExec,
+            _exec: &mut GraphExec,
             _stream: &Stream<'_>,
         ) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
+        #[allow(dead_code)] // consumed by the Windows graph replay path
+        pub(crate) fn graph_upload(
+            &self,
+            _exec: &mut GraphExec,
+            _stream: &Stream<'_>,
+        ) -> Result<bool, CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn create_event(&self, _timing: bool) -> Result<Event<'_>, CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn event_record(
+            &self,
+            _event: &Event<'_>,
+            _stream: &Stream<'_>,
+        ) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn stream_wait_event(
+            &self,
+            _stream: &Stream<'_>,
+            _event: &Event<'_>,
+        ) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn event_sync(&self, _event: &Event<'_>) -> Result<(), CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn event_ready(&self, _event: &Event<'_>) -> Result<bool, CudaError> {
+            Err(unavailable())
+        }
+
+        pub fn event_elapsed_ms(
+            &self,
+            _start: &Event<'_>,
+            _end: &Event<'_>,
+        ) -> Result<f32, CudaError> {
             Err(unavailable())
         }
     }
@@ -4389,6 +5266,10 @@ mod no_driver {
             0
         }
 
+        pub fn as_ptr(&self) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+
         pub fn as_slice(&self) -> &[u8] {
             &[]
         }
@@ -4400,6 +5281,10 @@ mod no_driver {
         pub fn copy_from(&mut self, _data: &[u8]) {}
 
         pub fn copy_to(&self, _out: &mut [u8]) {}
+
+        pub fn try_copy_to(&self, _out: &mut [u8]) -> Result<(), crate::Refusal> {
+            Err(crate::Refusal::ShapeMismatch("pinned readback"))
+        }
     }
 
     pub struct HostRegistration<'a> {
@@ -4418,6 +5303,12 @@ mod no_driver {
 
     pub struct Stream<'a> {
         _owner: PhantomData<&'a ()>,
+    }
+
+    impl Stream<'_> {
+        pub fn handle(&self) -> u64 {
+            0
+        }
     }
 
     pub struct BufferSession<'a> {
@@ -4489,7 +5380,7 @@ mod no_driver {
 
 #[cfg(not(windows))]
 pub use no_driver::{
-    BufferSession, DeviceBuffer, HostRegistration, Nvidia, PinnedBuffer, Stream,
+    BufferSession, DeviceBuffer, Event, HostRegistration, Nvidia, PinnedBuffer, Stream,
 };
 
 #[cfg(not(windows))]
@@ -4734,11 +5625,142 @@ mod tests {
     #[test]
     fn isa_downgrade_touches_only_the_header() {
         assert_eq!(ptx_isa(PTX), Some((9, 4)));
+        // The P15 image is `.target sm_89`, whose ISA floor is 7.8, so 9.3 is a
+        // sound re-stamp and only the `.version` line changes.
         let lowered = restamp_ptx(PTX, (9, 3)).expect("9.4 image can be lowered to 9.3");
         assert_eq!(ptx_isa(&lowered), Some((9, 3)));
         assert_eq!(lowered.len(), PTX.len());
         assert_eq!(restamp_ptx(PTX, (9, 4)), None);
         assert_eq!(restamp_ptx(PTX, (10, 0)), None);
+    }
+
+    #[test]
+    fn restamp_refuses_to_go_below_the_images_own_target() {
+        // E01: lowering `.version` below the ISA the `.target` needs would hand
+        // the JIT a header its own instruction selection cannot honour.
+        assert_eq!(ptx_target_sm(PTX), Some(89));
+        assert_eq!(isa_floor_for_sm(89), (7, 8));
+        assert_eq!(restamp_ptx(PTX, (7, 7)), None);
+        assert_eq!(restamp_ptx(PTX, (7, 8)).map(|p| ptx_isa(&p)), Some(Some((7, 8))));
+        // A sm_75 image (the native-infer ops) can go lower than an sm_89 one.
+        let ops = include_str!("../native/cuda/native_infer_ops.ptx");
+        assert_eq!(ptx_target_sm(ops), Some(75));
+        assert_eq!(restamp_ptx(ops, (6, 3)).map(|p| ptx_isa(&p)), Some(Some((6, 3))));
+        // ...but never below the global floor.
+        assert_eq!(restamp_ptx(ops, (5, 9)), None);
+        assert_eq!(MIN_RESTAMP_ISA, (6, 0));
+    }
+
+    #[test]
+    fn blackwell_floor_is_isa_8_7() {
+        // R3: `sm_100` (Blackwell) needs ISA 8.7, not 8.6. A `pub` floor that is
+        // too low would let a future sm_100 image be re-stamped below what the
+        // JIT accepts.
+        assert_eq!(isa_floor_for_sm(100), (8, 7));
+        assert_eq!(isa_floor_for_sm(119), (8, 7));
+        let image = ".version 9.4\n.target sm_100\n.address_size 64\n";
+        assert_eq!(ptx_target_sm(image), Some(100));
+        assert_eq!(restamp_ptx(image, (8, 6)), None);
+        assert_eq!(
+            restamp_ptx(image, (8, 7)).map(|p| ptx_isa(&p)),
+            Some(Some((8, 7)))
+        );
+    }
+
+    #[test]
+    fn a_missing_target_is_refused_instead_of_floored_to_the_global_minimum() {
+        // R4: a readable `.version` without a `.target` proves no architecture
+        // floor, so neither the audit nor the re-stamp may guess one.
+        let image = ".version 9.4\n.address_size 64\n";
+        assert_eq!(ptx_isa(image), Some((9, 4)));
+        assert_eq!(ptx_target_sm(image), None);
+        assert_eq!(restamp_ptx(image, (9, 3)), None);
+        // Refused even when the driver could take the image as-is: the header is
+        // incomplete, and "native" would be an unproven claim.
+        assert_eq!(
+            audit_ptx(image, 13030, (8, 9)).verdict,
+            PtxVerdict::Refused(PTX_NO_TARGET_REASON)
+        );
+        assert_eq!(
+            audit_ptx(image, 13040, (10, 0)).verdict,
+            PtxVerdict::Refused(PTX_NO_TARGET_REASON)
+        );
+        assert_eq!(
+            audit_ptx(image, 13030, (8, 9)).refusal(),
+            Some(PTX_NO_TARGET_REASON)
+        );
+    }
+
+    #[test]
+    fn ptx_header_fields_are_read_from_the_bundled_images() {
+        assert_eq!(ptx_target_sm(PTX), Some(89));
+        assert_eq!(ptx_address_size(PTX), Some(64));
+        assert_eq!(ptx_target_sm(".target sm_90a"), Some(90));
+        assert_eq!(ptx_target_sm(".target sm_75, debug"), Some(75));
+        assert_eq!(ptx_target_sm("no target here"), None);
+        assert_eq!(ptx_address_size("no address size"), None);
+        assert_eq!(compute_cap_sm((8, 9)), 89);
+        assert_eq!(compute_cap_sm((10, 0)), 100);
+        assert_eq!(compute_cap_sm((-1, 0)), 0);
+        assert_eq!(driver_cuda_version(13030), (13, 3));
+        assert_eq!(driver_cuda_version(12020), (12, 2));
+        assert_eq!(driver_cuda_version(-5), (0, 0));
+    }
+
+    #[test]
+    fn audit_reports_native_restamped_and_refused_separately() {
+        // The shipping host: driver 13.3, RTX 4090 (sm_89), 9.4 image. The ISA
+        // is re-stamped, and the verdict names both ends of the rewrite.
+        let host = audit_ptx(PTX, 13030, (8, 9));
+        assert_eq!(host.image_isa, Some((9, 4)));
+        assert_eq!(host.image_target_sm, Some(89));
+        assert_eq!(host.driver_isa, (9, 3));
+        assert_eq!(host.device_sm, Some(89));
+        assert_eq!(
+            host.verdict,
+            PtxVerdict::Restamped {
+                from: (9, 4),
+                to: (9, 3)
+            }
+        );
+        assert_eq!(host.refusal(), None);
+        assert_eq!(host.loaded_isa(), Some((9, 3)));
+
+        // A driver new enough for the image's own ISA: nothing to do.
+        let native = audit_ptx(PTX, 13040, (8, 9));
+        assert_eq!(native.verdict, PtxVerdict::Native);
+        assert_eq!(native.loaded_isa(), Some((9, 4)));
+
+        // An older card than the `.target`: refused before the JIT, with a
+        // reason instead of `CUresult 222`.
+        let pascal = audit_ptx(PTX, 13030, (6, 1));
+        assert_eq!(
+            pascal.verdict,
+            PtxVerdict::Refused("ptx .target is newer than this device's SM")
+        );
+        assert_eq!(pascal.loaded_isa(), None);
+
+        // A driver too old to reach the sm_89 ISA floor.
+        let old_driver = audit_ptx(PTX, 10_020, (8, 9));
+        assert_eq!(
+            old_driver.verdict,
+            PtxVerdict::Refused("cuda driver is older than the PTX ISA this image needs")
+        );
+
+        // An unreadable SM must not be mistaken for SM 0 and refused.
+        let unreadable = audit_ptx(PTX, 13030, (0, 0));
+        assert_eq!(unreadable.device_sm, None);
+        assert_eq!(
+            unreadable.verdict,
+            PtxVerdict::Restamped {
+                from: (9, 4),
+                to: (9, 3)
+            }
+        );
+
+        // An unreadable header is left to the driver's own error.
+        assert_eq!(audit_ptx("junk", 13030, (8, 9)).verdict, PtxVerdict::Unparsed);
+        assert_eq!(audit_ptx("junk", 13030, (8, 9)).refusal(), None);
     }
 
     #[test]
@@ -5387,7 +6409,7 @@ mod graph_tests {
             .expect("recorded relu");
         assert_eq!(graph_record_nodes(), 2);
         assert_eq!(graph_record_first_violation(), None);
-        let exec = graph_record_end().expect("instantiate");
+        let mut exec = graph_record_end().expect("instantiate");
         assert_eq!(exec.node_count(), 2);
         assert_eq!(graph_metrics().instantiations, before.instantiations + 1);
 
@@ -5395,7 +6417,12 @@ mod graph_tests {
         let cleared = vec![0u8; COUNT * 4];
         gpu.upload_buffer(&y, &cleared).expect("clear output");
         let stream = gpu.create_stream().expect("stream");
-        gpu.graph_launch(&exec, &stream).expect("graph launch");
+        // E02: warm the executable on the same stream the replay uses, then
+        // prove the replay itself is what wrote the output.
+        if gpu.graph_upload(&mut exec, &stream).expect("graph upload") {
+            assert!(exec.is_uploaded());
+        }
+        gpu.graph_launch(&mut exec, &stream).expect("graph launch");
         gpu.stream_sync(&stream).expect("stream sync");
         assert_eq!(graph_metrics().launches, before.launches + 1);
         let mut replayed = vec![0.0f32; COUNT];
@@ -5428,5 +6455,72 @@ mod graph_tests {
         ));
         // The recording is gone, so a later pass cannot inherit it.
         assert_eq!(graph_record_nodes(), 0);
+    }
+
+    /// E02: an event orders two streams on the device, with no host-wide sync.
+    #[test]
+    fn event_orders_two_streams_and_measures_device_time() {
+        let Some(kernels) = open_kernels() else {
+            return;
+        };
+        let gpu = kernels.nvidia();
+        let producer = gpu.create_stream().expect("producer stream");
+        let consumer = gpu.create_stream().expect("consumer stream");
+
+        // A timing event, so `event_elapsed_ms` has something to measure.
+        let start = gpu.create_event(true).expect("start event");
+        let end = gpu.create_event(true).expect("end event");
+        gpu.event_record(&start, &producer).expect("record start");
+        // The consumer waits for the producer's marker without the host
+        // blocking, which is the whole point of the event.
+        gpu.stream_wait_event(&consumer, &start)
+            .expect("stream wait");
+        gpu.event_sync(&start).expect("event sync");
+        assert!(gpu.event_ready(&start).expect("event ready"));
+
+        // An event that already fired measures zero-or-more milliseconds.
+        gpu.event_record(&end, &consumer).expect("record end");
+        gpu.stream_sync(&consumer).expect("consumer sync");
+        let millis = gpu.event_elapsed_ms(&start, &end).expect("elapsed");
+        assert!(millis >= 0.0, "device time must not be negative: {millis}");
+
+        // A non-timing event is still usable for ordering.
+        let ordering = gpu.create_event(false).expect("ordering event");
+        gpu.event_record(&ordering, &producer)
+            .expect("record ordering");
+        gpu.event_sync(&ordering).expect("sync ordering");
+        eprintln!("CUDA_EVENT_ORDERING ok elapsed_ms={millis:.6}");
+    }
+
+    /// E02: the pinned upload/download pair is asynchronous and byte-exact.
+    #[test]
+    fn pinned_async_round_trip_preserves_bytes() {
+        let Some(kernels) = open_kernels() else {
+            return;
+        };
+        let gpu = kernels.nvidia();
+        let bytes = 4096usize;
+        let device = gpu.alloc_buffer(bytes).expect("device buffer");
+        let mut upload = gpu.alloc_pinned(bytes).expect("pinned upload");
+        let mut readback = gpu.alloc_pinned(bytes).expect("pinned readback");
+        let stream = gpu.create_stream().expect("stream");
+
+        let source: Vec<u8> = (0..bytes).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        upload.copy_from(&source);
+        gpu.upload_pinned_async(&device, &upload, &stream)
+            .expect("pinned upload");
+        gpu.download_pinned_async(&device, &mut readback, &stream)
+            .expect("pinned download");
+        gpu.stream_sync(&stream).expect("stream sync");
+
+        let mut out = vec![0u8; bytes];
+        readback.copy_to(&mut out);
+        assert_eq!(out, source, "pinned round trip changed the bytes");
+
+        // An out-of-range request is a typed refusal, not a device overrun.
+        assert!(matches!(
+            gpu.upload_async_at(&device, bytes - 8, &[0u8; 16], &stream),
+            Err(CudaError::Refused(Refusal::ShapeMismatch(_)))
+        ));
     }
 }

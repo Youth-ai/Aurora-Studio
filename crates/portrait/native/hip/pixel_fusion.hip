@@ -19,10 +19,40 @@
 //   * `lut_blob` holds every Lut1D (768 bytes: r[256], g[256], b[256]) and every
 //     Lut3D (`size^3` RGB float triples) tightly packed in stage order. `arg0`
 //     is a byte offset for LUT1D and a float offset for LUT3D.
+//
+// Build (only when a ROCm/HIP SDK is installed):
+//   hipcc --genco -O3 -std=c++17 -ffp-contract=off -fno-fast-math \
+//         --offload-arch=gfx1100 --offload-arch=gfx1030 --offload-arch=gfx90a \
+//         native/hip/pixel_fusion.hip -o pixel_fusion.hsaco
+//
+// The build scripts also write a `<module>.manifest` whose `abi=` line is
+// `pixel_fusion_uniforms_v2`; the Rust host refuses a module without it.
+//
+// ---------------------------------------------------------------------------
+// AMD execution notes
+// ---------------------------------------------------------------------------
+//   * This stage is per-pixel and allocates no LDS, so wave32 (RDNA) and
+//     wave64 (GCN/CDNA) see the same coalesced `uchar4` traffic. `blockDim.x`
+//     is chosen by the host from the reported wavefront size.
+//   * Launch geometry is fixed and shared with the host: a 2-D grid
+//     `(ceil(width / (blockDim.x * vec_load)), height, 1)` with a 1-D block
+//     `(blockDim.x, 1, 1)`. `threadIdx.y` is therefore always 0 and
+//     `blockIdx.y` is the row. The kernel still derives `y` from
+//     `blockIdx.y * blockDim.y + threadIdx.y`, so a 2-D block would also be
+//     covered, but the host never asks for one.
+//   * `vec_load` is clamped to 1..=4. The 8/16-byte paths additionally require
+//     the *device pointer* to be aligned, not just the pixel index: an
+//     unaligned `uint2`/`uint4` dereference is undefined behaviour in HIP.
+//   * APU: the zero-copy path (`hipHostMallocMapped`) is **not** implemented by
+//     the current host, which always stages through `hipMalloc` + `hipMemcpy`.
+//     A mapped buffer would still be correct here (the sweep is linear), but
+//     the adapter reports the strategy as downgraded rather than claiming it.
+//   * dGPU: keep the RGBA8 row pitch a multiple of 64 `uchar4` (256 B) so a
+//     wavefront touches whole 128-byte L2 sectors.
 
 #include <hip/hip_runtime.h>
-#include <stdint.h>
 #include <math.h>
+#include <stdint.h>
 
 #pragma clang fp contract(off)
 
@@ -223,9 +253,61 @@ __device__ static inline uchar4 apply_chain(uchar4 px,
     return px;
 }
 
-// Ordered-descriptor entry point. Argument order and launch geometry match the
-// CUDA twin: `(src, lut_blob, dst, uniforms)` with a 2D grid over
-// `(width / vec_load, height)`.
+__device__ static inline void apply_chain_bytes(unsigned char* px,
+                                                const PixelFusionUniforms& u,
+                                                const unsigned char* lut_blob) {
+    uchar4 value;
+    value.x = px[0];
+    value.y = px[1];
+    value.z = px[2];
+    value.w = px[3];
+    value = apply_chain(value, u, lut_blob);
+    px[0] = value.x;
+    px[1] = value.y;
+    px[2] = value.z;
+    px[3] = value.w;
+}
+
+// Two pixels per thread: one 8-byte `uint2` load/store, used only when the
+// window fits and both device addresses are 8-byte aligned.
+union PfPacked2 {
+    uint2 vector;
+    unsigned char bytes[8];
+};
+
+// Four pixels per thread: one 16-byte `uint4` load/store, used only when the
+// window fits and both the source and destination device addresses are
+// 16-byte aligned.
+union PfPacked4 {
+    uint4 vector;
+    unsigned char bytes[16];
+};
+
+// Address-alignment tests for the packed paths. `reinterpret_cast` to the
+// vector type is only defined when the pointer satisfies the vector's
+// alignment, so these are checked explicitly instead of assuming the pixel
+// index implies pointer alignment.
+__device__ static inline bool aligned_8(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 7u) == 0;
+}
+
+__device__ static inline bool aligned_16(const void* ptr) {
+    return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0;
+}
+
+// Ordered-descriptor entry point. Argument order matches the CUDA twin:
+// `(src, lut_blob, dst, uniforms)`.
+//
+// Geometry contract with `hip_backend::launch_geometry`:
+//   grid  = (ceil(width / (blockDim.x * vec_load)), height, 1)
+//   block = (blockDim.x, 1, 1)
+// so `blockIdx.y` is the row and each thread owns the `vec` consecutive pixels
+// starting at `x0 = (blockIdx.x * blockDim.x + threadIdx.x) * vec`. Because the
+// grid's X extent is derived from `blockDim.x * vec`, the union of all threads
+// covers `[0, width)` exactly once; threads whose window starts past the last
+// pixel return early. `threadIdx.y` stays 0 for this block shape but the row
+// is still computed from `blockIdx.y * blockDim.y + threadIdx.y`, so a 2-D
+// block would only be legal together with `grid.y = ceil(height / blockDim.y)`.
 extern "C" __global__ void pixel_fusion(
     const uchar4* __restrict__ src,
     const unsigned char* __restrict__ lut_blob,
@@ -242,12 +324,48 @@ extern "C" __global__ void pixel_fusion(
     }
 
     const int row = y * uniforms.width;
+
+    // The packed paths are only legal when the *device address* is aligned:
+    // the pixel-index test alone does not prove the base pointer's alignment,
+    // and an unaligned `uint2`/`uint4` dereference is undefined behaviour.
+    const bool window4 = vec == 4 && (x0 + 4) <= uniforms.width;
+    const bool aligned4 = ((row + x0) & 3) == 0 &&
+                          aligned_16(src + row + x0) &&
+                          aligned_16(dst + row + x0);
+    if (window4 && aligned4) {
+        PfPacked4 packed;
+        packed.vector = *reinterpret_cast<const uint4*>(src + row + x0);
+        apply_chain_bytes(packed.bytes + 0, uniforms, lut_blob);
+        apply_chain_bytes(packed.bytes + 4, uniforms, lut_blob);
+        apply_chain_bytes(packed.bytes + 8, uniforms, lut_blob);
+        apply_chain_bytes(packed.bytes + 12, uniforms, lut_blob);
+        *reinterpret_cast<uint4*>(dst + row + x0) = packed.vector;
+        return;
+    }
+
+    // 8-byte path: two pixels per thread, same guards at 8-byte alignment.
+    const bool window2 = vec == 2 && (x0 + 2) <= uniforms.width;
+    const bool aligned2 = ((row + x0) & 1) == 0 &&
+                          aligned_8(src + row + x0) &&
+                          aligned_8(dst + row + x0);
+    if (window2 && aligned2) {
+        PfPacked2 packed;
+        packed.vector = *reinterpret_cast<const uint2*>(src + row + x0);
+        apply_chain_bytes(packed.bytes + 0, uniforms, lut_blob);
+        apply_chain_bytes(packed.bytes + 4, uniforms, lut_blob);
+        *reinterpret_cast<uint2*>(dst + row + x0) = packed.vector;
+        return;
+    }
+
+    // Scalar fallback: covers vec == 1, any misaligned window, and the tail of
+    // a row narrower than the vector width. `continue`, not `return`, so a
+    // thread that owns several pixels still writes the ones inside the row.
     for (int k = 0; k < vec; ++k) {
         const int x = x0 + k;
         if (x >= uniforms.width) {
-            return;
+            continue;
         }
-        const uint32_t index = static_cast<uint32_t>(row + x);
+        const size_t index = static_cast<size_t>(row + x);
         dst[index] = apply_chain(src[index], uniforms, lut_blob);
     }
 }

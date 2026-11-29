@@ -18,6 +18,7 @@ serde_json = "1"
 anyhow = "1"
 log = "0.4"
 aurora-portrait = { path = "crates/portrait" }
+aurora-performance-contracts = { path = "crates/perf-contracts" }
 
 [profile.dev]
 opt-level = 1

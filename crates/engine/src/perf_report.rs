@@ -42,9 +42,31 @@
 //! [`PERF_REPORT_SCHEMA_VERSION_V0`] envelope and upgrades it in memory (the
 //! private v0 mirror below documents the field-by-field mapping). Unknown or
 //! future versions are rejected rather than guessed.
+//!
+//! # Interaction latency chain (I01)
+//!
+//! [`PerfReport`] answers "how fast is one algorithm on one device". The
+//! interactive viewer needs the other half: where a single gesture spends its
+//! time from the pointer event to the presented frame. [`LatencyChain`] stamps
+//! seven ordered boundaries — [`LatencyStage::UserInput`], request queued,
+//! compute start, GPU complete, result received, texture upload and present —
+//! and derives two numbers that must never be conflated:
+//!
+//! * [`LatencyChain::operator_nanos`] — compute start to result received, the
+//!   pure operator/engine cost (GPU work included, queueing excluded);
+//! * [`LatencyChain::perceived_nanos`] — user input to present, the latency the
+//!   operator actually feels.
+//!
+//! [`LatencyRecorder`] keeps a bounded ring of finished chains and
+//! [`LatencySummary`] reports nearest-rank P50/P95/P99 for every segment, with
+//! `null` for a segment no chain observed (a CPU-only path has no
+//! `gpu_ms`, exactly like the `null`-means-not-measured rule above). The
+//! [`LATENCY_CHAIN_SCHEMA_VERSION`] envelope is versioned separately so a
+//! renderer can publish frame latency without fabricating a device record.
+//! Chains carry only numbers: no paths, pixels or identity data.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Current wire schema identifier. Bumping this is a breaking change and
 /// requires a migration path plus a `vN -> vN+1` test.
@@ -1367,6 +1389,559 @@ fn check_param_map(errors: &mut Vec<String>, location: &str, map: &BTreeMap<Stri
     }
 }
 
+// ───────────────────── interaction latency chain (I01) ──────────────────────
+
+/// Wire schema identifier for the standalone interaction-latency envelope.
+/// It is versioned independently of [`PERF_REPORT_SCHEMA_VERSION`] because it
+/// describes frames, not algorithm/device executions.
+pub const LATENCY_CHAIN_SCHEMA_VERSION: &str = "aurora.latency_chain.v1";
+
+/// The fixed boundaries of one interactive request.
+///
+/// Declaration order is chronological order: [`LatencyChain::mark`] rejects a
+/// stamp that would place a stage before an already recorded earlier stage (or
+/// after a later one), and the derived segments rely on this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum LatencyStage {
+    /// The gesture produced a new value (timestamp of the pointer/key event).
+    UserInput = 0,
+    /// The request entered the engine queue.
+    RequestQueued = 1,
+    /// A worker picked the request up and started decoding/rendering/compute.
+    ComputeStart = 2,
+    /// The GPU kernel(s) signalled completion. A CPU-only path has no such
+    /// boundary, so the segment stays `null` rather than reporting the CPU
+    /// time under a GPU name.
+    GpuComplete = 3,
+    /// The engine handed the finished pixels back to the caller.
+    ResultReceived = 4,
+    /// The frame's pixels reached a GPU texture.
+    TextureUpload = 5,
+    /// The compositor presented the frame on screen.
+    Present = 6,
+}
+
+impl LatencyStage {
+    /// Every stage, in chronological order.
+    pub const ALL: [Self; 7] = [
+        Self::UserInput,
+        Self::RequestQueued,
+        Self::ComputeStart,
+        Self::GpuComplete,
+        Self::ResultReceived,
+        Self::TextureUpload,
+        Self::Present,
+    ];
+
+    /// Number of boundaries in a chain.
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserInput => "user_input",
+            Self::RequestQueued => "request_queued",
+            Self::ComputeStart => "compute_start",
+            Self::GpuComplete => "gpu_complete",
+            Self::ResultReceived => "result_received",
+            Self::TextureUpload => "texture_upload",
+            Self::Present => "present",
+        }
+    }
+
+    /// The next boundary in the chain, or `None` after [`Self::Present`].
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::UserInput => Some(Self::RequestQueued),
+            Self::RequestQueued => Some(Self::ComputeStart),
+            Self::ComputeStart => Some(Self::GpuComplete),
+            Self::GpuComplete => Some(Self::ResultReceived),
+            Self::ResultReceived => Some(Self::TextureUpload),
+            Self::TextureUpload => Some(Self::Present),
+            Self::Present => None,
+        }
+    }
+}
+
+/// The timestamps of one interactive request, as monotonic nanosecond offsets
+/// from the gesture that created it.
+///
+/// A stage that the current path did not observe stays `None`; nothing is ever
+/// estimated. Two stages may share a timestamp (a present without an explicit
+/// upload step), which keeps the chain valid but makes that segment zero.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyChain {
+    /// Indexed by [`LatencyStage::index`]. Serialized in full, so a consumer
+    /// sees every boundary, including the ones this path did not observe.
+    marks_nanos: [Option<u64>; LatencyStage::COUNT],
+}
+
+impl Default for LatencyChain {
+    fn default() -> Self {
+        // A manual impl because `[T; N]: Default` is not guaranteed for every
+        // array length the standard library could later support.
+        Self {
+            marks_nanos: [None; LatencyStage::COUNT],
+        }
+    }
+}
+
+impl LatencyChain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `stage` at `at_nanos` (an absolute monotonic offset).
+    ///
+    /// Returns `false` and leaves the chain unchanged when the stamp would
+    /// break chronological order: earlier recorded stages must be `<=` it and
+    /// later recorded stages must be `>=` it. Equal timestamps are accepted.
+    pub fn mark(&mut self, stage: LatencyStage, at_nanos: u64) -> bool {
+        if !self.fits(stage, at_nanos) {
+            return false;
+        }
+        self.marks_nanos[stage.index()] = Some(at_nanos);
+        true
+    }
+
+    fn fits(&self, stage: LatencyStage, at_nanos: u64) -> bool {
+        let index = stage.index();
+        self.marks_nanos[..index]
+            .iter()
+            .flatten()
+            .all(|&earlier| at_nanos >= earlier)
+            && self.marks_nanos[index + 1..]
+                .iter()
+                .flatten()
+                .all(|&later| at_nanos <= later)
+    }
+
+    /// The raw stamp of `stage`, if it was observed.
+    pub fn stage_nanos(&self, stage: LatencyStage) -> Option<u64> {
+        self.marks_nanos[stage.index()]
+    }
+
+    pub fn has(&self, stage: LatencyStage) -> bool {
+        self.stage_nanos(stage).is_some()
+    }
+
+    /// No boundary was observed.
+    pub fn is_empty(&self) -> bool {
+        self.marks_nanos.iter().all(Option::is_none)
+    }
+
+    /// Every boundary, including the GPU-only one, was observed.
+    pub fn is_complete(&self) -> bool {
+        self.marks_nanos.iter().all(Option::is_some)
+    }
+
+    /// Nanoseconds between two observed boundaries, or `None` when either is
+    /// missing or `to` precedes `from`.
+    pub fn duration_nanos(&self, from: LatencyStage, to: LatencyStage) -> Option<u64> {
+        if from > to {
+            return None;
+        }
+        Some(self.stage_nanos(to)?.checked_sub(self.stage_nanos(from)?)?)
+    }
+
+    /// Pointer event to queue insertion.
+    pub fn input_to_queue_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::UserInput, LatencyStage::RequestQueued)
+    }
+
+    /// Queue insertion to the worker starting the request.
+    pub fn queue_wait_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::RequestQueued, LatencyStage::ComputeStart)
+    }
+
+    /// Compute start to result received: the engine/operator cost. This
+    /// includes GPU execution but excludes queueing, readback-to-texture hand-off
+    /// and present. Use [`Self::perceived_nanos`] for what the user feels.
+    pub fn operator_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::ComputeStart, LatencyStage::ResultReceived)
+    }
+
+    /// Compute start to GPU completion. `None` on a CPU-only path.
+    pub fn gpu_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::ComputeStart, LatencyStage::GpuComplete)
+    }
+
+    /// GPU completion to the engine returning the pixels.
+    pub fn readback_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::GpuComplete, LatencyStage::ResultReceived)
+    }
+
+    /// Result hand-off to a GPU texture.
+    pub fn texture_upload_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::ResultReceived, LatencyStage::TextureUpload)
+    }
+
+    /// Texture upload to on-screen present.
+    pub fn present_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::TextureUpload, LatencyStage::Present)
+    }
+
+    /// Pointer event to on-screen present: the end-to-end perceived latency.
+    pub fn perceived_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::UserInput, LatencyStage::Present)
+    }
+
+    /// Queue insertion to present: perceived latency without the input
+    /// coalescing delay before the request existed.
+    pub fn queued_to_present_nanos(&self) -> Option<u64> {
+        self.duration_nanos(LatencyStage::RequestQueued, LatencyStage::Present)
+    }
+
+    /// Work that sits outside the operator: perceived latency minus operator
+    /// time (queueing, hand-off, upload, compositor). `None` unless both the
+    /// operator and the present boundary were observed.
+    pub fn presentation_overhead_nanos(&self) -> Option<u64> {
+        Some(self.perceived_nanos()?.checked_sub(self.operator_nanos()?)?)
+    }
+}
+
+/// Nearest-rank statistics of one duration series, in milliseconds.
+///
+/// Ordering is guaranteed by construction (`p50 <= p95 <= p99`), because the
+/// percentile function is monotonic in `p`. Samples are the subset of recorded
+/// chains that observed both endpoints of the segment.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LatencyPercentiles {
+    pub samples: u32,
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+}
+
+impl LatencyPercentiles {
+    /// `None` for an empty series, so "not measured" never becomes zero.
+    pub fn from_nanos(samples: &[u64]) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f64> = samples
+            .iter()
+            .map(|&nanos| nanos as f64 / 1_000_000.0)
+            .collect();
+        sorted.sort_by(f64::total_cmp);
+        let mean_ms = sorted.iter().sum::<f64>() / sorted.len() as f64;
+        Some(Self {
+            samples: u32::try_from(sorted.len()).unwrap_or(u32::MAX),
+            min_ms: sorted[0],
+            p50_ms: nearest_rank(&sorted, 50.0),
+            p95_ms: nearest_rank(&sorted, 95.0),
+            p99_ms: nearest_rank(&sorted, 99.0),
+            max_ms: sorted[sorted.len() - 1],
+            mean_ms,
+        })
+    }
+}
+
+/// Nearest-rank percentile: the `ceil(p/100 * n)`-th smallest value (1-based),
+/// clamped to `[1, n]`. Monotone in `p`, so `p50 <= p95 <= p99` holds.
+fn nearest_rank(sorted: &[f64], percent: f64) -> f64 {
+    let n = sorted.len();
+    let rank = ((percent / 100.0) * n as f64).ceil() as usize;
+    sorted[rank.clamp(1, n) - 1]
+}
+
+/// P50/P95/P99 for every segment of the chain.
+///
+/// Each field is `None` when no recorded chain observed both of its endpoints
+/// (for example a CPU-only run has no `gpu_ms`). The summary never substitutes
+/// a neighbouring segment or a zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LatencySummary {
+    /// Chains in the recorder.
+    #[serde(default)]
+    pub total_chains: u32,
+    /// Chains that observed every boundary, `Present` included.
+    #[serde(default)]
+    pub complete_chains: u32,
+    #[serde(default)]
+    pub input_to_queue_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub queue_wait_ms: Option<LatencyPercentiles>,
+    /// Operator cost: compute start to result received.
+    #[serde(default)]
+    pub operator_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub gpu_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub readback_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub texture_upload_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub present_ms: Option<LatencyPercentiles>,
+    /// End-to-end perceived latency: user input to present.
+    #[serde(default)]
+    pub perceived_ms: Option<LatencyPercentiles>,
+    /// Perceived latency minus operator cost.
+    #[serde(default)]
+    pub presentation_overhead_ms: Option<LatencyPercentiles>,
+}
+
+impl LatencySummary {
+    /// `(name, percentiles)` for every segment, in reporting order.
+    pub fn segments(&self) -> [(&'static str, Option<LatencyPercentiles>); 9] {
+        [
+            ("input_to_queue_ms", self.input_to_queue_ms),
+            ("queue_wait_ms", self.queue_wait_ms),
+            ("operator_ms", self.operator_ms),
+            ("gpu_ms", self.gpu_ms),
+            ("readback_ms", self.readback_ms),
+            ("texture_upload_ms", self.texture_upload_ms),
+            ("present_ms", self.present_ms),
+            ("perceived_ms", self.perceived_ms),
+            ("presentation_overhead_ms", self.presentation_overhead_ms),
+        ]
+    }
+}
+
+/// Versioned envelope for one latency summary, mirroring [`PerfReport`]'s
+/// schema field so consumers never have to guess a shape.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LatencyReport {
+    pub schema_version: String,
+    pub summary: LatencySummary,
+}
+
+impl LatencyReport {
+    pub fn new(summary: LatencySummary) -> Self {
+        Self {
+            schema_version: LATENCY_CHAIN_SCHEMA_VERSION.to_string(),
+            summary,
+        }
+    }
+
+    pub fn is_current_schema(&self) -> bool {
+        self.schema_version == LATENCY_CHAIN_SCHEMA_VERSION
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+}
+
+/// Bounded ring of finished chains.
+///
+/// Not internally synchronized: each request is recorded by the thread that
+/// owns the chain, and the ring is read when a summary is taken. The bound is
+/// what keeps a long session from growing without limit.
+#[derive(Clone, Debug)]
+pub struct LatencyRecorder {
+    capacity: usize,
+    chains: VecDeque<LatencyChain>,
+}
+
+impl LatencyRecorder {
+    /// `capacity` is clamped to at least one chain.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            chains: VecDeque::new(),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.chains.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.chains.clear();
+    }
+
+    /// Keep `chain`, evicting the oldest when full. A chain with no marks is
+    /// ignored (it cannot contribute to any segment) and returns `false`.
+    pub fn record(&mut self, chain: LatencyChain) -> bool {
+        if chain.is_empty() {
+            return false;
+        }
+        if self.chains.len() == self.capacity {
+            self.chains.pop_front();
+        }
+        self.chains.push_back(chain);
+        true
+    }
+
+    /// Oldest first.
+    pub fn chains(&self) -> impl ExactSizeIterator<Item = &LatencyChain> + '_ {
+        self.chains.iter()
+    }
+
+    /// Nearest-rank P50/P95/P99 for every segment over the retained chains.
+    pub fn summary(&self) -> LatencySummary {
+        fn percentiles(
+            chains: &VecDeque<LatencyChain>,
+            segment: fn(&LatencyChain) -> Option<u64>,
+        ) -> Option<LatencyPercentiles> {
+            let samples: Vec<u64> = chains.iter().filter_map(segment).collect();
+            LatencyPercentiles::from_nanos(&samples)
+        }
+
+        LatencySummary {
+            total_chains: u32::try_from(self.chains.len()).unwrap_or(u32::MAX),
+            complete_chains: u32::try_from(
+                self.chains
+                    .iter()
+                    .filter(|chain| chain.is_complete())
+                    .count(),
+            )
+            .unwrap_or(u32::MAX),
+            input_to_queue_ms: percentiles(&self.chains, LatencyChain::input_to_queue_nanos),
+            queue_wait_ms: percentiles(&self.chains, LatencyChain::queue_wait_nanos),
+            operator_ms: percentiles(&self.chains, LatencyChain::operator_nanos),
+            gpu_ms: percentiles(&self.chains, LatencyChain::gpu_nanos),
+            readback_ms: percentiles(&self.chains, LatencyChain::readback_nanos),
+            texture_upload_ms: percentiles(&self.chains, LatencyChain::texture_upload_nanos),
+            present_ms: percentiles(&self.chains, LatencyChain::present_nanos),
+            perceived_ms: percentiles(&self.chains, LatencyChain::perceived_nanos),
+            presentation_overhead_ms: percentiles(
+                &self.chains,
+                LatencyChain::presentation_overhead_nanos,
+            ),
+        }
+    }
+}
+
+/// Stamps a [`LatencyChain`] from one monotonic origin.
+///
+/// Construct it where the input event is received, call [`Self::mark`] at each
+/// boundary, and hand [`Self::into_chain`] to a [`LatencyRecorder`] once the
+/// frame is presented (or dropped).
+#[derive(Clone, Debug)]
+pub struct LatencyProbe {
+    origin: std::time::Instant,
+    chain: LatencyChain,
+}
+
+impl LatencyProbe {
+    /// Starts the chain now, stamping [`LatencyStage::UserInput`] at zero.
+    pub fn start() -> Self {
+        Self::start_at(std::time::Instant::now())
+    }
+
+    /// Starts the chain from a caller-supplied origin, so the input timestamp
+    /// can be the event's own arrival time rather than this call's.
+    pub fn start_at(origin: std::time::Instant) -> Self {
+        let mut chain = LatencyChain::new();
+        let _ = chain.mark(LatencyStage::UserInput, 0);
+        Self { origin, chain }
+    }
+
+    /// Stamp `stage` with the elapsed time since the origin. Returns `false`
+    /// when that would break chronological order.
+    pub fn mark(&mut self, stage: LatencyStage) -> bool {
+        self.mark_elapsed(stage, self.origin.elapsed())
+    }
+
+    /// Stamp `stage` with an explicit elapsed time since the origin.
+    pub fn mark_elapsed(&mut self, stage: LatencyStage, since_origin: std::time::Duration) -> bool {
+        let nanos = u64::try_from(since_origin.as_nanos()).unwrap_or(u64::MAX);
+        self.chain.mark(stage, nanos)
+    }
+
+    pub fn chain(&self) -> &LatencyChain {
+        &self.chain
+    }
+
+    pub fn into_chain(self) -> LatencyChain {
+        self.chain
+    }
+}
+
+/// Validate a [`LatencySummary`] before it is published.
+///
+/// Mirrors [`validate_perf_report`]'s rules: counts must be consistent, every
+/// present statistic must be finite and non-negative, and the rank ordering
+/// (`min <= p50 <= p95 <= p99 <= max`, mean inside the range) must hold.
+/// Returns every problem, so a producer can fix a batch in one pass.
+pub fn validate_latency_summary(summary: &LatencySummary) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+
+    if summary.complete_chains > summary.total_chains {
+        errors.push(format!(
+            "complete_chains ({}) must not exceed total_chains ({})",
+            summary.complete_chains, summary.total_chains
+        ));
+    }
+
+    for (name, percentiles) in summary.segments() {
+        let Some(percentiles) = percentiles else {
+            continue;
+        };
+        if percentiles.samples == 0 {
+            errors.push(format!("{name}.samples must be greater than zero"));
+        }
+        for (field, value) in [
+            ("min_ms", percentiles.min_ms),
+            ("p50_ms", percentiles.p50_ms),
+            ("p95_ms", percentiles.p95_ms),
+            ("p99_ms", percentiles.p99_ms),
+            ("max_ms", percentiles.max_ms),
+            ("mean_ms", percentiles.mean_ms),
+        ] {
+            if !value.is_finite() {
+                errors.push(format!("{name}.{field} must be finite, got {value}"));
+            } else if value < 0.0 {
+                errors.push(format!("{name}.{field} must be non-negative, got {value}"));
+            }
+        }
+        if percentiles.p50_ms > percentiles.p95_ms
+            || percentiles.p95_ms > percentiles.p99_ms
+        {
+            errors.push(format!(
+                "{name} percentiles are not ordered: p50={} p95={} p99={}",
+                percentiles.p50_ms, percentiles.p95_ms, percentiles.p99_ms
+            ));
+        }
+        if percentiles.min_ms > percentiles.p50_ms {
+            errors.push(format!(
+                "{name}.min_ms ({}) must not exceed p50_ms ({})",
+                percentiles.min_ms, percentiles.p50_ms
+            ));
+        }
+        if percentiles.p99_ms > percentiles.max_ms {
+            errors.push(format!(
+                "{name}.p99_ms ({}) must not exceed max_ms ({})",
+                percentiles.p99_ms, percentiles.max_ms
+            ));
+        }
+        if percentiles.mean_ms < percentiles.min_ms || percentiles.mean_ms > percentiles.max_ms {
+            errors.push(format!(
+                "{name}.mean_ms ({}) must lie within [min_ms, max_ms]",
+                percentiles.mean_ms
+            ));
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 // ───────────────────────────────── tests ────────────────────────────────────
 
 #[cfg(test)]
@@ -1781,5 +2356,294 @@ mod tests {
         let json = r#"{"build_identity":{},"device_info":{},"records":[]}"#;
         let errors = parse_perf_report_json(json).expect_err("must reject");
         assert!(errors[0].contains("schema_version"), "{errors:?}");
+    }
+
+    // ── Interaction latency chain (I01) ────────────────────────────────
+
+    fn full_chain() -> LatencyChain {
+        let mut chain = LatencyChain::new();
+        for (stage, at_nanos) in [
+            (LatencyStage::UserInput, 0),
+            (LatencyStage::RequestQueued, 1_000_000),
+            (LatencyStage::ComputeStart, 4_000_000),
+            (LatencyStage::GpuComplete, 9_000_000),
+            (LatencyStage::ResultReceived, 10_000_000),
+            (LatencyStage::TextureUpload, 12_000_000),
+            (LatencyStage::Present, 15_000_000),
+        ] {
+            assert!(chain.mark(stage, at_nanos), "{stage:?}");
+        }
+        chain
+    }
+
+    #[test]
+    fn latency_chain_derives_every_segment() {
+        let chain = full_chain();
+        assert!(chain.is_complete());
+        assert_eq!(chain.input_to_queue_nanos(), Some(1_000_000));
+        assert_eq!(chain.queue_wait_nanos(), Some(3_000_000));
+        assert_eq!(chain.operator_nanos(), Some(6_000_000));
+        assert_eq!(chain.gpu_nanos(), Some(5_000_000));
+        assert_eq!(chain.readback_nanos(), Some(1_000_000));
+        assert_eq!(chain.texture_upload_nanos(), Some(2_000_000));
+        assert_eq!(chain.present_nanos(), Some(3_000_000));
+        assert_eq!(chain.perceived_nanos(), Some(15_000_000));
+        assert_eq!(chain.queued_to_present_nanos(), Some(14_000_000));
+        // 15 ms felt, 6 ms in the operator: 9 ms is queueing/hand-off/present.
+        assert_eq!(chain.presentation_overhead_nanos(), Some(9_000_000));
+    }
+
+    #[test]
+    fn latency_chain_rejects_out_of_order_marks() {
+        let mut chain = LatencyChain::new();
+        assert!(chain.mark(LatencyStage::Present, 10));
+        assert!(
+            !chain.mark(LatencyStage::UserInput, 20),
+            "an input after a present must be rejected"
+        );
+        assert!(
+            !chain.mark(LatencyStage::ComputeStart, 11),
+            "a compute start after a present must be rejected"
+        );
+        assert!(chain.mark(LatencyStage::UserInput, 0));
+        assert!(
+            chain.mark(LatencyStage::ComputeStart, 10),
+            "equal timestamps are legal (an immediate present)"
+        );
+        assert_eq!(chain.stage_nanos(LatencyStage::UserInput), Some(0));
+    }
+
+    #[test]
+    fn unobserved_segments_stay_null() {
+        let mut chain = LatencyChain::new();
+        assert!(chain.mark(LatencyStage::UserInput, 0));
+        assert!(chain.mark(LatencyStage::ComputeStart, 1_000_000));
+        assert!(chain.mark(LatencyStage::ResultReceived, 3_000_000));
+        assert_eq!(chain.operator_nanos(), Some(2_000_000));
+        assert_eq!(chain.gpu_nanos(), None, "a CPU path has no GPU segment");
+        assert_eq!(chain.perceived_nanos(), None, "nothing was presented");
+        assert_eq!(chain.presentation_overhead_nanos(), None);
+        assert!(!chain.is_complete());
+    }
+
+    #[test]
+    fn percentiles_use_nearest_rank() {
+        let nanos: Vec<u64> = (1..=100).map(|millis| millis * 1_000_000).collect();
+        let percentiles = LatencyPercentiles::from_nanos(&nanos).expect("samples");
+        assert_eq!(percentiles.samples, 100);
+        assert_eq!(percentiles.min_ms, 1.0);
+        assert_eq!(percentiles.max_ms, 100.0);
+        assert_eq!(percentiles.p50_ms, 50.0);
+        assert_eq!(percentiles.p95_ms, 95.0);
+        assert_eq!(percentiles.p99_ms, 99.0);
+        assert_eq!(percentiles.mean_ms, 50.5);
+
+        assert_eq!(LatencyPercentiles::from_nanos(&[]), None);
+        // Two samples: rank(50) = 1 -> the lower median.
+        let two = LatencyPercentiles::from_nanos(&[10_000_000, 20_000_000]).unwrap();
+        assert_eq!(two.p50_ms, 10.0);
+        assert_eq!(two.p95_ms, 20.0);
+        assert_eq!(two.p99_ms, 20.0);
+    }
+
+    #[test]
+    fn recorder_reports_p50_p95_p99_per_segment() {
+        let mut recorder = LatencyRecorder::new(8);
+        // Same operator cost on every chain; only the presentation tail grows.
+        for tail_millis in [0u64, 5, 15, 85] {
+            let mut chain = LatencyChain::new();
+            for (stage, at_nanos) in [
+                (LatencyStage::UserInput, 0),
+                (LatencyStage::RequestQueued, 1_000_000),
+                (LatencyStage::ComputeStart, 4_000_000),
+                (LatencyStage::GpuComplete, 9_000_000),
+                (LatencyStage::ResultReceived, 10_000_000),
+                (LatencyStage::TextureUpload, 12_000_000),
+                (LatencyStage::Present, 15_000_000 + tail_millis * 1_000_000),
+            ] {
+                assert!(chain.mark(stage, at_nanos), "{stage:?}");
+            }
+            assert!(recorder.record(chain));
+        }
+
+        let summary = recorder.summary();
+        assert_eq!(summary.total_chains, 4);
+        assert_eq!(summary.complete_chains, 4);
+        validate_latency_summary(&summary).expect("summary must validate");
+
+        let perceived = summary.perceived_ms.expect("perceived measured");
+        assert_eq!(perceived.samples, 4);
+        assert_eq!(perceived.p50_ms, 20.0);
+        assert_eq!(perceived.p95_ms, 100.0);
+        assert_eq!(perceived.p99_ms, 100.0);
+        assert_eq!(perceived.min_ms, 15.0);
+        assert_eq!(perceived.max_ms, 100.0);
+
+        let operator = summary.operator_ms.expect("operator measured");
+        assert_eq!(operator.samples, 4);
+        assert_eq!(operator.p50_ms, 6.0);
+
+        let gpu = summary.gpu_ms.expect("GPU completion observed");
+        assert_eq!(gpu.p50_ms, 5.0);
+        assert_eq!(summary.input_to_queue_ms.unwrap().p50_ms, 1.0);
+    }
+
+    #[test]
+    fn unobserved_segments_are_absent_from_a_mixed_summary() {
+        let mut recorder = LatencyRecorder::new(8);
+        // A CPU path: no GpuComplete, no texture upload.
+        let mut cpu = LatencyChain::new();
+        assert!(cpu.mark(LatencyStage::UserInput, 0));
+        assert!(cpu.mark(LatencyStage::ComputeStart, 1_000_000));
+        assert!(cpu.mark(LatencyStage::ResultReceived, 5_000_000));
+        assert!(cpu.mark(LatencyStage::Present, 40_000_000));
+        assert!(recorder.record(cpu));
+
+        let summary = recorder.summary();
+        assert_eq!(summary.gpu_ms, None);
+        assert_eq!(summary.texture_upload_ms, None);
+        assert_eq!(summary.complete_chains, 0);
+        assert_eq!(summary.operator_ms.unwrap().p50_ms, 4.0);
+        assert_eq!(summary.perceived_ms.unwrap().p50_ms, 40.0);
+        validate_latency_summary(&summary).expect("summary must validate");
+    }
+
+    #[test]
+    fn recorder_bounds_its_ring_and_ignores_empty_chains() {
+        let mut recorder = LatencyRecorder::new(2);
+        assert!(!recorder.record(LatencyChain::new()));
+        assert!(recorder.is_empty());
+
+        for millis in [1u64, 2, 3] {
+            let mut chain = LatencyChain::new();
+            assert!(chain.mark(LatencyStage::UserInput, 0));
+            assert!(chain.mark(LatencyStage::Present, millis * 1_000_000));
+            assert!(recorder.record(chain));
+        }
+        assert_eq!(recorder.len(), 2);
+        let oldest = recorder.chains().next().expect("oldest retained");
+        assert_eq!(oldest.perceived_nanos(), Some(2_000_000));
+        assert_eq!(recorder.summary().perceived_ms.unwrap().p50_ms, 2.0);
+        recorder.clear();
+        assert!(recorder.is_empty());
+    }
+
+    #[test]
+    fn probe_stamps_stages_from_one_origin() {
+        use std::time::Duration;
+
+        let origin = std::time::Instant::now();
+        let mut probe = LatencyProbe::start_at(origin);
+        assert!(probe.mark_elapsed(LatencyStage::RequestQueued, Duration::from_micros(250)));
+        assert!(probe.mark_elapsed(LatencyStage::ComputeStart, Duration::from_micros(300)));
+        assert!(probe.mark_elapsed(LatencyStage::ResultReceived, Duration::from_micros(900)));
+        // A stamp that would land after an already recorded later stage is
+        // refused rather than silently reordered.
+        assert!(!probe.mark_elapsed(LatencyStage::RequestQueued, Duration::from_micros(500)));
+        assert_eq!(
+            probe.chain().stage_nanos(LatencyStage::RequestQueued),
+            Some(250_000),
+            "the refused stamp must not overwrite the recorded one"
+        );
+
+        let chain = probe.into_chain();
+        assert!(chain.has(LatencyStage::UserInput));
+        assert_eq!(chain.stage_nanos(LatencyStage::UserInput), Some(0));
+        assert_eq!(chain.queue_wait_nanos(), Some(50_000));
+        assert_eq!(chain.operator_nanos(), Some(600_000));
+        assert_eq!(chain.perceived_nanos(), None);
+
+        // `LatencyProbe::start` stamps the input boundary at zero as well.
+        let started = LatencyProbe::start();
+        assert_eq!(
+            started.chain().stage_nanos(LatencyStage::UserInput),
+            Some(0)
+        );
+        assert!(!started.chain().is_empty());
+    }
+
+    #[test]
+    fn latency_report_round_trips_and_carries_the_schema() {
+        let mut recorder = LatencyRecorder::new(4);
+        recorder.record(full_chain());
+        let report = LatencyReport::new(recorder.summary());
+        assert!(report.is_current_schema());
+        let json = report.to_json().expect("serialize");
+        assert!(json.contains(LATENCY_CHAIN_SCHEMA_VERSION));
+        assert!(json.contains("\"perceived_ms\""));
+        let parsed = LatencyReport::from_json(&json).expect("deserialize");
+        assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn summary_validation_rejects_inconsistent_statistics() {
+        let samples = LatencyPercentiles {
+            samples: 4,
+            min_ms: 5.0,
+            p50_ms: 9.0,
+            p95_ms: 8.0,
+            p99_ms: 12.0,
+            max_ms: 12.0,
+            mean_ms: 8.5,
+        };
+        let summary = LatencySummary {
+            total_chains: 1,
+            complete_chains: 2,
+            perceived_ms: Some(samples),
+            ..Default::default()
+        };
+        let errors = validate_latency_summary(&summary).expect_err("must reject");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("complete_chains") && error.contains("total_chains")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("percentiles are not ordered")),
+            "{errors:?}"
+        );
+
+        let mut negative = samples;
+        negative.p95_ms = 10.0;
+        negative.p99_ms = 12.0;
+        negative.min_ms = -1.0;
+        negative.mean_ms = 9.0;
+        let summary = LatencySummary {
+            total_chains: 4,
+            complete_chains: 4,
+            perceived_ms: Some(negative),
+            ..Default::default()
+        };
+        let errors = validate_latency_summary(&summary).expect_err("must reject");
+        assert!(
+            errors.iter().any(|error| error.contains("non-negative")),
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.contains("percentiles are not ordered")),
+            "the percentile ordering itself is fine here: {errors:?}"
+        );
+
+        let mut zero_samples = samples;
+        zero_samples.p95_ms = 10.0;
+        zero_samples.p99_ms = 12.0;
+        zero_samples.mean_ms = 9.0;
+        zero_samples.samples = 0;
+        let summary = LatencySummary {
+            total_chains: 1,
+            complete_chains: 1,
+            perceived_ms: Some(zero_samples),
+            ..Default::default()
+        };
+        let errors = validate_latency_summary(&summary).expect_err("must reject");
+        assert!(
+            errors.iter().any(|error| error.contains("samples")),
+            "{errors:?}"
+        );
     }
 }

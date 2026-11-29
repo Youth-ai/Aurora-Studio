@@ -10,19 +10,42 @@
 //! The MSL kernel is the repository source at
 //! `native/metal/pixel_fusion.metal`; this module embeds it verbatim and uses
 //! the pipeline's real `threadExecutionWidth` /
-//! `maxTotalThreadsPerThreadgroup` to choose a threadgroup, and the device's
-//! `hasUnifiedMemory` flag to choose `MTLStorageModeShared` vs
-//! `MTLStorageModePrivate`.
+//! `maxTotalThreadsPerThreadgroup` to choose a threadgroup. The device's
+//! `hasUnifiedMemory` flag and whether an allocation is staged through the CPU
+//! decide `MTLStorageModeShared` vs `MTLStorageModePrivate` in
+//! [`storage_mode_for`]; every surface this adapter actually allocates is
+//! uploaded and/or read back, so all of them are `MTLStorageModeShared`.
 //!
 //! Status note: the kernel and the candidate space are `DESIGNED`. Runtime
 //! device parity and performance are not claimed by this source-level adapter.
+//!
+//! # Resident execution (F04/F06)
+//!
+//! On Apple targets every managed buffer and texture owns a resident
+//! `MTLBuffer`. [`MetalComputeBackend::dispatch_pixel_fusion_buffer`] and
+//! [`MetalComputeBackend::dispatch_pixel_fusion_texture`] therefore bind those
+//! resident surfaces directly: the only host traffic per step is the 336-byte
+//! uniform block and the LUT blob, so a multi-step chain never round-trips the
+//! image through the CPU between steps. The surfaces are `StorageModeShared`,
+//! which is copy-free in both directions on Apple Silicon unified memory.
+//!
+//! Textures are stored as row-major RGBA8 surfaces in a buffer rather than as
+//! `MTLTexture` objects because the fused pixel law reads and writes plain
+//! `device` pointers; `Rgba16Unorm`/`Rgba32Float` are refused rather than
+//! silently quantised.
+//!
+//! [`APPLE_LAUNCH_CANDIDATES`] lists the `(threadgroup, tile)` shapes the Metal
+//! API accepts per device family. They are admissible parameters, not measured
+//! results: only an on-device AutoTune run may mark one `PERF_OK`.
 
 use std::collections::HashMap;
 
 use crate::autotune::{CandidateSpec, ParamBound, VerificationStatus};
 use crate::compute_backend::{
-    BufferId, BufferPoolStats, BufferUsage, ComputeBackend, ComputeError, ExecutionReceipt,
-    PipelineCacheStats, PipelineHandle, PipelineKey, PixelStageFusion,
+    BufferId, BufferPoolStats, BufferUsage, ChainDispatchReceipt, ChainDispatchStep,
+    ComputeBackend, ComputeError, DeviceGeneration, DeviceResourceOwner, DeviceTextureHandle,
+    ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey, PixelStageFusion,
+    TextureFormat,
 };
 use crate::device::{Backend, DeviceProbe, Precision};
 use crate::Image;
@@ -71,23 +94,60 @@ pub mod stage_bits {
 pub enum StorageMode {
     /// `MTLStorageModeShared` (CPU and GPU see the same bytes).
     Shared,
-    /// `MTLStorageModePrivate` (GPU-only allocation, explicit `getBytes:`).
+    /// `MTLStorageModePrivate` (GPU-only allocation; no `contents` pointer).
     Private,
 }
 
+/// `MTLResourceStorageModeShift`: a storage mode lives in bits 4..5 of
+/// `MTLResourceOptions`.
+pub const MTL_RESOURCE_STORAGE_MODE_SHIFT: usize = 4;
+
 impl StorageMode {
-    pub const fn as_metal_option(self) -> usize {
+    /// `MTLStorageMode` value: Shared = 0, Managed = 1, Private = 2.
+    pub const fn storage_mode_value(self) -> usize {
         match self {
             Self::Shared => 0,
-            Self::Private => 1,
+            Self::Private => 2,
         }
+    }
+
+    /// `MTLResourceOptions` value for a fresh allocation.
+    ///
+    /// The mode is shifted into bits 4..5, so Private is `2 << 4 == 32`.
+    /// Returning the bare mode (2) or a bit offset of 1 would silently select
+    /// `Managed`/`WriteCombined`, and a Private buffer has no `contents` pointer
+    /// to read back.
+    pub const fn as_metal_option(self) -> usize {
+        self.storage_mode_value() << MTL_RESOURCE_STORAGE_MODE_SHIFT
+    }
+
+    /// Whether the CPU can map this allocation's bytes.
+    pub const fn is_cpu_visible(self) -> bool {
+        matches!(self, Self::Shared)
     }
 }
 
-/// Choose the allocation mode. Staging/parameter buffers are always shared;
-/// image buffers use shared storage only on unified-memory devices.
+/// Choose the allocation mode for an image buffer.
+///
+/// `unified_memory` is the device's `hasUnifiedMemory` flag; `staging` is true
+/// when the allocation has to be mapped by the CPU during its life (the initial
+/// upload or a later readback through `contents`).
+///
+/// * Unified memory: CPU and GPU address the same bytes, so `Shared` is
+///   copy-free and is always selected.
+/// * Staging: the CPU must read or write these bytes, and
+///   `MTLStorageModePrivate` has no `contents` pointer, so `Shared` is the only
+///   mode that can serve the allocation.
+/// * Discrete memory with no CPU traffic: `Private` keeps the surface in VRAM
+///   and out of system memory. This is the only case where `Private` is legal.
+///
+/// Every surface this adapter allocates is uploaded and/or read back, so every
+/// real allocation passes `staging = true` and is `Shared`; `Private` is the
+/// modelled GPU-only intermediate case and is not selected by any current call
+/// site. Reporting the mode from the same function the allocator uses keeps the
+/// capability report and the executed allocation in agreement.
 pub const fn storage_mode_for(unified_memory: bool, staging: bool) -> StorageMode {
-    if staging || unified_memory {
+    if unified_memory || staging {
         StorageMode::Shared
     } else {
         StorageMode::Private
@@ -126,11 +186,15 @@ impl MetalLimits {
         (pixels.div_ceil(threads).max(1), threads)
     }
 
-    pub fn is_valid(self) -> bool {
+    /// Whether these limits can describe a real pipeline.
+    ///
+    /// `const` so [`LaunchCandidate::is_legal_for`] can be evaluated in a
+    /// constant context.
+    pub const fn is_valid(self) -> bool {
         self.thread_execution_width > 0
             && self.max_total_threads_per_threadgroup >= self.thread_execution_width
-            && self.thread_execution_width <= 1024
-            && self.max_total_threads_per_threadgroup <= 1024
+            && self.thread_execution_width <= METAL_MAX_THREADS_PER_THREADGROUP
+            && self.max_total_threads_per_threadgroup <= METAL_MAX_THREADS_PER_THREADGROUP
     }
 }
 
@@ -301,31 +365,154 @@ macro_rules! apple_candidate {
     };
 }
 
+/// One legal `(threadgroup, tile)` launch candidate for a kernel.
+///
+/// These are *admissible* parameter tuples, not measurements. A candidate says
+/// "the Metal API and this GPU family accept this shape"; it does not say the
+/// shape is fast. Only an on-device AutoTune run may promote one to
+/// [`VerificationStatus::PerfOk`].
+///
+/// Legal bounds come from the Metal API, not from a device guess:
+/// `threadgroup_width` must be a positive multiple of the pipeline's
+/// `threadExecutionWidth`, the threadgroup product must not exceed
+/// `maxTotalThreadsPerThreadgroup` (1024 on every current Apple GPU), and
+/// `tile_pixels` must fit the threadgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LaunchCandidate {
+    pub device_family: &'static str,
+    /// Threads along x inside one threadgroup.
+    pub threadgroup_width: u32,
+    /// Threads along y inside one threadgroup.
+    pub threadgroup_height: u32,
+    /// Pixels covered by one threadgroup tile (width * height).
+    pub tile_pixels: u32,
+    pub status: VerificationStatus,
+}
+
+impl LaunchCandidate {
+    pub const fn threads(self) -> u32 {
+        self.threadgroup_width * self.threadgroup_height
+    }
+
+    /// Structural admissibility: non-zero dimensions, a threadgroup product
+    /// inside the Metal limit, and a tile that matches the threadgroup.
+    pub const fn is_admissible(self) -> bool {
+        self.threadgroup_width > 0
+            && self.threadgroup_height > 0
+            && self.threads() <= METAL_MAX_THREADS_PER_THREADGROUP
+            && self.tile_pixels == self.threads()
+    }
+
+    /// Whether this candidate is legal for a pipeline that reports `limits`.
+    ///
+    /// `threadExecutionWidth` is the SIMD width, so a threadgroup that is not a
+    /// multiple of it wastes lanes; `maxTotalThreadsPerThreadgroup` is the hard
+    /// ceiling. Both are read from the real pipeline state at runtime.
+    pub const fn is_legal_for(self, limits: MetalLimits) -> bool {
+        self.is_admissible()
+            && limits.is_valid()
+            && self.threads() <= limits.max_total_threads_per_threadgroup
+            && self.threadgroup_width % limits.thread_execution_width == 0
+    }
+}
+
+/// `maxTotalThreadsPerThreadgroup` upper bound documented by Metal for every
+/// Apple GPU family the app supports (A11 and later, M1 and later).
+pub const METAL_MAX_THREADS_PER_THREADGROUP: u32 = 1024;
+
+/// Smallest `threadExecutionWidth` reported by current Apple GPUs (32). Used
+/// only to describe candidate widths, never to override a live pipeline.
+pub const APPLE_SIMD_WIDTH: u32 = 32;
+
+/// Threadgroup-memory ceiling documented by Metal for the Apple GPU families
+/// this adapter targets (A11 and later, M1 and later): 32 KiB. Used only to
+/// fill the `Autotune` budget field, never to size a real allocation.
+pub const APPLE_THREADGROUP_MEMORY_BYTES: u32 = 32 * 1024;
+
+/// Legal `(threadgroup, tile)` candidates per Apple device family.
+///
+/// Every row is `DESIGNED`: it encodes what the API accepts for that family's
+/// SIMD width and thread budget. No timing, parity or "best" claim is made for
+/// any row, and a family not listed here has no candidate rather than an
+/// invented one.
+pub static APPLE_LAUNCH_CANDIDATES: &[LaunchCandidate] = &[
+    // M1..M4 base: 32-wide SIMD, 1024-thread budget. 32x8 = 256 is the shape the
+    // host derives from a 32-wide pipeline; 32x32 = 1024 is the largest legal
+    // 2-D group on the same budget.
+    LaunchCandidate { device_family: "m1", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m1", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m2", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m2", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m3", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m3", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m4", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m4", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    // Pro/Max/Ultra share the same API limits as the base family; the extra
+    // GPU cores change throughput, not legal group shapes. Listed separately so
+    // a device-name match never has to borrow another family's row.
+    LaunchCandidate { device_family: "m1_pro", threadgroup_width: 32, threadgroup_height: 16, tile_pixels: 512, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m1_max", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m1_ultra", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m2_pro", threadgroup_width: 32, threadgroup_height: 16, tile_pixels: 512, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m2_max", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m2_ultra", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m3_pro", threadgroup_width: 32, threadgroup_height: 16, tile_pixels: 512, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m3_max", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m3_ultra", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m4_pro", threadgroup_width: 32, threadgroup_height: 16, tile_pixels: 512, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "m4_max", threadgroup_width: 32, threadgroup_height: 32, tile_pixels: 1024, status: VerificationStatus::Designed },
+    // A14..A18: same 32-wide SIMD and 1024-thread budget as M1 base.
+    LaunchCandidate { device_family: "a14", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "a15", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "a16", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "a17", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "a17_pro", threadgroup_width: 32, threadgroup_height: 16, tile_pixels: 512, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "a18", threadgroup_width: 32, threadgroup_height: 8, tile_pixels: 256, status: VerificationStatus::Designed },
+    LaunchCandidate { device_family: "a18_pro", threadgroup_width: 32, threadgroup_height: 16, tile_pixels: 512, status: VerificationStatus::Designed },
+];
+
+/// Candidates declared for one device family, in declaration order.
+pub fn launch_candidates_for(family: &str) -> Vec<LaunchCandidate> {
+    APPLE_LAUNCH_CANDIDATES
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.device_family == family)
+        .collect()
+}
+
 /// Bounded candidate space covering Apple M1..M4 families and A-series SoCs.
 /// Every entry is `DESIGNED`; no device timing or parity evidence is asserted.
+///
+/// `max_shared_mem_bytes` is **not** a per-family measurement.
+/// `pixel_fusion.metal` declares no `threadgroup` variables, so its real
+/// static threadgroup-memory requirement is zero. The Metal rows all declare
+/// [`APPLE_THREADGROUP_MEMORY_BYTES`] (the Metal-documented 32 KiB ceiling for
+/// A11+/M1+) solely because `Autotune`'s `ResourceBudget::validate` rejects a
+/// zero budget; no row claims a family-specific amount. The Core ML / ANE rows
+/// declare 0 because that path allocates no threadgroup memory at all.
 pub static APPLE_CANDIDATES: &[CandidateSpec] = &[
-    apple_candidate!("metal.m1.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 256),
-    apple_candidate!("metal.m1pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 32 * 1024, 512),
-    apple_candidate!("metal.m1max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 32 * 1024, 1024),
-    apple_candidate!("metal.m1ultra.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 48 * 1024, 1024),
-    apple_candidate!("metal.m2.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 256),
-    apple_candidate!("metal.m2pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 32 * 1024, 512),
-    apple_candidate!("metal.m2max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 32 * 1024, 1024),
-    apple_candidate!("metal.m2ultra.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 48 * 1024, 1024),
-    apple_candidate!("metal.m3.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 256),
-    apple_candidate!("metal.m3pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 32 * 1024, 512),
-    apple_candidate!("metal.m3max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 32 * 1024, 1024),
-    apple_candidate!("metal.m3ultra.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 48 * 1024, 1024),
-    apple_candidate!("metal.m4.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 256),
-    apple_candidate!("metal.m4pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 32 * 1024, 512),
-    apple_candidate!("metal.m4max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, 48 * 1024, 1024),
-    apple_candidate!("metal.a14.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 8 * 1024, 256),
-    apple_candidate!("metal.a15.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 8 * 1024, 256),
-    apple_candidate!("metal.a16.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 256),
-    apple_candidate!("metal.a17.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 256),
-    apple_candidate!("metal.a17pro.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 512),
-    apple_candidate!("metal.a18.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 256),
-    apple_candidate!("metal.a18pro.pixel_fusion", Backend::Metal, MOBILE_PARAMS, 16 * 1024, 512),
+    apple_candidate!("metal.m1.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.m1pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 512),
+    apple_candidate!("metal.m1max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 1024),
+    apple_candidate!("metal.m1ultra.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 1024),
+    apple_candidate!("metal.m2.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.m2pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 512),
+    apple_candidate!("metal.m2max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 1024),
+    apple_candidate!("metal.m2ultra.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 1024),
+    apple_candidate!("metal.m3.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.m3pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 512),
+    apple_candidate!("metal.m3max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 1024),
+    apple_candidate!("metal.m3ultra.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 1024),
+    apple_candidate!("metal.m4.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.m4pro.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 512),
+    apple_candidate!("metal.m4max.pixel_fusion", Backend::Metal, DESKTOP_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 1024),
+    apple_candidate!("metal.a14.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.a15.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.a16.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.a17.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.a17pro.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 512),
+    apple_candidate!("metal.a18.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 256),
+    apple_candidate!("metal.a18pro.pixel_fusion", Backend::Metal, MOBILE_PARAMS, APPLE_THREADGROUP_MEMORY_BYTES, 512),
     apple_candidate!("coreml.m1.ane.pixel_fusion", Backend::Npu, ANE_PARAMS, 0, 1),
     apple_candidate!("coreml.m2.ane.pixel_fusion", Backend::Npu, ANE_PARAMS, 0, 1),
     apple_candidate!("coreml.m3.ane.pixel_fusion", Backend::Npu, ANE_PARAMS, 0, 1),
@@ -338,6 +525,27 @@ pub static APPLE_CANDIDATES: &[CandidateSpec] = &[
 struct BufferEntry {
     data: Vec<u8>,
     usage: BufferUsage,
+}
+
+/// Host-side record of one resident texture allocation. The handle carries the
+/// shape and format; this record only needs the allocation size for bounds.
+#[derive(Debug)]
+struct TextureEntry {
+    byte_len: usize,
+}
+
+/// Storage size of a `width x height` texture in `format`, rejecting zero
+/// dimensions and overflow.
+fn texture_bytes(width: u32, height: u32, format: TextureFormat) -> Result<usize, ComputeError> {
+    if width == 0 || height == 0 {
+        return Err(ComputeError::InvalidParameter(
+            "texture dimensions must be non-zero",
+        ));
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|texels| texels.checked_mul(format.bytes_per_pixel()))
+        .ok_or(ComputeError::InvalidParameter("texture byte length overflow"))
 }
 
 enum MetalState {
@@ -363,7 +571,39 @@ pub struct MetalComputeBackend {
     pipeline_cache: HashMap<PipelineKey, PipelineHandle>,
     hits: u64,
     misses: u64,
+    /// Resident `MTLBuffer` per [`BufferId`] on Apple targets. These are the
+    /// buffers a buffer-to-buffer or chain dispatch actually reads and writes,
+    /// so the image bytes never cross back to the host between steps.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    resident_buffers: HashMap<BufferId, apple::Owned>,
+    /// Resident `MTLBuffer` per texture handle. `PixelOp` kernels read and
+    /// write plain buffers, so an "Rgba8Unorm texture" here is a row-major
+    /// 2D RGBA8 surface in a buffer, not an `MTLTexture` object.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    resident_textures: HashMap<u64, apple::Owned>,
+    next_texture_id: u64,
+    /// Host-side record of each live texture allocation.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios")),
+        allow(dead_code, reason = "only the Apple path reads the record")
+    )]
+    textures: HashMap<u64, TextureEntry>,
+    /// Device generation stamped into every handle this backend issues.
+    generation: DeviceGeneration,
 }
+
+// SAFETY: the only non-`Send`/`Sync` members are the resident `Owned` handles
+// in `resident_buffers`/`resident_textures` (a `HashMap` is not automatically
+// `Send` once it holds a raw pointer). Each `Owned` in those maps is a live
+// `MTLBuffer`, which Metal documents as thread-safe and not thread-affine, and
+// command buffers/encoders are created per dispatch and never stored here (see
+// the `Owned` SAFETY note). Handles are only reached through `&mut self` or a
+// shared `Mutex<MetalComputeBackend>`, so no two threads touch one table entry
+// without that lock. The remaining fields are plain owned host data
+// (`Vec<u8>`, `HashMap`, counters); `MetalState::Ready` only holds an
+// `Arc<MetalContext>`, which is already `Send + Sync`.
+unsafe impl Send for MetalComputeBackend {}
+unsafe impl Sync for MetalComputeBackend {}
 
 impl Default for MetalComputeBackend {
     fn default() -> Self {
@@ -384,7 +624,18 @@ impl MetalComputeBackend {
             pipeline_cache: HashMap::new(),
             hits: 0,
             misses: 0,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            resident_buffers: HashMap::new(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            resident_textures: HashMap::new(),
+            next_texture_id: 1,
+            textures: HashMap::new(),
+            generation: DeviceGeneration::INITIAL,
         }
+    }
+
+    fn owner(&self) -> DeviceResourceOwner {
+        DeviceResourceOwner::new(Backend::Metal, self.device_index())
     }
 
     /// Open a real Metal device and compile `pixel_fusion.metal`. Returns an
@@ -446,12 +697,17 @@ impl MetalComputeBackend {
         }
     }
 
-    /// Storage mode selected for a real image buffer.
+    /// Storage mode used for a real image buffer.
+    ///
+    /// Image surfaces are uploaded and read back through `contents`, so the
+    /// allocator always treats them as staged: this reports `Shared` on every
+    /// device, including a discrete Mac, and therefore matches what the
+    /// resident surface allocator actually creates.
     pub fn image_storage_mode(&self) -> Result<StorageMode, ComputeError> {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             let device = self.ready()?;
-            Ok(storage_mode_for(device.unified, false))
+            Ok(storage_mode_for(device.unified, true))
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
@@ -461,6 +717,36 @@ impl MetalComputeBackend {
 
     pub fn trim_pool(&mut self) {
         self.free_pool.clear();
+    }
+
+    /// Whether `id` currently has a resident Metal surface on this backend.
+    ///
+    /// On non-Apple hosts this is always `false`, because resident surfaces do
+    /// not exist there; the method exists so callers can report capability
+    /// without a platform-specific `cfg`.
+    pub fn has_resident_buffer(&self, id: BufferId) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            self.resident_buffers.contains_key(&id)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    /// Whether `id` currently has a resident Metal surface for a texture.
+    pub fn has_resident_texture(&self, id: u64) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            self.resident_textures.contains_key(&id)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let _ = id;
+            false
+        }
     }
 }
 
@@ -516,6 +802,15 @@ impl ComputeBackend for MetalComputeBackend {
         let id = BufferId(self.next_buffer_id);
         self.next_buffer_id += 1;
         self.active.insert(id, BufferEntry { data, usage });
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            // Every managed buffer gets its resident Metal allocation up front,
+            // so `upload_buffer` and the resident dispatch paths only ever copy
+            // into memory that already exists.
+            let device = self.ready()?;
+            let buffer = device.allocate_surface(byte_len)?;
+            self.resident_buffers.insert(id, buffer);
+        }
         Ok(id)
     }
 
@@ -528,6 +823,8 @@ impl ComputeBackend for MetalComputeBackend {
             .remove(&id)
             .ok_or(ComputeError::BufferNotFound(id))?;
         self.free_pool.push(entry.data);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        self.resident_buffers.remove(&id);
         Ok(())
     }
 
@@ -546,17 +843,55 @@ impl ComputeBackend for MetalComputeBackend {
             });
         }
         entry.data.copy_from_slice(data);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let buffer = self
+                .resident_buffers
+                .get(&id)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "buffer has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let device = self.ready()?;
+            unsafe { device.write_surface(buffer, data) };
+        }
         Ok(())
     }
 
+    /// Copies the resident device contents back to the host.
+    ///
+    /// A buffer that only ever received host uploads has identical resident and
+    /// host bytes; one written by a resident dispatch holds the newer GPU
+    /// result, so the read goes through the device allocation.
     fn download_buffer(&self, id: BufferId) -> Result<Vec<u8>, ComputeError> {
         if !self.is_ready() {
             return Err(self.unavailable());
         }
-        self.active
-            .get(&id)
-            .map(|entry| entry.data.clone())
-            .ok_or(ComputeError::BufferNotFound(id))
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let entry = self
+                .active
+                .get(&id)
+                .ok_or(ComputeError::BufferNotFound(id))?;
+            let buffer = self
+                .resident_buffers
+                .get(&id)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "buffer has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let device = self.ready()?;
+            return Ok(unsafe { device.read_surface(buffer, entry.data.len()) });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            self.active
+                .get(&id)
+                .map(|entry| entry.data.clone())
+                .ok_or(ComputeError::BufferNotFound(id))
+        }
     }
 
     fn get_or_compile_pipeline(
@@ -651,6 +986,463 @@ impl ComputeBackend for MetalComputeBackend {
             },
             receipt,
         ))
+    }
+
+    /// Buffer-to-buffer resident execution.
+    ///
+    /// Both `BufferId`s name this backend's own resident pool, so the only host
+    /// traffic is the 336-byte uniform block and the LUT blob; the image bytes
+    /// stay in the resident `MTLBuffer`s, which is what makes a multi-step chain
+    /// resident. This overrides the trait default that refuses the call.
+    fn dispatch_pixel_fusion_buffer(
+        &mut self,
+        src: BufferId,
+        dst: BufferId,
+        width: u32,
+        height: u32,
+        fusion: &PixelStageFusion,
+    ) -> Result<ExecutionReceipt, ComputeError> {
+        if !self.is_ready() {
+            return Err(self.unavailable());
+        }
+        if fusion.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        if width == 0 || height == 0 {
+            return Err(ComputeError::InvalidParameter(
+                "buffer fusion dimensions must be non-zero",
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(ComputeError::InvalidParameter(
+                "buffer fusion byte length overflow",
+            ))?;
+
+        for (id, writable) in [(src, false), (dst, true)] {
+            let entry = self
+                .active
+                .get(&id)
+                .ok_or(ComputeError::BufferNotFound(id))?;
+            if entry.data.len() != expected {
+                return Err(ComputeError::BufferSizeMismatch {
+                    expected,
+                    actual: entry.data.len(),
+                });
+            }
+            if writable && !entry.usage.is_writable() {
+                return Err(ComputeError::InvalidParameter(
+                    "destination buffer is not writable",
+                ));
+            }
+            if !writable && !entry.usage.is_readable() {
+                return Err(ComputeError::InvalidParameter(
+                    "source buffer is not readable",
+                ));
+            }
+        }
+
+        let pipeline = self.get_or_compile_pipeline(fusion)?;
+        let (params, lut_blob) = encode_fusion_ops(width, height, fusion)?;
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let src_ptr = self
+                .resident_buffers
+                .get(&src)
+                .map(apple::Owned::ptr)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "source buffer has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let dst_ptr = self
+                .resident_buffers
+                .get(&dst)
+                .map(apple::Owned::ptr)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "destination buffer has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let device = self.ready()?;
+            let reused = unsafe {
+                device.dispatch_resident(&params, &lut_blob, src_ptr, dst_ptr, expected)?
+            };
+            if reused {
+                self.reuses = self.reuses.saturating_add(1);
+            }
+        }
+        // On non-Apple hosts `is_ready()` is always false, so this point is
+        // unreachable there; the parameters are still consumed to keep the
+        // non-Apple build warning-free.
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = (&params, &lut_blob);
+
+        Ok(ExecutionReceipt {
+            backend: Backend::Metal,
+            pipeline,
+            fused_stages: fusion.len(),
+            pixel_count: (width as usize) * (height as usize),
+            memory_passes: 1,
+            bytes_read: expected as u64,
+            bytes_written: expected as u64,
+        })
+    }
+
+    fn allocate_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<DeviceTextureHandle, ComputeError> {
+        if !self.is_ready() {
+            return Err(self.unavailable());
+        }
+        let byte_len = texture_bytes(width, height, format)?;
+        let id = self.next_texture_id;
+        self.next_texture_id += 1;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let device = self.ready()?;
+            let buffer = device.allocate_surface(byte_len)?;
+            self.resident_textures.insert(id, buffer);
+        }
+        self.textures.insert(id, TextureEntry { byte_len });
+        Ok(DeviceTextureHandle {
+            id,
+            owner: self.owner(),
+            width,
+            height,
+            format,
+            generation: self.generation,
+        })
+    }
+
+    fn release_texture(&mut self, handle: DeviceTextureHandle) -> Result<(), ComputeError> {
+        if !self.is_ready() {
+            return Err(self.unavailable());
+        }
+        if handle.owner != self.owner() {
+            return Err(ComputeError::InvalidParameter(
+                "texture handle belongs to another device",
+            ));
+        }
+        if self.textures.remove(&handle.id).is_none() {
+            return Err(ComputeError::InvalidParameter("texture handle not found"));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        self.resident_textures.remove(&handle.id);
+        Ok(())
+    }
+
+    fn upload_texture(
+        &mut self,
+        handle: &DeviceTextureHandle,
+        data: &[u8],
+    ) -> Result<(), ComputeError> {
+        if !self.is_ready() {
+            return Err(self.unavailable());
+        }
+        let entry = self
+            .textures
+            .get(&handle.id)
+            .ok_or(ComputeError::InvalidParameter("texture handle not found"))?;
+        if entry.byte_len != data.len() {
+            return Err(ComputeError::BufferSizeMismatch {
+                expected: entry.byte_len,
+                actual: data.len(),
+            });
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let buffer = self
+                .resident_textures
+                .get(&handle.id)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "texture has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let device = self.ready()?;
+            unsafe { device.write_surface(buffer, data) };
+        }
+        Ok(())
+    }
+
+    fn download_texture(&self, handle: &DeviceTextureHandle) -> Result<Vec<u8>, ComputeError> {
+        if !self.is_ready() {
+            return Err(self.unavailable());
+        }
+        let entry = self
+            .textures
+            .get(&handle.id)
+            .ok_or(ComputeError::InvalidParameter("texture handle not found"))?;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let buffer = self
+                .resident_textures
+                .get(&handle.id)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "texture has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let device = self.ready()?;
+            return Ok(unsafe { device.read_surface(buffer, entry.byte_len) });
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let _ = entry;
+            Err(self.unavailable())
+        }
+    }
+
+    /// Texture-to-texture resident execution.
+    ///
+    /// The kernel is the same `pixel_fusion` entry point; only the resident
+    /// surface objects differ from the buffer path. `Rgba8Unorm` is the format
+    /// the fused pixel law is defined on, so a wider format is refused rather
+    /// than silently quantised.
+    fn dispatch_pixel_fusion_texture(
+        &mut self,
+        src: &DeviceTextureHandle,
+        dst: &DeviceTextureHandle,
+        fusion: &PixelStageFusion,
+    ) -> Result<ExecutionReceipt, ComputeError> {
+        if !self.is_ready() {
+            return Err(self.unavailable());
+        }
+        if fusion.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        if src.owner != self.owner() || dst.owner != self.owner() {
+            return Err(ComputeError::InvalidParameter(
+                "texture handle belongs to another device",
+            ));
+        }
+        if src.format != TextureFormat::Rgba8Unorm || dst.format != TextureFormat::Rgba8Unorm {
+            return Err(ComputeError::InvalidParameter(
+                "Metal texture fusion requires Rgba8Unorm textures",
+            ));
+        }
+        if src.width != dst.width || src.height != dst.height {
+            return Err(ComputeError::InvalidParameter(
+                "source and destination texture dimensions differ",
+            ));
+        }
+        let src_entry = self
+            .textures
+            .get(&src.id)
+            .ok_or(ComputeError::InvalidParameter("source texture handle not found"))?;
+        let dst_entry = self
+            .textures
+            .get(&dst.id)
+            .ok_or(ComputeError::InvalidParameter(
+                "destination texture handle not found",
+            ))?;
+        if src_entry.byte_len != dst_entry.byte_len {
+            return Err(ComputeError::BufferSizeMismatch {
+                expected: src_entry.byte_len,
+                actual: dst_entry.byte_len,
+            });
+        }
+        let expected = src_entry.byte_len;
+        let pixel_count = (src.width as usize) * (src.height as usize);
+        let pipeline = self.get_or_compile_pipeline(fusion)?;
+        let (params, lut_blob) = encode_fusion_ops(src.width, src.height, fusion)?;
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let src_ptr = self
+                .resident_textures
+                .get(&src.id)
+                .map(apple::Owned::ptr)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "source texture has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let dst_ptr = self
+                .resident_textures
+                .get(&dst.id)
+                .map(apple::Owned::ptr)
+                .ok_or_else(|| {
+                    ComputeError::ResourceNotResident(
+                        "destination texture has no resident Metal allocation".to_string(),
+                    )
+                })?;
+            let device = self.ready()?;
+            let reused = unsafe {
+                device.dispatch_resident(&params, &lut_blob, src_ptr, dst_ptr, expected)?
+            };
+            if reused {
+                self.reuses = self.reuses.saturating_add(1);
+            }
+        }
+        // On non-Apple hosts `is_ready()` is always false, so this point is
+        // unreachable there; the parameters are still consumed to keep the
+        // non-Apple build warning-free.
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = (&params, &lut_blob);
+
+        Ok(ExecutionReceipt {
+            backend: Backend::Metal,
+            pipeline,
+            fused_stages: fusion.len(),
+            pixel_count,
+            memory_passes: 1,
+            bytes_read: expected as u64,
+            bytes_written: expected as u64,
+        })
+    }
+
+    /// Resident chain: every step is one buffer-to-buffer dispatch over buffers
+    /// that already live in this backend's pool, so no intermediate result is
+    /// copied back to the host.
+    fn dispatch_chain_buffer(
+        &mut self,
+        steps: &[ChainDispatchStep],
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        if !self.is_ready() {
+            return Err(self.unavailable());
+        }
+        if steps.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        let owner = self.owner();
+        let generation = self.generation;
+        let mut total_pixels = 0usize;
+        let mut fused_stages = 0usize;
+        let mut read_bytes = 0u64;
+        let mut write_bytes = 0u64;
+
+        // Validate the whole chain before dispatching anything, so a bad step
+        // cannot leave a half-written intermediate frame.
+        for step in steps {
+            if step.width == 0 || step.height == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "chain dispatch dimensions must be non-zero",
+                ));
+            }
+            if step.fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            let expected = (step.width as usize)
+                .checked_mul(step.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or(ComputeError::InvalidParameter(
+                    "chain dispatch byte length overflow",
+                ))?;
+            for (handle, writable) in [(step.src, false), (step.dst, true)] {
+                if handle.owner != owner {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain buffer handle belongs to another device",
+                    ));
+                }
+                if handle.generation != generation {
+                    return Err(ComputeError::StaleSubmission(format!(
+                        "chain buffer {} belongs to an older device generation",
+                        handle.id.0
+                    )));
+                }
+                let entry = self
+                    .active
+                    .get(&handle.id)
+                    .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                if entry.data.len() != expected || handle.byte_len != expected {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected,
+                        actual: entry.data.len(),
+                    });
+                }
+                if writable && !entry.usage.is_writable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain destination buffer is not writable",
+                    ));
+                }
+                if !writable && !entry.usage.is_readable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain source buffer is not readable",
+                    ));
+                }
+            }
+            let pixels = (step.width as usize) * (step.height as usize);
+            total_pixels = total_pixels.saturating_add(pixels);
+            fused_stages = fused_stages.saturating_add(step.fusion.len());
+            read_bytes = read_bytes.saturating_add((pixels * 4) as u64);
+            write_bytes = write_bytes.saturating_add((pixels * 4) as u64);
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let mut encoded: Vec<([u8; PIXEL_FUSION_UNIFORMS_BYTES], Vec<u8>)> =
+                Vec::with_capacity(steps.len());
+            for step in steps {
+                encoded.push(encode_fusion_ops(step.width, step.height, &step.fusion)?);
+            }
+            let resident: Vec<apple::ResidentChainStep<'_>> = steps
+                .iter()
+                .zip(encoded.iter())
+                .map(|(step, (params, lut))| {
+                    let src = self
+                        .resident_buffers
+                        .get(&step.src.id)
+                        .map(apple::Owned::ptr)
+                        .ok_or_else(|| {
+                            ComputeError::ResourceNotResident(
+                                "chain source has no resident Metal allocation".to_string(),
+                            )
+                        })?;
+                    let dst = self
+                        .resident_buffers
+                        .get(&step.dst.id)
+                        .map(apple::Owned::ptr)
+                        .ok_or_else(|| {
+                            ComputeError::ResourceNotResident(
+                                "chain destination has no resident Metal allocation".to_string(),
+                            )
+                        })?;
+                    Ok(apple::ResidentChainStep {
+                        src,
+                        dst,
+                        params: params.as_slice(),
+                        lut: lut.as_slice(),
+                        byte_len: (step.width as usize)
+                            .saturating_mul(step.height as usize)
+                            .saturating_mul(4),
+                    })
+                })
+                .collect::<Result<_, ComputeError>>()?;
+            let device = self.ready()?;
+            unsafe { device.encode_chain_wait(&resident)? };
+            self.reuses = self.reuses.saturating_add(1);
+        }
+        // On non-Apple hosts the `is_ready()` check above already returned; the
+        // encoding block is compiled out and nothing else runs.
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let _ = (&steps, &total_pixels, &fused_stages);
+        }
+
+        Ok(ChainDispatchReceipt {
+            backend: Backend::Metal,
+            owner,
+            chain_len: steps.len(),
+            stages: steps.len(),
+            fused_stages,
+            pixel_count: total_pixels,
+            // One full-image pass per step, even though every step shares a
+            // single command buffer and a single wait.
+            memory_passes: steps.len(),
+            bytes_read: read_bytes,
+            bytes_written: write_bytes,
+            d2h_bytes: 0,
+            readbacks: 0,
+            token: None,
+            fallback_reason: None,
+        })
     }
 
     fn pool_stats(&self) -> BufferPoolStats {
@@ -824,12 +1616,16 @@ mod apple {
             }
             unsafe fn open(path: &str) -> Option<*mut c_void> {
                 let path = CString::new(path).ok()?;
-                let handle = dlopen(path.as_ptr(), RTLD_NOW);
+                // SAFETY: `path` is a valid NUL-terminated C string; `dlopen` is
+                // called once per framework and the handle is checked for null.
+                let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
                 (!handle.is_null()).then_some(handle)
             }
             unsafe fn symbol(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
                 let name = CString::new(name).ok()?;
-                let ptr = dlsym(handle, name.as_ptr());
+                // SAFETY: `handle` came from `dlopen` above and `name` is a
+                // valid NUL-terminated C string.
+                let ptr = unsafe { dlsym(handle, name.as_ptr()) };
                 (!ptr.is_null()).then_some(ptr)
             }
             unsafe {
@@ -851,44 +1647,81 @@ mod apple {
             }
         }
 
-        fn selector(&self, name: &str) -> *mut c_void {
-            let name = CString::new(name).expect("selector has no NUL");
-            unsafe { (self.register_sel)(name.as_ptr()) }
+        /// Registers `name` and returns its selector.
+        ///
+        /// Returns `None` when `name` contains an interior NUL, which
+        /// `CString::new` refuses. This path is reachable from `Owned::drop`,
+        /// so it must not panic: a failed registration is reported as `None`
+        /// and the caller skips the message send.
+        fn try_selector(&self, name: &str) -> Option<*mut c_void> {
+            let name = CString::new(name).ok()?;
+            Some(unsafe { (self.register_sel)(name.as_ptr()) })
         }
 
-        fn class(&self, name: &str) -> *mut c_void {
-            let name = CString::new(name).expect("class has no NUL");
-            unsafe { (self.get_class)(name.as_ptr()) }
+        /// Selector for the statically known names used by the `send*` helpers.
+        ///
+        /// Every caller passes a string literal, so `None` cannot occur in
+        /// practice; the helpers turn it into a null/zero/false result instead
+        /// of panicking, which keeps them infallible in type.
+        fn selector(&self, name: &str) -> Option<*mut c_void> {
+            self.try_selector(name)
         }
 
+        /// Class object for `name`, or `None` if it contains an interior NUL.
+        fn class(&self, name: &str) -> Option<*mut c_void> {
+            let name = CString::new(name).ok()?;
+            Some(unsafe { (self.get_class)(name.as_ptr()) })
+        }
+
+        // SAFETY (all `send*` helpers): `self.send` is `objc_msgSend` resolved
+        // from the Objective-C runtime, the selector is registered with
+        // `sel_registerName`, and the caller supplies an object and arguments
+        // whose types match the selector's signature. Every body wraps the
+        // transmute and the `unsafe extern "C"` call in an explicit block so
+        // this module is `unsafe_op_in_unsafe_fn` clean under Rust 2024.
         unsafe fn ptr0(&self, object: *mut c_void, selector: &str) -> *mut c_void {
+            let Some(selector) = self.selector(selector) else {
+                return std::ptr::null_mut();
+            };
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(self.send);
-            send(object, self.selector(selector))
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector) }
         }
 
         unsafe fn usize0(&self, object: *mut c_void, selector: &str) -> usize {
+            let Some(selector) = self.selector(selector) else {
+                return 0;
+            };
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
-                std::mem::transmute(self.send);
-            send(object, self.selector(selector))
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector) }
         }
 
         unsafe fn bool0(&self, object: *mut c_void, selector: &str) -> bool {
+            let Some(selector) = self.selector(selector) else {
+                return false;
+            };
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8 =
-                std::mem::transmute(self.send);
-            send(object, self.selector(selector)) != 0
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector) != 0 }
         }
 
         unsafe fn void0(&self, object: *mut c_void, selector: &str) {
+            let Some(selector) = self.selector(selector) else {
+                return;
+            };
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void) =
-                std::mem::transmute(self.send);
-            send(object, self.selector(selector))
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector) }
         }
 
         unsafe fn ptr1(&self, object: *mut c_void, selector: &str, arg: *mut c_void) -> *mut c_void {
+            let Some(selector) = self.selector(selector) else {
+                return std::ptr::null_mut();
+            };
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(self.send);
-            send(object, self.selector(selector), arg)
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector, arg) }
         }
 
         unsafe fn ptr3_err(
@@ -899,26 +1732,35 @@ mod apple {
             b: *mut c_void,
             error: *mut *mut c_void,
         ) -> *mut c_void {
+            let Some(selector) = self.selector(selector) else {
+                return std::ptr::null_mut();
+            };
             let send: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_void,
                 *mut c_void,
                 *mut c_void,
                 *mut *mut c_void,
-            ) -> *mut c_void = std::mem::transmute(self.send);
-            send(object, self.selector(selector), a, b, error)
+            ) -> *mut c_void = unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector, a, b, error) }
         }
 
         unsafe fn void_bool(&self, object: *mut c_void, selector: &str, value: u8) {
+            let Some(selector) = self.selector(selector) else {
+                return;
+            };
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void, u8) =
-                std::mem::transmute(self.send);
-            send(object, self.selector(selector), value)
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector, value) }
         }
 
         unsafe fn void1(&self, object: *mut c_void, selector: &str, arg: *mut c_void) {
+            let Some(selector) = self.selector(selector) else {
+                return;
+            };
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                std::mem::transmute(self.send);
-            send(object, self.selector(selector), arg)
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector, arg) }
         }
 
         unsafe fn bytes_at_index(
@@ -929,14 +1771,17 @@ mod apple {
             len: usize,
             index: usize,
         ) {
+            let Some(selector) = self.selector(selector) else {
+                return;
+            };
             let send: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_void,
                 *const u8,
                 usize,
                 usize,
-            ) = std::mem::transmute(self.send);
-            send(object, self.selector(selector), bytes, len, index)
+            ) = unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector, bytes, len, index) }
         }
 
         unsafe fn buffer_at_index(
@@ -947,20 +1792,25 @@ mod apple {
             offset: usize,
             index: usize,
         ) {
+            let Some(selector) = self.selector(selector) else {
+                return;
+            };
             let send: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_void,
                 *mut c_void,
                 usize,
                 usize,
-            ) = std::mem::transmute(self.send);
-            send(object, self.selector(selector), buffer, offset, index)
+            ) = unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector, buffer, offset, index) }
         }
 
         unsafe fn get_bytes(&self, buffer: *mut c_void, dst: *mut u8, len: usize) {
-            let contents = self.ptr0(buffer, "contents") as *const u8;
+            // SAFETY: `buffer` is a live Shared `MTLBuffer`; its `contents`
+            // pointer is valid for at least the allocation length.
+            let contents = unsafe { self.ptr0(buffer, "contents") } as *const u8;
             if !contents.is_null() && len > 0 {
-                std::ptr::copy_nonoverlapping(contents, dst, len);
+                unsafe { std::ptr::copy_nonoverlapping(contents, dst, len) };
             }
         }
 
@@ -977,67 +1827,91 @@ mod apple {
                 height: usize,
                 depth: usize,
             }
+            let Some(selector) = self.selector("dispatchThreadgroups:threadsPerThreadgroup:")
+            else {
+                return;
+            };
             let send: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_void,
                 MtlSize,
                 MtlSize,
-            ) = std::mem::transmute(self.send);
-            send(
-                encoder,
-                self.selector("dispatchThreadgroups:threadsPerThreadgroup:"),
-                MtlSize {
-                    width: groups[0],
-                    height: groups[1],
-                    depth: groups[2],
-                },
-                MtlSize {
-                    width: threads[0],
-                    height: threads[1],
-                    depth: threads[2],
-                },
-            )
+            ) = unsafe { std::mem::transmute(self.send) };
+            unsafe {
+                send(
+                    encoder,
+                    selector,
+                    MtlSize {
+                        width: groups[0],
+                        height: groups[1],
+                        depth: groups[2],
+                    },
+                    MtlSize {
+                        width: threads[0],
+                        height: threads[1],
+                        depth: threads[2],
+                    },
+                )
+            }
         }
 
         unsafe fn new_buffer(&self, device: *mut c_void, bytes: &[u8], mode: usize) -> *mut c_void {
+            let Some(selector) = self.selector("newBufferWithBytes:length:options:") else {
+                return std::ptr::null_mut();
+            };
             let send: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_void,
                 *const u8,
                 usize,
                 usize,
-            ) -> *mut c_void = std::mem::transmute(self.send);
-            send(
-                device,
-                self.selector("newBufferWithBytes:length:options:"),
-                bytes.as_ptr(),
-                bytes.len(),
-                mode,
-            )
+            ) -> *mut c_void = unsafe { std::mem::transmute(self.send) };
+            unsafe {
+                send(
+                    device,
+                    selector,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    mode,
+                )
+            }
         }
 
         unsafe fn new_zero_buffer(&self, device: *mut c_void, len: usize, mode: usize) -> *mut c_void {
+            let Some(selector) = self.selector("newBufferWithLength:options:") else {
+                return std::ptr::null_mut();
+            };
             let send: unsafe extern "C" fn(
                 *mut c_void,
                 *mut c_void,
                 usize,
                 usize,
-            ) -> *mut c_void = std::mem::transmute(self.send);
-            send(
-                device,
-                self.selector("newBufferWithLength:options:"),
-                len,
-                mode,
-            )
+            ) -> *mut c_void = unsafe { std::mem::transmute(self.send) };
+            unsafe { send(device, selector, len, mode) }
         }
     }
 
-    struct Owned {
+    pub(super) struct Owned {
         ptr: *mut c_void,
         lib: Lib,
     }
 
+    // SAFETY: `Owned` wraps an Objective-C Metal resource handle (`MTLDevice`,
+    // `MTLCommandQueue`, `MTLComputePipelineState`, `MTLBuffer`). Those are
+    // documented thread-safe and not thread-affine; the only thread-affine
+    // objects (command buffers and encoders) are created per call and are never
+    // stored in an `Owned` that crosses a thread. The backend is kept in a
+    // process-wide `Mutex`, so `Send`/`Sync` are required.
+    unsafe impl Send for Owned {}
+    unsafe impl Sync for Owned {}
+
     impl Owned {
+        /// Raw Objective-C object pointer. Callers only pass it straight back
+        /// into a Metal call that does not take ownership.
+        pub(super) fn ptr(&self) -> *mut c_void {
+            self.ptr
+        }
+
         unsafe fn adopt(lib: Lib, ptr: *mut c_void) -> Option<Self> {
             (!ptr.is_null()).then_some(Self { ptr, lib })
         }
@@ -1051,7 +1925,18 @@ mod apple {
 
     impl Drop for Owned {
         fn drop(&mut self) {
-            unsafe { self.lib.void0(self.ptr, "release") };
+            // SAFETY: `self.ptr` is an Objective-C object whose
+            // `alloc`/`new`/`retain` ownership this `Owned` holds, so a single
+            // `release` balances it. `Drop` must not unwind: the selector is
+            // resolved through the non-panicking `try_selector`, and a failed
+            // registration leaves the object leaked rather than aborting the
+            // process.
+            let Some(release) = self.lib.try_selector("release") else {
+                return;
+            };
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                unsafe { std::mem::transmute(self.lib.send) };
+            unsafe { send(self.ptr, release) };
         }
     }
 
@@ -1080,6 +1965,25 @@ mod apple {
         capacity: usize,
     }
 
+    /// One resident step of a continuously encoded chain.
+    ///
+    /// The step owns no buffers: `src`/`dst` must already live in the backend's
+    /// resident table, and `params`/`lut` are copied into per-step scratch
+    /// buffers that the command buffer retains until it completes.
+    pub(super) struct ResidentChainStep<'a> {
+        pub src: *mut c_void,
+        pub dst: *mut c_void,
+        pub params: &'a [u8],
+        pub lut: &'a [u8],
+        pub byte_len: usize,
+    }
+
+    /// Resident pixel-fusion working set.
+    ///
+    /// `src`/`dst` are the image surfaces (they hold their contents between
+    /// frames); `params` and `lut` are rewritten every dispatch. Keeping all
+    /// four here means a warm frame allocates nothing and only uploads the
+    /// bytes it actually changed.
     #[derive(Default)]
     struct MetalBufferPool {
         src: Option<MetalBufferSlot>,
@@ -1111,6 +2015,41 @@ mod apple {
                 capacity: cap,
             });
             Ok((ptr, false))
+        }
+
+        /// Resident `src`/`dst` surfaces for `byte_len` pixels.
+        unsafe fn ensure_surfaces(
+            &mut self,
+            lib: Lib,
+            device: *mut c_void,
+            byte_len: usize,
+            mode: usize,
+        ) -> Result<((*mut c_void, *mut c_void), bool), ComputeError> {
+            let (src, src_reused) = unsafe {
+                Self::ensure_slot(&mut self.src, lib, device, byte_len, mode, "source buffer allocation failed")
+            }?;
+            let (dst, dst_reused) = unsafe {
+                Self::ensure_slot(&mut self.dst, lib, device, byte_len, mode, "destination buffer allocation failed")
+            }?;
+            Ok(((src, dst), src_reused && dst_reused))
+        }
+
+        /// Resident parameter and LUT blobs for one dispatch.
+        unsafe fn ensure_uniforms(
+            &mut self,
+            lib: Lib,
+            device: *mut c_void,
+            params_len: usize,
+            lut: &[u8],
+            mode: usize,
+        ) -> Result<(*mut c_void, *mut c_void), ComputeError> {
+            let (params, _) = unsafe {
+                Self::ensure_slot(&mut self.params, lib, device, params_len, mode, "parameter buffer allocation failed")
+            }?;
+            let (lut_ptr, _) = unsafe {
+                Self::ensure_slot(&mut self.lut, lib, device, lut.len(), mode, "LUT buffer allocation failed")
+            }?;
+            Ok((params, lut_ptr))
         }
     }
 
@@ -1148,16 +2087,22 @@ mod apple {
                 let source = CString::new(PIXEL_FUSION_MSL).map_err(|_| {
                     ComputeError::BackendUnavailable("pixel_fusion MSL contains NUL")
                 })?;
+                let ns_string_class = lib.class("NSString").ok_or(
+                    ComputeError::BackendUnavailable("NSString class not found"),
+                )?;
                 let ns_source = Owned::retain(
                     lib,
                     lib.ptr1(
-                        lib.class("NSString"),
+                        ns_string_class,
                         "stringWithUTF8String:",
                         source.as_ptr() as *mut c_void,
                     ),
                 )
                 .ok_or(ComputeError::BackendUnavailable("NSString allocation failed"))?;
-                let options = Owned::adopt(lib, lib.ptr0(lib.class("MTLCompileOptions"), "new"))
+                let compile_options_class = lib.class("MTLCompileOptions").ok_or(
+                    ComputeError::BackendUnavailable("MTLCompileOptions class not found"),
+                )?;
+                let options = Owned::adopt(lib, lib.ptr0(compile_options_class, "new"))
                     .ok_or(ComputeError::BackendUnavailable("MTLCompileOptions failed"))?;
                 // Fast-math contraction would break byte parity with the CPU
                 // oracle, so match the existing Metal host and disable it.
@@ -1178,7 +2123,7 @@ mod apple {
                 let ns_name = Owned::retain(
                     lib,
                     lib.ptr1(
-                        lib.class("NSString"),
+                        ns_string_class,
                         "stringWithUTF8String:",
                         name.as_ptr() as *mut c_void,
                     ),
@@ -1196,9 +2141,13 @@ mod apple {
                     *mut c_void,
                     *mut *mut c_void,
                 ) -> *mut c_void = std::mem::transmute(lib.send);
+                let pipeline_selector =
+                    lib.selector("newComputePipelineStateWithFunction:error:").ok_or(
+                        ComputeError::BackendUnavailable("pipeline selector registration failed"),
+                    )?;
                 let pipeline_ptr = send(
                     device.ptr,
-                    lib.selector("newComputePipelineStateWithFunction:error:"),
+                    pipeline_selector,
                     function.ptr,
                     &mut error,
                 );
@@ -1269,6 +2218,57 @@ mod apple {
             })
         }
 
+        /// Allocates one resident `StorageModeShared` surface for a buffer or
+        /// texture that will be used by buffer-to-buffer / texture-to-texture
+        /// dispatches.
+        ///
+        /// Shared is the right mode here on every Apple GPU: the CPU uploads the
+        /// initial bytes and may read the result, and on Apple Silicon unified
+        /// memory makes both directions copy-free. The handle is owned by the
+        /// caller and released when it drops, so it cannot be freed while a
+        /// dispatch still binds it.
+        pub(super) fn allocate_surface(&self, byte_len: usize) -> Result<Owned, ComputeError> {
+            if byte_len == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "cannot allocate a zero-byte surface",
+                ));
+            }
+            let mode = storage_mode_for(self.unified, true).as_metal_option();
+            unsafe {
+                let raw = self.lib.new_zero_buffer(self.device.ptr, byte_len, mode);
+                Owned::adopt(self.lib, raw).ok_or(ComputeError::BackendUnavailable(
+                    "resident surface allocation failed",
+                ))
+            }
+        }
+
+        /// Copies host bytes into a resident surface.
+        ///
+        /// # Safety
+        ///
+        /// `buffer` must be a live surface from [`Self::allocate_surface`] and
+        /// `data.len()` must not exceed its allocation.
+        pub(super) unsafe fn write_surface(&self, buffer: &Owned, data: &[u8]) {
+            unsafe {
+                let ptr = self.lib.ptr0(buffer.ptr, "contents") as *mut u8;
+                if !ptr.is_null() && !data.is_empty() {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                }
+            }
+        }
+
+        /// Copies `len` bytes out of a resident surface.
+        ///
+        /// # Safety
+        ///
+        /// `buffer` must be a live surface of at least `len` bytes, and every
+        /// dispatch that writes it must have completed.
+        pub(super) unsafe fn read_surface(&self, buffer: &Owned, len: usize) -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            unsafe { self.lib.get_bytes(buffer.ptr, out.as_mut_ptr(), len) };
+            out
+        }
+
         pub fn dispatch(
             &self,
             params: &[u8; PIXEL_FUSION_UNIFORMS_BYTES],
@@ -1292,51 +2292,20 @@ mod apple {
                     actual: dst.len(),
                 });
             }
-            let _pool = Pool::new(self.lib);
             let shared_mode = storage_mode_for(self.unified, true).as_metal_option();
-            let lut_fallback = [0u8; 4];
-            let lut = if lut_blob.len() >= 4 {
-                lut_blob
-            } else {
-                &lut_fallback[..]
-            };
+            // Drain autoreleased Objective-C objects created by this call.
+            let _pool = Pool::new(self.lib);
             unsafe {
                 let mut cache = self
                     .buffer_pool
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let (src_ptr, src_reused) = MetalBufferPool::ensure_slot(
-                    &mut cache.src,
-                    self.lib,
-                    self.device.ptr,
-                    src.len(),
-                    shared_mode,
-                    "source buffer allocation failed",
-                )?;
-                let (dst_ptr, dst_reused) = MetalBufferPool::ensure_slot(
-                    &mut cache.dst,
-                    self.lib,
-                    self.device.ptr,
-                    dst.len(),
-                    shared_mode,
-                    "destination buffer allocation failed",
-                )?;
-                let (params_ptr, _) = MetalBufferPool::ensure_slot(
-                    &mut cache.params,
-                    self.lib,
-                    self.device.ptr,
-                    params.len(),
-                    shared_mode,
-                    "parameter buffer allocation failed",
-                )?;
-                let (lut_ptr, _) = MetalBufferPool::ensure_slot(
-                    &mut cache.lut,
-                    self.lib,
-                    self.device.ptr,
-                    lut.len(),
-                    shared_mode,
-                    "LUT buffer allocation failed",
-                )?;
+                let ((src_ptr, dst_ptr), surfaces_reused) = unsafe {
+                    cache.ensure_surfaces(self.lib, self.device.ptr, src.len(), shared_mode)
+                }?;
+                let (params_ptr, lut_ptr) = unsafe {
+                    cache.ensure_uniforms(self.lib, self.device.ptr, params.len(), lut_blob, shared_mode)
+                }?;
 
                 let write_shared = |buf: *mut c_void, data: &[u8]| {
                     let ptr = self.lib.ptr0(buf, "contents") as *mut u8;
@@ -1346,8 +2315,91 @@ mod apple {
                 };
                 write_shared(params_ptr, params);
                 write_shared(src_ptr, src);
+                // Always upload a readable blob so `[[buffer(3)]]` is never a
+                // stale table from a previous chain.
+                let lut_fallback = [0u8; 4];
+                let lut = if lut_blob.len() >= 4 { lut_blob } else { &lut_fallback[..] };
                 write_shared(lut_ptr, lut);
 
+                self.encode_and_wait(src_ptr, dst_ptr, params_ptr, lut_ptr, src.len())?;
+                self.lib.get_bytes(dst_ptr, dst.as_mut_ptr(), dst.len());
+                Ok(surfaces_reused)
+            }
+        }
+
+        /// Buffer-to-buffer resident execution.
+        ///
+        /// `src` and `dst` must already be resident on this device (allocated
+        /// through [`MetalComputeBackend::allocate_buffer`]); only `params` and
+        /// the LUT blob are copied into the resident uniform slots. Nothing is
+        /// read back to the host, so a chain of these never leaves the GPU.
+        ///
+        /// # Safety
+        ///
+        /// `src`/`dst` are raw `MTLBuffer` handles owned by the caller's
+        /// resident pool and must stay alive for the duration of the call.
+        pub unsafe fn dispatch_resident(
+            &self,
+            params: &[u8; PIXEL_FUSION_UNIFORMS_BYTES],
+            lut_blob: &[u8],
+            src: *mut c_void,
+            dst: *mut c_void,
+            byte_len: usize,
+        ) -> Result<bool, ComputeError> {
+            if byte_len == 0 || byte_len % 4 != 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "resident fusion byte length must be a non-zero multiple of 4",
+                ));
+            }
+            if src.is_null() || dst.is_null() {
+                return Err(ComputeError::InvalidParameter(
+                    "resident fusion buffers must not be null",
+                ));
+            }
+            let shared_mode = storage_mode_for(self.unified, true).as_metal_option();
+            let _pool = Pool::new(self.lib);
+            unsafe {
+                let mut cache = self
+                    .buffer_pool
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (params_ptr, lut_ptr) = cache.ensure_uniforms(
+                    self.lib,
+                    self.device.ptr,
+                    params.len(),
+                    lut_blob,
+                    shared_mode,
+                )?;
+                let write_shared = |buf: *mut c_void, data: &[u8]| {
+                    let ptr = self.lib.ptr0(buf, "contents") as *mut u8;
+                    if !ptr.is_null() && !data.is_empty() {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                    }
+                };
+                write_shared(params_ptr, params);
+                let lut_fallback = [0u8; 4];
+                let lut = if lut_blob.len() >= 4 { lut_blob } else { &lut_fallback[..] };
+                write_shared(lut_ptr, lut);
+                self.encode_and_wait(src, dst, params_ptr, lut_ptr, byte_len)?;
+                Ok(true)
+            }
+        }
+
+        /// Encodes one `pixel_fusion` dispatch, commits and waits for it.
+        ///
+        /// This is the shared tail of every single-step entry point; it never
+        /// uploads image bytes, so resident callers pay only the parameter
+        /// copy. Multi-step chains use [`Self::encode_chain_wait`] instead, so
+        /// they perform exactly one commit and one wait.
+        unsafe fn encode_and_wait(
+            &self,
+            src: *mut c_void,
+            dst: *mut c_void,
+            params: *mut c_void,
+            lut: *mut c_void,
+            byte_len: usize,
+        ) -> Result<(), ComputeError> {
+            unsafe {
                 let command =
                     Owned::retain(self.lib, self.lib.ptr0(self.queue.ptr, "commandBuffer"))
                         .ok_or(ComputeError::BackendUnavailable("commandBuffer failed"))?;
@@ -1356,36 +2408,17 @@ mod apple {
                     self.lib.ptr0(command.ptr, "computeCommandEncoder"),
                 )
                 .ok_or(ComputeError::BackendUnavailable("compute encoder failed"))?;
-                self.lib.void1(encoder.ptr, "setComputePipelineState:", self.pipeline.ptr);
-                self.lib.buffer_at_index(
-                    encoder.ptr,
-                    "setBuffer:offset:atIndex:",
-                    params_ptr,
-                    0,
-                    0,
-                );
-                self.lib.buffer_at_index(
-                    encoder.ptr,
-                    "setBuffer:offset:atIndex:",
-                    src_ptr,
-                    0,
-                    1,
-                );
-                self.lib.buffer_at_index(
-                    encoder.ptr,
-                    "setBuffer:offset:atIndex:",
-                    dst_ptr,
-                    0,
-                    2,
-                );
-                self.lib.buffer_at_index(
-                    encoder.ptr,
-                    "setBuffer:offset:atIndex:",
-                    lut_ptr,
-                    0,
-                    3,
-                );
-                let pixel_count = u32::try_from(src.len() / 4).map_err(|_| {
+                self.lib
+                    .void1(encoder.ptr, "setComputePipelineState:", self.pipeline.ptr);
+                self.lib
+                    .buffer_at_index(encoder.ptr, "setBuffer:offset:atIndex:", params, 0, 0);
+                self.lib
+                    .buffer_at_index(encoder.ptr, "setBuffer:offset:atIndex:", src, 0, 1);
+                self.lib
+                    .buffer_at_index(encoder.ptr, "setBuffer:offset:atIndex:", dst, 0, 2);
+                self.lib
+                    .buffer_at_index(encoder.ptr, "setBuffer:offset:atIndex:", lut, 0, 3);
+                let pixel_count = u32::try_from(byte_len / 4).map_err(|_| {
                     ComputeError::BackendUnavailable("pixel count exceeds Metal 32-bit dispatch")
                 })?;
                 let (groups, threads) = self.limits.grid(pixel_count, 1);
@@ -1402,8 +2435,141 @@ mod apple {
                 if status != 4 || !error.is_null() {
                     return Err(ComputeError::BackendUnavailable("Metal command failed"));
                 }
-                self.lib.get_bytes(dst_ptr, dst.as_mut_ptr(), dst.len());
-                Ok(src_reused && dst_reused)
+                Ok(())
+            }
+        }
+
+        /// Continuous encoding: every step is one compute encoder inside **one**
+        /// command buffer, committed once and waited on once.
+        ///
+        /// This is what makes a resident chain cheaper than N independent
+        /// dispatches: the GPU sees the whole chain as one submission, so the
+        /// CPU never stalls between steps and no intermediate result is
+        /// read back. Each step still has its own uniform block and LUT blob;
+        /// those small buffers are retained by the command buffer until it
+        /// completes.
+        ///
+        /// # Safety
+        ///
+        /// Every `src`/`dst` must be a live resident surface, and `byte_len`
+        /// must not exceed either allocation.
+        pub(super) unsafe fn encode_chain_wait(
+            &self,
+            steps: &[ResidentChainStep<'_>],
+        ) -> Result<usize, ComputeError> {
+            if steps.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            let shared_mode = storage_mode_for(self.unified, true).as_metal_option();
+            let _pool = Pool::new(self.lib);
+            unsafe {
+                let command =
+                    Owned::retain(self.lib, self.lib.ptr0(self.queue.ptr, "commandBuffer"))
+                        .ok_or(ComputeError::BackendUnavailable("commandBuffer failed"))?;
+                let mut uniforms: Vec<Owned> = Vec::with_capacity(steps.len() * 2);
+                for step in steps {
+                    if step.byte_len == 0 || step.byte_len % 4 != 0 {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain step byte length must be a non-zero multiple of 4",
+                        ));
+                    }
+                    if step.src.is_null() || step.dst.is_null() {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain step buffers must not be null",
+                        ));
+                    }
+                    let params_ptr = self.lib.new_zero_buffer(
+                        self.device.ptr,
+                        step.params.len().max(4),
+                        shared_mode,
+                    );
+                    let params = Owned::adopt(self.lib, params_ptr).ok_or(
+                        ComputeError::BackendUnavailable("chain parameter buffer allocation failed"),
+                    )?;
+                    let lut_ptr = self.lib.new_zero_buffer(
+                        self.device.ptr,
+                        step.lut.len().max(4),
+                        shared_mode,
+                    );
+                    let lut = Owned::adopt(self.lib, lut_ptr).ok_or(
+                        ComputeError::BackendUnavailable("chain LUT buffer allocation failed"),
+                    )?;
+                    let write_shared = |buf: *mut c_void, data: &[u8]| {
+                        let ptr = self.lib.ptr0(buf, "contents") as *mut u8;
+                        if !ptr.is_null() && !data.is_empty() {
+                            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                        }
+                    };
+                    write_shared(params.ptr, step.params);
+                    let lut_fallback = [0u8; 4];
+                    let lut_data = if step.lut.len() >= 4 {
+                        step.lut
+                    } else {
+                        &lut_fallback[..]
+                    };
+                    write_shared(lut.ptr, lut_data);
+
+                    let encoder = Owned::retain(
+                        self.lib,
+                        self.lib.ptr0(command.ptr, "computeCommandEncoder"),
+                    )
+                    .ok_or(ComputeError::BackendUnavailable("compute encoder failed"))?;
+                    self.lib
+                        .void1(encoder.ptr, "setComputePipelineState:", self.pipeline.ptr);
+                    self.lib.buffer_at_index(
+                        encoder.ptr,
+                        "setBuffer:offset:atIndex:",
+                        params.ptr,
+                        0,
+                        0,
+                    );
+                    self.lib.buffer_at_index(
+                        encoder.ptr,
+                        "setBuffer:offset:atIndex:",
+                        step.src,
+                        0,
+                        1,
+                    );
+                    self.lib.buffer_at_index(
+                        encoder.ptr,
+                        "setBuffer:offset:atIndex:",
+                        step.dst,
+                        0,
+                        2,
+                    );
+                    self.lib.buffer_at_index(
+                        encoder.ptr,
+                        "setBuffer:offset:atIndex:",
+                        lut.ptr,
+                        0,
+                        3,
+                    );
+                    let pixel_count = u32::try_from(step.byte_len / 4).map_err(|_| {
+                        ComputeError::BackendUnavailable(
+                            "pixel count exceeds Metal 32-bit dispatch",
+                        )
+                    })?;
+                    let (groups, threads) = self.limits.grid(pixel_count, 1);
+                    self.lib.dispatch_groups(
+                        encoder.ptr,
+                        [groups as usize, 1, 1],
+                        [threads as usize, 1, 1],
+                    );
+                    self.lib.void0(encoder.ptr, "endEncoding");
+                    uniforms.push(params);
+                    uniforms.push(lut);
+                }
+                self.lib.void0(command.ptr, "commit");
+                self.lib.void0(command.ptr, "waitUntilCompleted");
+                let status = self.lib.usize0(command.ptr, "status");
+                let error = self.lib.ptr0(command.ptr, "error");
+                if status != 4 || !error.is_null() {
+                    return Err(ComputeError::BackendUnavailable("Metal command failed"));
+                }
+                // `uniforms` is dropped here, after the wait, so no command in
+                // flight can still reference a released parameter buffer.
+                drop(uniforms);
+                Ok(steps.len())
             }
         }
     }
@@ -1790,11 +2956,48 @@ mod tests {
 
     #[test]
     fn storage_mode_distinguishes_unified_discrete_and_staging() {
+        // Unified memory: Shared is copy-free and always selected.
         assert_eq!(storage_mode_for(true, false), StorageMode::Shared);
-        assert_eq!(storage_mode_for(false, false), StorageMode::Private);
+        assert_eq!(storage_mode_for(true, true), StorageMode::Shared);
+        // Staging: Private has no `contents` pointer, so Shared is mandatory.
         assert_eq!(storage_mode_for(false, true), StorageMode::Shared);
+        // Only a discrete GPU-only allocation may be Private.
+        assert_eq!(storage_mode_for(false, false), StorageMode::Private);
+        assert!(StorageMode::Shared.is_cpu_visible());
+        assert!(!StorageMode::Private.is_cpu_visible());
+
+        // `MTLResourceOptions` shifts the mode into bits 4..5.
         assert_eq!(StorageMode::Shared.as_metal_option(), 0);
-        assert_eq!(StorageMode::Private.as_metal_option(), 1);
+        assert_eq!(
+            StorageMode::Private.as_metal_option(),
+            2 << MTL_RESOURCE_STORAGE_MODE_SHIFT
+        );
+        assert_eq!(StorageMode::Private.as_metal_option(), 32);
+        assert_eq!(StorageMode::Private.storage_mode_value(), 2);
+    }
+
+    #[test]
+    fn metal_backend_handle_can_live_in_a_shared_mutex() {
+        // The backend is kept in a process-wide `Mutex` (see `mobile_ffi`), so
+        // its handle type must stay `Send + Sync` even though it owns resident
+        // `MTLBuffer` handles behind raw pointers on Apple targets.
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MetalComputeBackend>();
+    }
+
+    #[test]
+    fn apple_candidates_share_one_documented_threadgroup_memory_budget() {
+        // The MSL kernel declares no threadgroup memory, so the Metal rows only
+        // carry the documented API ceiling used by autotune's >0 validation.
+        // No row may invent a family-specific amount.
+        for candidate in APPLE_CANDIDATES.iter().filter(|c| c.backend == Backend::Metal) {
+            assert_eq!(candidate.max_shared_mem_bytes, APPLE_THREADGROUP_MEMORY_BYTES);
+        }
+        assert_eq!(APPLE_THREADGROUP_MEMORY_BYTES, 32 * 1024);
+        // Core ML / ANE allocates no threadgroup memory and declares zero.
+        for candidate in APPLE_CANDIDATES.iter().filter(|c| c.backend == Backend::Npu) {
+            assert_eq!(candidate.max_shared_mem_bytes, 0);
+        }
     }
 
     #[test]
@@ -1847,6 +3050,75 @@ mod tests {
         assert_eq!(MlComputeUnits::All.as_str(), "all");
         assert!(!MlComputeUnits::CpuOnly.allows_ane());
         assert!(MlComputeUnits::All.allows_gpu());
+    }
+
+    #[test]
+    fn launch_candidates_are_api_legal_and_family_scoped() {
+        // Every declared candidate must satisfy the Metal API bounds.
+        for candidate in APPLE_LAUNCH_CANDIDATES {
+            assert!(
+                candidate.is_admissible(),
+                "{} is not an admissible launch shape",
+                candidate.device_family
+            );
+            assert_eq!(candidate.status, VerificationStatus::Designed);
+            assert_eq!(candidate.tile_pixels, candidate.threads());
+        }
+        // M1..M4 and the A series each have at least one declared shape.
+        for family in [
+            "m1", "m1_pro", "m1_max", "m1_ultra", "m2", "m2_pro", "m2_max", "m2_ultra", "m3",
+            "m3_pro", "m3_max", "m3_ultra", "m4", "m4_pro", "m4_max", "a14", "a15", "a16",
+            "a17", "a17_pro", "a18", "a18_pro",
+        ] {
+            assert!(
+                !launch_candidates_for(family).is_empty(),
+                "missing launch candidates for {family}"
+            );
+        }
+        // A family with no measured/declared shape must return nothing rather
+        // than borrowing another family's row.
+        assert!(launch_candidates_for("m9_ultra").is_empty());
+    }
+
+    #[test]
+    fn launch_candidates_reject_shapes_the_pipeline_cannot_run() {
+        let wide = LaunchCandidate {
+            device_family: "m2",
+            threadgroup_width: 32,
+            threadgroup_height: 8,
+            tile_pixels: 256,
+            status: VerificationStatus::Designed,
+        };
+        let m2_limits = MetalLimits {
+            thread_execution_width: 32,
+            max_total_threads_per_threadgroup: 256,
+        };
+        assert!(wide.is_legal_for(m2_limits));
+
+        // A group wider than the pipeline's total-thread budget is illegal.
+        let oversized = LaunchCandidate {
+            threadgroup_height: 64,
+            tile_pixels: 2048,
+            ..wide
+        };
+        assert!(!oversized.is_admissible());
+        assert!(!oversized.is_legal_for(m2_limits));
+
+        // A group that is not a multiple of the SIMD width wastes lanes.
+        let misaligned = LaunchCandidate {
+            threadgroup_width: 48,
+            tile_pixels: 384,
+            ..wide
+        };
+        assert!(misaligned.is_admissible());
+        assert!(!misaligned.is_legal_for(m2_limits));
+
+        // A degenerate pipeline limit refuses everything.
+        let invalid = MetalLimits {
+            thread_execution_width: 0,
+            max_total_threads_per_threadgroup: 0,
+        };
+        assert!(!wide.is_legal_for(invalid));
     }
 
     #[test]

@@ -32,10 +32,41 @@
 // re-quantisation must stay byte-comparable with the CPU oracle. `sqrt` must
 // stay correctly rounded and `round` (ties away from zero) is the rounding
 // `to_byte` relies on.
+//
+// Intel Arc / Xe2 / iGPU: subgroups, SLM and USM
+// ----------------------------------------------
+// * Subgroups. The body contains no subgroup intrinsic, so one SPIR-V image
+//   loads on Gen12 LP (SIMD8/SIMD16), Xe-HPG Arc (SIMD8/16/32) and Xe2
+//   (SIMD16/32). The SIMD width is chosen by IGC or pinned at build time
+//   with `-DPF_SUBGROUP=8|16|32`, which emits
+//   `intel_reqd_sub_group_size`. It is deliberately *not* pinned by default:
+//   a pinned width that the device does not report makes the kernel fail to
+//   launch, and the host already refuses an unsupported SIMD width.
+// * SLM. This kernel reserves no `__local` memory: the per-pixel chain is pure
+//   register work and the LUT blob is read from global memory through the L1 /
+//   L2 read path, which is why the same work-group shape is legal on every
+//   family. There is therefore no SLM budget to negotiate; the host reports
+//   zero static SLM for this entry.
+// * USM. `src`, `dst` and `lut_blob` are distinct USM allocations (shared on
+//   integrated / Xe2-LPG parts, device-local on Arc / Xe2 discrete). They must
+//   not alias — hence `restrict`. The host allocates at 64-byte alignment, so
+//   the `uchar4` loads and the 16-byte `uchar4`-quad fast path are naturally
+//   aligned; a host that sub-allocates from one block must keep offsets a
+//   multiple of 16 (and prefer 4 for the `uchar4` row base).
+// * Work-group. No `reqd_work_group_size` is declared here (unlike the engine
+//   stages): the host picks the group size with `zeKernelSuggestGroupSize`, so
+//   pinning one here would make that suggestion illegal.
 
 #pragma clang fp contract(off)
 
 #define PIXEL_FUSION_MAX_OPS 16
+
+/* Optional build-time subgroup pin (see the header). */
+#if defined(PF_SUBGROUP) && PF_SUBGROUP > 0
+#define PF_REQD_SUBGROUP __attribute__((intel_reqd_sub_group_size(PF_SUBGROUP)))
+#else
+#define PF_REQD_SUBGROUP
+#endif
 
 #define PF_BRIGHTNESS 0
 #define PF_WHITEN 1
@@ -64,6 +95,10 @@ typedef struct PixelFusionUniforms {
 _Static_assert(sizeof(PixelFusionOp) == 20, "PixelFusionOp must stay 20 bytes");
 _Static_assert(sizeof(PixelFusionUniforms) == 336,
                "PixelFusionUniforms must stay 336 bytes");
+/* `MAX_FUSED_STAGES` in `cuda_backend.rs`; a longer chain is refused on the
+ * host before encoding, so the array here must never truncate silently. */
+_Static_assert(PIXEL_FUSION_MAX_OPS == 16,
+               "PIXEL_FUSION_MAX_OPS must match MAX_FUSED_STAGES");
 
 // Rust `v.clamp(0.0, 1.0)`: a NaN falls through fmin/fmax the same way it does
 // in the reference, and the byte inputs make a NaN unreachable in practice.
@@ -221,10 +256,11 @@ static inline uchar4 pf_apply_chain(uchar4 px, const PixelFusionUniforms u,
     return px;
 }
 
-__kernel void pixel_fusion(__global const uchar4 *src,
-                           __global const uchar *lut_blob,
-                           __global uchar4 *dst,
-                           PixelFusionUniforms uniforms) {
+PF_REQD_SUBGROUP
+__kernel void pixel_fusion(__global const uchar4 *restrict src,
+                           __global const uchar *restrict lut_blob,
+                           __global uchar4 *restrict dst,
+                           const PixelFusionUniforms uniforms) {
     int vec = uniforms.vec_load;
     if (vec < 1) vec = 1;
     if (vec > 4) vec = 4;
@@ -246,6 +282,16 @@ __kernel void pixel_fusion(__global const uchar4 *src,
         dst[row + x0 + 1] = pf_apply_chain(p1, uniforms, lut_blob);
         dst[row + x0 + 2] = pf_apply_chain(p2, uniforms, lut_blob);
         dst[row + x0 + 3] = pf_apply_chain(p3, uniforms, lut_blob);
+        return;
+    }
+
+    // Two-pixel path: 8-byte-aligned `uchar2` pairs. The arithmetic per pixel
+    // is identical to the scalar path, so this cannot drift the CPU oracle.
+    if (vec == 2 && (x0 + 2) <= uniforms.width && (((row + x0) & 1) == 0)) {
+        uchar4 p0 = src[row + x0 + 0];
+        uchar4 p1 = src[row + x0 + 1];
+        dst[row + x0 + 0] = pf_apply_chain(p0, uniforms, lut_blob);
+        dst[row + x0 + 1] = pf_apply_chain(p1, uniforms, lut_blob);
         return;
     }
 

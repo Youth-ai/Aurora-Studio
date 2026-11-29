@@ -17,8 +17,15 @@ import { taskpool } from '@kit.ArkTS';
 import auroraNapi from 'libaurora_portrait_ohos.so';
 
 export const AURORA_STATUS_OK: number = 0;
+export const AURORA_STATUS_STRICT_REJECTED: number = 5;
+export const AURORA_STATUS_CANCELLED: number = 6;
+export const AURORA_STATUS_MODE_UNSUPPORTED: number = 7;
 export const AURORA_MODE_STRICT: number = 0;
 export const AURORA_MODE_AUTO_FALLBACK: number = 1;
+
+/** Backend that actually wrote the pixels (mirrors aurora_portrait_ffi.h). */
+export const AURORA_BACKEND_CPU: number = 0;
+export const AURORA_BACKEND_VULKAN: number = 2;
 
 export interface AuroraPixelStage {
   kind: number;
@@ -33,6 +40,19 @@ export interface AuroraReceipt {
   pixelCount: bigint;
   memoryPasses: number;
   tiledFallback: number;
+  /** 0 = CPU reference, 2 = Vulkan; -1 when nothing wrote the pixels (Strict
+   * refusal or cancellation). Never a plan. */
+  backend: number;
+  /** 1 only when the whole frame's submission completed and was read back;
+   * 0 on failure, Strict refusal or cancellation. */
+  vulkanSubmitted: number;
+  vulkanCompleted: number;
+  dispatchCalls: number;
+  tileCount: number;
+  groupCountX: number;
+  groupCountY: number;
+  /** 1 when the frame ran under Strict mode. */
+  strict: number;
 }
 
 export enum OhosAiTier {
@@ -41,15 +61,33 @@ export enum OhosAiTier {
   CANN_KIT = 2,
 }
 
+/** Capability grade per tier, ordered like `OhosAiTierGrade` in Rust. */
+export enum OhosAiTierGrade {
+  UNAVAILABLE = 0,
+  SYMBOL_INCOMPLETE = 1,
+  GRAPH_BUILD_ONLY = 2,
+  RUNTIME_READY = 3,
+  MODEL_VERIFIED = 4,
+}
+
+/** Symbols each tier's SDK table must resolve before the worker may run. */
+export const OHOS_AI_REQUIRED_SYMBOLS: number = 4;
+
 /** Native session owner. `nativeSession` is an opaque Node-API external. */
 export class AuroraPortraitBridge {
   private nativeSession: object | undefined;
-  private cancelled: boolean = false;
+  private readonly strict: boolean;
 
   constructor(strict: boolean = true) {
+    this.strict = strict;
     this.nativeSession = auroraNapi.createSession(
       strict ? AURORA_MODE_STRICT : AURORA_MODE_AUTO_FALLBACK
     );
+  }
+
+  /** Whether this bridge runs frames in Strict mode (no CPU substitution). */
+  isStrict(): boolean {
+    return this.strict;
   }
 
   close(): void {
@@ -67,6 +105,13 @@ export class AuroraPortraitBridge {
   /**
    * Queue a fused RGBA8 pass on a native worker. The ArkTS UI thread returns
    * immediately; `onDone` runs on the event loop after native completion.
+   *
+   * In Strict mode a frame the Vulkan path cannot complete is refused with
+   * AURORA_STATUS_STRICT_REJECTED and `dst` is left untouched; in
+   * AutoFallback mode the byte-exact CPU reference writes it and the receipt's
+   * `backend` says CPU. `shaderModule` is the SPIR-V produced by
+   * scripts/build_ohos_native.ps1; without it no dispatch is attempted.
+   * `stagingBudgetBytes` bounds the tile-local buffers (0 = whole frame).
    */
   processRgba8(
     width: number,
@@ -76,24 +121,78 @@ export class AuroraPortraitBridge {
     onDone: (code: number, receipt: AuroraReceipt) => void,
     mode: number = -1,
     cancelToken: bigint = 0n,
+    shaderModule?: Uint8Array,
+    stagingBudgetBytes: bigint = 0n,
   ): void {
     this.assertOpen();
-    if (width <= 0 || height <= 0 || stages.length === 0 || stages.length > 64) {
-      throw new Error('invalid Aurora fusion request');
+    if (width <= 0 || height <= 0 || stages.length === 0 || stages.length > 16) {
+      throw new Error('invalid Aurora fusion request (1..16 stages)');
     }
     if (src.byteLength !== width * height * 4) {
       throw new Error('source buffer must be width*height*4 RGBA8');
     }
     auroraNapi.processRgba8(
-      this.nativeSession!, width, height, src, stages, onDone, mode, cancelToken
+      this.nativeSession!, width, height, src, stages, onDone, mode, cancelToken,
+      shaderModule, stagingBudgetBytes
     );
   }
 
-  /** NNRt calls are serialized on a dedicated native worker because the
-   * official API is synchronous/blocking and has composition concurrency
-   * limits. Never call inference directly on the UI thread. */
-  dispatchAi(tier: OhosAiTier, onDone: (code: number) => void): void {
-    auroraNapi.nnrtDispatch(tier as number, onDone);
+  /**
+   * Run a tier's worker on the serialized native worker. NNRt's official API is
+   * synchronous/blocking and has composition concurrency limits, so inference
+   * never runs on the UI thread. `resolvedSymbols` is the count from the host's
+   * official SDK probe; fewer than OHOS_AI_REQUIRED_SYMBOLS means the tier is
+   * unsupported and the callback receives AURORA_STATUS_MODE_UNSUPPORTED.
+   */
+  dispatchAi(
+    tier: OhosAiTier,
+    resolvedSymbols: number,
+    onDone: (code: number) => void,
+  ): void {
+    auroraNapi.aiDispatch(tier as number, resolvedSymbols, onDone);
+  }
+
+  /** Grade one tier from a resolved-symbol count and the model state. */
+  static gradeAiTier(
+    resolvedSymbols: number,
+    modelCompiled: boolean,
+    modelVerified: boolean,
+  ): OhosAiTierGrade {
+    if (resolvedSymbols <= 0) {
+      return OhosAiTierGrade.UNAVAILABLE;
+    }
+    if (resolvedSymbols < OHOS_AI_REQUIRED_SYMBOLS) {
+      return OhosAiTierGrade.SYMBOL_INCOMPLETE;
+    }
+    if (!modelCompiled || !modelVerified) {
+      return OhosAiTierGrade.RUNTIME_READY;
+    }
+    return OhosAiTierGrade.MODEL_VERIFIED;
+  }
+
+  /**
+   * First tier whose SDK surface is fully resolved, in preference order
+   * (MindSpore Lite Kit, NNRt, CANN Kit). `resolved` is one count per tier as
+   * returned by the host's symbol probe; a tier that needs a Kirin NPU is only
+   * offered when `kirinNpuSupported` is true.
+   */
+  static selectAiTier(
+    resolved: number[],
+    kirinNpuSupported: boolean,
+    modelCompiled: boolean,
+    modelVerified: boolean,
+  ): OhosAiTier | undefined {
+    for (let tier = 0; tier <= 2; tier++) {
+      if (tier === (OhosAiTier.CANN_KIT as number) && !kirinNpuSupported) {
+        continue;
+      }
+      const count = tier < resolved.length ? resolved[tier] : 0;
+      if (AuroraPortraitBridge.gradeAiTier(count, modelCompiled, modelVerified)
+          >= OhosAiTierGrade.RUNTIME_READY) {
+        return tier as OhosAiTier;
+      }
+    }
+    return undefined;
   }
 
   notifyThermal(state: number): void {
@@ -137,6 +236,10 @@ export class AuroraPortraitBridge {
 /**
  * ArkUI component that embeds an OHOS XComponent surface. The native bridge
  * receives only buffer bytes; presentation/event handling stays on ArkUI.
+ *
+ * `aboutToDisappear` closes the native session; the native env cleanup hook
+ * releases the surface's native window when the XComponent is torn down with
+ * it, so no GPU object outlives its surface generation.
  */
 @Entry
 @Component
@@ -166,7 +269,7 @@ export struct AuroraXComponentPreview {
         .width('100%')
         .height('70%')
         .onLoad(() => {
-          this.status = 'DESIGNED';
+          this.status = this.bridge.isStrict() ? 'STRICT' : 'AUTO_FALLBACK';
         })
       Text(`Aurora Portrait: ${this.status}`)
         .fontSize(14)

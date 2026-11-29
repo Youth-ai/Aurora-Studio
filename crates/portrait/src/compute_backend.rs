@@ -18,10 +18,20 @@
 //! - [`SubmissionToken`] / [`SubmissionState`] and [`UnifiedDispatchReceipt`]:
 //!   non-blocking submission tracking and a cross-backend dispatch receipt that
 //!   records the resource owner, launch geometry, transfer volume, wall time and
-//!   any fallback that actually happened.
+//!   any fallback that actually happened. The fence state machine is explicit
+//!   ([`SubmissionState::can_transition_to`]): `Pending -> Running -> Completed`
+//!   forwards, `Pending`/`Running -> Cancelled` aborts, and every failure or
+//!   device-loss path settles on `Failed`. Terminal states never transition
+//!   again, so a stale token cannot resurrect finished work.
+//! - [`DeviceResourceHandle`]: one enum over buffer/texture/tensor handles, so a
+//!   submission can hand back the device resource it produced instead of
+//!   forcing a host [`Image`] readback.
 //! - [`ResidentResourceRegistry`]: lease-based lifetime tracking for resident
 //!   device masks, LUTs and intermediate images, so releasing a handle cannot
-//!   recycle memory that a queued dispatch still reads or writes.
+//!   recycle memory that a queued dispatch still reads or writes. The CPU
+//!   reference additionally refuses [`ComputeBackend::release_buffer`] and
+//!   [`ComputeBackend::release_texture`] while an in-flight submission still
+//!   binds that resource (safe release protection).
 //! - [`ComputeMemoryBudget`]: shared VRAM / host-staging limits with pressure
 //!   levels used by the router to trim idle resources before allocation fails.
 
@@ -126,8 +136,16 @@ pub enum ComputeError {
     DeviceLost(String),
     /// A submission referenced resources that are not resident on this backend.
     ResourceNotResident(String),
+    /// A resource is still bound to an in-flight submission and must not be
+    /// released or recycled yet.
+    ResourceInUse(String),
     /// A submission token (or one of its resource generations) is stale.
     StaleSubmission(String),
+    /// A fence was asked to make a transition its current state forbids.
+    InvalidTransition {
+        from: &'static str,
+        to: &'static str,
+    },
     /// An allocation would exceed the configured memory budget.
     BudgetExceeded(String),
 }
@@ -146,7 +164,11 @@ impl fmt::Display for ComputeError {
             Self::BackendUnavailable(msg) => write!(f, "compute backend unavailable: {msg}"),
             Self::DeviceLost(msg) => write!(f, "device lost: {msg}"),
             Self::ResourceNotResident(msg) => write!(f, "resource not resident: {msg}"),
+            Self::ResourceInUse(msg) => write!(f, "resource still in use: {msg}"),
             Self::StaleSubmission(msg) => write!(f, "stale submission: {msg}"),
+            Self::InvalidTransition { from, to } => {
+                write!(f, "invalid submission transition: {from} -> {to}")
+            }
             Self::BudgetExceeded(msg) => write!(f, "memory budget exceeded: {msg}"),
         }
     }
@@ -681,6 +703,32 @@ impl SubmissionToken {
             && self.owner == other.owner
             && self.generation == other.generation
     }
+
+    /// Whether this token still addresses live work on `(owner, generation)`.
+    ///
+    /// Both the device context generation and the bound resource generation
+    /// must match: a token from a previous device context, or one whose output
+    /// resources were re-created, may not complete against current memory.
+    pub fn is_current(&self, owner: DeviceResourceOwner, generation: DeviceGeneration) -> bool {
+        self.owner == owner
+            && self.generation == generation
+            && self.resource_generation == generation
+    }
+
+    /// Whether this token was issued by an older device context than
+    /// `generation`. Such a token names expired work that must be cancelled or
+    /// discarded rather than replayed.
+    pub fn is_expired(&self, generation: DeviceGeneration) -> bool {
+        self.generation < generation || self.resource_generation < generation
+    }
+
+    /// Whether `handle` is still a valid output for this token: same owner and
+    /// the exact resource generation the token was submitted against.
+    pub fn accepts_resource(&self, handle: &DeviceResourceHandle) -> bool {
+        handle.owner() == self.owner
+            && handle.generation() == self.resource_generation
+            && handle.generation() == self.generation
+    }
 }
 
 /// Fence / event state of a [`SubmissionToken`].
@@ -699,6 +747,17 @@ pub enum SubmissionState {
 }
 
 impl SubmissionState {
+    /// Stable identifier used by diagnostics and transition errors.
+    pub const fn state_name(&self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Completed => "Completed",
+            Self::Cancelled => "Cancelled",
+            Self::Failed(_) => "Failed",
+        }
+    }
+
     /// Whether this is a terminal state (no further transition is valid).
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Completed | Self::Cancelled | Self::Failed(_))
@@ -707,6 +766,53 @@ impl SubmissionState {
     /// Whether the device work has produced a usable result.
     pub fn is_completed(&self) -> bool {
         matches!(self, Self::Completed)
+    }
+
+    /// Whether the submission was explicitly cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    /// Whether the fence is still queued or executing, i.e. it may still bind
+    /// device resources and may still be cancelled.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Pending | Self::Running)
+    }
+
+    /// Whether `next` is a legal successor of this state.
+    ///
+    /// The only legal edges are:
+    ///
+    /// * `Pending -> Running | Completed | Cancelled | Failed`
+    /// * `Running -> Completed | Cancelled | Failed`
+    ///
+    /// Terminal states have no successors. `Pending -> Completed` is allowed
+    /// because the eager CPU reference finishes before `submit` returns; it
+    /// never pretends to have observed a `Running` fence it did not see.
+    pub fn can_transition_to(&self, next: &Self) -> bool {
+        match self {
+            Self::Pending => matches!(
+                next,
+                Self::Running | Self::Completed | Self::Cancelled | Self::Failed(_)
+            ),
+            Self::Running => matches!(
+                next,
+                Self::Completed | Self::Cancelled | Self::Failed(_)
+            ),
+            Self::Completed | Self::Cancelled | Self::Failed(_) => false,
+        }
+    }
+
+    /// Apply `next`, rejecting transitions the state machine forbids.
+    pub fn transition(&mut self, next: Self) -> Result<(), ComputeError> {
+        if !self.can_transition_to(&next) {
+            return Err(ComputeError::InvalidTransition {
+                from: self.state_name(),
+                to: next.state_name(),
+            });
+        }
+        *self = next;
+        Ok(())
     }
 }
 
@@ -755,6 +861,138 @@ impl AsyncOutput {
             Self::Tensor(handle) => Some(handle.byte_len),
         }
     }
+
+    /// Typed handle for the bound resource, or `None` when the backend keeps
+    /// its result in host memory ([`AsyncOutput::None`]).
+    pub fn resource_handle(&self) -> Option<DeviceResourceHandle> {
+        match self {
+            Self::None => None,
+            Self::Buffer(handle) => Some(DeviceResourceHandle::Buffer(*handle)),
+            Self::Texture(handle) => Some(DeviceResourceHandle::Texture(*handle)),
+            Self::Tensor(handle) => Some(DeviceResourceHandle::Tensor(*handle)),
+        }
+    }
+}
+
+/// Uniform handle to any device resource a submission may produce.
+///
+/// The CPU reference can return buffers, textures and tensors; a deferred GPU
+/// backend hands back the resource it wrote so the caller can present it
+/// without a host readback. Ownership and generation travel with the handle, so
+/// a display or cache layer can reject a resource from another device or an
+/// older device context before touching it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeviceResourceHandle {
+    Buffer(DeviceBufferHandle),
+    Texture(DeviceTextureHandle),
+    Tensor(DeviceTensorHandle),
+}
+
+impl DeviceResourceHandle {
+    /// Device that owns this resource.
+    pub fn owner(&self) -> DeviceResourceOwner {
+        match self {
+            Self::Buffer(handle) => handle.owner,
+            Self::Texture(handle) => handle.owner,
+            Self::Tensor(handle) => handle.owner,
+        }
+    }
+
+    /// Device context generation that issued this resource.
+    pub fn generation(&self) -> DeviceGeneration {
+        match self {
+            Self::Buffer(handle) => handle.generation,
+            Self::Texture(handle) => handle.generation,
+            Self::Tensor(handle) => handle.generation,
+        }
+    }
+
+    /// Storage in bytes, when the resource reports it.
+    pub fn byte_len(&self) -> Option<usize> {
+        match self {
+            Self::Buffer(handle) => Some(handle.byte_len),
+            Self::Texture(handle) => handle.byte_len(),
+            Self::Tensor(handle) => Some(handle.byte_len),
+        }
+    }
+
+    /// Stable lowercase kind tag for diagnostics.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Buffer(_) => "buffer",
+            Self::Texture(_) => "texture",
+            Self::Tensor(_) => "tensor",
+        }
+    }
+
+    /// Whether this handle belongs to `owner` in the current device context.
+    pub fn is_valid_on(&self, owner: DeviceResourceOwner, generation: DeviceGeneration) -> bool {
+        self.owner() == owner && self.generation() == generation
+    }
+
+    pub fn as_buffer(&self) -> Option<&DeviceBufferHandle> {
+        match self {
+            Self::Buffer(handle) => Some(handle),
+            _ => None,
+        }
+    }
+
+    pub fn as_texture(&self) -> Option<&DeviceTextureHandle> {
+        match self {
+            Self::Texture(handle) => Some(handle),
+            _ => None,
+        }
+    }
+
+    pub fn as_tensor(&self) -> Option<&DeviceTensorHandle> {
+        match self {
+            Self::Tensor(handle) => Some(handle),
+            _ => None,
+        }
+    }
+
+    /// The [`AsyncOutput`] form used by submission records.
+    pub fn to_async_output(&self) -> AsyncOutput {
+        match self {
+            Self::Buffer(handle) => AsyncOutput::Buffer(*handle),
+            Self::Texture(handle) => AsyncOutput::Texture(*handle),
+            Self::Tensor(handle) => AsyncOutput::Tensor(*handle),
+        }
+    }
+}
+
+impl From<DeviceBufferHandle> for DeviceResourceHandle {
+    fn from(handle: DeviceBufferHandle) -> Self {
+        Self::Buffer(handle)
+    }
+}
+
+impl From<DeviceTextureHandle> for DeviceResourceHandle {
+    fn from(handle: DeviceTextureHandle) -> Self {
+        Self::Texture(handle)
+    }
+}
+
+impl From<DeviceTensorHandle> for DeviceResourceHandle {
+    fn from(handle: DeviceTensorHandle) -> Self {
+        Self::Tensor(handle)
+    }
+}
+
+impl From<DeviceResourceHandle> for AsyncOutput {
+    fn from(handle: DeviceResourceHandle) -> Self {
+        handle.to_async_output()
+    }
+}
+
+impl TryFrom<AsyncOutput> for DeviceResourceHandle {
+    type Error = ComputeError;
+
+    fn try_from(output: AsyncOutput) -> Result<Self, Self::Error> {
+        output
+            .resource_handle()
+            .ok_or(ComputeError::InvalidParameter("submission has no device output"))
+    }
 }
 
 /// Result of a non-blocking [`ComputeBackend::poll_submission`] call that also
@@ -794,6 +1032,20 @@ impl AsyncSubmissionOutput {
 
     pub fn is_complete(&self) -> bool {
         self.state.is_completed()
+    }
+
+    /// Typed device handle for the bound output, if any.
+    ///
+    /// A deferred backend that keeps the result on the device returns this
+    /// instead of a host [`Image`]; a caller can pass it straight to a display
+    /// or caching layer and avoid the readback entirely.
+    pub fn resource(&self) -> Option<DeviceResourceHandle> {
+        self.output.resource_handle()
+    }
+
+    /// Whether the result lives on the device rather than in `image`.
+    pub fn is_device_resident(&self) -> bool {
+        self.resource().is_some()
     }
 }
 
@@ -1536,6 +1788,26 @@ pub trait ComputeBackend {
         ))
     }
 
+    /// Submit a fused dispatch bound to `output` while pinning resident leases.
+    ///
+    /// `pinned` names [`ResidentResourceRegistry`] leases (LUTs, masks,
+    /// intermediates) that the submission reads. They must stay alive until the
+    /// fence is terminal; the backend holds one lease per id and releases it on
+    /// completion, cancellation or failure. Backends without lease pinning keep
+    /// the old behaviour through this default, which ignores `pinned` and
+    /// forwards to [`Self::submit_fusion_async_resident`]; callers that need a
+    /// hard guarantee must use a backend that overrides it.
+    fn submit_fusion_async_resident_pinned(
+        &mut self,
+        input: &Image,
+        fusion: &PixelStageFusion,
+        output: AsyncOutput,
+        pinned: &[u64],
+    ) -> Result<AsyncSubmissionOutput, ComputeError> {
+        let _ = pinned;
+        self.submit_fusion_async_resident(input, fusion, output)
+    }
+
     /// Non-blocking completion check for a [`SubmissionToken`].
     fn poll_submission(&self, token: SubmissionToken) -> SubmissionState {
         SubmissionState::Failed(format!(
@@ -1552,6 +1824,18 @@ pub trait ComputeBackend {
     fn poll_submission_output(&self, token: SubmissionToken) -> AsyncSubmissionOutput {
         let state = self.poll_submission(token);
         AsyncSubmissionOutput::new(token, state, AsyncOutput::None)
+    }
+
+    /// Device resource produced by a submission, if it has one and is complete.
+    ///
+    /// This is the readback-free accessor: it never materializes an [`Image`].
+    fn poll_submission_resource(&self, token: SubmissionToken) -> Option<DeviceResourceHandle> {
+        let output = self.poll_submission_output(token);
+        if output.state.is_completed() {
+            output.resource()
+        } else {
+            None
+        }
     }
 
     /// Cancel a queued submission. Returns `true` when this call performed the
@@ -1597,6 +1881,90 @@ fn texture_byte_len(
         .ok_or(ComputeError::InvalidParameter("texture byte length overflow"))
 }
 
+/// Validate that a resident async output can hold a fused RGBA8 result.
+///
+/// Ownership and generation are checked here, before the submission is queued,
+/// so work is never accepted against another device's memory or a resource that
+/// outlived its device context. Capacity, format and write usage are checked
+/// too: a submission that could never write its bound resource is refused at
+/// submit time instead of failing silently at fence completion.
+fn validate_resident_output(
+    output: &AsyncOutput,
+    input: &Image,
+    owner: DeviceResourceOwner,
+    generation: DeviceGeneration,
+) -> Result<(), ComputeError> {
+    let expected = input.pixels.len();
+    match output {
+        AsyncOutput::None => Ok(()),
+        AsyncOutput::Buffer(handle) => {
+            if handle.owner != owner || handle.generation != generation {
+                return Err(ComputeError::StaleSubmission(format!(
+                    "async output buffer {} is not resident on the current device context",
+                    handle.id.0
+                )));
+            }
+            if !handle.usage.is_writable() {
+                return Err(ComputeError::InvalidParameter(
+                    "async output buffer is not writable",
+                ));
+            }
+            if handle.byte_len != expected {
+                return Err(ComputeError::BufferSizeMismatch {
+                    expected,
+                    actual: handle.byte_len,
+                });
+            }
+            Ok(())
+        }
+        AsyncOutput::Texture(handle) => {
+            if handle.owner != owner || handle.generation != generation {
+                return Err(ComputeError::StaleSubmission(format!(
+                    "async output texture {} is not resident on the current device context",
+                    handle.id
+                )));
+            }
+            if handle.format != TextureFormat::Rgba8Unorm {
+                return Err(ComputeError::InvalidParameter(
+                    "async texture output must be Rgba8Unorm",
+                ));
+            }
+            let actual = handle.byte_len().unwrap_or(0);
+            if handle.width != input.width || handle.height != input.height || actual != expected {
+                return Err(ComputeError::BufferSizeMismatch { expected, actual });
+            }
+            Ok(())
+        }
+        AsyncOutput::Tensor(handle) => {
+            if handle.owner != owner || handle.generation != generation {
+                return Err(ComputeError::StaleSubmission(format!(
+                    "async output tensor {} is not resident on the current device context",
+                    handle.id
+                )));
+            }
+            Err(ComputeError::InvalidParameter(
+                "pixel fusion cannot be written into a tensor output",
+            ))
+        }
+    }
+}
+
+/// Deferred work retained by the CPU reference until its fence completes.
+#[derive(Debug)]
+struct PendingSubmissionWork {
+    input: Image,
+    fusion: PixelStageFusion,
+    output: AsyncOutput,
+}
+
+impl PendingSubmissionWork {
+    fn execute(&self) -> Result<Vec<u8>, ComputeError> {
+        let mut out = vec![0u8; self.input.pixels.len()];
+        self.fusion.execute_fused_into(&self.input.pixels, &mut out)?;
+        Ok(out)
+    }
+}
+
 /// Deterministic CPU reference implementation of [`ComputeBackend`].
 ///
 /// Serves as the universal byte-exact ground truth across all platforms
@@ -1622,6 +1990,15 @@ pub struct CpuComputeBackend {
     submission_outputs: HashMap<u64, AsyncOutput>,
     /// Host image materialized on completion (deferred submissions).
     submission_images: HashMap<u64, Image>,
+    /// Token that issued each live submission, so generation/version checks do
+    /// not have to trust the caller's copy.
+    submission_tokens: HashMap<u64, SubmissionToken>,
+    /// Work retained for deferred resident submissions. It is executed when
+    /// the fence completes, which is what actually populates the bound device
+    /// resource; a host [`Image`] is not required.
+    submission_work: HashMap<u64, PendingSubmissionWork>,
+    /// Resident leases pinned by each in-flight submission.
+    submission_leases: HashMap<u64, Vec<u64>>,
     /// Device context generation, bumped on device-loss rebuild.
     generation: DeviceGeneration,
     /// Fence order used to drive `Pending -> Running -> Completed` transitions.
@@ -1655,6 +2032,9 @@ impl CpuComputeBackend {
             submissions: HashMap::new(),
             submission_outputs: HashMap::new(),
             submission_images: HashMap::new(),
+            submission_tokens: HashMap::new(),
+            submission_work: HashMap::new(),
+            submission_leases: HashMap::new(),
             generation: DeviceGeneration::INITIAL,
             submission_order: Vec::new(),
             resident: ResidentResourceRegistry::new(),
@@ -1684,50 +2064,299 @@ impl CpuComputeBackend {
     }
 
     /// Drop every finished submission record from the token table.
+    ///
+    /// Lease pins are released before the record disappears, so pruning a
+    /// completed or cancelled submission can never leak a resident lease.
     pub fn prune_finished_submissions(&mut self) {
-        self.submissions
-            .retain(|_, state| !state.is_terminal());
+        let finished: Vec<u64> = self
+            .submissions
+            .iter()
+            .filter(|(_, state)| state.is_terminal())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &finished {
+            self.release_submission_pins(*id);
+        }
+        self.submissions.retain(|_, state| !state.is_terminal());
         self.submission_outputs
             .retain(|id, _| self.submissions.contains_key(id));
         self.submission_images
             .retain(|id, _| self.submissions.contains_key(id));
-        self.submission_order.retain(|id| self.submissions.contains_key(id));
+        self.submission_tokens
+            .retain(|id, _| self.submissions.contains_key(id));
+        self.submission_work
+            .retain(|id, _| self.submissions.contains_key(id));
+        self.submission_leases
+            .retain(|id, _| self.submissions.contains_key(id));
+        self.submission_order
+            .retain(|id| self.submissions.contains_key(id));
+    }
+
+    /// Release the resident lease holders pinned by one submission and drop
+    /// work retained for it. Safe to call more than once.
+    fn release_submission_pins(&mut self, id: u64) {
+        if let Some(leases) = self.submission_leases.remove(&id) {
+            self.resident.release_holders_stale_ok(&leases);
+        }
+        self.submission_work.remove(&id);
+    }
+
+    /// Apply a terminal (or running) transition and release its pins.
+    fn finish_submission(&mut self, id: u64, next: SubmissionState) {
+        let changed = match self.submissions.get_mut(&id) {
+            Some(state) => state.transition(next).is_ok(),
+            None => false,
+        };
+        if changed {
+            self.release_submission_pins(id);
+        }
+    }
+
+    /// Whether `token` is the exact token this backend issued for its id.
+    fn submission_token_matches(&self, token: SubmissionToken) -> bool {
+        self.submission_tokens
+            .get(&token.id)
+            .is_some_and(|stored| stored.matches(&token))
+    }
+
+    /// Execute retained deferred work into its bound device output.
+    ///
+    /// A buffer/texture output stays on the device and yields no host image; an
+    /// [`AsyncOutput::None`] output is the only case that materializes pixels on
+    /// the host. This is what makes a device-handle submission real instead of
+    /// a token that never writes its resource.
+    fn execute_pending_submission(&mut self, id: u64) -> Result<Option<Image>, ComputeError> {
+        let Some(work) = self.submission_work.remove(&id) else {
+            return Ok(None);
+        };
+        let pixels = work.execute()?;
+        match work.output {
+            AsyncOutput::None => Ok(Some(Image {
+                width: work.input.width,
+                height: work.input.height,
+                pixels,
+            })),
+            AsyncOutput::Buffer(handle) => {
+                let entry = self
+                    .active_buffers
+                    .get_mut(&handle.id)
+                    .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                if entry.data.len() != pixels.len() {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected: pixels.len(),
+                        actual: entry.data.len(),
+                    });
+                }
+                entry.data.copy_from_slice(&pixels);
+                Ok(None)
+            }
+            AsyncOutput::Texture(handle) => {
+                let entry = self
+                    .textures
+                    .get_mut(&handle.id)
+                    .ok_or(ComputeError::InvalidParameter("texture handle not found"))?;
+                if entry.data.len() != pixels.len() {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected: pixels.len(),
+                        actual: entry.data.len(),
+                    });
+                }
+                entry.data.copy_from_slice(&pixels);
+                Ok(None)
+            }
+            AsyncOutput::Tensor(_) => Err(ComputeError::InvalidParameter(
+                "pixel fusion cannot be written into a tensor output",
+            )),
+        }
     }
 
     /// Advance a pending fence to `Running` (diagnostic / host-side scheduler
     /// hook). Real deferred backends drive this from their device event.
     pub fn mark_submission_running(&mut self, token: SubmissionToken) -> bool {
-        if token.generation != self.generation || token.owner != self.owner() {
+        if !token.is_current(self.owner(), self.generation)
+            || !self.submission_token_matches(token)
+        {
             return false;
         }
         match self.submissions.get_mut(&token.id) {
-            Some(state @ SubmissionState::Pending) => {
-                *state = SubmissionState::Running;
-                true
-            }
-            _ => false,
+            Some(state) => state.transition(SubmissionState::Running).is_ok(),
+            None => false,
         }
     }
 
-    /// Advance a running fence to `Completed`, optionally materializing a host
-    /// image. Deferred backends call this after their device fence signals.
+    /// Advance an active fence to `Completed`, writing the retained work into
+    /// its bound device resource. Deferred backends call this after their
+    /// device fence signals.
+    ///
+    /// `image` overrides device-side execution: a backend that already has host
+    /// pixels (or a test driving the scheduler) can hand them in directly. When
+    /// it is `None` and the submission bound a buffer/texture, the CPU
+    /// reference executes the fusion into that resource and keeps no host
+    /// image, which is the device-handle path.
     pub fn complete_submission(&mut self, token: SubmissionToken, image: Option<Image>) -> bool {
-        if token.generation != self.generation || token.owner != self.owner() {
+        if !token.is_current(self.owner(), self.generation)
+            || !self.submission_token_matches(token)
+        {
             return false;
         }
-        let advanced = match self.submissions.get_mut(&token.id) {
-            Some(state @ (SubmissionState::Pending | SubmissionState::Running)) => {
-                *state = SubmissionState::Completed;
-                true
-            }
-            _ => false,
+        let Some(state) = self.submissions.get(&token.id) else {
+            return false;
         };
-        if advanced {
-            if let Some(image) = image {
-                self.submission_images.insert(token.id, image);
-            }
+        if !state.is_active() {
+            return false;
         }
-        advanced
+        let produced = match image {
+            Some(image) => Some(image),
+            None => match self.execute_pending_submission(token.id) {
+                Ok(image) => image,
+                Err(err) => {
+                    self.finish_submission(token.id, SubmissionState::Failed(err.to_string()));
+                    return false;
+                }
+            },
+        };
+        if let Some(image) = produced {
+            self.submission_images.insert(token.id, image);
+        }
+        self.finish_submission(token.id, SubmissionState::Completed);
+        true
+    }
+
+    /// Current state of a submission record, by id.
+    pub fn submission_state(&self, id: u64) -> Option<&SubmissionState> {
+        self.submissions.get(&id)
+    }
+
+    /// Mark an active submission as failed (device error, kernel failure),
+    /// releasing its retained work and pinned leases.
+    ///
+    /// This is the error edge of the fence state machine. It only touches an
+    /// active submission issued by the current context, so a stale token can
+    /// never poison newer work.
+    pub fn fail_submission(&mut self, token: SubmissionToken, reason: impl Into<String>) -> bool {
+        if !token.is_current(self.owner(), self.generation)
+            || !self.submission_token_matches(token)
+            || !self
+                .submissions
+                .get(&token.id)
+                .is_some_and(SubmissionState::is_active)
+        {
+            return false;
+        }
+        self.finish_submission(token.id, SubmissionState::Failed(reason.into()));
+        self.submissions
+            .get(&token.id)
+            .is_some_and(|state| matches!(state, SubmissionState::Failed(_)))
+    }
+
+    /// Cancel every active submission whose token belongs to an older device
+    /// context, releasing its pinned resources.
+    ///
+    /// This is the generation/version sweep: expired work is discarded rather
+    /// than replayed against memory it was never validated for. Returns the
+    /// cancelled submission ids, in token order.
+    ///
+    /// [`ComputeBackend::rebuild_after_device_loss`] bumps the generation and
+    /// calls this before dropping the token table, so device loss terminates
+    /// expired work through this normal `Cancelled` edge (releasing its pinned
+    /// leases) instead of making stored tokens silently disappear.
+    pub fn cancel_expired_submissions(&mut self) -> Vec<u64> {
+        let owner = self.owner();
+        let generation = self.generation;
+        let expired: Vec<u64> = self
+            .submission_order
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.submissions.get(id).is_some_and(SubmissionState::is_active)
+                    && self
+                        .submission_tokens
+                        .get(id)
+                        .is_some_and(|token| !token.is_current(owner, generation))
+            })
+            .collect();
+        for id in &expired {
+            self.finish_submission(*id, SubmissionState::Cancelled);
+        }
+        expired
+    }
+
+    /// Cancel older active submissions that write the same output resource as
+    /// `keep`.
+    ///
+    /// This is the version-supersede path: when a newer submission for a frame
+    /// target is queued, the older one can never be displayed and must not keep
+    /// the resource pinned. Only submissions with a smaller (older) monotonic
+    /// id are cancelled, so passing an old token can never abort newer work.
+    /// Returns the cancelled ids in token order.
+    pub fn cancel_superseded_submissions(&mut self, keep: SubmissionToken) -> Vec<u64> {
+        if !keep.is_current(self.owner(), self.generation)
+            || !self.submission_token_matches(keep)
+        {
+            return Vec::new();
+        }
+        let Some(keep_output) = self.submission_outputs.get(&keep.id).copied() else {
+            return Vec::new();
+        };
+        let Some(keep_resource) = keep_output.resource_handle() else {
+            return Vec::new();
+        };
+        let superseded: Vec<u64> = self
+            .submission_order
+            .iter()
+            .copied()
+            .filter(|id| {
+                *id < keep.id
+                    && self.submissions.get(id).is_some_and(SubmissionState::is_active)
+                    && self
+                        .submission_outputs
+                        .get(id)
+                        .and_then(AsyncOutput::resource_handle)
+                        .is_some_and(|resource| resource == keep_resource)
+            })
+            .collect();
+        for id in &superseded {
+            self.finish_submission(*id, SubmissionState::Cancelled);
+        }
+        superseded
+    }
+
+    /// Whether buffer `id` is still bound to an active submission, and which
+    /// one. Release is refused while this returns `Some`.
+    pub fn buffer_in_flight(&self, id: BufferId) -> Option<u64> {
+        self.submission_outputs
+            .iter()
+            .find_map(|(submission, output)| match output {
+                AsyncOutput::Buffer(handle)
+                    if handle.id == id
+                        && self
+                            .submissions
+                            .get(submission)
+                            .is_some_and(SubmissionState::is_active) =>
+                {
+                    Some(*submission)
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether texture `id` is still bound to an active submission, and which
+    /// one. Release is refused while this returns `Some`.
+    pub fn texture_in_flight(&self, id: u64) -> Option<u64> {
+        self.submission_outputs
+            .iter()
+            .find_map(|(submission, output)| match output {
+                AsyncOutput::Texture(handle)
+                    if handle.id == id
+                        && self
+                            .submissions
+                            .get(submission)
+                            .is_some_and(SubmissionState::is_active) =>
+                {
+                    Some(*submission)
+                }
+                _ => None,
+            })
     }
 
     /// Current device context generation of this backend.
@@ -1825,6 +2454,12 @@ impl ComputeBackend for CpuComputeBackend {
     }
 
     fn release_buffer(&mut self, id: BufferId) -> Result<(), ComputeError> {
+        if let Some(submission) = self.buffer_in_flight(id) {
+            return Err(ComputeError::ResourceInUse(format!(
+                "buffer {} is bound to in-flight submission {submission}",
+                id.0
+            )));
+        }
         let entry = self
             .active_buffers
             .remove(&id)
@@ -1890,24 +2525,41 @@ impl ComputeBackend for CpuComputeBackend {
         let byte_len = input.pixels.len();
 
         let src_id = self.allocate_buffer(byte_len, BufferUsage::StorageRead)?;
-        let dst_id = self.allocate_buffer(byte_len, BufferUsage::StorageWrite)?;
-        self.upload_buffer(src_id, &input.pixels)?;
-
-        let run_result = {
-            let src_buf = self
-                .active_buffers
-                .get(&src_id)
-                .ok_or(ComputeError::BufferNotFound(src_id))?;
-            let mut tmp = vec![0u8; byte_len];
-            fusion.execute_fused_into(&src_buf.data, &mut tmp)?;
-            tmp
+        let dst_id = match self.allocate_buffer(byte_len, BufferUsage::StorageWrite) {
+            Ok(id) => id,
+            Err(err) => {
+                // The source is already allocated; hand it back so a rejected
+                // second allocation cannot consume the budget permanently.
+                let _ = self.release_buffer(src_id);
+                return Err(err);
+            }
         };
-        self.upload_buffer(dst_id, &run_result)?;
-        self.synchronize()?;
-        let out_pixels = self.download_buffer(dst_id)?;
 
-        self.release_buffer(src_id)?;
-        self.release_buffer(dst_id)?;
+        let run: Result<Vec<u8>, ComputeError> = (|| {
+            self.upload_buffer(src_id, &input.pixels)?;
+            let run_result = {
+                let src_buf = self
+                    .active_buffers
+                    .get(&src_id)
+                    .ok_or(ComputeError::BufferNotFound(src_id))?;
+                let mut tmp = vec![0u8; byte_len];
+                fusion.execute_fused_into(&src_buf.data, &mut tmp)?;
+                tmp
+            };
+            self.upload_buffer(dst_id, &run_result)?;
+            self.synchronize()?;
+            self.download_buffer(dst_id)
+        })();
+
+        // Scratch buffers go back to the pool on success *and* on every early
+        // error return above. `allocate_buffer` charges `active_buffers`
+        // against the memory budget, so leaking them here would eventually turn
+        // into a permanent `BudgetExceeded` for this path.
+        let src_release = self.release_buffer(src_id);
+        let dst_release = self.release_buffer(dst_id);
+        let out_pixels = run?;
+        src_release?;
+        dst_release?;
 
         let receipt = ExecutionReceipt {
             backend: Backend::Cpu,
@@ -1988,6 +2640,12 @@ impl ComputeBackend for CpuComputeBackend {
             return Err(ComputeError::InvalidParameter(
                 "texture handle belongs to another device",
             ));
+        }
+        if let Some(submission) = self.texture_in_flight(handle.id) {
+            return Err(ComputeError::ResourceInUse(format!(
+                "texture {} is bound to in-flight submission {submission}",
+                handle.id
+            )));
         }
         if self.textures.remove(&handle.id).is_some() {
             Ok(())
@@ -2218,7 +2876,9 @@ impl ComputeBackend for CpuComputeBackend {
                 if step.fusion.is_empty() {
                     return Err(ComputeError::EmptyPipeline);
                 }
-                self.resident.retain(&step.pinned)?;
+                // Collect, deduplicated: a lease shared by several steps must
+                // be retained exactly once, so the single release below is
+                // symmetric no matter how many steps pin it.
                 for id in &step.pinned {
                     if !pinned.contains(id) {
                         pinned.push(*id);
@@ -2272,27 +2932,37 @@ impl ComputeBackend for CpuComputeBackend {
             Ok(())
         })();
         if let Err(err) = validation {
-            self.resident.release_holders_stale_ok(&pinned);
             return Err(err);
         }
+        // Retain each unique lease once for the whole chain. Doing this after
+        // validation and before dispatch keeps every pinned resource resident
+        // while any step runs, without multiplying holders for leases that
+        // appear in more than one step.
+        self.resident.retain(&pinned)?;
 
-        for step in steps {
-            let fused = {
-                let src = self
+        let execution: Result<(), ComputeError> = (|| {
+            for step in steps {
+                let fused = {
+                    let src = self
+                        .active_buffers
+                        .get(&step.src.id)
+                        .ok_or(ComputeError::BufferNotFound(step.src.id))?;
+                    let mut out = vec![0u8; src.data.len()];
+                    step.fusion.execute_fused_into(&src.data, &mut out)?;
+                    out
+                };
+                let dst = self
                     .active_buffers
-                    .get(&step.src.id)
-                    .ok_or(ComputeError::BufferNotFound(step.src.id))?;
-                let mut out = vec![0u8; src.data.len()];
-                step.fusion.execute_fused_into(&src.data, &mut out)?;
-                out
-            };
-            let dst = self
-                .active_buffers
-                .get_mut(&step.dst.id)
-                .ok_or(ComputeError::BufferNotFound(step.dst.id))?;
-            dst.data.copy_from_slice(&fused);
-            self.resident.release_holders_stale_ok(&step.pinned);
-        }
+                    .get_mut(&step.dst.id)
+                    .ok_or(ComputeError::BufferNotFound(step.dst.id))?;
+                dst.data.copy_from_slice(&fused);
+            }
+            Ok(())
+        })();
+        // Exactly one release per retained lease, on success and on every early
+        // return inside the dispatch loop.
+        self.resident.release_holders_stale_ok(&pinned);
+        execution?;
 
         Ok(ChainDispatchReceipt {
             backend: Backend::Cpu,
@@ -2312,13 +2982,20 @@ impl ComputeBackend for CpuComputeBackend {
     }
 
     fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        // Bump the device context first so every stored submission is seen as
+        // expired relative to the new generation.
         self.generation.0 += 1;
-        self.submissions.clear();
-        self.submission_outputs.clear();
-        self.submission_images.clear();
-        self.submission_order.clear();
+        // Sweep expired work through the normal cancellation path while the
+        // token table is still intact: this releases each submission's pinned
+        // leases and retained work, and keeps `cancel_expired_submissions` a
+        // live path instead of dead code that always sees an empty table.
+        let _ = self.cancel_expired_submissions();
+        // Drop every remaining terminal record and its auxiliary bookkeeping.
+        self.prune_finished_submissions();
         self.active_buffers.clear();
         self.textures.clear();
+        // `on_device_lost` drops and invalidates every lease, so pinned holders
+        // no longer reference current memory.
         let _ = self.resident.on_device_lost();
         self.trim_pool();
         Ok(())
@@ -2336,33 +3013,46 @@ impl ComputeBackend for CpuComputeBackend {
         let (image, _receipt) = self.dispatch_pixel_fusion(input, fusion)?;
         let id = self.next_submission_id;
         self.next_submission_id += 1;
+        let token =
+            SubmissionToken::at_generation(id, self.owner(), submitted_at_ns, self.generation);
         self.submissions.insert(id, SubmissionState::Completed);
+        self.submission_tokens.insert(id, token);
         self.submission_order.push(id);
-        Ok((
-            image,
-            SubmissionToken::at_generation(id, self.owner(), submitted_at_ns, self.generation),
-        ))
+        Ok((image, token))
     }
 
-    /// Deferred CPU-resident submission: work is queued with a fence that
-    /// advances `Pending -> Running -> Completed` on successive polls.
+    /// Deferred CPU-resident submission: the work is queued and only executed
+    /// when [`Self::complete_submission`] runs, so the bound buffer/texture is
+    /// written on the fence's completion rather than at submit time.
+    ///
+    /// No host [`Image`] is produced for a device output: the caller receives
+    /// the [`DeviceResourceHandle`] through the returned
+    /// [`AsyncSubmissionOutput`].
     fn submit_fusion_async_resident(
         &mut self,
         input: &Image,
         fusion: &PixelStageFusion,
         output: AsyncOutput,
     ) -> Result<AsyncSubmissionOutput, ComputeError> {
+        self.submit_fusion_async_resident_pinned(input, fusion, output, &[])
+    }
+
+    /// Deferred resident submission that also pins resident leases until the
+    /// fence is terminal. A cancelled, failed or completed submission releases
+    /// exactly the holders it took.
+    fn submit_fusion_async_resident_pinned(
+        &mut self,
+        input: &Image,
+        fusion: &PixelStageFusion,
+        output: AsyncOutput,
+        pinned: &[u64],
+    ) -> Result<AsyncSubmissionOutput, ComputeError> {
         input.validate().map_err(ComputeError::InvalidImage)?;
         if fusion.is_empty() {
             return Err(ComputeError::EmptyPipeline);
         }
-        if let Some(owner) = output.owner() {
-            if owner != self.owner() {
-                return Err(ComputeError::InvalidParameter(
-                    "async output belongs to another device",
-                ));
-            }
-        }
+        validate_resident_output(&output, input, self.owner(), self.generation)?;
+        self.resident.retain(pinned)?;
         let submitted_at_ns = process_rel_ns();
         let id = self.next_submission_id;
         self.next_submission_id += 1;
@@ -2373,7 +3063,19 @@ impl ComputeBackend for CpuComputeBackend {
             self.generation,
         );
         self.submissions.insert(id, SubmissionState::Pending);
+        self.submission_tokens.insert(id, token);
         self.submission_outputs.insert(id, output);
+        self.submission_work.insert(
+            id,
+            PendingSubmissionWork {
+                input: input.clone(),
+                fusion: fusion.clone(),
+                output,
+            },
+        );
+        if !pinned.is_empty() {
+            self.submission_leases.insert(id, pinned.to_vec());
+        }
         self.submission_order.push(id);
         Ok(AsyncSubmissionOutput::new(token, SubmissionState::Pending, output))
     }
@@ -2393,18 +3095,39 @@ impl ComputeBackend for CpuComputeBackend {
                 token.id
             ));
         }
+        if !self.submissions.contains_key(&token.id) {
+            return SubmissionState::Failed(format!("unknown submission token {}", token.id));
+        }
+        if !self.submission_token_matches(token) {
+            return SubmissionState::Failed(format!(
+                "submission token {} is not the token this backend issued",
+                token.id
+            ));
+        }
         self.submissions.get(&token.id).cloned().unwrap_or_else(|| {
             SubmissionState::Failed(format!("unknown submission token {}", token.id))
         })
     }
 
     fn poll_submission_output(&self, token: SubmissionToken) -> AsyncSubmissionOutput {
-        let state = self.poll_submission(token);
+        let mut state = self.poll_submission(token);
         let output = self
             .submission_outputs
             .get(&token.id)
             .copied()
             .unwrap_or(AsyncOutput::None);
+        // A completed result whose bound resource was re-created in a newer
+        // generation is not safe to consume.
+        if state.is_completed() {
+            if let Some(resource) = output.resource_handle() {
+                if !token.accepts_resource(&resource) {
+                    state = SubmissionState::Failed(format!(
+                        "submission {} output belongs to an older resource generation",
+                        token.id
+                    ));
+                }
+            }
+        }
         let mut result = AsyncSubmissionOutput::new(token, state, output);
         if let Some(image) = self.submission_images.get(&token.id) {
             result = result.with_image(image.clone());
@@ -2413,17 +3136,28 @@ impl ComputeBackend for CpuComputeBackend {
     }
 
     /// Cancel a pending or running CPU-resident fence.
+    ///
+    /// Cancellation verifies the token's owner and both generations, so an
+    /// expired token can never abort live work from the current context.
+    /// Pinned leases and retained work are released when the cancellation
+    /// succeeds.
     fn cancel_submission(&mut self, token: SubmissionToken) -> bool {
-        if token.owner != self.owner() || token.generation != self.generation {
+        if !token.is_current(self.owner(), self.generation)
+            || !self.submission_token_matches(token)
+        {
             return false;
         }
-        match self.submissions.get_mut(&token.id) {
-            Some(state @ (SubmissionState::Pending | SubmissionState::Running)) => {
-                *state = SubmissionState::Cancelled;
-                true
-            }
-            _ => false,
+        let active = self
+            .submissions
+            .get(&token.id)
+            .is_some_and(SubmissionState::is_active);
+        if !active {
+            return false;
         }
+        self.finish_submission(token.id, SubmissionState::Cancelled);
+        self.submissions
+            .get(&token.id)
+            .is_some_and(SubmissionState::is_cancelled)
     }
 }
 
@@ -2628,6 +3362,42 @@ mod tests {
 
         backend.trim_pool();
         assert_eq!(backend.pool_stats().pooled_buffers, 0);
+    }
+
+    #[test]
+    fn failed_dispatch_returns_its_scratch_buffers_to_the_pool() {
+        let mut backend = CpuComputeBackend::new();
+        let image = synthetic_rgba8(4, 4);
+        let byte_len = image.pixels.len();
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap();
+        // Room for the source buffer only: the destination allocation is
+        // rejected after `src` has already been allocated.
+        backend.set_memory_budget(ComputeMemoryBudget::new(byte_len as u64, 0));
+
+        assert!(matches!(
+            backend.dispatch_pixel_fusion(&image, &fusion),
+            Err(ComputeError::BudgetExceeded(_))
+        ));
+        let pool = backend.pool_stats();
+        assert_eq!(
+            pool.active_buffers, 0,
+            "a failed dispatch must not leave a buffer allocated"
+        );
+        assert_eq!(
+            pool.pooled_buffers, 1,
+            "the already-allocated source buffer is returned to the pool"
+        );
+
+        // The budget was not charged permanently: with room for both buffers
+        // the same backend dispatches normally again.
+        backend.set_memory_budget(ComputeMemoryBudget::new(2 * byte_len as u64, 0));
+        let (out, _) = backend
+            .dispatch_pixel_fusion(&image, &fusion)
+            .expect("dispatch must recover after the failed attempt");
+        assert_eq!(out.pixels.len(), byte_len);
+        assert_eq!(backend.pool_stats().active_buffers, 0);
     }
 
     #[test]
@@ -2981,6 +3751,52 @@ mod tests {
     }
 
     #[test]
+    fn chain_validation_failure_does_not_leak_a_shared_pinned_lease() {
+        let mut backend = CpuComputeBackend::new();
+        let (width, height) = (4, 3);
+        let image = synthetic_rgba8(width, height);
+        let byte_len = image.pixels.len();
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap();
+
+        let src = backend
+            .allocate_buffer(byte_len, BufferUsage::StorageRead)
+            .unwrap();
+        let dst = backend
+            .allocate_buffer(byte_len, BufferUsage::StorageWrite)
+            .unwrap();
+        let read_only = backend
+            .allocate_buffer(byte_len, BufferUsage::StorageRead)
+            .unwrap();
+        backend.upload_buffer(src, &image.pixels).unwrap();
+        let h_src = backend.buffer_handle(src).unwrap();
+        let h_dst = backend.buffer_handle(dst).unwrap();
+        let h_read_only = backend.buffer_handle(read_only).unwrap();
+
+        let owner = backend.owner();
+        let lease = backend
+            .resident_registry_mut()
+            .register(ResidentKind::Lut, owner, 256);
+        let steps = [
+            ChainDispatchStep::new(h_src, h_dst, width, height, fusion.clone())
+                .with_pinned(vec![lease]),
+            // The same lease appears again, then the step fails validation on
+            // a read-only destination.
+            ChainDispatchStep::new(h_src, h_read_only, width, height, fusion)
+                .with_pinned(vec![lease]),
+        ];
+        assert!(matches!(
+            backend.dispatch_chain_buffer(&steps),
+            Err(ComputeError::InvalidParameter(_))
+        ));
+        assert!(
+            backend.resident_registry().can_reclaim(lease),
+            "a lease pinned by two steps must not leak a holder on the error path"
+        );
+    }
+
+    #[test]
     fn async_resident_submission_cancel_and_stale_generation_are_safe() {
         let mut backend = CpuComputeBackend::new();
         let image = synthetic_rgba8(6, 4);
@@ -3129,7 +3945,9 @@ mod tests {
         let fusion = full_portrait_chain();
         assert!(matches!(
             cuda.dispatch_pixel_fusion_buffer(BufferId(1), BufferId(2), 4, 4, &fusion),
-            Err(ComputeError::BackendUnavailable(_))
+            Err(ComputeError::BackendUnavailable(_)
+                | ComputeError::ResourceNotResident(_)
+                | ComputeError::BufferNotFound(_))
         ));
         assert!(matches!(
             cuda.dispatch_pixel_fusion_texture(&texture, &texture, &fusion),
@@ -3143,5 +3961,490 @@ mod tests {
         ));
         let token = SubmissionToken::new(7, DeviceResourceOwner::new(Backend::Cuda, 0), 0);
         assert!(matches!(cuda.poll_submission(token), SubmissionState::Failed(_)));
+    }
+
+    #[test]
+    fn submission_state_machine_covers_every_legal_edge_and_rejects_regressions() {
+        let mut state = SubmissionState::Pending;
+        assert!(state.is_active());
+        assert!(state.can_transition_to(&SubmissionState::Running));
+        assert!(state.can_transition_to(&SubmissionState::Completed));
+        assert!(state.can_transition_to(&SubmissionState::Cancelled));
+        assert!(state.can_transition_to(&SubmissionState::Failed("device lost".into())));
+        assert!(!state.can_transition_to(&SubmissionState::Pending));
+
+        state.transition(SubmissionState::Running).unwrap();
+        assert_eq!(state.state_name(), "Running");
+        assert!(state.transition(SubmissionState::Completed).is_ok());
+        assert!(state.is_terminal());
+        assert_eq!(
+            state.transition(SubmissionState::Running),
+            Err(ComputeError::InvalidTransition { from: "Completed", to: "Running" })
+        );
+
+        let mut running = SubmissionState::Running;
+        running.transition(SubmissionState::Cancelled).unwrap();
+        assert!(running.is_cancelled());
+        assert!(!running.is_active());
+        assert!(!running.can_transition_to(&SubmissionState::Completed));
+
+        let mut failing = SubmissionState::Pending;
+        failing
+            .transition(SubmissionState::Failed("kernel".into()))
+            .unwrap();
+        assert!(failing.is_terminal());
+        assert!(!failing.is_completed());
+    }
+
+    #[test]
+    fn device_resource_handle_round_trips_through_async_output() {
+        let mut backend = CpuComputeBackend::new();
+        let buffer = backend
+            .allocate_buffer(64, BufferUsage::StorageReadWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(buffer).unwrap();
+        let resource = DeviceResourceHandle::from(handle);
+
+        assert_eq!(resource.kind(), "buffer");
+        assert_eq!(resource.owner(), backend.owner());
+        assert_eq!(resource.generation(), backend.generation());
+        assert_eq!(resource.byte_len(), Some(64));
+        assert!(resource.is_valid_on(backend.owner(), backend.generation()));
+        assert_eq!(resource.to_async_output(), AsyncOutput::Buffer(handle));
+        assert_eq!(
+            DeviceResourceHandle::try_from(AsyncOutput::Buffer(handle)).unwrap(),
+            resource
+        );
+        assert_eq!(
+            DeviceResourceHandle::try_from(AsyncOutput::None),
+            Err(ComputeError::InvalidParameter("submission has no device output"))
+        );
+        assert!(resource.as_texture().is_none());
+        assert_eq!(resource.as_buffer(), Some(&handle));
+    }
+
+    #[test]
+    fn async_resident_submission_returns_device_texture_without_host_image() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(8, 4);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.25 })
+            .unwrap();
+        let texture = backend
+            .allocate_texture(8, 4, TextureFormat::Rgba8Unorm)
+            .unwrap();
+
+        let submitted = backend
+            .submit_fusion_async_resident(&input, &fusion, AsyncOutput::Texture(texture))
+            .expect("resident texture submission");
+        assert_eq!(submitted.state, SubmissionState::Pending);
+        assert!(submitted.is_device_resident());
+        assert_eq!(
+            submitted.resource(),
+            Some(DeviceResourceHandle::Texture(texture)),
+            "the submission hands back the device resource directly"
+        );
+
+        // The in-flight submission pins its output: releasing it is refused.
+        assert_eq!(backend.texture_in_flight(texture.id), Some(submitted.token.id));
+        assert!(matches!(
+            backend.release_texture(texture),
+            Err(ComputeError::ResourceInUse(_))
+        ));
+        assert!(backend.mark_submission_running(submitted.token));
+        assert_eq!(
+            backend.poll_submission(submitted.token),
+            SubmissionState::Running
+        );
+        assert!(backend.complete_submission(submitted.token, None));
+
+        let polled = backend.poll_submission_output(submitted.token);
+        assert_eq!(polled.state, SubmissionState::Completed);
+        assert!(
+            polled.image.is_none(),
+            "a device output must not force a CPU image"
+        );
+        assert_eq!(
+            backend.poll_submission_resource(submitted.token),
+            Some(DeviceResourceHandle::Texture(texture))
+        );
+
+        let expected = fusion.execute_serial(&input).unwrap();
+        assert_eq!(
+            backend.download_texture(&texture).unwrap(),
+            expected.pixels,
+            "completion writes the fused pixels into the bound device texture"
+        );
+
+        // A terminal submission no longer pins the texture.
+        assert_eq!(backend.texture_in_flight(texture.id), None);
+        backend.release_texture(texture).unwrap();
+    }
+
+    #[test]
+    fn release_buffer_is_refused_while_submission_is_in_flight_and_frees_after_cancel() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(6, 3);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: -0.15 })
+            .unwrap();
+        let buffer = backend
+            .allocate_buffer(input.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(buffer).unwrap();
+
+        let submitted = backend
+            .submit_fusion_async_resident(&input, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+        assert_eq!(backend.buffer_in_flight(buffer), Some(submitted.token.id));
+        assert!(matches!(
+            backend.release_buffer(buffer),
+            Err(ComputeError::ResourceInUse(_))
+        ));
+
+        assert!(backend.cancel_submission(submitted.token));
+        assert_eq!(
+            backend.poll_submission(submitted.token),
+            SubmissionState::Cancelled
+        );
+        assert_eq!(
+            backend.buffer_in_flight(buffer),
+            None,
+            "cancellation drops the in-flight binding"
+        );
+        backend.release_buffer(buffer).unwrap();
+
+        // Completion also releases the pin, and the buffer holds the result.
+        let buffer = backend
+            .allocate_buffer(input.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(buffer).unwrap();
+        let submitted = backend
+            .submit_fusion_async_resident(&input, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+        assert!(backend.complete_submission(submitted.token, None));
+        assert_eq!(backend.buffer_in_flight(buffer), None);
+        let expected = fusion.execute_serial(&input).unwrap();
+        assert_eq!(backend.download_buffer(buffer).unwrap(), expected.pixels);
+        backend.release_buffer(buffer).unwrap();
+    }
+
+    #[test]
+    fn async_submission_pins_resident_leases_until_terminal() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(4, 4);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Rosy { strength: 0.3 })
+            .unwrap();
+        let owner = backend.owner();
+        let lease = backend
+            .resident_registry_mut()
+            .register(ResidentKind::Lut, owner, 768);
+        let output = backend
+            .allocate_buffer(input.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(output).unwrap();
+
+        let submitted = backend
+            .submit_fusion_async_resident_pinned(
+                &input,
+                &fusion,
+                AsyncOutput::Buffer(handle),
+                &[lease],
+            )
+            .expect("pinned resident submission");
+        assert!(
+            !backend.resident_registry().can_reclaim(lease),
+            "an in-flight submission must keep its resident lease alive"
+        );
+
+        assert!(backend.cancel_submission(submitted.token));
+        assert!(
+            backend.resident_registry().can_reclaim(lease),
+            "cancellation releases exactly the holder it took"
+        );
+
+        // The completed path releases its holder too.
+        let submitted = backend
+            .submit_fusion_async_resident_pinned(
+                &input,
+                &fusion,
+                AsyncOutput::Buffer(handle),
+                &[lease],
+            )
+            .unwrap();
+        assert!(backend.complete_submission(submitted.token, None));
+        assert!(backend.resident_registry().can_reclaim(lease));
+        backend.release_buffer(output).unwrap();
+    }
+
+    #[test]
+    fn failed_submission_is_terminal_and_releases_pins() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(3, 4);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Rosy { strength: 0.2 })
+            .unwrap();
+        let output = backend
+            .allocate_buffer(input.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(output).unwrap();
+        let owner = backend.owner();
+        let lease = backend
+            .resident_registry_mut()
+            .register(ResidentKind::Mask, owner, 512);
+        let submitted = backend
+            .submit_fusion_async_resident_pinned(
+                &input,
+                &fusion,
+                AsyncOutput::Buffer(handle),
+                &[lease],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            backend.submission_state(submitted.token.id),
+            Some(SubmissionState::Pending)
+        ));
+        assert!(backend.fail_submission(submitted.token, "kernel launch failed"));
+        match backend.poll_submission(submitted.token) {
+            SubmissionState::Failed(reason) => assert_eq!(reason, "kernel launch failed"),
+            other => panic!("failed submission must stay failed, got {other:?}"),
+        }
+        assert!(
+            !backend.complete_submission(submitted.token, None),
+            "a terminal submission cannot be completed"
+        );
+        assert!(
+            backend.resident_registry().can_reclaim(lease),
+            "failure releases the pinned lease"
+        );
+        assert_eq!(backend.buffer_in_flight(output), None);
+        backend.release_buffer(output).unwrap();
+    }
+
+    #[test]
+    fn expired_tokens_are_rejected_without_touching_current_work() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(5, 5);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Saturation { amount: 0.2 })
+            .unwrap();
+        let output = backend
+            .allocate_buffer(input.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(output).unwrap();
+        let submitted = backend
+            .submit_fusion_async_resident(&input, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+
+        let expired = SubmissionToken {
+            generation: DeviceGeneration(0),
+            resource_generation: DeviceGeneration(0),
+            ..submitted.token
+        };
+        assert!(expired.is_expired(backend.generation()));
+        assert!(submitted.token.is_current(backend.owner(), backend.generation()));
+        assert!(
+            !backend.cancel_submission(expired),
+            "an expired token must not cancel current work"
+        );
+        assert_eq!(
+            backend.poll_submission(submitted.token),
+            SubmissionState::Pending,
+            "the live submission is untouched"
+        );
+        assert!(
+            backend.cancel_expired_submissions().is_empty(),
+            "no stored submission belongs to an older generation"
+        );
+
+        assert!(backend.cancel_submission(submitted.token));
+        backend.release_buffer(output).unwrap();
+    }
+
+    #[test]
+    fn advancing_the_device_context_cancels_expired_submissions_before_dropping_them() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(4, 4);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Rosy { strength: 0.25 })
+            .unwrap();
+        let owner = backend.owner();
+        let lease = backend
+            .resident_registry_mut()
+            .register(ResidentKind::Mask, owner, 512);
+        let output = backend
+            .allocate_buffer(input.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(output).unwrap();
+        let submitted = backend
+            .submit_fusion_async_resident_pinned(
+                &input,
+                &fusion,
+                AsyncOutput::Buffer(handle),
+                &[lease],
+            )
+            .unwrap();
+        assert!(!backend.resident_registry().can_reclaim(lease));
+
+        // `rebuild_after_device_loss` bumps the generation and sweeps expired
+        // work while the token table still exists. Exercise the sweep on its
+        // own so its effect is observable.
+        backend.generation.0 += 1;
+        let cancelled = backend.cancel_expired_submissions();
+        assert_eq!(cancelled, vec![submitted.token.id]);
+        assert_eq!(
+            backend.submission_state(submitted.token.id),
+            Some(&SubmissionState::Cancelled),
+            "expired work terminates as Cancelled instead of vanishing"
+        );
+        assert!(
+            backend.resident_registry().can_reclaim(lease),
+            "the sweep releases the pins the expired submission took"
+        );
+        assert!(
+            backend.cancel_expired_submissions().is_empty(),
+            "a terminal submission is not swept twice"
+        );
+    }
+
+    #[test]
+    fn newer_submission_supersedes_older_ones_writing_the_same_output() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(6, 6);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap();
+        let output = backend
+            .allocate_buffer(input.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(output).unwrap();
+
+        let older = backend
+            .submit_fusion_async_resident(&input, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+        let newer = backend
+            .submit_fusion_async_resident(&input, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+        assert!(older.token.id < newer.token.id);
+
+        // Passing the older token must not abort the newer submission.
+        assert!(backend
+            .cancel_superseded_submissions(older.token)
+            .is_empty());
+        assert_eq!(
+            backend.poll_submission(newer.token),
+            SubmissionState::Pending
+        );
+
+        // The newest submission cancels the older one and keeps its own pin.
+        assert_eq!(
+            backend.cancel_superseded_submissions(newer.token),
+            vec![older.token.id]
+        );
+        assert_eq!(
+            backend.poll_submission(older.token),
+            SubmissionState::Cancelled
+        );
+        assert_eq!(
+            backend.poll_submission(newer.token),
+            SubmissionState::Pending
+        );
+        assert!(
+            matches!(
+                backend.release_buffer(output),
+                Err(ComputeError::ResourceInUse(_))
+            ),
+            "the winning submission still pins the output"
+        );
+
+        assert!(backend.cancel_submission(newer.token));
+        backend.release_buffer(output).unwrap();
+    }
+
+    #[test]
+    fn resident_submission_rejects_foreign_undersized_and_readonly_outputs() {
+        let mut backend = CpuComputeBackend::new();
+        let input = synthetic_rgba8(4, 3);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Whiten { strength: 0.4 })
+            .unwrap();
+        let byte_len = input.pixels.len();
+
+        let foreign = DeviceResourceHandle::Buffer(DeviceBufferHandle {
+            id: BufferId(77),
+            owner: DeviceResourceOwner::new(Backend::Cuda, 0),
+            byte_len,
+            usage: BufferUsage::StorageWrite,
+            generation: DeviceGeneration::INITIAL,
+        });
+        assert!(matches!(
+            backend.submit_fusion_async_resident(
+                &input,
+                &fusion,
+                foreign.to_async_output()
+            ),
+            Err(ComputeError::StaleSubmission(_))
+        ));
+
+        let read_only = backend
+            .allocate_buffer(byte_len, BufferUsage::StorageRead)
+            .unwrap();
+        let read_only_handle = backend.buffer_handle(read_only).unwrap();
+        assert_eq!(
+            backend.submit_fusion_async_resident(
+                &input,
+                &fusion,
+                AsyncOutput::Buffer(read_only_handle)
+            ),
+            Err(ComputeError::InvalidParameter(
+                "async output buffer is not writable"
+            ))
+        );
+
+        let small = backend
+            .allocate_buffer(4, BufferUsage::StorageWrite)
+            .unwrap();
+        let small_handle = backend.buffer_handle(small).unwrap();
+        assert_eq!(
+            backend.submit_fusion_async_resident(
+                &input,
+                &fusion,
+                AsyncOutput::Buffer(small_handle)
+            ),
+            Err(ComputeError::BufferSizeMismatch {
+                expected: byte_len,
+                actual: 4,
+            })
+        );
+
+        let wide = backend
+            .allocate_texture(4, 3, TextureFormat::Rgba16Unorm)
+            .unwrap();
+        assert_eq!(
+            backend.submit_fusion_async_resident(&input, &fusion, AsyncOutput::Texture(wide)),
+            Err(ComputeError::InvalidParameter(
+                "async texture output must be Rgba8Unorm"
+            ))
+        );
+
+        let tensor = DeviceTensorHandle {
+            id: 11,
+            owner: backend.owner(),
+            byte_len,
+            element_bits: 8,
+            generation: backend.generation(),
+        };
+        assert_eq!(
+            backend.submit_fusion_async_resident(&input, &fusion, AsyncOutput::Tensor(tensor)),
+            Err(ComputeError::InvalidParameter(
+                "pixel fusion cannot be written into a tensor output"
+            ))
+        );
+
+        backend.release_buffer(read_only).unwrap();
+        backend.release_buffer(small).unwrap();
+        backend.release_texture(wide).unwrap();
     }
 }

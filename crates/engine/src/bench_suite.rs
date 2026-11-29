@@ -57,6 +57,18 @@
 //! [`CheckpointState`] persistence so an interrupted run resumes where it
 //! stopped.
 //!
+//! ## I06 — [`ProductBenchRunner`]
+//!
+//! Ten fixed product scenarios (`RAW` cold open, warm grading, continuous
+//! slider, portrait grading, portrait pan/zoom, 100% zoom, photo switching,
+//! batch export, long edit, low-memory/thermal). Each fixes its resolution,
+//! iteration counts, Draft/Final split, latency gate, peak-memory budget,
+//! transfer volume, required backend and thermal ceiling. A run reports
+//! **P50/P95/P99**, peak memory, transferred bytes and, per measured
+//! iteration, the backend that actually executed it plus the digest of the
+//! pixels it produced. Violations (latency, memory, backend, thermal) are
+//! retained rather than collapsed into a pass/fail bit.
+//!
 //! ## Determinism
 //!
 //! All pseudo-random material comes from [`SplitMix64`]; all hashes from the
@@ -366,6 +378,11 @@ pub enum BenchRefusal {
     ThermalPolicyInvalid {
         reason: String,
     },
+    /// A fixed product scenario (I06) violates its declared contract.
+    ScenarioContract {
+        scenario: String,
+        reason: String,
+    },
     BudgetExceeded {
         needed: u64,
         available: u64,
@@ -505,6 +522,9 @@ impl fmt::Display for BenchRefusal {
             }
             Self::ThermalPolicyInvalid { reason } => {
                 write!(formatter, "thermal policy is invalid: {reason}")
+            }
+            Self::ScenarioContract { scenario, reason } => {
+                write!(formatter, "scenario {scenario} violates its contract: {reason}")
             }
             Self::BudgetExceeded { needed, available } => write!(
                 formatter,
@@ -989,14 +1009,17 @@ impl Default for BenchProtocol {
 }
 
 /// Summary of the measured samples of one case. Percentiles use the
-/// nearest-rank method, so they are integers-free and stable across runs.
+/// nearest-rank method, so they are stable across runs and
+/// `p50 <= p95 <= p99 <= max` holds by construction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BenchStats {
     pub sample_count: usize,
     pub min_ms: f64,
+    /// P50. Kept under its historical name so existing evidence keeps parsing.
     pub median_ms: f64,
     pub mean_ms: f64,
     pub p95_ms: f64,
+    pub p99_ms: f64,
     pub max_ms: f64,
 }
 
@@ -1029,8 +1052,14 @@ impl BenchStats {
             median_ms: nearest_rank(&values, 0.50),
             mean_ms: sum / count as f64,
             p95_ms: nearest_rank(&values, 0.95),
+            p99_ms: nearest_rank(&values, 0.99),
             max_ms: values[count - 1],
         })
+    }
+
+    /// P50 under its percentile name.
+    pub fn p50_ms(&self) -> f64 {
+        self.median_ms
     }
 
     pub fn is_finite(&self) -> bool {
@@ -1038,6 +1067,7 @@ impl BenchStats {
             && self.median_ms.is_finite()
             && self.mean_ms.is_finite()
             && self.p95_ms.is_finite()
+            && self.p99_ms.is_finite()
             && self.max_ms.is_finite()
     }
 }
@@ -4210,6 +4240,963 @@ impl BenchScheduler {
 }
 
 // ===========================================================================
+// I06 — fixed product-scenario performance gate
+// ===========================================================================
+//
+// Ten fixed scenarios stand in for the interactions the product is judged on.
+// Each fixes its resolution, iteration counts, the share of iterations issued
+// as a 1280 px `Draft` frame, the latency gate (P95/P99), the peak-memory
+// budget, the expected host<->device transfer volume per iteration, the backend
+// that must actually execute it and, for the low-memory case, the thermal
+// ceiling.
+//
+// A run reports the measured **P50/P95/P99**, the peak memory, the transferred
+// bytes and, for every measured iteration, the backend that executed it
+// together with the digest of the pixels that backend produced. This module
+// runs no kernel: a harness (or [`SimulatedScenarioExecutor`]) supplies the
+// measurements, so the same gate works on a CI box without a GPU.
+
+/// Number of fixed product scenarios the gate requires.
+pub const PRODUCT_SCENARIO_COUNT: usize = 10;
+
+/// Longest side of an interactive `Draft` frame (I02). The engine's preview
+/// scheduler enforces the same cap, so a caller cannot make a drag render at
+/// final resolution by forgetting it.
+pub const DRAFT_LONG_SIDE: u32 = 1280;
+
+/// Longest side of a `Final` preview frame.
+pub const FINAL_LONG_SIDE: u32 = 8192;
+
+const SCENARIO_MIB: u64 = 1024 * 1024;
+
+/// The ten fixed product scenarios.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductScenario {
+    /// First open of a cold RAW: full decode, develop and first frame.
+    RawColdOpen,
+    /// Warm colour grading once the source is already decoded.
+    WarmGrade,
+    /// A continuous slider drag: Draft frames at 1280 px, newest value only.
+    ContinuousSlider,
+    /// Portrait grading, including the analysis the effects need.
+    PortraitGrade,
+    /// Pan and zoom with portrait active; inference must not re-run.
+    PortraitPanZoom,
+    /// 100% zoom into a sub-region of the frame.
+    Zoom100,
+    /// Rapidly switching between photos.
+    PhotoSwitch,
+    /// Batch export of a folder.
+    BatchExport,
+    /// A long editing session: repeated Draft/Final cycles on one photo.
+    LongEdit,
+    /// The same interaction under a tight memory budget and a thermal ceiling.
+    LowMemoryThermal,
+}
+
+impl ProductScenario {
+    pub const ALL: [ProductScenario; PRODUCT_SCENARIO_COUNT] = [
+        ProductScenario::RawColdOpen,
+        ProductScenario::WarmGrade,
+        ProductScenario::ContinuousSlider,
+        ProductScenario::PortraitGrade,
+        ProductScenario::PortraitPanZoom,
+        ProductScenario::Zoom100,
+        ProductScenario::PhotoSwitch,
+        ProductScenario::BatchExport,
+        ProductScenario::LongEdit,
+        ProductScenario::LowMemoryThermal,
+    ];
+
+    /// Stable identifier. Evidence and checkpoints key on this string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RawColdOpen => "raw_cold_open",
+            Self::WarmGrade => "warm_grade",
+            Self::ContinuousSlider => "continuous_slider",
+            Self::PortraitGrade => "portrait_grade",
+            Self::PortraitPanZoom => "portrait_pan_zoom",
+            Self::Zoom100 => "zoom_100",
+            Self::PhotoSwitch => "photo_switch",
+            Self::BatchExport => "batch_export",
+            Self::LongEdit => "long_edit",
+            Self::LowMemoryThermal => "low_memory_thermal",
+        }
+    }
+
+    /// Position in [`Self::ALL`]; also the deterministic seed ingredient.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::RawColdOpen => 0,
+            Self::WarmGrade => 1,
+            Self::ContinuousSlider => 2,
+            Self::PortraitGrade => 3,
+            Self::PortraitPanZoom => 4,
+            Self::Zoom100 => 5,
+            Self::PhotoSwitch => 6,
+            Self::BatchExport => 7,
+            Self::LongEdit => 8,
+            Self::LowMemoryThermal => 9,
+        }
+    }
+
+    /// Whether portrait inference participates in the scenario.
+    pub const fn uses_portrait(self) -> bool {
+        matches!(self, Self::PortraitGrade | Self::PortraitPanZoom)
+    }
+
+    /// Whether the scenario finishes with a batch export.
+    pub const fn is_export(self) -> bool {
+        matches!(self, Self::BatchExport)
+    }
+}
+
+impl fmt::Display for ProductScenario {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// How one iteration is issued. `Draft` is capped at [`DRAFT_LONG_SIDE`];
+/// `Final` keeps the caller's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioQuality {
+    Draft,
+    Final,
+}
+
+impl ScenarioQuality {
+    pub const ALL: [ScenarioQuality; 2] = [ScenarioQuality::Draft, ScenarioQuality::Final];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Final => "final",
+        }
+    }
+
+    /// Longest side this quality may render at.
+    pub const fn long_side(self) -> u32 {
+        match self {
+            Self::Draft => DRAFT_LONG_SIDE,
+            Self::Final => FINAL_LONG_SIDE,
+        }
+    }
+}
+
+impl fmt::Display for ScenarioQuality {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The backend that actually executed an iteration. This is recorded, not
+/// assumed: a run whose pixels came from the CPU when the scenario requires a
+/// device is a gate violation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutedBackend {
+    Cpu,
+    Cuda,
+    Metal,
+    OpenCl,
+    Vulkan,
+    /// A reference/simulation path; never acceptable for a device scenario.
+    Software,
+}
+
+impl ExecutedBackend {
+    pub const ALL: [ExecutedBackend; 6] = [
+        ExecutedBackend::Cpu,
+        ExecutedBackend::Cuda,
+        ExecutedBackend::Metal,
+        ExecutedBackend::OpenCl,
+        ExecutedBackend::Vulkan,
+        ExecutedBackend::Software,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::Metal => "metal",
+            Self::OpenCl => "opencl",
+            Self::Vulkan => "vulkan",
+            Self::Software => "software",
+        }
+    }
+
+    /// Whether the backend runs on a device rather than the host CPU.
+    pub const fn is_device(self) -> bool {
+        matches!(
+            self,
+            Self::Cuda | Self::Metal | Self::OpenCl | Self::Vulkan
+        )
+    }
+}
+
+impl fmt::Display for ExecutedBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Latency ceiling for one scenario, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LatencyGate {
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+}
+
+impl LatencyGate {
+    pub const fn new(p95_ms: f64, p99_ms: f64) -> Self {
+        Self { p95_ms, p99_ms }
+    }
+
+    pub fn validate(&self) -> Result<(), BenchRefusal> {
+        if !self.p95_ms.is_finite() || !self.p99_ms.is_finite() {
+            return Err(BenchRefusal::ScenarioContract {
+                scenario: "<gate>".to_owned(),
+                reason: "latency gates must be finite".to_owned(),
+            });
+        }
+        if self.p95_ms <= 0.0 || self.p99_ms < self.p95_ms {
+            return Err(BenchRefusal::ScenarioContract {
+                scenario: "<gate>".to_owned(),
+                reason: "gates must satisfy 0 < p95 <= p99".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The fixed contract of one product scenario.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProductScenarioDef {
+    pub scenario: ProductScenario,
+    pub resolution: Resolution,
+    pub warmup_iterations: u32,
+    pub measured_iterations: u32,
+    /// Percent of measured iterations issued as a 1280 px `Draft`. The first
+    /// `ceil(share * measured / 100)` iterations are Draft, deterministically.
+    pub draft_share_percent: u8,
+    /// The backend this scenario must actually execute on.
+    pub expected_backend: ExecutedBackend,
+    pub latency_gate: LatencyGate,
+    /// Peak resident bytes one iteration may reach.
+    pub peak_memory_budget_bytes: u64,
+    /// Host<->device bytes one iteration is expected to move.
+    pub transfer_bytes_per_iteration: u64,
+    /// Thermal ceiling for the low-memory/thermal case; `None` for the others.
+    pub thermal_ceiling_c: Option<f32>,
+}
+
+impl ProductScenarioDef {
+    /// Whether the iteration at this measured index is a Draft frame.
+    pub fn quality_for(&self, iteration: u32) -> ScenarioQuality {
+        if self.draft_share_percent == 0 {
+            return ScenarioQuality::Final;
+        }
+        if self.draft_share_percent >= 100 {
+            return ScenarioQuality::Draft;
+        }
+        let measured = u64::from(self.measured_iterations);
+        let drafts = (u64::from(self.draft_share_percent) * measured).div_ceil(100);
+        if u64::from(iteration) < drafts {
+            ScenarioQuality::Draft
+        } else {
+            ScenarioQuality::Final
+        }
+    }
+
+    /// How many measured iterations are Draft frames.
+    pub fn draft_iterations(&self) -> u32 {
+        (0..self.measured_iterations)
+            .filter(|index| self.quality_for(*index) == ScenarioQuality::Draft)
+            .count() as u32
+    }
+
+    pub fn validate(&self) -> Result<(), BenchRefusal> {
+        let refuse = |reason: &str| -> Result<(), BenchRefusal> {
+            Err(BenchRefusal::ScenarioContract {
+                scenario: self.scenario.as_str().to_owned(),
+                reason: reason.to_owned(),
+            })
+        };
+        if self.measured_iterations == 0 || self.measured_iterations > 1000 {
+            return refuse("measured_iterations must be in 1..=1000");
+        }
+        if self.warmup_iterations > 1000 {
+            return refuse("warmup_iterations must be at most 1000");
+        }
+        if self.draft_share_percent > 100 {
+            return refuse("draft_share_percent must be at most 100");
+        }
+        if let Resolution::Custom { width, height } = self.resolution {
+            if width == 0 || height == 0 {
+                return refuse("resolution must be non-zero");
+            }
+            let pixels = u64::from(width) * u64::from(height);
+            if width > MAX_BENCH_DIMENSION
+                || height > MAX_BENCH_DIMENSION
+                || pixels > MAX_FIXTURE_PIXELS
+            {
+                return refuse("resolution exceeds the benchmark guard");
+            }
+        }
+        if self.peak_memory_budget_bytes == 0 {
+            return refuse("peak_memory_budget_bytes must be non-zero");
+        }
+        if self.transfer_bytes_per_iteration == 0 {
+            return refuse("transfer_bytes_per_iteration must be non-zero");
+        }
+        if let Err(error) = self.latency_gate.validate() {
+            return Err(BenchRefusal::ScenarioContract {
+                scenario: self.scenario.as_str().to_owned(),
+                reason: error.to_string(),
+            });
+        }
+        if let Some(ceiling) = self.thermal_ceiling_c {
+            if !ceiling.is_finite() || ceiling <= 0.0 || ceiling > 120.0 {
+                return refuse("thermal_ceiling_c must be in 0..=120 C");
+            }
+        }
+        Ok(())
+    }
+
+    /// Stable one-line identity used by [`product_scenario_fingerprint`].
+    pub fn canonical_line(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{:.3}|{:.3}|{}|{}|{};",
+            self.scenario.as_str(),
+            self.resolution.label(),
+            self.warmup_iterations,
+            self.measured_iterations,
+            self.draft_share_percent,
+            self.expected_backend.as_str(),
+            self.latency_gate.p95_ms,
+            self.latency_gate.p99_ms,
+            self.peak_memory_budget_bytes,
+            self.transfer_bytes_per_iteration,
+            self.thermal_ceiling_c
+                .map(|ceiling| format!("{ceiling:.1}"))
+                .unwrap_or_else(|| "-".to_owned()),
+        )
+    }
+}
+
+/// The fixed scenario table. Changing any number here changes
+/// [`product_scenario_fingerprint`], so a recorded run can never be compared
+/// against a different gate by accident.
+pub fn product_scenario_defs() -> [ProductScenarioDef; PRODUCT_SCENARIO_COUNT] {
+    use ProductScenario as S;
+    [
+        ProductScenarioDef {
+            scenario: S::RawColdOpen,
+            resolution: Resolution::Custom {
+                width: 6000,
+                height: 4000,
+            },
+            warmup_iterations: 1,
+            measured_iterations: 3,
+            draft_share_percent: 0,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(900.0, 1400.0),
+            peak_memory_budget_bytes: 1536 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 96 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::WarmGrade,
+            resolution: Resolution::FullHd1080,
+            warmup_iterations: 3,
+            measured_iterations: 20,
+            draft_share_percent: 50,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(45.0, 70.0),
+            peak_memory_budget_bytes: 512 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 24 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::ContinuousSlider,
+            resolution: Resolution::FullHd1080,
+            warmup_iterations: 5,
+            measured_iterations: 120,
+            draft_share_percent: 100,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(22.0, 33.0),
+            peak_memory_budget_bytes: 256 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 8 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::PortraitGrade,
+            resolution: Resolution::FullHd1080,
+            warmup_iterations: 2,
+            measured_iterations: 12,
+            draft_share_percent: 50,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(90.0, 130.0),
+            peak_memory_budget_bytes: 1024 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 48 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::PortraitPanZoom,
+            resolution: Resolution::FullHd1080,
+            warmup_iterations: 2,
+            measured_iterations: 30,
+            draft_share_percent: 100,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(18.0, 26.0),
+            peak_memory_budget_bytes: 384 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 6 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::Zoom100,
+            resolution: Resolution::Custom {
+                width: 2560,
+                height: 1440,
+            },
+            warmup_iterations: 2,
+            measured_iterations: 16,
+            draft_share_percent: 50,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(60.0, 90.0),
+            peak_memory_budget_bytes: 768 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 32 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::PhotoSwitch,
+            resolution: Resolution::FullHd1080,
+            warmup_iterations: 0,
+            measured_iterations: 24,
+            draft_share_percent: 100,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(160.0, 240.0),
+            peak_memory_budget_bytes: 1280 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 64 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::BatchExport,
+            resolution: Resolution::Custom {
+                width: 6000,
+                height: 4000,
+            },
+            warmup_iterations: 1,
+            measured_iterations: 12,
+            draft_share_percent: 0,
+            expected_backend: ExecutedBackend::Cpu,
+            latency_gate: LatencyGate::new(2500.0, 3200.0),
+            peak_memory_budget_bytes: 1536 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 192 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::LongEdit,
+            resolution: Resolution::FullHd1080,
+            warmup_iterations: 3,
+            measured_iterations: 240,
+            draft_share_percent: 80,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(25.0, 40.0),
+            peak_memory_budget_bytes: 640 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 12 * SCENARIO_MIB,
+            thermal_ceiling_c: None,
+        },
+        ProductScenarioDef {
+            scenario: S::LowMemoryThermal,
+            resolution: Resolution::FullHd1080,
+            warmup_iterations: 2,
+            measured_iterations: 60,
+            draft_share_percent: 100,
+            expected_backend: ExecutedBackend::Cuda,
+            latency_gate: LatencyGate::new(40.0, 60.0),
+            peak_memory_budget_bytes: 128 * SCENARIO_MIB,
+            transfer_bytes_per_iteration: 4 * SCENARIO_MIB,
+            thermal_ceiling_c: Some(75.0),
+        },
+    ]
+}
+
+/// Stable hash of the fixed scenario table.
+pub fn product_scenario_fingerprint() -> String {
+    let mut canonical = String::new();
+    for def in product_scenario_defs() {
+        canonical.push_str(&def.canonical_line());
+    }
+    sha256_hex(canonical.as_bytes())
+}
+
+/// One measured iteration, as reported by a [`ScenarioExecutor`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioIteration {
+    pub latency_ms: f64,
+    /// Peak resident bytes during the iteration.
+    pub peak_memory_bytes: u64,
+    /// Host<->device bytes moved during the iteration.
+    pub transferred_bytes: u64,
+    /// The backend that actually executed it.
+    pub backend: ExecutedBackend,
+    /// Digest of the pixels that backend produced.
+    pub output_sha256: String,
+    pub output_bytes: u64,
+}
+
+/// Per-iteration evidence retained in a [`ScenarioRun`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioOutput {
+    /// Measured-iteration index (warm-up iterations are not recorded).
+    pub iteration: u32,
+    pub quality: ScenarioQuality,
+    pub backend: ExecutedBackend,
+    pub output_sha256: String,
+    pub output_bytes: u64,
+}
+
+/// Runs one iteration of a fixed scenario and reports what it measured.
+pub trait ScenarioExecutor {
+    fn run_iteration(
+        &mut self,
+        definition: &ProductScenarioDef,
+        quality: ScenarioQuality,
+        iteration: u32,
+    ) -> Result<ScenarioIteration, BenchRefusal>;
+
+    /// Host temperature, if the harness has a sensor. `None` never trips the
+    /// thermal ceiling.
+    fn temperature_c(&self) -> Option<f32> {
+        None
+    }
+}
+
+/// Deterministic synthetic executor: proves the gate plumbing (percentiles,
+/// memory/transfer aggregation, backend recording, thermal hold) without a GPU.
+/// Latencies stay below the P95 gate by construction, so a clean fixed run
+/// passes on any host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimulatedScenarioExecutor {
+    /// Overrides the backend every iteration reports (`None` uses the
+    /// scenario's expected backend).
+    pub backend: Option<ExecutedBackend>,
+    /// Simulated host temperature.
+    pub temperature_c: Option<f32>,
+}
+
+impl SimulatedScenarioExecutor {
+    pub const fn new() -> Self {
+        Self {
+            backend: None,
+            temperature_c: None,
+        }
+    }
+
+    pub const fn reporting_backend(backend: ExecutedBackend) -> Self {
+        Self {
+            backend: Some(backend),
+            temperature_c: None,
+        }
+    }
+
+    pub const fn at_temperature(celsius: f32) -> Self {
+        Self {
+            backend: None,
+            temperature_c: Some(celsius),
+        }
+    }
+}
+
+impl Default for SimulatedScenarioExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScenarioExecutor for SimulatedScenarioExecutor {
+    fn run_iteration(
+        &mut self,
+        definition: &ProductScenarioDef,
+        quality: ScenarioQuality,
+        iteration: u32,
+    ) -> Result<ScenarioIteration, BenchRefusal> {
+        let mut rng = SplitMix64::new(
+            0x4930_365f_5343_454e
+                ^ ((definition.scenario.index() as u64) << 32)
+                ^ u64::from(iteration)
+                ^ if quality == ScenarioQuality::Draft { 1 } else { 0 },
+        );
+        // Draft frames are cheaper; both stay comfortably under the P95 gate.
+        let share = match quality {
+            ScenarioQuality::Draft => 0.45,
+            ScenarioQuality::Final => 0.72,
+        };
+        let jitter = 0.90 + 0.20 * f64::from(rng.next_unit_f32());
+        let latency_ms = definition.latency_gate.p95_ms * share * jitter;
+        let peak_memory_bytes = definition
+            .peak_memory_budget_bytes
+            .saturating_div(2)
+            .saturating_add(rng.next_u64() % definition.peak_memory_budget_bytes.div_ceil(8).max(1));
+        let backend = self.backend.unwrap_or(definition.expected_backend);
+        let output_sha256 = sha256_hex(
+            format!(
+                "scenario:{}:{}:{}:{}",
+                definition.scenario.as_str(),
+                quality.as_str(),
+                iteration,
+                backend.as_str()
+            )
+            .as_bytes(),
+        );
+        Ok(ScenarioIteration {
+            latency_ms,
+            peak_memory_bytes,
+            transferred_bytes: definition.transfer_bytes_per_iteration,
+            backend,
+            output_sha256,
+            output_bytes: definition.resolution.pixel_count().saturating_mul(4),
+        })
+    }
+
+    fn temperature_c(&self) -> Option<f32> {
+        self.temperature_c
+    }
+}
+
+/// A gate violation observed by one run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "violation", rename_all = "snake_case")]
+pub enum ScenarioViolation {
+    NoSamples {
+        scenario: String,
+    },
+    NonFiniteSample {
+        scenario: String,
+        iteration: u32,
+    },
+    IterationFailed {
+        scenario: String,
+        iteration: u32,
+        reason: String,
+    },
+    LatencyGate {
+        scenario: String,
+        quantile: String,
+        observed_ms: f64,
+        limit_ms: f64,
+    },
+    MemoryBudget {
+        scenario: String,
+        observed_bytes: u64,
+        budget_bytes: u64,
+    },
+    BackendMismatch {
+        scenario: String,
+        expected: ExecutedBackend,
+        actual: ExecutedBackend,
+    },
+    BackendChanged {
+        scenario: String,
+        first: ExecutedBackend,
+        later: ExecutedBackend,
+    },
+    ThermalHold {
+        scenario: String,
+        celsius: f32,
+        ceiling_c: f32,
+    },
+}
+
+/// The recorded outcome of one scenario.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioRun {
+    pub definition: ProductScenarioDef,
+    /// P50/P95/P99 (plus min/mean/max) of the measured iterations; `None` when
+    /// no iteration produced a finite sample, which is never reported as zero.
+    pub timing: Option<BenchStats>,
+    pub peak_memory_bytes: u64,
+    pub memory_budget_bytes: u64,
+    pub transferred_bytes: u64,
+    /// The backend that actually executed the measured iterations.
+    pub backend: Option<ExecutedBackend>,
+    pub outputs: Vec<ScenarioOutput>,
+    pub failures: Vec<String>,
+    pub thermal_holds: u32,
+}
+
+impl ScenarioRun {
+    pub fn scenario(&self) -> ProductScenario {
+        self.definition.scenario
+    }
+
+    /// Measured iterations that produced evidence.
+    pub fn measured_samples(&self) -> usize {
+        self.timing.as_ref().map_or(0, |timing| timing.sample_count)
+    }
+}
+
+/// The whole fixed-scenario run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProductBenchReport {
+    pub runs: Vec<ScenarioRun>,
+    pub violations: Vec<ScenarioViolation>,
+}
+
+impl ProductBenchReport {
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty() && self.runs.iter().all(|run| run.timing.is_some())
+    }
+
+    pub fn run(&self, scenario: ProductScenario) -> Option<&ScenarioRun> {
+        self.runs.iter().find(|run| run.scenario() == scenario)
+    }
+
+    pub fn covered_scenarios(&self) -> BTreeSet<ProductScenario> {
+        self.runs.iter().map(ScenarioRun::scenario).collect()
+    }
+
+    pub fn covers_all_scenarios(&self) -> bool {
+        let covered = self.covered_scenarios();
+        covered.len() == ProductScenario::ALL.len()
+            && ProductScenario::ALL
+                .iter()
+                .all(|scenario| covered.contains(scenario))
+    }
+
+    /// Backend that actually executed each scenario, for receipts.
+    pub fn backends(&self) -> BTreeMap<ProductScenario, ExecutedBackend> {
+        self.runs
+            .iter()
+            .filter_map(|run| run.backend.map(|backend| (run.scenario(), backend)))
+            .collect()
+    }
+
+    pub fn to_json(&self) -> Result<String, BenchRefusal> {
+        serde_json::to_string_pretty(self).map_err(|error| BenchRefusal::ScenarioContract {
+            scenario: "<report>".to_owned(),
+            reason: error.to_string(),
+        })
+    }
+}
+
+/// Drives the fixed scenario table through an executor and gates the result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProductBenchRunner {
+    defs: Vec<ProductScenarioDef>,
+}
+
+impl ProductBenchRunner {
+    /// The ten fixed scenarios; always valid by construction.
+    pub fn fixed() -> Self {
+        Self::new(product_scenario_defs().to_vec())
+            .expect("the fixed product scenario table is valid by construction")
+    }
+
+    pub fn new(defs: Vec<ProductScenarioDef>) -> Result<Self, BenchRefusal> {
+        if defs.is_empty() {
+            return Err(BenchRefusal::ScenarioContract {
+                scenario: "<suite>".to_owned(),
+                reason: "at least one scenario is required".to_owned(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for def in &defs {
+            def.validate()?;
+            if !seen.insert(def.scenario) {
+                return Err(BenchRefusal::ScenarioContract {
+                    scenario: def.scenario.as_str().to_owned(),
+                    reason: "the scenario appears more than once".to_owned(),
+                });
+            }
+        }
+        Ok(Self { defs })
+    }
+
+    pub fn defs(&self) -> &[ProductScenarioDef] {
+        &self.defs
+    }
+
+    pub fn fingerprint(&self) -> String {
+        let mut canonical = String::new();
+        for def in &self.defs {
+            canonical.push_str(&def.canonical_line());
+        }
+        sha256_hex(canonical.as_bytes())
+    }
+
+    /// Run every scenario: warm-ups first (not recorded), then the measured
+    /// iterations whose P50/P95/P99, peak memory and transfer volume are gated.
+    pub fn run(&self, executor: &mut dyn ScenarioExecutor) -> ProductBenchReport {
+        let mut runs = Vec::with_capacity(self.defs.len());
+        let mut violations = Vec::new();
+        for def in &self.defs {
+            let run = self.run_scenario(def, &mut *executor, &mut violations);
+            runs.push(run);
+        }
+        ProductBenchReport { runs, violations }
+    }
+
+    fn run_scenario(
+        &self,
+        def: &ProductScenarioDef,
+        executor: &mut dyn ScenarioExecutor,
+        violations: &mut Vec<ScenarioViolation>,
+    ) -> ScenarioRun {
+        let name = def.scenario.as_str().to_owned();
+        let mut samples: Vec<f64> = Vec::with_capacity(def.measured_iterations as usize);
+        let mut outputs = Vec::with_capacity(def.measured_iterations as usize);
+        let mut failures = Vec::new();
+        let mut peak_memory_bytes = 0u64;
+        let mut transferred_bytes = 0u64;
+        let mut observed_backend: Option<ExecutedBackend> = None;
+        let mut thermal_holds = 0u32;
+        let mut thermal = def.thermal_ceiling_c.map(|ceiling| {
+            ThermalGuard::new(ThermalPolicy {
+                ceiling_c: ceiling,
+                resume_c: (ceiling - 10.0).max(1.0),
+            })
+        });
+
+        let total = def.warmup_iterations.saturating_add(def.measured_iterations);
+        for step in 0..total {
+            if let Some(guard) = thermal.as_mut() {
+                if let Some(celsius) = executor.temperature_c() {
+                    if guard.observe(Some(celsius)) == ThermalDecision::Throttled {
+                        thermal_holds += 1;
+                        violations.push(ScenarioViolation::ThermalHold {
+                            scenario: name.clone(),
+                            celsius,
+                            ceiling_c: guard.policy().ceiling_c,
+                        });
+                        break;
+                    }
+                }
+            }
+
+            let measured = step >= def.warmup_iterations;
+            let iteration = step.saturating_sub(def.warmup_iterations);
+            let quality = if measured {
+                def.quality_for(iteration)
+            } else {
+                ScenarioQuality::Final
+            };
+
+            match executor.run_iteration(def, quality, iteration) {
+                Ok(sample) => {
+                    if !measured {
+                        continue;
+                    }
+                    if !sample.latency_ms.is_finite() || sample.latency_ms < 0.0 {
+                        violations.push(ScenarioViolation::NonFiniteSample {
+                            scenario: name.clone(),
+                            iteration,
+                        });
+                        continue;
+                    }
+                    samples.push(sample.latency_ms);
+                    peak_memory_bytes = peak_memory_bytes.max(sample.peak_memory_bytes);
+                    transferred_bytes = transferred_bytes.saturating_add(sample.transferred_bytes);
+                    match observed_backend {
+                        None => observed_backend = Some(sample.backend),
+                        Some(first) if first != sample.backend => {
+                            violations.push(ScenarioViolation::BackendChanged {
+                                scenario: name.clone(),
+                                first,
+                                later: sample.backend,
+                            });
+                        }
+                        Some(_) => {}
+                    }
+                    outputs.push(ScenarioOutput {
+                        iteration,
+                        quality,
+                        backend: sample.backend,
+                        output_sha256: sample.output_sha256,
+                        output_bytes: sample.output_bytes,
+                    });
+                }
+                Err(refusal) => {
+                    let reason = refusal.to_string();
+                    violations.push(ScenarioViolation::IterationFailed {
+                        scenario: name.clone(),
+                        iteration,
+                        reason: reason.clone(),
+                    });
+                    failures.push(reason);
+                    break;
+                }
+            }
+        }
+
+        let timing = BenchStats::from_samples(&samples).ok();
+        match &timing {
+            None => violations.push(ScenarioViolation::NoSamples {
+                scenario: name.clone(),
+            }),
+            Some(stats) => {
+                if stats.p95_ms > def.latency_gate.p95_ms {
+                    violations.push(ScenarioViolation::LatencyGate {
+                        scenario: name.clone(),
+                        quantile: "p95".to_owned(),
+                        observed_ms: stats.p95_ms,
+                        limit_ms: def.latency_gate.p95_ms,
+                    });
+                }
+                if stats.p99_ms > def.latency_gate.p99_ms {
+                    violations.push(ScenarioViolation::LatencyGate {
+                        scenario: name.clone(),
+                        quantile: "p99".to_owned(),
+                        observed_ms: stats.p99_ms,
+                        limit_ms: def.latency_gate.p99_ms,
+                    });
+                }
+            }
+        }
+
+        if peak_memory_bytes > def.peak_memory_budget_bytes {
+            violations.push(ScenarioViolation::MemoryBudget {
+                scenario: name.clone(),
+                observed_bytes: peak_memory_bytes,
+                budget_bytes: def.peak_memory_budget_bytes,
+            });
+        }
+
+        if let Some(actual) = observed_backend {
+            if actual != def.expected_backend {
+                violations.push(ScenarioViolation::BackendMismatch {
+                    scenario: name.clone(),
+                    expected: def.expected_backend,
+                    actual,
+                });
+            }
+        }
+
+        ScenarioRun {
+            definition: def.clone(),
+            timing,
+            peak_memory_bytes,
+            memory_budget_bytes: def.peak_memory_budget_bytes,
+            transferred_bytes,
+            backend: observed_backend,
+            outputs,
+            failures,
+            thermal_holds,
+        }
+    }
+}
+
+impl Default for ProductBenchRunner {
+    fn default() -> Self {
+        Self::fixed()
+    }
+}
+
+// ===========================================================================
 // Tests
 // ===========================================================================
 
@@ -5630,3 +6617,361 @@ mod tests {
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// I06 — fixed product-scenario gate
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod scenario_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Reports an over-budget latency, memory and a software backend.
+    struct HostileExecutor;
+
+    impl ScenarioExecutor for HostileExecutor {
+        fn run_iteration(
+            &mut self,
+            definition: &ProductScenarioDef,
+            _quality: ScenarioQuality,
+            _iteration: u32,
+        ) -> Result<ScenarioIteration, BenchRefusal> {
+            Ok(ScenarioIteration {
+                latency_ms: definition.latency_gate.p99_ms * 4.0,
+                peak_memory_bytes: definition.peak_memory_budget_bytes.saturating_mul(2),
+                transferred_bytes: 0,
+                backend: ExecutedBackend::Software,
+                output_sha256: sha256_hex(b"hostile"),
+                output_bytes: 1,
+            })
+        }
+    }
+
+    /// Healthy iterations but an overheating host.
+    struct HotExecutor;
+
+    impl ScenarioExecutor for HotExecutor {
+        fn run_iteration(
+            &mut self,
+            definition: &ProductScenarioDef,
+            quality: ScenarioQuality,
+            iteration: u32,
+        ) -> Result<ScenarioIteration, BenchRefusal> {
+            let mut simulated = SimulatedScenarioExecutor::new();
+            simulated.run_iteration(definition, quality, iteration)
+        }
+
+        fn temperature_c(&self) -> Option<f32> {
+            Some(90.0)
+        }
+    }
+
+    #[test]
+    fn fixed_scenarios_cover_all_ten_product_cases() {
+        let runner = ProductBenchRunner::fixed();
+        let defs = runner.defs();
+        assert_eq!(defs.len(), PRODUCT_SCENARIO_COUNT);
+        assert_eq!(ProductScenario::ALL.len(), PRODUCT_SCENARIO_COUNT);
+
+        for def in defs {
+            def.validate().expect("fixed scenario is valid");
+        }
+        let covered: BTreeSet<ProductScenario> = defs.iter().map(|def| def.scenario).collect();
+        let expected: BTreeSet<ProductScenario> = ProductScenario::ALL.into_iter().collect();
+        assert_eq!(
+            covered, expected,
+            "every fixed scenario must be present exactly once"
+        );
+
+        // The fingerprint is stable and covers the whole table.
+        assert_eq!(product_scenario_fingerprint().len(), 64);
+        assert_eq!(product_scenario_fingerprint(), runner.fingerprint());
+        assert_eq!(
+            product_scenario_fingerprint(),
+            product_scenario_fingerprint(),
+            "the fixed table must not drift between calls"
+        );
+
+        // Portrait and export scenarios carry the right flags.
+        assert!(ProductScenario::PortraitGrade.uses_portrait());
+        assert!(ProductScenario::PortraitPanZoom.uses_portrait());
+        assert!(ProductScenario::BatchExport.is_export());
+        assert!(!ProductScenario::WarmGrade.uses_portrait());
+
+        // The low-memory case is the tightest memory budget and the only one
+        // with a thermal ceiling.
+        let low_memory = defs
+            .iter()
+            .find(|def| def.scenario == ProductScenario::LowMemoryThermal)
+            .unwrap();
+        assert_eq!(low_memory.thermal_ceiling_c, Some(75.0));
+        assert!(
+            defs.iter()
+                .all(|def| def.peak_memory_budget_bytes >= low_memory.peak_memory_budget_bytes)
+        );
+        assert_eq!(
+            defs.iter()
+                .filter(|def| def.thermal_ceiling_c.is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn draft_share_selects_the_quality_deterministically() {
+        let defs = product_scenario_defs();
+        let by = |scenario: ProductScenario| {
+            defs.iter()
+                .find(|def| def.scenario == scenario)
+                .cloned()
+                .expect("scenario present")
+        };
+
+        let slider = by(ProductScenario::ContinuousSlider);
+        assert_eq!(slider.draft_iterations(), slider.measured_iterations);
+        assert_eq!(slider.quality_for(0), ScenarioQuality::Draft);
+        assert_eq!(
+            slider.quality_for(slider.measured_iterations - 1),
+            ScenarioQuality::Draft
+        );
+
+        let export = by(ProductScenario::BatchExport);
+        assert_eq!(export.draft_iterations(), 0);
+        assert_eq!(export.quality_for(0), ScenarioQuality::Final);
+
+        let warm = by(ProductScenario::WarmGrade);
+        assert_eq!(warm.measured_iterations, 20);
+        assert_eq!(warm.draft_iterations(), 10);
+        // The first half is Draft, the second half is Final, before and after
+        // the boundary.
+        assert_eq!(warm.quality_for(9), ScenarioQuality::Draft);
+        assert_eq!(warm.quality_for(10), ScenarioQuality::Final);
+
+        let long_edit = by(ProductScenario::LongEdit);
+        assert_eq!(long_edit.measured_iterations, 240);
+        assert_eq!(long_edit.draft_iterations(), 192);
+
+        // A Draft frame is capped at 1280 px; a Final keeps its own size.
+        assert_eq!(ScenarioQuality::Draft.long_side(), 1280);
+        assert_eq!(ScenarioQuality::Final.long_side(), 8192);
+    }
+
+    #[test]
+    fn simulated_run_reports_percentiles_memory_transfer_and_backend() {
+        let runner = ProductBenchRunner::fixed();
+        let mut executor = SimulatedScenarioExecutor::new();
+        let report = runner.run(&mut executor);
+
+        assert!(report.is_clean(), "unexpected violations: {:?}", report.violations);
+        assert!(report.covers_all_scenarios());
+        assert_eq!(report.runs.len(), PRODUCT_SCENARIO_COUNT);
+
+        for run in &report.runs {
+            let timing = run.timing.as_ref().expect("every scenario measured");
+            assert!(timing.sample_count as u32 == run.definition.measured_iterations);
+            assert!(
+                timing.p50_ms() <= timing.p95_ms,
+                "{}: p50 {} > p95 {}",
+                run.scenario(),
+                timing.p50_ms(),
+                timing.p95_ms
+            );
+            assert!(timing.p95_ms <= timing.p99_ms);
+            assert!(timing.p99_ms <= timing.max_ms);
+            assert!(timing.is_finite());
+
+            assert!(run.peak_memory_bytes > 0);
+            assert!(
+                run.peak_memory_bytes <= run.memory_budget_bytes,
+                "{} exceeded its memory budget",
+                run.scenario()
+            );
+            assert_eq!(run.memory_budget_bytes, run.definition.peak_memory_budget_bytes);
+            assert!(run.transferred_bytes > 0);
+
+            // The backend that actually executed is recorded, not assumed.
+            assert_eq!(run.backend, Some(run.definition.expected_backend));
+            assert_eq!(
+                run.outputs.len() as u32,
+                run.definition.measured_iterations
+            );
+            for output in &run.outputs {
+                assert_eq!(output.output_sha256.len(), 64);
+                assert_eq!(output.backend, run.definition.expected_backend);
+                assert!(output.output_bytes > 0);
+            }
+        }
+
+        // The draft-only and export scenarios keep the quality split.
+        let slider = report.run(ProductScenario::ContinuousSlider).unwrap();
+        assert!(slider
+            .outputs
+            .iter()
+            .all(|output| output.quality == ScenarioQuality::Draft));
+        let export = report.run(ProductScenario::BatchExport).unwrap();
+        assert!(export
+            .outputs
+            .iter()
+            .all(|output| output.quality == ScenarioQuality::Final));
+        assert_eq!(
+            export.backend,
+            Some(ExecutedBackend::Cpu),
+            "batch export is a CPU encoder scenario"
+        );
+
+        // Digest evidence is deterministic for the same seed/scenario.
+        let repeat = ProductBenchRunner::fixed().run(&mut SimulatedScenarioExecutor::new());
+        assert_eq!(repeat, report);
+    }
+
+    #[test]
+    fn runner_flags_latency_memory_and_backend_violations() {
+        let report = ProductBenchRunner::fixed().run(&mut HostileExecutor);
+
+        assert!(!report.is_clean());
+        let gate = ProductScenario::WarmGrade.as_str();
+        assert!(
+            report.violations.iter().any(|violation| matches!(
+                violation,
+                ScenarioViolation::LatencyGate { scenario, quantile, .. }
+                    if scenario.as_str() == gate && quantile.as_str() == "p95"
+            )),
+            "an over-gate P95 must be reported"
+        );
+        assert!(report.violations.iter().any(|violation| matches!(
+            violation,
+            ScenarioViolation::LatencyGate { scenario, quantile, .. }
+                if scenario.as_str() == gate && quantile.as_str() == "p99"
+        )));
+        assert!(report.violations.iter().any(|violation| matches!(
+            violation,
+            ScenarioViolation::MemoryBudget { scenario, .. } if scenario.as_str() == gate
+        )));
+        assert!(report.violations.iter().any(|violation| matches!(
+            violation,
+            ScenarioViolation::BackendMismatch {
+                scenario,
+                actual: ExecutedBackend::Software,
+                ..
+            } if scenario.as_str() == gate
+        )));
+
+        let run = report.run(ProductScenario::WarmGrade).unwrap();
+        assert_eq!(run.backend, Some(ExecutedBackend::Software));
+        assert!(run.peak_memory_bytes > run.memory_budget_bytes);
+    }
+
+    #[test]
+    fn thermal_ceiling_stops_the_low_memory_scenario() {
+        let report = ProductBenchRunner::fixed().run(&mut HotExecutor);
+
+        let hot = report.run(ProductScenario::LowMemoryThermal).unwrap();
+        assert_eq!(hot.thermal_holds, 1);
+        assert!(hot.timing.is_none(), "no sample may be reported under a hold");
+        assert!(hot.outputs.is_empty());
+        assert!(report.violations.iter().any(|violation| matches!(
+            violation,
+            ScenarioViolation::ThermalHold { scenario, celsius, ceiling_c }
+                if scenario.as_str() == ProductScenario::LowMemoryThermal.as_str()
+                    && *celsius == 90.0
+                    && *ceiling_c == 75.0
+        )));
+
+        // Scenarios without a ceiling are unaffected by the same reading.
+        let warm = report.run(ProductScenario::WarmGrade).unwrap();
+        assert!(warm.timing.is_some());
+        assert_eq!(warm.thermal_holds, 0);
+    }
+
+    #[test]
+    fn scenario_contract_validation_rejects_bad_defs() {
+        let base = product_scenario_defs()[0].clone();
+
+        let mut no_samples = base.clone();
+        no_samples.measured_iterations = 0;
+        assert!(matches!(
+            no_samples.validate(),
+            Err(BenchRefusal::ScenarioContract { .. })
+        ));
+
+        let mut too_many_drafts = base.clone();
+        too_many_drafts.draft_share_percent = 101;
+        assert!(too_many_drafts.validate().is_err());
+
+        let mut zero_budget = base.clone();
+        zero_budget.peak_memory_budget_bytes = 0;
+        assert!(zero_budget.validate().is_err());
+
+        let mut zero_transfer = base.clone();
+        zero_transfer.transfer_bytes_per_iteration = 0;
+        assert!(zero_transfer.validate().is_err());
+
+        let mut inverted_gate = base.clone();
+        inverted_gate.latency_gate = LatencyGate::new(10.0, 5.0);
+        assert!(inverted_gate.validate().is_err());
+
+        let mut hot_ceiling = base.clone();
+        hot_ceiling.thermal_ceiling_c = Some(200.0);
+        assert!(hot_ceiling.validate().is_err());
+
+        assert!(ProductBenchRunner::new(Vec::new()).is_err());
+        assert!(
+            ProductBenchRunner::new(vec![base.clone(), base]).is_err(),
+            "the same scenario twice must be refused"
+        );
+        assert!(ProductBenchRunner::new(vec![product_scenario_defs()[0].clone()]).is_ok());
+    }
+
+    #[test]
+    fn product_scenario_report_round_trips_through_json() {
+        let report = ProductBenchRunner::fixed().run(&mut SimulatedScenarioExecutor::new());
+        let json = report.to_json().expect("report serialises");
+        assert!(json.contains("\"scenario\": \"continuous_slider\""));
+        assert!(json.contains("\"p99_ms\""));
+        assert!(json.contains("\"output_sha256\""));
+
+        let parsed: ProductBenchReport =
+            serde_json::from_str(&json).expect("report parses");
+        assert_eq!(parsed.runs.len(), report.runs.len());
+        assert_eq!(parsed.violations, report.violations);
+        for (a, b) in parsed.runs.iter().zip(&report.runs) {
+            assert_eq!(a.definition, b.definition);
+            assert_eq!(a.peak_memory_bytes, b.peak_memory_bytes);
+            assert_eq!(a.memory_budget_bytes, b.memory_budget_bytes);
+            assert_eq!(a.transferred_bytes, b.transferred_bytes);
+            assert_eq!(a.backend, b.backend);
+            assert_eq!(a.outputs, b.outputs);
+            assert_eq!(a.failures, b.failures);
+            assert_eq!(a.thermal_holds, b.thermal_holds);
+            match (&a.timing, &b.timing) {
+                (Some(ta), Some(tb)) => {
+                    assert_eq!(ta.sample_count, tb.sample_count);
+                    assert!((ta.min_ms - tb.min_ms).abs() < 1e-11);
+                    assert!((ta.median_ms - tb.median_ms).abs() < 1e-11);
+                    assert!((ta.mean_ms - tb.mean_ms).abs() < 1e-11);
+                    assert!((ta.p95_ms - tb.p95_ms).abs() < 1e-11);
+                    assert!((ta.p99_ms - tb.p99_ms).abs() < 1e-11);
+                    assert!((ta.max_ms - tb.max_ms).abs() < 1e-11);
+                }
+                (None, None) => {}
+                _ => panic!("timing presence mismatch after JSON round-trip"),
+            }
+        }
+    }
+
+    #[test]
+    fn bench_stats_expose_p50_p95_and_p99() {
+        let samples: Vec<f64> = (1..=100).map(f64::from).collect();
+        let stats = BenchStats::from_samples(&samples).unwrap();
+        assert_eq!(stats.p50_ms(), 50.0);
+        assert_eq!(stats.p95_ms, 95.0);
+        assert_eq!(stats.p99_ms, 99.0);
+        assert_eq!(stats.max_ms, 100.0);
+        assert!(stats.p50_ms() <= stats.p95_ms);
+        assert!(stats.p95_ms <= stats.p99_ms);
+        assert!(stats.p99_ms <= stats.max_ms);
+        assert!(stats.is_finite());
+    }
+}
+

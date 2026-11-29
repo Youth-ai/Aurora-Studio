@@ -7,6 +7,18 @@
 //! - `region_box_smooth`: ROI-masked 2D box smoothing + alpha-preserving blend
 //! - `rgba8_stage_fusion`: Two-stage Q8 fixed-point RGBA8 exposure/contrast fusion
 //!
+//! `execute_chain` runs several of those operators in one command buffer: each
+//! stage writes a device plane and the next reads that exact plane, so a chain
+//! costs one `Queue::submit`, one `Device::poll` and one readback instead of N
+//! submits and N synchronizations.
+//!
+//! Device buffers are size-classed and reused across calls, and the idle pool is
+//! capped by a byte budget (`set_buffer_pool_budget`): a low-VRAM part gives
+//! memory back instead of holding every frame size it ever touched. Compiled
+//! pipelines are cached per kernel and, when the adapter offers
+//! `Features::PIPELINE_CACHE`, also handed to a driver-level
+//! `wgpu::PipelineCache`.
+//!
 //! No CPU fallback is silently substituted inside this module: if no WGPU/Vulkan
 //! adapter is available or a parameter/shape check fails, functions return
 //! `Err(WgpuError)`.
@@ -15,6 +27,148 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::{Image, Refusal};
+
+/// Byte alignment every pooled device buffer is rounded to. Sharing one
+/// alignment keeps a buffer of the exact same frame reusable across calls
+/// without rounding a 4K RGBA8 frame up to the next power of two.
+const POOL_ALIGN: u64 = 256;
+
+/// Default ceiling for idle pooled device memory. Idle buffers beyond it are
+/// released on the spot, which is how a long editing session on a low-VRAM part
+/// gives memory back instead of holding every frame size it ever touched.
+pub const DEFAULT_POOL_BUDGET_BYTES: u64 = 192 * 1024 * 1024;
+
+fn pool_size(bytes: usize) -> u64 {
+    (bytes.max(1) as u64).next_multiple_of(POOL_ALIGN)
+}
+
+/// Device usage flags shared by every pooled compute plane. The full set is
+/// requested so one buffer can serve as a read-only source, a read/write
+/// destination or a copy source without reallocating.
+const PLANE_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+    .union(wgpu::BufferUsages::COPY_SRC)
+    .union(wgpu::BufferUsages::COPY_DST);
+
+const STAGING_USAGE: wgpu::BufferUsages =
+    wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST);
+
+/// One checked-out device buffer, with the pooled size it must be returned at.
+struct PooledBuffer {
+    buffer: wgpu::Buffer,
+    size: u64,
+    usage: wgpu::BufferUsages,
+}
+
+impl PooledBuffer {
+    fn binding(&self) -> wgpu::BindingResource<'_> {
+        self.buffer.as_entire_binding()
+    }
+}
+
+/// Size-classed reuse pool for device buffers and map-read staging buffers.
+///
+/// Buffers are returned only after the submission that used them has been
+/// waited on, so a reused buffer is never in flight. Idle bytes are capped by
+/// `budget_bytes`; exceeding it releases the largest idle buffer until the pool
+/// fits again (low-VRAM reclaim).
+struct BufferPool {
+    idle: HashMap<(u64, u32), Vec<wgpu::Buffer>>,
+    bytes: u64,
+    budget_bytes: u64,
+    allocations: u64,
+    reuses: u64,
+    evictions: u64,
+}
+
+impl BufferPool {
+    fn new(budget_bytes: u64) -> Self {
+        Self {
+            idle: HashMap::new(),
+            bytes: 0,
+            budget_bytes,
+            allocations: 0,
+            reuses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn take(&mut self, size: u64, usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+        let key = (size, usage.bits());
+        let buffer = self.idle.get_mut(&key)?.pop()?;
+        self.bytes = self.bytes.saturating_sub(size);
+        self.reuses += 1;
+        Some(buffer)
+    }
+
+    fn give(&mut self, size: u64, usage: wgpu::BufferUsages, buffer: wgpu::Buffer) {
+        self.idle.entry((size, usage.bits())).or_default().push(buffer);
+        self.bytes = self.bytes.saturating_add(size);
+        self.reclaim_to_budget();
+    }
+
+    /// Evicts the largest idle buffer until the pool fits its budget again.
+    fn reclaim_to_budget(&mut self) {
+        while self.bytes > self.budget_bytes {
+            let victim = self
+                .idle
+                .iter()
+                .filter(|(_, buffers)| !buffers.is_empty())
+                .max_by_key(|((size, _), _)| *size)
+                .map(|(key, _)| *key);
+            let Some(key) = victim else { break };
+            let mut evicted = false;
+            if let Some(buffers) = self.idle.get_mut(&key) {
+                evicted = buffers.pop().is_some();
+            }
+            if !evicted {
+                self.idle.remove(&key);
+                continue;
+            }
+            self.bytes = self.bytes.saturating_sub(key.0);
+            self.evictions = self.evictions.saturating_add(1);
+            if self.idle.get(&key).is_some_and(|buffers| buffers.is_empty()) {
+                self.idle.remove(&key);
+            }
+        }
+    }
+
+    fn clear(&mut self) -> u64 {
+        let freed = self.bytes;
+        self.idle.clear();
+        self.bytes = 0;
+        freed
+    }
+}
+
+/// Idle-buffer statistics for the shared WGPU context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WgpuBufferPoolStats {
+    /// Buffers created because the pool had no matching idle buffer.
+    pub allocations: u64,
+    /// Buffers served from the pool instead of being created.
+    pub reuses: u64,
+    /// Idle buffers released because the pool exceeded its byte budget.
+    pub evictions: u64,
+    /// Idle buffers currently retained.
+    pub pooled_buffers: usize,
+    /// Bytes of retained idle device memory.
+    pub pooled_bytes: u64,
+    /// Current idle-byte ceiling.
+    pub budget_bytes: u64,
+}
+
+/// Shader/pipeline cache statistics for the shared WGPU context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WgpuShaderCacheStats {
+    /// Pipeline requests answered without compiling.
+    pub hits: u64,
+    /// Pipelines actually compiled on this device.
+    pub misses: u64,
+    /// Cached pipelines.
+    pub cached_pipelines: usize,
+    /// Whether a driver-level `wgpu::PipelineCache` is in use.
+    pub driver_cache: bool,
+}
 
 /// Metadata about the active WGPU adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +210,20 @@ struct WgpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     info: WgpuAdapterInfo,
-    pipelines: Mutex<HashMap<&'static str, CachedPipeline>>,
+    pipelines: Mutex<PipelineCache>,
+    pool: Mutex<BufferPool>,
+    /// Driver-level shader cache (`Features::PIPELINE_CACHE`), when the adapter
+    /// offers it. This is what makes a recompiled pipeline after device
+    /// recreation hit the driver instead of re-running the full backend front
+    /// end for every pass.
+    driver_cache: Option<wgpu::PipelineCache>,
+}
+
+#[derive(Default)]
+struct PipelineCache {
+    entries: HashMap<&'static str, CachedPipeline>,
+    hits: u64,
+    misses: u64,
 }
 
 struct CachedPipeline {
@@ -114,15 +281,40 @@ fn init_context(backends: wgpu::Backends, label: &str) -> WgpuResult<WgpuContext
         .min(16)
         .max(8);
 
+    // Ask for the driver shader cache only when the adapter advertises it; a
+    // feature the adapter lacks would make `request_device` fail outright.
+    let driver_cache_supported = adapter
+        .features()
+        .contains(wgpu::Features::PIPELINE_CACHE);
+    let required_features = if driver_cache_supported {
+        wgpu::Features::PIPELINE_CACHE
+    } else {
+        wgpu::Features::empty()
+    };
+
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("aurora-portrait-wgpu"),
-        required_features: wgpu::Features::empty(),
+        required_features,
         required_limits: limits,
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
     }))
     .map_err(|err| WgpuError::Unavailable(format!("{label} request_device failed: {err:?}")))?;
+
+    let driver_cache = if driver_cache_supported {
+        // SAFETY: `data` is `None`, so no external cache blob is claimed to be
+        // compatible with this adapter.
+        Some(unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("aurora-portrait-pipeline-cache"),
+                data: None,
+                fallback: true,
+            })
+        })
+    } else {
+        None
+    };
 
     let info = WgpuAdapterInfo {
         name: raw_info.name,
@@ -135,7 +327,9 @@ fn init_context(backends: wgpu::Backends, label: &str) -> WgpuResult<WgpuContext
         device,
         queue,
         info,
-        pipelines: Mutex::new(HashMap::new()),
+        pipelines: Mutex::new(PipelineCache::default()),
+        pool: Mutex::new(BufferPool::new(DEFAULT_POOL_BUDGET_BYTES)),
+        driver_cache,
     })
 }
 
@@ -192,9 +386,12 @@ impl WgpuContext {
             .pipelines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(key) {
-            return (cached.layout.clone(), cached.pipeline.clone());
+        if let Some(cached) = cache.entries.get(key) {
+            let pair = (cached.layout.clone(), cached.pipeline.clone());
+            cache.hits += 1;
+            return pair;
         }
+        cache.misses += 1;
 
         let module = self
             .device
@@ -217,20 +414,20 @@ impl WgpuContext {
             })
             .collect();
 
-    let layout = self
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(key),
-            entries: &entries,
-        });
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(key),
+                entries: &entries,
+            });
 
-    let pipeline_layout = self
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(key),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(key),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
 
         let pipeline = self
             .device
@@ -240,10 +437,12 @@ impl WgpuContext {
                 module: &module,
                 entry_point: Some(entry_point),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
+                // A driver cache turns the recompile after device recreation
+                // into a cache hit instead of a full backend front-end run.
+                cache: self.driver_cache.as_ref(),
             });
 
-        cache.insert(
+        cache.entries.insert(
             key,
             CachedPipeline {
                 layout: layout.clone(),
@@ -253,80 +452,150 @@ impl WgpuContext {
         (layout, pipeline)
     }
 
-    fn create_storage_buffer(&self, label: &str, bytes: &[u8], read_only: bool) -> wgpu::Buffer {
-        use wgpu::util::DeviceExt;
-        let usage = if read_only {
-            wgpu::BufferUsages::STORAGE
-        } else {
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC
-        };
-        // WGPU requires buffer size >= 4 and multiple of 4 for CopyBufferToBuffer.
-        if bytes.len() % 4 == 0 && !bytes.is_empty() {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytes,
-                    usage,
-                })
-        } else {
-            let padded_len = bytes.len().max(4).next_multiple_of(4);
-            let mut padded = vec![0u8; padded_len];
-            padded[..bytes.len()].copy_from_slice(bytes);
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: &padded,
-                    usage,
-                })
+    fn cache_stats(&self) -> WgpuShaderCacheStats {
+        let cache = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        WgpuShaderCacheStats {
+            hits: cache.hits,
+            misses: cache.misses,
+            cached_pipelines: cache.entries.len(),
+            driver_cache: self.driver_cache.is_some(),
         }
     }
 
-    fn create_output_buffer(&self, label: &str, byte_len: usize) -> wgpu::Buffer {
-        let size = (byte_len.max(4).next_multiple_of(4)) as u64;
-        self.device.create_buffer(&wgpu::BufferDescriptor {
+    fn acquire_buffer(
+        &self,
+        label: &str,
+        byte_len: usize,
+        usage: wgpu::BufferUsages,
+    ) -> PooledBuffer {
+        let size = pool_size(byte_len);
+        {
+            let mut pool = self
+                .pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(buffer) = pool.take(size, usage) {
+                return PooledBuffer {
+                    buffer,
+                    size,
+                    usage,
+                };
+            }
+            pool.allocations += 1;
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage,
             mapped_at_creation: false,
-        })
+        });
+        PooledBuffer {
+            buffer,
+            size,
+            usage,
+        }
     }
 
-    fn dispatch_and_readback(
+    /// A compute plane that can be bound read-only, read/write or copied out.
+    fn acquire_plane(&self, label: &str, byte_len: usize) -> PooledBuffer {
+        self.acquire_buffer(label, byte_len, PLANE_USAGE)
+    }
+
+    fn acquire_staging(&self, label: &str, byte_len: usize) -> PooledBuffer {
+        self.acquire_buffer(label, byte_len, STAGING_USAGE)
+    }
+
+    /// Acquires a plane and uploads `bytes` into it.
+    fn upload_plane(&self, label: &str, bytes: &[u8]) -> PooledBuffer {
+        let pooled = self.acquire_plane(label, bytes.len());
+        self.write_plane(&pooled, bytes);
+        pooled
+    }
+
+    /// `Queue::write_buffer` demands a multiple of `COPY_BUFFER_ALIGNMENT` (4),
+    /// so a byte-plane whose length is not a multiple of four is zero-padded.
+    fn write_plane(&self, pooled: &PooledBuffer, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let padded_len = bytes.len().next_multiple_of(4);
+        if padded_len == bytes.len() {
+            self.queue.write_buffer(&pooled.buffer, 0, bytes);
+        } else {
+            let mut padded = vec![0u8; padded_len];
+            padded[..bytes.len()].copy_from_slice(bytes);
+            self.queue.write_buffer(&pooled.buffer, 0, &padded);
+        }
+    }
+
+    /// Returns a buffer to the reuse pool. Only call this after the submission
+    /// that used it has been waited on.
+    fn release_buffer(&self, pooled: PooledBuffer) {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.give(pooled.size, pooled.usage, pooled.buffer);
+    }
+
+    fn pool_stats(&self) -> WgpuBufferPoolStats {
+        let pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        WgpuBufferPoolStats {
+            allocations: pool.allocations,
+            reuses: pool.reuses,
+            evictions: pool.evictions,
+            pooled_buffers: pool.idle.values().map(Vec::len).sum(),
+            pooled_bytes: pool.bytes,
+            budget_bytes: pool.budget_bytes,
+        }
+    }
+
+    fn set_pool_budget(&self, bytes: u64) {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.budget_bytes = bytes;
+        pool.reclaim_to_budget();
+    }
+
+    fn trim_pool(&self) -> u64 {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.clear()
+    }
+
+    /// Records one compute pass into `encoder` without submitting it, so a
+    /// caller can chain several operators into a single submission.
+    fn encode_dispatch(
         &self,
+        encoder: &mut wgpu::CommandEncoder,
         label: &'static str,
         pipeline: &wgpu::ComputePipeline,
         bind_group: &wgpu::BindGroup,
-        output_buf: &wgpu::Buffer,
-        output_byte_len: usize,
         grid: (u32, u32),
-        threads: (u32, u32),
-    ) -> WgpuResult<(Vec<u8>, WgpuDispatchReceipt)> {
-        let copy_size = (output_byte_len.max(4).next_multiple_of(4)) as u64;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("aurora-wgpu-readback"),
-            size: copy_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(label),
+            timestamp_writes: None,
         });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.dispatch_workgroups(grid.0, grid.1, 1);
+    }
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(label),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(label),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(grid.0, grid.1, 1);
-        }
-        encoder.copy_buffer_to_buffer(output_buf, 0, &staging, 0, copy_size);
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = staging.slice(..);
+    /// Maps `staging` after one submission has completed, copies out exactly
+    /// `byte_len` bytes and returns the buffer to the pool.
+    fn map_staging(&self, staging: PooledBuffer, copy_size: u64, byte_len: usize) -> WgpuResult<Vec<u8>> {
+        let slice = staging.buffer.slice(..copy_size);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -341,10 +610,38 @@ impl WgpuContext {
         let mapped = slice
             .get_mapped_range()
             .map_err(|err| WgpuError::DeviceError(format!("get_mapped_range failed: {err:?}")))?;
-        let out = mapped[..output_byte_len].to_vec();
+        let out = mapped[..byte_len].to_vec();
         drop(mapped);
-        staging.unmap();
+        // End the slice borrow before the buffer is moved back into the pool.
+        drop(slice);
+        staging.buffer.unmap();
+        self.release_buffer(staging);
+        Ok(out)
+    }
 
+    fn dispatch_and_readback(
+        &self,
+        label: &'static str,
+        pipeline: &wgpu::ComputePipeline,
+        bind_group: &wgpu::BindGroup,
+        output_buf: &wgpu::Buffer,
+        output_byte_len: usize,
+        grid: (u32, u32),
+        threads: (u32, u32),
+    ) -> WgpuResult<(Vec<u8>, WgpuDispatchReceipt)> {
+        let copy_size = (output_byte_len.max(1) as u64).next_multiple_of(4);
+        let staging = self.acquire_staging("aurora-wgpu-readback", output_byte_len);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some(label),
+            });
+        self.encode_dispatch(&mut encoder, label, pipeline, bind_group, grid);
+        encoder.copy_buffer_to_buffer(output_buf, 0, &staging.buffer, 0, copy_size);
+        self.queue.submit(Some(encoder.finish()));
+
+        let out = self.map_staging(staging, copy_size, output_byte_len)?;
         Ok((
             out,
             WgpuDispatchReceipt {
@@ -357,6 +654,29 @@ impl WgpuContext {
             },
         ))
     }
+}
+
+/// Idle device-buffer statistics for the shared WGPU context.
+pub fn buffer_pool_stats() -> Option<WgpuBufferPoolStats> {
+    primary_context().ok().map(|ctx| ctx.pool_stats())
+}
+
+/// Releases every idle pooled device buffer; returns the bytes freed.
+pub fn trim_buffer_pool() -> u64 {
+    primary_context().map(|ctx| ctx.trim_pool()).unwrap_or(0)
+}
+
+/// Sets the idle-buffer byte ceiling; the caller's budget drives low-VRAM
+/// reclaim on a small part.
+pub fn set_buffer_pool_budget(bytes: u64) {
+    if let Ok(ctx) = primary_context() {
+        ctx.set_pool_budget(bytes);
+    }
+}
+
+/// Pipeline-cache counters for the shared WGPU context.
+pub fn shader_cache_stats() -> Option<WgpuShaderCacheStats> {
+    primary_context().ok().map(|ctx| ctx.cache_stats())
 }
 
 fn u32_words_bytes(words: &[u32]) -> Vec<u8> {
@@ -697,6 +1017,14 @@ fn op_ab(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Public Execution Entry Points
 // ---------------------------------------------------------------------------
 
+/// `(binding, read_only)` layouts for the four kernels, shared by the single
+/// stage entry points and the multi-stage chain so both always agree.
+const SKIN_LUT_BINDINGS: &[(u32, bool)] = &[(0, true), (1, true), (2, true), (3, true), (4, false)];
+const CLARITY_BINDINGS: &[(u32, bool)] =
+    &[(0, true), (1, true), (2, true), (3, true), (4, true), (5, false)];
+const SMOOTH_BINDINGS: &[(u32, bool)] = &[(0, true), (1, true), (2, true), (3, false)];
+const FUSION_BINDINGS: &[(u32, bool)] = &[(0, true), (1, true), (2, false)];
+
 /// Executes `SkinAdjustV2` 512x512 RGB8 LUT blending (`PF90005`, `PF90007`, `PF30096`)
 /// on the WGPU/Vulkan compute device.
 pub fn execute_skin_lut_fixed(
@@ -723,21 +1051,15 @@ pub fn execute_skin_lut_fixed(
         "skin_lut_fixed",
         SKIN_LUT_FIXED_WGSL,
         "skin_lut_fixed",
-        &[
-            (0, true),
-            (1, true),
-            (2, true),
-            (3, true),
-            (4, false),
-        ],
+        SKIN_LUT_BINDINGS,
     );
 
     let prm_bytes = u32_words_bytes(&[source.width, source.height, mix.to_bits()]);
-    let src_buf = ctx.create_storage_buffer("skin_lut_src", &source.pixels, true);
-    let mask_buf = ctx.create_storage_buffer("skin_lut_mask", mask_r, true);
-    let lut_buf = ctx.create_storage_buffer("skin_lut_table", lut_rgb512, true);
-    let prm_buf = ctx.create_storage_buffer("skin_lut_prm", &prm_bytes, true);
-    let dst_buf = ctx.create_output_buffer("skin_lut_dst", source.pixels.len());
+    let src_buf = ctx.upload_plane("skin_lut_src", &source.pixels);
+    let mask_buf = ctx.upload_plane("skin_lut_mask", mask_r);
+    let lut_buf = ctx.upload_plane("skin_lut_table", lut_rgb512);
+    let prm_buf = ctx.upload_plane("skin_lut_prm", &prm_bytes);
+    let dst_buf = ctx.acquire_plane("skin_lut_dst", source.pixels.len());
 
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("skin_lut_fixed"),
@@ -745,37 +1067,44 @@ pub fn execute_skin_lut_fixed(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: src_buf.as_entire_binding(),
+                resource: src_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: mask_buf.as_entire_binding(),
+                resource: mask_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: lut_buf.as_entire_binding(),
+                resource: lut_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: prm_buf.as_entire_binding(),
+                resource: prm_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: dst_buf.as_entire_binding(),
+                resource: dst_buf.binding(),
             },
         ],
     });
 
     let grid = (source.width.div_ceil(16), source.height.div_ceil(16));
-    let (pixels_out, receipt) = ctx.dispatch_and_readback(
+    let outcome = ctx.dispatch_and_readback(
         "skin_lut_fixed",
         &pipeline,
         &bind_group,
-        &dst_buf,
+        &dst_buf.buffer,
         source.pixels.len(),
         grid,
         (16, 16),
-    )?;
+    );
+    // Every submission above has been waited on, so the planes are idle again.
+    ctx.release_buffer(src_buf);
+    ctx.release_buffer(mask_buf);
+    ctx.release_buffer(lut_buf);
+    ctx.release_buffer(prm_buf);
+    ctx.release_buffer(dst_buf);
+    let (pixels_out, receipt) = outcome?;
     let image = Image::new(source.width, source.height, pixels_out)
         .ok_or(WgpuError::Refused(Refusal::ShapeMismatch("dst")))?;
     Ok((image, receipt))
@@ -822,14 +1151,7 @@ pub fn execute_clarity(
         "clarity_apply",
         CLARITY_WGSL,
         "clarity_apply",
-        &[
-            (0, true),
-            (1, true),
-            (2, true),
-            (3, true),
-            (4, true),
-            (5, false),
-        ],
+        CLARITY_BINDINGS,
     );
 
     let prm_bytes = u32_words_bytes(&[
@@ -843,12 +1165,12 @@ pub fn execute_clarity(
         threshold.to_bits(),
         factor.to_bits(),
     ]);
-    let src_buf = ctx.create_storage_buffer("clarity_src", &source.pixels, true);
-    let base_buf = ctx.create_storage_buffer("clarity_base", &base.pixels, true);
-    let blur_buf = ctx.create_storage_buffer("clarity_blur", &blur.pixels, true);
-    let mask_buf = ctx.create_storage_buffer("clarity_mask", mask_r, true);
-    let prm_buf = ctx.create_storage_buffer("clarity_prm", &prm_bytes, true);
-    let dst_buf = ctx.create_output_buffer("clarity_dst", source.pixels.len());
+    let src_buf = ctx.upload_plane("clarity_src", &source.pixels);
+    let base_buf = ctx.upload_plane("clarity_base", &base.pixels);
+    let blur_buf = ctx.upload_plane("clarity_blur", &blur.pixels);
+    let mask_buf = ctx.upload_plane("clarity_mask", mask_r);
+    let prm_buf = ctx.upload_plane("clarity_prm", &prm_bytes);
+    let dst_buf = ctx.acquire_plane("clarity_dst", source.pixels.len());
 
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("clarity_apply"),
@@ -856,41 +1178,48 @@ pub fn execute_clarity(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: src_buf.as_entire_binding(),
+                resource: src_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: base_buf.as_entire_binding(),
+                resource: base_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: blur_buf.as_entire_binding(),
+                resource: blur_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: mask_buf.as_entire_binding(),
+                resource: mask_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: prm_buf.as_entire_binding(),
+                resource: prm_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
-                resource: dst_buf.as_entire_binding(),
+                resource: dst_buf.binding(),
             },
         ],
     });
 
     let grid = (source.width.div_ceil(16), source.height.div_ceil(16));
-    let (pixels_out, receipt) = ctx.dispatch_and_readback(
+    let outcome = ctx.dispatch_and_readback(
         "clarity_apply",
         &pipeline,
         &bind_group,
-        &dst_buf,
+        &dst_buf.buffer,
         source.pixels.len(),
         grid,
         (16, 16),
-    )?;
+    );
+    ctx.release_buffer(src_buf);
+    ctx.release_buffer(base_buf);
+    ctx.release_buffer(blur_buf);
+    ctx.release_buffer(mask_buf);
+    ctx.release_buffer(prm_buf);
+    ctx.release_buffer(dst_buf);
+    let (pixels_out, receipt) = outcome?;
     let image = Image::new(source.width, source.height, pixels_out)
         .ok_or(WgpuError::Refused(Refusal::ShapeMismatch("dst")))?;
     Ok((image, receipt))
@@ -993,7 +1322,7 @@ pub fn execute_region_box_smooth(
         "region_box_smooth",
         REGION_BOX_SMOOTH_WGSL,
         "region_box_smooth",
-        &[(0, true), (1, true), (2, true), (3, false)],
+        SMOOTH_BINDINGS,
     );
 
     let prm_bytes = u32_words_bytes(&[
@@ -1006,10 +1335,10 @@ pub fn execute_region_box_smooth(
         radius,
         degree.to_bits(),
     ]);
-    let src_buf = ctx.create_storage_buffer("smooth_src", &source.pixels, true);
-    let mask_buf = ctx.create_storage_buffer("smooth_mask", mask_r, true);
-    let prm_buf = ctx.create_storage_buffer("smooth_prm", &prm_bytes, true);
-    let dst_buf = ctx.create_output_buffer("smooth_dst", source.pixels.len());
+    let src_buf = ctx.upload_plane("smooth_src", &source.pixels);
+    let mask_buf = ctx.upload_plane("smooth_mask", mask_r);
+    let prm_buf = ctx.upload_plane("smooth_prm", &prm_bytes);
+    let dst_buf = ctx.acquire_plane("smooth_dst", source.pixels.len());
 
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("region_box_smooth"),
@@ -1017,33 +1346,38 @@ pub fn execute_region_box_smooth(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: src_buf.as_entire_binding(),
+                resource: src_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: mask_buf.as_entire_binding(),
+                resource: mask_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: prm_buf.as_entire_binding(),
+                resource: prm_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: dst_buf.as_entire_binding(),
+                resource: dst_buf.binding(),
             },
         ],
     });
 
     let grid = (source.width.div_ceil(16), source.height.div_ceil(16));
-    let (pixels_out, receipt) = ctx.dispatch_and_readback(
+    let outcome = ctx.dispatch_and_readback(
         "region_box_smooth",
         &pipeline,
         &bind_group,
-        &dst_buf,
+        &dst_buf.buffer,
         source.pixels.len(),
         grid,
         (16, 16),
-    )?;
+    );
+    ctx.release_buffer(src_buf);
+    ctx.release_buffer(mask_buf);
+    ctx.release_buffer(prm_buf);
+    ctx.release_buffer(dst_buf);
+    let (pixels_out, receipt) = outcome?;
     let image = Image::new(source.width, source.height, pixels_out)
         .ok_or(WgpuError::Refused(Refusal::ShapeMismatch("dst")))?;
     Ok((image, receipt))
@@ -1097,7 +1431,7 @@ pub fn execute_rgba8_stage_fusion(
         "rgba8_stage_fusion",
         RGBA8_STAGE_FUSION_WGSL,
         "op_ab",
-        &[(0, true), (1, true), (2, false)],
+        FUSION_BINDINGS,
     );
 
     let prm_bytes = u32_words_bytes(&[
@@ -1113,9 +1447,9 @@ pub fn execute_rgba8_stage_fusion(
         params.strength_percent,
         params.alpha_policy,
     ]);
-    let src_buf = ctx.create_storage_buffer("fusion_src", &source.pixels, true);
-    let prm_buf = ctx.create_storage_buffer("fusion_prm", &prm_bytes, true);
-    let dst_buf = ctx.create_output_buffer("fusion_dst", source.pixels.len());
+    let src_buf = ctx.upload_plane("fusion_src", &source.pixels);
+    let prm_buf = ctx.upload_plane("fusion_prm", &prm_bytes);
+    let dst_buf = ctx.acquire_plane("fusion_dst", source.pixels.len());
 
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rgba8_stage_fusion"),
@@ -1123,32 +1457,400 @@ pub fn execute_rgba8_stage_fusion(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: src_buf.as_entire_binding(),
+                resource: src_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: prm_buf.as_entire_binding(),
+                resource: prm_buf.binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: dst_buf.as_entire_binding(),
+                resource: dst_buf.binding(),
             },
         ],
     });
 
     let grid = (source.width.div_ceil(8), source.height.div_ceil(8));
-    let (pixels_out, receipt) = ctx.dispatch_and_readback(
+    let outcome = ctx.dispatch_and_readback(
         "op_ab",
         &pipeline,
         &bind_group,
-        &dst_buf,
+        &dst_buf.buffer,
         source.pixels.len(),
         grid,
         (8, 8),
-    )?;
+    );
+    ctx.release_buffer(src_buf);
+    ctx.release_buffer(prm_buf);
+    ctx.release_buffer(dst_buf);
+    let (pixels_out, receipt) = outcome?;
     let image = Image::new(source.width, source.height, pixels_out)
         .ok_or(WgpuError::Refused(Refusal::ShapeMismatch("dst")))?;
     Ok((image, receipt))
+}
+
+/// One operator in a multi-stage, buffer-resident WGPU chain.
+///
+/// Every stage consumes the previous stage's output plane as its source, so an
+/// intermediate image never leaves the device and never causes a host round
+/// trip. Parameters that are not images (masks, LUT tables, ROI geometry) are
+/// uploaded once for the whole chain.
+#[derive(Clone, Copy, Debug)]
+pub enum WgpuStage<'a> {
+    /// `skin_lut_fixed`: 512x512 RGB8 LUT blend guided by `mask_r`.
+    SkinLutFixed {
+        mask_r: &'a [u8],
+        lut_rgb512: &'a [u8],
+        mix: f32,
+    },
+    /// `clarity_apply`: ROI-masked local contrast with precomputed base/blur.
+    Clarity {
+        base: &'a Image,
+        blur: &'a Image,
+        mask_r: &'a [u8],
+        roi: (u32, u32, u32, u32),
+        degree: f32,
+        threshold: f32,
+        factor: f32,
+    },
+    /// `region_box_smooth`: ROI-masked 2D box smoothing.
+    RegionBoxSmooth {
+        mask_r: &'a [u8],
+        roi: (u32, u32, u32, u32),
+        radius: u32,
+        degree: f32,
+    },
+    /// `op_ab`: two-stage Q8 fixed-point exposure/contrast fusion.
+    Rgba8StageFusion { params: Rgba8FusionParams },
+}
+
+/// Receipt for a multi-stage [`execute_chain`] submission.
+///
+/// Unlike [`WgpuDispatchReceipt`] this reports the whole submission: how many
+/// compute passes were encoded, how many times the queue was submitted and how
+/// many host readbacks happened. A chain that stayed on the device reports
+/// `submits: 1`, `polls: 1` and `readbacks: 1` regardless of stage count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WgpuChainReceipt {
+    pub adapter: String,
+    pub backend: &'static str,
+    pub stages: usize,
+    /// Compute passes encoded into the single command buffer.
+    pub dispatches: u32,
+    /// `Queue::submit` calls performed for the whole chain.
+    pub submits: u32,
+    /// Device polls performed for the whole chain.
+    pub polls: u32,
+    /// Host readbacks performed for the whole chain.
+    pub readbacks: u32,
+    /// Launch geometry of the last stage.
+    pub grid: (u32, u32),
+    pub threads: (u32, u32),
+}
+
+fn chain_stage_validation(
+    source: &Image,
+    stage: &WgpuStage<'_>,
+) -> WgpuResult<()> {
+    let pixels = source.pixel_count();
+    match *stage {
+        WgpuStage::SkinLutFixed {
+            mask_r,
+            lut_rgb512,
+            mix,
+        } => {
+            if mask_r.len() != pixels {
+                return Err(WgpuError::Refused(Refusal::ShapeMismatch("mask_r")));
+            }
+            if lut_rgb512.len() != 512 * 512 * 3 {
+                return Err(WgpuError::Refused(Refusal::ShapeMismatch("lut_rgb512")));
+            }
+            if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
+                return Err(WgpuError::Refused(Refusal::ValueOutOfRange("mix")));
+            }
+        }
+        WgpuStage::Clarity {
+            base,
+            blur,
+            mask_r,
+            roi,
+            degree,
+            threshold,
+            factor,
+        } => {
+            base.validate()?;
+            blur.validate()?;
+            let (roi_x, roi_y, roi_w, roi_h) = roi;
+            if (roi_w, roi_h) != (base.width, base.height)
+                || (roi_w, roi_h) != (blur.width, blur.height)
+            {
+                return Err(WgpuError::Refused(Refusal::ShapeMismatch("roi")));
+            }
+            if u64::from(roi_x) + u64::from(roi_w) > u64::from(source.width)
+                || u64::from(roi_y) + u64::from(roi_h) > u64::from(source.height)
+            {
+                return Err(WgpuError::Refused(Refusal::ValueOutOfRange("roi")));
+            }
+            if mask_r.len() != base.pixel_count() {
+                return Err(WgpuError::Refused(Refusal::ShapeMismatch("mask_r")));
+            }
+            if !degree.is_finite()
+                || !(0.0..=1.0).contains(&degree)
+                || !threshold.is_finite()
+                || !factor.is_finite()
+            {
+                return Err(WgpuError::Refused(Refusal::ValueOutOfRange("clarity")));
+            }
+        }
+        WgpuStage::RegionBoxSmooth {
+            mask_r,
+            roi,
+            degree,
+            ..
+        } => {
+            if mask_r.len() != pixels {
+                return Err(WgpuError::Refused(Refusal::ShapeMismatch("mask_r")));
+            }
+            let (roi_x, roi_y, roi_w, roi_h) = roi;
+            if roi_w == 0
+                || roi_h == 0
+                || u64::from(roi_x) + u64::from(roi_w) > u64::from(source.width)
+                || u64::from(roi_y) + u64::from(roi_h) > u64::from(source.height)
+            {
+                return Err(WgpuError::Refused(Refusal::ValueOutOfRange("roi")));
+            }
+            if !degree.is_finite() || !(0.0..=1.0).contains(&degree) {
+                return Err(WgpuError::Refused(Refusal::ValueOutOfRange("degree")));
+            }
+        }
+        WgpuStage::Rgba8StageFusion { .. } => {}
+    }
+    Ok(())
+}
+
+fn chain_stage_params(source: &Image, stage: &WgpuStage<'_>) -> Vec<u8> {
+    match *stage {
+        WgpuStage::SkinLutFixed { mix, .. } => {
+            u32_words_bytes(&[source.width, source.height, mix.to_bits()])
+        }
+        WgpuStage::Clarity {
+            roi,
+            degree,
+            threshold,
+            factor,
+            ..
+        } => u32_words_bytes(&[
+            source.width,
+            source.height,
+            roi.0,
+            roi.1,
+            roi.2,
+            roi.3,
+            degree.to_bits(),
+            threshold.to_bits(),
+            factor.to_bits(),
+        ]),
+        WgpuStage::RegionBoxSmooth { roi, radius, degree, .. } => u32_words_bytes(&[
+            source.width,
+            source.height,
+            roi.0,
+            roi.1,
+            roi.2,
+            roi.3,
+            radius,
+            degree.to_bits(),
+        ]),
+        WgpuStage::Rgba8StageFusion { params } => u32_words_bytes(&[
+            source.width,
+            source.height,
+            params.gain[0],
+            params.gain[1],
+            params.gain[2],
+            params.off[0] as u32,
+            params.off[1] as u32,
+            params.off[2] as u32,
+            params.contrast,
+            params.strength_percent,
+            params.alpha_policy,
+        ]),
+    }
+}
+
+/// Encodes every stage into **one** command buffer and submits it once.
+///
+/// This is the buffer-to-buffer path: stage *n* writes a device plane and stage
+/// *n + 1* reads that exact plane, so the intermediate image is never copied to
+/// host memory. One `Queue::submit`, one `Device::poll` and one readback cover
+/// the whole chain, instead of N submits and N synchronizations.
+pub fn execute_chain(
+    source: &Image,
+    stages: &[WgpuStage<'_>],
+    require_vulkan: bool,
+) -> WgpuResult<(Image, WgpuChainReceipt)> {
+    source.validate()?;
+    if stages.is_empty() {
+        return Err(WgpuError::Refused(Refusal::MissingInput("stages")));
+    }
+    // Validate the whole chain before recording anything, so a bad later stage
+    // cannot produce a half-written intermediate.
+    for stage in stages {
+        chain_stage_validation(source, stage)?;
+    }
+
+    let ctx = select_context(require_vulkan)?;
+    let byte_len = source.pixels.len();
+
+    // Two ping-pong planes carry every intermediate result.
+    let plane_a = ctx.acquire_plane("aurora-chain-a", byte_len);
+    let plane_b = ctx.acquire_plane("aurora-chain-b", byte_len);
+    ctx.write_plane(&plane_a, &source.pixels);
+
+    let mut aux: Vec<PooledBuffer> = Vec::with_capacity(stages.len() * 4);
+    let mut bind_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(stages.len());
+    let mut pipelines: Vec<wgpu::ComputePipeline> = Vec::with_capacity(stages.len());
+    let mut last_grid = (1u32, 1u32);
+    let mut last_threads = (1u32, 1u32);
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("aurora-wgpu-chain"),
+        });
+
+    for (index, stage) in stages.iter().enumerate() {
+        // Stage 0 reads plane A and writes plane B; stage 1 reads B, writes A.
+        let (src_plane, dst_plane) = if index % 2 == 0 {
+            (&plane_a, &plane_b)
+        } else {
+            (&plane_b, &plane_a)
+        };
+        let prm_bytes = chain_stage_params(source, stage);
+
+        // Binding order matches each shader: `src`, then stage-specific planes
+        // in declaration order, and the destination last.
+        let (label, wgsl, entry, bindings, threads, stage_aux): (
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static [(u32, bool)],
+            (u32, u32),
+            Vec<PooledBuffer>,
+        ) = match *stage {
+            WgpuStage::SkinLutFixed { mask_r, lut_rgb512, .. } => (
+                "skin_lut_fixed",
+                SKIN_LUT_FIXED_WGSL,
+                "skin_lut_fixed",
+                SKIN_LUT_BINDINGS,
+                (16, 16),
+                vec![
+                    ctx.upload_plane("aurora-chain-mask", mask_r),
+                    ctx.upload_plane("aurora-chain-lut", lut_rgb512),
+                    ctx.upload_plane("aurora-chain-prm", &prm_bytes),
+                ],
+            ),
+            WgpuStage::Clarity { base, blur, mask_r, .. } => (
+                "clarity_apply",
+                CLARITY_WGSL,
+                "clarity_apply",
+                CLARITY_BINDINGS,
+                (16, 16),
+                vec![
+                    ctx.upload_plane("aurora-chain-base", &base.pixels),
+                    ctx.upload_plane("aurora-chain-blur", &blur.pixels),
+                    ctx.upload_plane("aurora-chain-mask", mask_r),
+                    ctx.upload_plane("aurora-chain-prm", &prm_bytes),
+                ],
+            ),
+            WgpuStage::RegionBoxSmooth { mask_r, .. } => (
+                "region_box_smooth",
+                REGION_BOX_SMOOTH_WGSL,
+                "region_box_smooth",
+                SMOOTH_BINDINGS,
+                (16, 16),
+                vec![
+                    ctx.upload_plane("aurora-chain-mask", mask_r),
+                    ctx.upload_plane("aurora-chain-prm", &prm_bytes),
+                ],
+            ),
+            WgpuStage::Rgba8StageFusion { .. } => (
+                "op_ab",
+                RGBA8_STAGE_FUSION_WGSL,
+                "op_ab",
+                FUSION_BINDINGS,
+                (8, 8),
+                vec![ctx.upload_plane("aurora-chain-prm", &prm_bytes)],
+            ),
+        };
+        let (layout, pipeline) = ctx.get_or_create_pipeline(label, wgsl, entry, bindings);
+
+        let dst_binding = bindings.len() as u32 - 1;
+        let mut entries: Vec<wgpu::BindGroupEntry> = Vec::with_capacity(bindings.len());
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: src_plane.binding(),
+        });
+        for (offset, extra) in stage_aux.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 1 + offset as u32,
+                resource: extra.binding(),
+            });
+        }
+        entries.push(wgpu::BindGroupEntry {
+            binding: dst_binding,
+            resource: dst_plane.binding(),
+        });
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &layout,
+            entries: &entries,
+        });
+        // `entries` borrows the stage planes; release that borrow before the
+        // planes are moved into the keep-alive set.
+        drop(entries);
+
+        let grid = (source.width.div_ceil(threads.0), source.height.div_ceil(threads.1));
+        ctx.encode_dispatch(&mut encoder, label, &pipeline, &bind_group, grid);
+        bind_groups.push(bind_group);
+        pipelines.push(pipeline);
+        aux.extend(stage_aux);
+        last_grid = grid;
+        last_threads = threads;
+    }
+
+    // The final stage wrote into the plane determined by stage-count parity.
+    let result_plane = if stages.len() % 2 == 0 { &plane_a } else { &plane_b };
+    let copy_size = (byte_len.max(1) as u64).next_multiple_of(4);
+    let staging = ctx.acquire_staging("aurora-wgpu-chain-readback", byte_len);
+    encoder.copy_buffer_to_buffer(&result_plane.buffer, 0, &staging.buffer, 0, copy_size);
+
+    // One submission for every stage, then one poll.
+    ctx.queue.submit(Some(encoder.finish()));
+    let pixels_out = ctx.map_staging(staging, copy_size, byte_len)?;
+
+    // Keep bind groups and pipelines alive until the submission has completed.
+    drop(bind_groups);
+    drop(pipelines);
+    for buffer in aux {
+        ctx.release_buffer(buffer);
+    }
+    ctx.release_buffer(plane_a);
+    ctx.release_buffer(plane_b);
+
+    let image = Image::new(source.width, source.height, pixels_out)
+        .ok_or(WgpuError::Refused(Refusal::ShapeMismatch("dst")))?;
+    Ok((
+        image,
+        WgpuChainReceipt {
+            adapter: ctx.info.name.clone(),
+            backend: ctx.info.backend,
+            stages: stages.len(),
+            dispatches: stages.len() as u32,
+            submits: 1,
+            polls: 1,
+            readbacks: 1,
+            grid: last_grid,
+            threads: last_threads,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -1316,5 +2018,108 @@ mod tests {
             assert_eq!(receipt.kernel, "op_ab");
             assert_eq!(cpu.pixels, gpu.pixels, "{w}x{h} Q8 fusion must be bit-exact");
         }
+    }
+
+    fn chain_params() -> Rgba8FusionParams {
+        Rgba8FusionParams {
+            gain: [281, 256, 230],
+            off: [4, 0, -3],
+            contrast: 320,
+            strength_percent: 100,
+            alpha_policy: 1,
+        }
+    }
+
+    #[test]
+    fn chain_is_single_submission_and_matches_sequential_stages() {
+        if !available() {
+            eprintln!("skipping chain test: no WGPU adapter");
+            return;
+        }
+        let lut = synthetic_lut512();
+        let (src, mask) = synthetic_image(37, 23);
+        let params = chain_params();
+        let stages = [
+            WgpuStage::SkinLutFixed {
+                mask_r: &mask,
+                lut_rgb512: &lut,
+                mix: 0.6,
+            },
+            WgpuStage::Rgba8StageFusion { params },
+        ];
+        let (chained, receipt) = execute_chain(&src, &stages, false).unwrap();
+        assert_eq!(receipt.stages, 2);
+        assert_eq!(receipt.dispatches, 2);
+        assert_eq!(receipt.submits, 1, "one submit must cover every stage");
+        assert_eq!(receipt.polls, 1, "one poll must cover every stage");
+        assert_eq!(receipt.readbacks, 1, "only the final image is read back");
+
+        // Byte-for-byte equal to running the same operators one at a time.
+        let first = execute_skin_lut_fixed(&src, &mask, &lut, 0.6, false)
+            .unwrap()
+            .0;
+        let second = execute_rgba8_stage_fusion(&first, params, false).unwrap().0;
+        assert_eq!(
+            chained.pixels, second.pixels,
+            "a chained intermediate must equal the single-stage result"
+        );
+    }
+
+    #[test]
+    fn chain_validates_every_stage_before_recording() {
+        let (src, mask) = synthetic_image(9, 7);
+        let lut = synthetic_lut512();
+        let empty: &[WgpuStage<'_>] = &[];
+        assert!(matches!(
+            execute_chain(&src, empty, false),
+            Err(WgpuError::Refused(Refusal::MissingInput("stages")))
+        ));
+
+        let bad_mask = vec![0u8; mask.len() - 1];
+        let stages = [WgpuStage::SkinLutFixed {
+            mask_r: &bad_mask,
+            lut_rgb512: &lut,
+            mix: 0.5,
+        }];
+        assert!(matches!(
+            execute_chain(&src, &stages, false),
+            Err(WgpuError::Refused(Refusal::ShapeMismatch("mask_r")))
+        ));
+
+        let short_lut = vec![0u8; 8];
+        let stages = [WgpuStage::SkinLutFixed {
+            mask_r: &mask,
+            lut_rgb512: &short_lut,
+            mix: 0.5,
+        }];
+        assert!(matches!(
+            execute_chain(&src, &stages, false),
+            Err(WgpuError::Refused(Refusal::ShapeMismatch("lut_rgb512")))
+        ));
+    }
+
+    #[test]
+    fn buffer_pool_reuses_planes_and_reclaims_idle_memory() {
+        if !available() {
+            eprintln!("skipping buffer pool test: no WGPU adapter");
+            return;
+        }
+        let lut = synthetic_lut512();
+        let (src, mask) = synthetic_image(17, 13);
+        execute_skin_lut_fixed(&src, &mask, &lut, 0.5, false).unwrap();
+        execute_skin_lut_fixed(&src, &mask, &lut, 0.5, false).unwrap();
+        let stats = buffer_pool_stats().expect("pool stats with a live adapter");
+        assert!(
+            stats.reuses > 0,
+            "the second dispatch must reuse idle pooled planes: {stats:?}"
+        );
+        assert!(stats.pooled_buffers > 0);
+
+        set_buffer_pool_budget(0);
+        let stats = buffer_pool_stats().unwrap();
+        assert_eq!(stats.pooled_buffers, 0, "a zero budget evicts idle planes");
+        assert_eq!(stats.pooled_bytes, 0);
+        // Restore the default so later tests in this process keep reuse.
+        set_buffer_pool_budget(DEFAULT_POOL_BUDGET_BYTES);
     }
 }

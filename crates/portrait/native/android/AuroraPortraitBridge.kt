@@ -6,6 +6,16 @@
  * The Kotlin layer never holds raw native pointers in persistent state and
  * never mutates user photos, sidecars or export targets.
  *
+ * Stage-stream ABI
+ *   [serializeStages] writes little-endian: `u32 count`, then per stage a
+ *   20-byte header {u32 kind, f32 a, f32 b, u32 lut_len, u32 lut_size} followed
+ *   by `lut_len` bytes. The native parser in aurora_jni.cpp reads exactly this.
+ *   Earlier revisions used `java.io.DataOutputStream` (big-endian) against a
+ *   16-byte-stride parser; both sides are now aligned and [AuroraStageWire]
+ *   carries the constants. [AuroraPortraitSession.probeStageStream] round-trips
+ *   a stream through the native parser so a mismatch is caught before a frame
+ *   is processed.
+ *
  * Evidence level: DESIGNED. GPU/NPU execution is a caller-supplied fact;
  * this bridge only transports bytes and system signals.
  */
@@ -128,6 +138,32 @@ class AuroraPortraitSession(
     }
 
     /**
+     * Run the native Vulkan compute-pipeline self-test and return the raw
+     * receipt array.
+     *
+     * `spirv` is the compiled fused-pixel module for this device's architecture
+     * (`pixel_fusion_adreno.spv` for a 64-wide Adreno, `pixel_fusion_mali.spv`
+     * otherwise); `localSizeX` must equal that module's `localSizeX`. The
+     * receipt is evidence of the *object flow* (shader module, pipeline layout,
+     * pipeline, descriptor set, command buffer, submit, fence) and nothing more:
+     * the Rust side still has to verify it, and the self-test dispatches over a
+     * single invocation.
+     */
+    fun vulkanSelfTest(spirv: ByteArray, localSizeX: Int): LongArray {
+        checkOpen()
+        require(spirv.isNotEmpty() && spirv.size % 4 == 0) {
+            "SPIR-V module must be a non-empty multiple of 4 bytes"
+        }
+        require(localSizeX > 0) { "localSizeX must be positive" }
+        val out = LongArray(AuroraVulkanReceipt.SLOTS)
+        checkCode(nativeVulkanSelfTest(spirv, localSizeX, out))
+        return out
+    }
+
+    /** `VkPhysicalDeviceProperties.deviceName`, or "" when no device enumerates. */
+    fun vulkanDeviceName(): String = nativeVulkanDeviceName()
+
+    /**
      * Process a caller-owned RGBA8 frame. `strict` selects the per-call mode;
      * null uses the session mode. Returns a receipt, never a native pointer.
      */
@@ -140,7 +176,7 @@ class AuroraPortraitSession(
         token: AuroraCancelToken? = null,
     ): AuroraReceipt {
         checkOpen()
-        require(width > 0 && height > 0 && stages.isNotEmpty() && stages.size <= 64)
+        require(width > 0 && height > 0 && stages.isNotEmpty() && stages.size <= AuroraStageWire.MAX_STAGES)
         require(src.size == width * height * 4) { "source must be RGBA8" }
         val dst = ByteArray(src.size)
         val packed = serializeStages(stages)
@@ -154,6 +190,37 @@ class AuroraPortraitSession(
         )
         checkCode(code)
         return receipt()
+    }
+
+    /**
+     * Round-trips [stages] through the native parser without running pixels.
+     *
+     * Returns the header the native side decoded for every stage, so a caller
+     * (or the smoke test) can prove the Kotlin writer and the C++ parser agree
+     * on the byte order and the 20-byte record before any frame is processed.
+     * Throws [AuroraFfiException] when the native parser rejects the stream.
+     */
+    fun probeStageStream(stages: List<AuroraStage>): List<AuroraDecodedStage> {
+        checkOpen()
+        require(stages.isNotEmpty()) { "at least one stage is required" }
+        val packed = serializeStages(stages)
+        val out = LongArray(AuroraStageWire.PREAMBLE_BYTES + stages.size * 4)
+        checkCode(nativeStageStreamProbe(packed, out))
+        require(out[0].toInt() == AuroraStatus.OK) { "native stage probe returned ${out[0]}" }
+        require(out[3].toInt() == AuroraStageWire.HEADER_BYTES) {
+            "native parser header is ${out[3]} bytes, Kotlin writes ${AuroraStageWire.HEADER_BYTES}"
+        }
+        val count = out[1].toInt()
+        require(count == stages.size) { "native parsed $count of ${stages.size} stages" }
+        return (0 until count).map { index ->
+            val base = 4 + index * 4
+            AuroraDecodedStage(
+                kind = out[base].toInt(),
+                a = Float.fromBits(out[base + 1].toInt()),
+                lutLen = out[base + 2].toInt(),
+                lutSize = out[base + 3].toInt(),
+            )
+        }
     }
 
     fun receipt(): AuroraReceipt {
@@ -240,27 +307,80 @@ class AuroraPortraitSession(
         @JvmStatic external fun nativeAdpfUpdate(handle: Long, status: Int, headroom: Float)
         @JvmStatic external fun nativeAdpfDestroy(handle: Long)
 
+        @JvmStatic external fun nativeStageStreamProbe(packed: ByteArray, out: LongArray): Int
+        @JvmStatic external fun nativeVulkanSelfTest(spirv: ByteArray?, localSizeX: Int, out: LongArray): Int
+        @JvmStatic external fun nativeVulkanDeviceName(): String
+
         fun checkCode(code: Int) {
             if (code != AuroraStatus.OK) throw AuroraFfiException(code)
         }
 
-        /** Little-endian stage stream; must match aurora_jni.c exactly. */
+        /**
+         * Little-endian stage stream; must match `load_stage_stream` in
+         * aurora_jni.cpp byte for byte.
+         *
+         *   u32 stage_count
+         *   per stage: u32 kind, f32 a, f32 b, u32 lut_len, u32 lut_size,
+         *              then lut_len bytes
+         *
+         * The record header is 20 bytes. `java.io.DataOutputStream` writes
+         * big-endian, which the native parser would misread, so the buffer is
+         * built with an explicit [ByteOrder.LITTLE_ENDIAN] [ByteBuffer].
+         */
         fun serializeStages(stages: List<AuroraStage>): ByteArray {
-            val out = java.io.ByteArrayOutputStream()
-            val writer = java.io.DataOutputStream(out)
-            writer.writeInt(stages.size)
-            for (stage in stages) {
-                writer.writeInt(stage.kind)
-                writer.writeFloat(stage.a)
-                writer.writeFloat(stage.b)
-                writer.writeInt(stage.lut?.size ?: 0)
-                writer.writeInt(stage.lutSize)
-                stage.lut?.let { writer.write(it) }
+            require(stages.isNotEmpty()) { "at least one stage is required" }
+            require(stages.size <= AuroraStageWire.MAX_STAGES) {
+                "stage count ${stages.size} exceeds ${AuroraStageWire.MAX_STAGES}"
             }
-            writer.flush()
-            return out.toByteArray()
+            var size = 4
+            for (stage in stages) {
+                val lut = stage.lut
+                // The native parser rejects a LUT payload that is not a
+                // multiple of 4 (it keeps the next 20-byte header aligned),
+                // so refuse it here with a Kotlin-side message instead.
+                require(lut == null || lut.size % 4 == 0) {
+                    "stage LUT byte count ${lut?.size} must be a multiple of 4"
+                }
+                size += AuroraStageWire.HEADER_BYTES + (lut?.size ?: 0)
+            }
+            val buffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+            buffer.putInt(stages.size)
+            for (stage in stages) {
+                val lut = stage.lut
+                buffer.putInt(stage.kind)
+                buffer.putFloat(stage.a)
+                buffer.putFloat(stage.b)
+                buffer.putInt(lut?.size ?: 0)
+                buffer.putInt(if (lut == null) 0 else stage.lutSize)
+                lut?.let { buffer.put(it) }
+            }
+            check(buffer.position() == size) {
+                "stage stream wrote ${buffer.position()} of $size bytes"
+            }
+            return buffer.array()
         }
     }
+}
+
+/**
+ * Wire format shared by [AuroraPortraitSession.serializeStages] and the native
+ * parser. Kept as constants so the smoke test can assert the ABI instead of
+ * hard-coding 20 and 4.
+ */
+internal object AuroraStageWire {
+    /** u32 stage_count. */
+    const val PREAMBLE_BYTES = 4
+
+    /** kind, a, b, lut_len, lut_size. */
+    const val HEADER_BYTES = 20
+    const val LUT_LEN_OFFSET = 12
+    const val LUT_SIZE_OFFSET = 16
+
+    /** Must equal AURORA_MAX_STAGES in native/include/aurora_portrait_ffi.h. */
+    const val MAX_STAGES = 64
+
+    const val STAGE_LUT1D = 5
+    const val STAGE_LUT3D = 6
 }
 
 /** Mirror of the C `AuroraPixelStage`. `lut` is copied into the native call. */
@@ -279,13 +399,89 @@ data class AuroraStage(
         fun saturation(amount: Float) = AuroraStage(4, a = amount)
         fun lut1D(table: ByteArray): AuroraStage {
             require(table.size == 768)
-            return AuroraStage(5, lut = table.copyOf())
+            return AuroraStage(AuroraStageWire.STAGE_LUT1D, lut = table.copyOf())
         }
         fun lut3D(size: Int, table: FloatArray): AuroraStage {
             require(size >= 2 && table.size == size * size * size * 3)
             val byteBuffer = ByteBuffer.allocate(table.size * 4).order(ByteOrder.LITTLE_ENDIAN)
             table.forEach { byteBuffer.putFloat(it) }
-            return AuroraStage(6, lut = byteBuffer.array(), lutSize = size)
+            return AuroraStage(AuroraStageWire.STAGE_LUT3D, lut = byteBuffer.array(), lutSize = size)
         }
     }
+}
+
+/** One stage header as the native parser decoded it ([AuroraPortraitSession.probeStageStream]). */
+data class AuroraDecodedStage(
+    val kind: Int,
+    val a: Float,
+    val lutLen: Int,
+    val lutSize: Int,
+) {
+    companion object {
+        /** Header size the native parser reports; the bridge writes the same. */
+        const val HEADER_BYTES = 20
+    }
+}
+
+/**
+ * Wire ABI of `nativeVulkanSelfTest`, mirroring `VULKAN_NATIVE_*` in
+ * crates/portrait/src/android_qnn_vulkan.rs. Slot indices are exposed so a
+ * caller can read the receipt without re-deriving offsets.
+ */
+object AuroraVulkanReceipt {
+    const val ABI = 1L
+    const val SLOTS = 14
+
+    const val SLOT_ABI = 0
+    const val SLOT_STATUS = 1
+    const val SLOT_STAGE = 2
+    const val SLOT_VK_RESULT = 3
+    const val SLOT_ARCHITECTURE = 4
+    const val SLOT_SUBGROUP_SIZE = 5
+    const val SLOT_MAX_WORKGROUP = 6
+    const val SLOT_MAX_SHARED_MEM = 7
+    const val SLOT_DISPATCH_COUNT = 8
+    const val SLOT_SUBMIT_OK = 9
+    const val SLOT_FENCE_SIGNALED = 10
+    const val SLOT_HW_ACQUIRES = 11
+    const val SLOT_HW_RELEASES = 12
+    const val SLOT_FLAGS = 13
+
+    const val FLAG_SHADER_MODULE = 1L shl 0
+    const val FLAG_PIPELINE_LAYOUT = 1L shl 1
+    const val FLAG_PIPELINE = 1L shl 2
+    const val FLAG_DESCRIPTOR_POOL = 1L shl 3
+    const val FLAG_DESCRIPTOR_SET = 1L shl 4
+    const val FLAG_COMMAND_RECORDED = 1L shl 5
+    const val FLAG_SUBMITTED = 1L shl 6
+    const val FLAG_FENCE_WAITED = 1L shl 7
+    const val FLAG_READBACK = 1L shl 8
+
+    const val ARCH_ADRENO = 0L
+    const val ARCH_MALI = 1L
+    const val ARCH_IMMORTALIS = 2L
+    const val ARCH_XCLIPSE = 3L
+    const val ARCH_GENERIC = 4L
+
+    /** `VK_SUCCESS`. */
+    const val VK_SUCCESS = 0L
+    /** `VK_NOT_READY`, reported when the self-test could not start. */
+    const val VK_NOT_READY = 1L
+
+    /** Every flag the self-test must set before the receipt is a dispatch. */
+    const val REQUIRED_FLAGS = FLAG_SHADER_MODULE or FLAG_PIPELINE_LAYOUT or
+        FLAG_PIPELINE or FLAG_DESCRIPTOR_SET or FLAG_COMMAND_RECORDED
+
+    /** `true` when the receipt reports a completed object flow and a fence. */
+    fun isComplete(receipt: LongArray): Boolean =
+        receipt.size >= SLOTS &&
+            receipt[SLOT_ABI] == ABI &&
+            receipt[SLOT_STATUS] == 0L &&
+            receipt[SLOT_VK_RESULT] == VK_SUCCESS &&
+            // The object-flow flags the Rust receipt verifier requires; the
+            // pool/submit/fence flags are implied by the counters below.
+            (receipt[SLOT_FLAGS] and REQUIRED_FLAGS) == REQUIRED_FLAGS &&
+            receipt[SLOT_DISPATCH_COUNT] > 0 &&
+            receipt[SLOT_SUBMIT_OK] > 0 &&
+            receipt[SLOT_FENCE_SIGNALED] > 0
 }

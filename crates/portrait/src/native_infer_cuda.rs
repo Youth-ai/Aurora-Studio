@@ -28,23 +28,36 @@
 //! * [`CudaExecutionStats`] accounts the arena (one allocation per planned
 //!   slot, bytes saved by slot sharing) and every byte crossing the bus. Only
 //!   declared graph outputs are downloaded, so an execution performs exactly
-//!   `outputs.len()` device-to-host copies and no intermediate readback.
+//!   `outputs.len()` device-to-host copies and no intermediate readback; each
+//!   output is read straight out of its slot allocation at a known byte offset
+//!   rather than staged through a second device copy.
+//! * E03: the host-side fusion passes (`fold_conv_batchnorm`, `fold_constants`)
+//!   run before lowering, and [`FusionReport`] records what they removed. A
+//!   fused graph is only used when it still plans and keeps every output's
+//!   dtype; with `verify_fusion` the unfolded graph runs too and a result that
+//!   drifts beyond [`FUSION_VERIFY_TOLERANCE`] is replaced by the baseline.
+//! * E03: the device arena and the constants uploaded into it are cached per
+//!   graph shape ([`DeviceState`]), so a repeated execution of the same model
+//!   allocates nothing and copies only its runtime inputs.
 //!
 //! What is not claimed: group statistics use a parallel two-pass reduction
 //! instead of the CPU's Welford recurrence, so `GroupNorm` is compared with a
 //! tolerance (the end-to-end assertion is `max_abs < 1e-4`), not bit-exactly.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::autotune::{BackendTiming, ExecutionMode};
-use crate::cuda::{CudaError, Dispatch, Nvidia};
+use crate::cuda::{CudaError, DeviceBuffer, Dispatch, Nvidia};
 use crate::device::Backend;
 use crate::native_infer_graph::{
-    execute_graph, plan_memory, DType, Graph, GraphError, GraphResult, MemoryPlan, OpKind,
-    TensorBuffer, TensorShape,
+    execute_graph, fold_constants, fold_conv_batchnorm, max_abs_diff, plan_memory, DType, Graph,
+    GraphError, GraphResult, MemoryPlan, OpKind, TensorBuffer, TensorShape,
 };
 
 /// JIT image holding every operator kernel.
@@ -269,6 +282,9 @@ pub struct CudaGraphExecution {
     pub tensor_core: TensorCoreReport,
     /// Arena reuse and bus traffic (all zero for the CPU fallback).
     pub stats: CudaExecutionStats,
+    /// E03: what the host-side fusion passes did, and whether their result was
+    /// verified against the unfolded graph.
+    pub fusion: FusionReport,
 }
 
 /// True for the checked-in placeholder, i.e. before `nvcc` produced the module.
@@ -289,6 +305,25 @@ pub fn open_native_infer() -> Result<Nvidia, CudaError> {
 /// Whether a real graph execution can run on this host right now.
 pub fn device_available() -> bool {
     open_native_infer().is_ok()
+}
+
+/// Process-wide native-inference driver handle.
+///
+/// [`Nvidia`] is a cheap handle onto the shared context/module cache, so one
+/// copy is enough for the whole process. The E03 device-state cache borrows
+/// device allocations from this handle, which requires a `'static` lifetime; a
+/// failed open is never cached, so a host that gains a device later still sees
+/// the retry.
+fn native_infer_driver() -> Result<&'static Nvidia, CudaError> {
+    static DRIVER: OnceLock<Nvidia> = OnceLock::new();
+    if let Some(gpu) = DRIVER.get() {
+        return Ok(gpu);
+    }
+    let gpu = open_native_infer()?;
+    let _ = DRIVER.set(gpu);
+    DRIVER
+        .get()
+        .ok_or(CudaError::Unavailable("native_infer driver handle"))
 }
 
 // ---------------------------------------------------------------------------
@@ -481,13 +516,34 @@ pub struct NativeInferCudaConfig {
     /// Output elements below which a Tensor Core tile is not worth a candidate
     /// even on capable hardware (a 16x16 tile is 256 elements).
     pub tensor_core_min_elements: usize,
+    /// E03: apply the host-side fusion passes (constant folding and
+    /// `Conv2d -> BatchNorm` folding) before the graph is lowered. The folded
+    /// graph is only used when it provably produces the same declared outputs.
+    pub fuse_operators: bool,
+    /// E03: after fusing, run the unfolded graph too and refuse the fusion when
+    /// the FP32 outputs drift beyond [`FUSION_VERIFY_TOLERANCE`]. Costs one
+    /// extra execution, so it is off by default and on in the parity tests.
+    pub verify_fusion: bool,
+    /// E03: reuse the device arena and uploaded constants across executions of
+    /// the same graph. A cache hit skips every H2D copy.
+    pub reuse_device_state: bool,
 }
 
 impl NativeInferCudaConfig {
-    /// Tensor Core candidate requested, 256-element floor.
+    /// Tensor Core candidate requested, 256-element floor; the E03 passes stay
+    /// off so the default lowering is exactly the caller's graph.
+    ///
+    /// Fusion and device-state reuse change what the executor does, not just
+    /// which candidate it picks, so a caller opts into them explicitly (see
+    /// [`Self::with_fusion`] / [`Self::with_device_state_reuse`]). That keeps
+    /// the receipt's "one launch per node, one allocation per slot" contract
+    /// true for every caller that never asked for more.
     pub const DEFAULT: Self = Self {
         allow_tensor_core: true,
         tensor_core_min_elements: 256,
+        fuse_operators: false,
+        verify_fusion: false,
+        reuse_device_state: false,
     };
 
     /// No Tensor Core candidate at all; the fp32 SIMT lowering always.
@@ -495,6 +551,9 @@ impl NativeInferCudaConfig {
         Self {
             allow_tensor_core: false,
             tensor_core_min_elements: usize::MAX,
+            fuse_operators: false,
+            verify_fusion: false,
+            reuse_device_state: false,
         }
     }
 
@@ -502,6 +561,40 @@ impl NativeInferCudaConfig {
     pub const fn with_tensor_core(mut self, allow: bool) -> Self {
         self.allow_tensor_core = allow;
         self
+    }
+
+    /// Same config with host-side fusion on or off.
+    pub const fn with_fusion(mut self, fuse: bool) -> Self {
+        self.fuse_operators = fuse;
+        self
+    }
+
+    /// Same config with the fusion parity gate on or off.
+    pub const fn with_fusion_verification(mut self, verify: bool) -> Self {
+        self.verify_fusion = verify;
+        self
+    }
+
+    /// Same config with the device-state cache on or off.
+    pub const fn with_device_state_reuse(mut self, reuse: bool) -> Self {
+        self.reuse_device_state = reuse;
+        self
+    }
+
+    /// The E03 preview preset: host-side fusion, its parity gate, and the
+    /// device-state cache all on.
+    ///
+    /// The parity gate costs one extra unfolded execution, so this is the
+    /// "prove it, then keep the arena" configuration for a repeated preview of
+    /// the same model rather than the default.
+    pub const fn preview_fused() -> Self {
+        Self {
+            allow_tensor_core: true,
+            tensor_core_min_elements: 256,
+            fuse_operators: true,
+            verify_fusion: true,
+            reuse_device_state: true,
+        }
     }
 }
 
@@ -511,8 +604,119 @@ impl Default for NativeInferCudaConfig {
     }
 }
 
+/// Largest absolute difference a tensor-core lowering may show against the
+/// FP32 SIMT reference before it is refused.
+///
+/// E03 keeps this gate explicit: enabling a Tensor Core candidate never by
+/// itself makes an execution *report* `tensor-core`. The lowering must first
+/// be measured against the FP32 path and land within this tolerance.
+pub const TENSOR_CORE_FP32_TOLERANCE: f32 = 1e-4;
+
+/// Outcome of the FP32 numeric-parity gate for a Tensor Core candidate.
+///
+/// The gate exists so a candidate can never be advertised as "running tensor
+/// cores" merely because the hardware could: the numbers have to have been
+/// compared with the FP32 lowering first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fp32ParityGate {
+    /// No tensor-core kernel exists in the image, so nothing ran on Tensor
+    /// Cores and there is nothing to compare.
+    NotRequired,
+    /// A candidate exists but no FP32 comparison has been recorded for it.
+    /// Treated as *not* usable — an unmeasured candidate is not evidence.
+    Pending,
+    /// Measured against the FP32 reference and within tolerance.
+    Passed { max_abs: f32 },
+    /// Measured against the FP32 reference and outside tolerance.
+    Failed { max_abs: f32 },
+}
+
+impl Fp32ParityGate {
+    /// True only when the gate actually measured a passing result.
+    pub const fn permits(self) -> bool {
+        matches!(self, Self::Passed { .. })
+    }
+
+    /// Stable one-line explanation for a receipt.
+    pub const fn note(self) -> &'static str {
+        match self {
+            Self::NotRequired => "no tensor-core kernel in the image: nothing to verify",
+            Self::Pending => "tensor-core candidate not yet compared with the FP32 lowering",
+            Self::Passed { .. } => "tensor-core output matches the FP32 lowering",
+            Self::Failed { .. } => "tensor-core output drifted from the FP32 lowering",
+        }
+    }
+
+    /// Measures `candidate` against `reference`, element for element.
+    ///
+    /// Integer outputs must match byte for byte; floats are compared by maximum
+    /// absolute difference, and a NaN in only one side fails the gate.
+    pub fn measure(reference: &[TensorBuffer], candidate: &[TensorBuffer]) -> Self {
+        if reference.len() != candidate.len() {
+            return Self::Failed {
+                max_abs: f32::INFINITY,
+            };
+        }
+        let mut worst = 0.0f32;
+        for (want, got) in reference.iter().zip(candidate) {
+            if want.dtype != got.dtype || want.shape != got.shape {
+                return Self::Failed {
+                    max_abs: f32::INFINITY,
+                };
+            }
+            // Integers carry no tolerance: the candidate must reproduce the
+            // reference payload byte for byte. `Int8` is included explicitly
+            // because it is the `QuantizeLinear` output dtype, and
+            // `DType::is_integer` names only the signed 32/64-bit types.
+            // Compare the contents of the two slices (not their lengths), so a
+            // candidate that rewrote an integer output can never be graded as
+            // parity-passed.
+            if want.dtype.is_integer() || want.dtype == DType::Int8 {
+                if want.bytes.as_slice() != got.bytes.as_slice() {
+                    return Self::Failed {
+                        max_abs: f32::INFINITY,
+                    };
+                }
+                continue;
+            }
+            let (Ok(want_values), Ok(got_values)) = (want.f32_values(), got.f32_values()) else {
+                return Self::Failed {
+                    max_abs: f32::INFINITY,
+                };
+            };
+            if want_values.len() != got_values.len() {
+                return Self::Failed {
+                    max_abs: f32::INFINITY,
+                };
+            }
+            for (a, b) in want_values.into_iter().zip(got_values) {
+                if a.is_nan() != b.is_nan() {
+                    return Self::Failed {
+                        max_abs: f32::INFINITY,
+                    };
+                }
+                if a.is_nan() {
+                    continue;
+                }
+                worst = worst.max((a - b).abs());
+            }
+        }
+        if worst.is_finite() && worst <= TENSOR_CORE_FP32_TOLERANCE {
+            Self::Passed { max_abs: worst }
+        } else {
+            Self::Failed { max_abs: worst }
+        }
+    }
+}
+
 /// Whether a Tensor Core candidate was enabled for one execution, and why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// A receipt is produced only by [`tensor_core_report`] (and
+/// [`Self::no_device`] for a host without a device). The three fields that feed
+/// [`Self::uses_tensor_core`] are private and have no public setter, so a
+/// caller outside this module cannot turn an unmeasured execution into a
+/// passing receipt; parity is recorded by [`Fp32ParityGate::measure`].
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TensorCoreReport {
     /// SM version read from the device (`None` when it could not be read, or
     /// when this execution never opened a device).
@@ -522,9 +726,9 @@ pub struct TensorCoreReport {
     /// The config asked for the candidate.
     pub requested: bool,
     /// The gate let the candidate through for this device and this graph.
-    pub candidate_enabled: bool,
+    candidate_enabled: bool,
     /// Whether the loaded image contains a tensor-core kernel at all.
-    pub image_has_tensor_core_kernel: bool,
+    image_has_tensor_core_kernel: bool,
     /// Output elements of the largest `MatMul` in the graph; `0` when the graph
     /// has none or was never scanned (CPU fallback).
     pub largest_matmul_elements: usize,
@@ -532,14 +736,38 @@ pub struct TensorCoreReport {
     pub reason: &'static str,
     /// What the loaded image can actually run.
     pub image_note: &'static str,
+    /// E03: the FP32 numeric-parity gate a candidate must pass before the
+    /// receipt may claim the `tensor-core` lowering.
+    fp32_parity: Fp32ParityGate,
 }
 
 impl TensorCoreReport {
-    /// True only when the gate opened *and* the image can use it. Today the
-    /// bundled image has no tensor-core kernel, so this is always `false` and
-    /// the lowering field below says `fp32-simt`.
+    /// The gate let the candidate through for this device and this graph.
+    pub const fn candidate_enabled(&self) -> bool {
+        self.candidate_enabled
+    }
+
+    /// Whether the loaded image contains a tensor-core kernel at all.
+    pub const fn image_has_tensor_core_kernel(&self) -> bool {
+        self.image_has_tensor_core_kernel
+    }
+
+    /// The FP32 numeric-parity result recorded for the candidate.
+    pub const fn fp32_parity(&self) -> Fp32ParityGate {
+        self.fp32_parity
+    }
+
+    /// True only when the gate opened, the image can use it, *and* the FP32
+    /// numeric-parity gate measured a passing result.
+    ///
+    /// Today the bundled image has no tensor-core kernel, so this is always
+    /// `false` and [`Self::lowering`] says `fp32-simt`. The parity term is what
+    /// keeps that honest if the image is ever rebuilt with a `wmma`/`mma`
+    /// kernel: enabling the candidate would still not be enough to claim it.
     pub fn uses_tensor_core(&self) -> bool {
-        self.candidate_enabled && self.image_has_tensor_core_kernel
+        self.candidate_enabled
+            && self.image_has_tensor_core_kernel
+            && self.fp32_parity.permits()
     }
 
     /// The lowering that actually ran: `tensor-core` or `fp32-simt`.
@@ -553,15 +781,17 @@ impl TensorCoreReport {
 
     /// Report for an execution that never opened a device.
     pub fn no_device(config: &NativeInferCudaConfig) -> Self {
+        let image_has_kernel = image_has_tensor_core_kernel(NATIVE_INFER_PTX);
         Self {
             sm: None,
             capability: TensorCoreCapability::Unknown,
             requested: config.allow_tensor_core,
             candidate_enabled: false,
-            image_has_tensor_core_kernel: image_has_tensor_core_kernel(NATIVE_INFER_PTX),
+            image_has_tensor_core_kernel: image_has_kernel,
             largest_matmul_elements: 0,
             reason: TC_REASON_NO_DEVICE,
             image_note: tensor_core_image_note(),
+            fp32_parity: Fp32ParityGate::NotRequired,
         }
     }
 }
@@ -593,15 +823,24 @@ pub fn tensor_core_report(
     } else {
         (true, capability.reason())
     };
+    let image_has_kernel = image_has_tensor_core_kernel(NATIVE_INFER_PTX);
     TensorCoreReport {
         sm,
         capability,
         requested: config.allow_tensor_core,
         candidate_enabled,
-        image_has_tensor_core_kernel: image_has_tensor_core_kernel(NATIVE_INFER_PTX),
+        image_has_tensor_core_kernel: image_has_kernel,
         largest_matmul_elements,
         reason,
         image_note: tensor_core_image_note(),
+        // E03: a candidate is never "in use" until its FP32 parity was measured.
+        // With no tensor-core kernel in the image there is nothing to measure;
+        // with one, the gate starts closed until a comparison is recorded.
+        fp32_parity: if image_has_kernel {
+            Fp32ParityGate::Pending
+        } else {
+            Fp32ParityGate::NotRequired
+        },
     }
 }
 
@@ -630,8 +869,87 @@ pub struct CudaExecutionStats {
     pub device_to_host_copies: usize,
     /// Operator kernels launched (the byte-copy kernel is not counted).
     pub kernel_launch_count: usize,
-    /// Byte-copy kernels launched (staging H2D fills and D2H output copies).
+    /// Byte-copy kernels launched: one host-to-device fill per uploaded
+    /// constant or runtime input. Declared outputs are read straight out of
+    /// their slot, so no output is staged through a copy any more.
     pub device_copy_count: usize,
+    /// E03: arena slot allocations this execution made. Zero on a device-state
+    /// cache hit.
+    pub device_allocations: usize,
+    /// E03: `(Conv2d, BatchNorm)` pairs the host fold pass fused away.
+    pub fused_conv_batchnorm_pairs: usize,
+    /// E03: nodes the constant fold pass replaced with constants.
+    pub folded_constant_nodes: usize,
+    /// E03: the device-state cache served this execution (arena + constants
+    /// resident, no re-upload).
+    pub device_state_reused: bool,
+}
+
+impl CudaExecutionStats {
+    /// True when the fusion passes changed the graph this execution lowered.
+    pub fn fused_anything(&self) -> bool {
+        self.fused_conv_batchnorm_pairs > 0 || self.folded_constant_nodes > 0
+    }
+}
+
+/// Largest absolute output difference a fused graph may show against the
+/// unfolded one before the fusion is refused.
+///
+/// The fold passes rewrite `Conv2d -> BatchNorm` algebraically in FP32, so the
+/// two graphs agree to rounding; a difference above this is a bug in the fold,
+/// not kernel noise, and the unfolded graph is used instead.
+pub const FUSION_VERIFY_TOLERANCE: f32 = 1e-4;
+
+/// What the host-side fusion passes did to the graph this execution lowered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FusionReport {
+    /// The graph handed to the executor was rewritten.
+    pub applied: bool,
+    /// `(Conv2d, BatchNorm)` pairs folded into the conv weight/bias.
+    pub fused_conv_batchnorm_pairs: usize,
+    /// Nodes whose operands were all constants and were replaced by one.
+    pub folded_constant_nodes: usize,
+    /// Nodes in the lowered graph, and in the graph as the caller built it.
+    pub lowered_nodes: usize,
+    pub original_nodes: usize,
+    /// The FP32 parity gate ran.
+    pub verified: bool,
+    /// Largest output difference measured by the gate, when it ran.
+    pub verify_max_abs: Option<f32>,
+    /// Why the fused graph was discarded, if it was.
+    pub refused_reason: Option<&'static str>,
+}
+
+impl FusionReport {
+    /// Nodes the passes removed from the graph.
+    pub fn removed_nodes(&self) -> usize {
+        self.original_nodes.saturating_sub(self.lowered_nodes)
+    }
+
+    /// True when the lowered graph is the fused one and the gate accepted it.
+    pub fn fusion_in_effect(&self) -> bool {
+        self.applied && self.refused_reason.is_none()
+    }
+
+    /// One line for a receipt or a benchmark table.
+    pub fn summary(&self) -> String {
+        match self.refused_reason {
+            Some(reason) => format!(
+                "fusion refused ({reason}); lowered {} of {} nodes",
+                self.lowered_nodes, self.original_nodes
+            ),
+            None if self.applied => format!(
+                "fusion applied: {} conv+bn pair(s), {} constant node(s), {} -> {} nodes, verify={}",
+                self.fused_conv_batchnorm_pairs,
+                self.folded_constant_nodes,
+                self.original_nodes,
+                self.lowered_nodes,
+                self.verify_max_abs
+                    .map_or_else(|| "off".to_string(), |max| format!("{max:.3e}")),
+            ),
+            None => format!("fusion off; {} nodes", self.original_nodes),
+        }
+    }
 }
 
 /// Arena reuse implied by a plan, given each tensor's byte length.
@@ -653,6 +971,23 @@ pub fn arena_reuse_bytes(plan: &MemoryPlan, bytes_of: impl Fn(usize) -> usize) -
         .zip(&capacity)
         .map(|(demand, capacity)| demand.saturating_sub(*capacity))
         .sum()
+}
+
+/// Slots the plan gives to exactly one tensor.
+///
+/// Only these can keep a constant resident across executions: a slot shared by
+/// tensors with disjoint live ranges is overwritten by the later tenant, so
+/// whatever an earlier tenant left there is gone by the next execution.
+pub fn exclusive_slot_indices(plan: &MemoryPlan) -> HashSet<usize> {
+    let mut tenants: HashMap<usize, usize> = HashMap::new();
+    for lifetime in &plan.lifetimes {
+        *tenants.entry(lifetime.slot).or_insert(0) += 1;
+    }
+    tenants
+        .into_iter()
+        .filter(|(_, count)| *count == 1)
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -756,20 +1091,60 @@ pub fn execute_graph_cuda(
 
 /// [`execute_graph_cuda`] with explicit tunables.
 ///
-/// The config only changes *candidate selection* (today: whether a Tensor Core
-/// matmul candidate may be considered). It never changes the arithmetic the
-/// reference is compared against, and it cannot turn a refusal into a silent
-/// CPU success: [`ExecutionMode::Strict`] semantics are identical.
+/// The config changes *candidate selection* and *host-side preparation* (Tensor
+/// Core candidate, operator fusion, device-state reuse). It never changes the
+/// arithmetic the reference is compared against: a fused graph is only used
+/// when its FP32 outputs match the unfolded graph, and it cannot turn a refusal
+/// into a silent CPU success — [`ExecutionMode::Strict`] semantics are
+/// identical.
 pub fn execute_graph_cuda_with(
     graph: &Graph,
     runtime_inputs: &HashMap<usize, TensorBuffer>,
     mode: ExecutionMode,
     config: &NativeInferCudaConfig,
 ) -> Result<CudaGraphExecution, CudaGraphError> {
-    let plan = plan_for_execution(graph, runtime_inputs)?;
     let started = Instant::now();
-    match run_on_device(graph, runtime_inputs, &plan, config) {
+    // E03: the fusion passes run on the host, before any device work. A fused
+    // graph that fails planning is discarded here rather than downstream.
+    let (fused_graph, fusion) = prepare_graph(graph, runtime_inputs, config);
+    let lowered = fused_graph.as_ref().unwrap_or(graph);
+    let plan = plan_for_execution(lowered, runtime_inputs)?;
+    match run_on_device(lowered, runtime_inputs, &plan, config, fusion) {
         Ok(mut execution) => {
+            // E03 parity gate: when asked, the unfolded graph runs too and a
+            // fused result that drifts is replaced by the baseline, never
+            // silently shipped.
+            if config.verify_fusion && execution.fusion.applied {
+                let baseline_plan = plan_for_execution(graph, runtime_inputs)?;
+                let plain_config = config.with_fusion(false).with_fusion_verification(false);
+                let baseline = run_on_device(
+                    graph,
+                    runtime_inputs,
+                    &baseline_plan,
+                    &plain_config,
+                    FusionReport {
+                        original_nodes: graph.nodes.len(),
+                        lowered_nodes: graph.nodes.len(),
+                        ..FusionReport::default()
+                    },
+                )?;
+                match fusion_parity(&execution, &baseline) {
+                    Ok(max_abs) => {
+                        execution.fusion.verified = true;
+                        execution.fusion.verify_max_abs = Some(max_abs);
+                    }
+                    Err(max_abs) => {
+                        let mut refused = baseline;
+                        refused.fusion.verified = true;
+                        refused.fusion.verify_max_abs = Some(max_abs);
+                        refused.fusion.refused_reason = Some(
+                            "fused outputs drifted from the unfolded graph beyond FUSION_VERIFY_TOLERANCE",
+                        );
+                        refused.timing.wall_ns = elapsed_ns(started);
+                        return Ok(refused);
+                    }
+                }
+            }
             execution.timing.wall_ns = elapsed_ns(started);
             Ok(execution)
         }
@@ -780,7 +1155,9 @@ pub fn execute_graph_cuda_with(
             Ok(CudaGraphExecution {
                 backend: Backend::Cpu,
                 outputs: reference.outputs,
-                plan,
+                // The receipt must describe the graph the fallback actually
+                // ran, which is the caller's, not the fused one.
+                plan: plan_for_execution(graph, runtime_inputs)?,
                 dispatches: Vec::new(),
                 timing: BackendTiming {
                     wall_ns: elapsed_ns(started),
@@ -790,10 +1167,109 @@ pub fn execute_graph_cuda_with(
                 config: *config,
                 tensor_core: TensorCoreReport::no_device(config),
                 stats: CudaExecutionStats::default(),
+                fusion: FusionReport {
+                    original_nodes: graph.nodes.len(),
+                    lowered_nodes: graph.nodes.len(),
+                    ..FusionReport::default()
+                },
             })
         }
         Err(error) => Err(error),
     }
+}
+
+/// Compares the declared outputs of a fused execution against the baseline.
+///
+/// Returns the largest absolute difference when the two agree within
+/// [`FUSION_VERIFY_TOLERANCE`], or that difference when they do not.
+fn fusion_parity(
+    fused: &CudaGraphExecution,
+    baseline: &CudaGraphExecution,
+) -> Result<f32, f32> {
+    if fused.outputs.len() != baseline.outputs.len() {
+        return Err(f32::INFINITY);
+    }
+    let mut worst = 0.0f32;
+    for (got, want) in fused.outputs.iter().zip(&baseline.outputs) {
+        if got.dtype != want.dtype || got.shape != want.shape {
+            return Err(f32::INFINITY);
+        }
+        if got.dtype.is_integer() {
+            if got.bytes != want.bytes {
+                return Err(f32::INFINITY);
+            }
+            continue;
+        }
+        match max_abs_diff(got, want) {
+            Ok(diff) => worst = worst.max(diff),
+            Err(_) => return Err(f32::INFINITY),
+        }
+    }
+    if worst <= FUSION_VERIFY_TOLERANCE {
+        Ok(worst)
+    } else {
+        Err(worst)
+    }
+}
+
+/// Runs the host-side fusion passes and returns the graph to lower.
+///
+/// `None` means "lower the caller's graph unchanged" — the common case, and
+/// the one that must not pay for a clone. The passes are structural
+/// (`fold_conv_batchnorm`, `fold_constants`), so they never read a runtime
+/// input's value. A fused graph is only returned when it still plans, still
+/// declares the same number of outputs, and every declared output is still
+/// written by a node; anything else keeps the caller's graph untouched.
+fn prepare_graph(
+    graph: &Graph,
+    runtime_inputs: &HashMap<usize, TensorBuffer>,
+    config: &NativeInferCudaConfig,
+) -> (Option<Graph>, FusionReport) {
+    let mut report = FusionReport {
+        original_nodes: graph.nodes.len(),
+        lowered_nodes: graph.nodes.len(),
+        ..FusionReport::default()
+    };
+    if !config.fuse_operators {
+        return (None, report);
+    }
+    let mut fused = graph.clone();
+    let pairs = fold_conv_batchnorm(&mut fused)
+        .map(|fold| fold.fused_pairs())
+        .unwrap_or(0);
+    let folded = fold_constants(&mut fused)
+        .map(|fold| fold.folded_nodes.len())
+        .unwrap_or(0);
+    if pairs == 0 && folded == 0 {
+        return (None, report);
+    }
+    // The fused graph must still be executable as-is. A fold that turned a
+    // declared output into a constant (there is no node left to write its
+    // slot), produced an output of a foreign dtype, or made the planner reject
+    // the graph, is a difference the caller did not ask for; the caller's graph
+    // is the honest answer.
+    let output_became_constant = fused.outputs.iter().any(|&id| {
+        fused.constants.contains_key(&id) && !graph.constants.contains_key(&id)
+    });
+    let foreign_output_dtype = fused.outputs.iter().any(|&id| {
+        fused
+            .constants
+            .get(&id)
+            .is_some_and(|tensor| !matches!(tensor.dtype, DType::Fp32 | DType::Int8))
+    });
+    if output_became_constant
+        || foreign_output_dtype
+        || fused.outputs.len() != graph.outputs.len()
+        || plan_for_execution(&fused, runtime_inputs).is_err()
+    {
+        report.refused_reason = Some("fused graph does not lower identically");
+        return (None, report);
+    }
+    report.applied = true;
+    report.fused_conv_batchnorm_pairs = pairs;
+    report.folded_constant_nodes = folded;
+    report.lowered_nodes = fused.nodes.len();
+    (Some(fused), report)
 }
 
 fn run_on_device(
@@ -801,8 +1277,11 @@ fn run_on_device(
     runtime_inputs: &HashMap<usize, TensorBuffer>,
     plan: &MemoryPlan,
     config: &NativeInferCudaConfig,
+    mut fusion: FusionReport,
 ) -> Result<CudaGraphExecution, CudaGraphError> {
-    let gpu = open_native_infer()?;
+    // E03: the `'static` handle is what lets the device-state cache own device
+    // allocations across executions.
+    let gpu = native_infer_driver()?;
     let order = graph.topo_order()?;
     let extra_shapes: HashMap<usize, TensorShape> = runtime_inputs
         .iter()
@@ -859,7 +1338,7 @@ fn run_on_device(
     // driver layer already carries, so the gate costs no driver call and adds
     // no launch to `kernel_launch_count`.
     let tensor_core = tensor_core_report(
-        probe_sm_version(&gpu),
+        probe_sm_version(gpu),
         config,
         largest_matmul_elements,
     );
@@ -895,17 +1374,18 @@ fn run_on_device(
     let max_bytes = max_bytes.max(4).min(i32::MAX as usize);
 
     // One device allocation per planned slot: tensors whose live ranges do not
-    // overlap share it, which is exactly what `plan_memory` decided.
-    let mut slot_buffers = Vec::with_capacity(capacity.len());
-    for bytes in &capacity {
-        slot_buffers.push(gpu.alloc_buffer((*bytes).max(4))?);
-    }
-    let handles: Vec<u64> = slot_buffers
-        .iter()
-        .map(|buffer| buffer.handle())
-        .collect();
-    let staging = gpu.alloc_buffer(max_bytes)?;
-    let staging_handle = staging.handle();
+    // overlap share it, which is exactly what `plan_memory` decided. E03: the
+    // slot arena is a reusable device-state cache entry keyed by graph shape,
+    // so a second execution of the same model allocates nothing.
+    let mut state = device_state(gpu, graph, runtime_inputs, &capacity, config)?;
+    let handles: Vec<u64> = state.slots().iter().map(|buffer| buffer.handle()).collect();
+    let slot_offsets: Vec<usize> = state.slot_offsets().to_vec();
+    let staging_handle = state.staging().handle();
+    let device_allocations = if state.reused {
+        0
+    } else {
+        capacity.len() + 1
+    };
 
     // Arena accounting. The arena is exactly one allocation per planned slot
     // plus the single staging buffer every transfer shares, and the planner's
@@ -918,7 +1398,23 @@ fn run_on_device(
 
     let mut dispatches: Vec<Dispatch> = Vec::with_capacity(order.len() + 1);
     let mut uploaded: HashSet<usize> = HashSet::new();
+    let mut h2d_copies: usize = 0;
     let mut h2d_bytes: u64 = 0;
+    // E03: a constant that already sits in its slot can skip its H2D copy, but
+    // only when that slot is *exclusive* to it. The planner shares a slot
+    // between tensors whose live ranges do not overlap, so any other tenant
+    // would have overwritten the bytes since they were uploaded.
+    let exclusive_slots: HashSet<usize> = exclusive_slot_indices(plan);
+    let resident: HashSet<usize> = state
+        .resident()
+        .iter()
+        .copied()
+        .filter(|tensor| {
+            slot_of
+                .get(tensor)
+                .is_some_and(|slot| exclusive_slots.contains(slot))
+        })
+        .collect();
 
     // Uploads happen on a tensor's first read, never all up front: a slot may
     // be shared by two constants whose live ranges do not overlap, and an
@@ -958,6 +1454,13 @@ fn run_on_device(
             let Some(tensor) = tensor else {
                 continue; // produced by an earlier node
             };
+            // A constant the device-state cache already holds needs no second
+            // copy; the runtime input check above guarantees only constants can
+            // be resident.
+            if resident.contains(&input) && !runtime_inputs.contains_key(&input) {
+                uploaded.insert(input);
+                continue;
+            }
             let slot = *slot_of.get(&input).ok_or_else(|| {
                 GraphError::TensorMismatch(format!("tensor {input} has no planned slot"))
             })?;
@@ -969,10 +1472,11 @@ fn run_on_device(
                 ))
                 .into());
             }
-            gpu.upload_buffer(&staging, &tensor.bytes)?;
-            let copied = device_copy(&gpu, handles[slot], staging_handle, tensor.bytes.len())?;
+            gpu.upload_buffer(state.staging(), &tensor.bytes)?;
+            let copied = device_copy(gpu, handles[slot], staging_handle, tensor.bytes.len())?;
             dispatches.push(copied);
             h2d_bytes += tensor.bytes.len() as u64;
+            h2d_copies += 1;
             uploaded.insert(input);
         }
 
@@ -1039,7 +1543,7 @@ fn run_on_device(
                 } else {
                     K_CONV2D
                 };
-                dispatches.push(launch(&gpu, kernel, os.numel(), &mut params)?);
+                dispatches.push(launch(gpu,kernel, os.numel(), &mut params)?);
             }
             OpKind::BatchNorm {
                 scale,
@@ -1071,7 +1575,7 @@ fn run_on_device(
                     &mut o_arg as *mut u64 as *mut c_void,
                     &mut u_arg as *mut NormUniforms as *mut c_void,
                 ];
-                dispatches.push(launch(&gpu, K_BATCHNORM, xs.numel(), &mut params)?);
+                dispatches.push(launch(gpu,K_BATCHNORM, xs.numel(), &mut params)?);
             }
             OpKind::GroupNorm {
                 groups,
@@ -1123,7 +1627,7 @@ fn run_on_device(
                     &mut o_arg as *mut u64 as *mut c_void,
                     &mut count as *mut i32 as *mut c_void,
                 ];
-                dispatches.push(launch(&gpu, kernel, xs.numel(), &mut params)?);
+                dispatches.push(launch(gpu,kernel, xs.numel(), &mut params)?);
             }
             OpKind::Add | OpKind::Mul => {
                 let as_ = shape_of(&shapes, node.inputs[0])?;
@@ -1158,7 +1662,7 @@ fn run_on_device(
                 } else {
                     K_MUL
                 };
-                dispatches.push(launch(&gpu, kernel, os.numel(), &mut params)?);
+                dispatches.push(launch(gpu,kernel, os.numel(), &mut params)?);
             }
             OpKind::ResizeBilinear {
                 scale_h,
@@ -1188,7 +1692,7 @@ fn run_on_device(
                     &mut o_arg as *mut u64 as *mut c_void,
                     &mut u_arg as *mut ResizeUniforms as *mut c_void,
                 ];
-                dispatches.push(launch(&gpu, K_RESIZE_BILINEAR, os.numel(), &mut params)?);
+                dispatches.push(launch(gpu,K_RESIZE_BILINEAR, os.numel(), &mut params)?);
             }
             OpKind::GridSample => {
                 let xs = shape_of(&shapes, node.inputs[0])?;
@@ -1211,7 +1715,7 @@ fn run_on_device(
                     &mut o_arg as *mut u64 as *mut c_void,
                     &mut u_arg as *mut GridSampleUniforms as *mut c_void,
                 ];
-                dispatches.push(launch(&gpu, K_GRID_SAMPLE, os.numel(), &mut params)?);
+                dispatches.push(launch(gpu,K_GRID_SAMPLE, os.numel(), &mut params)?);
             }
             OpKind::MatMul => {
                 let as_ = shape_of(&shapes, node.inputs[0])?;
@@ -1238,7 +1742,7 @@ fn run_on_device(
                     &mut o_arg as *mut u64 as *mut c_void,
                     &mut u_arg as *mut MatMulUniforms as *mut c_void,
                 ];
-                dispatches.push(launch(&gpu, K_MATMUL, os.numel(), &mut params)?);
+                dispatches.push(launch(gpu,K_MATMUL, os.numel(), &mut params)?);
             }
             OpKind::QuantizeLinear { scale, zero_point } => {
                 let xs = shape_of(&shapes, node.inputs[0])?;
@@ -1254,7 +1758,7 @@ fn run_on_device(
                     &mut zero_arg as *mut i32 as *mut c_void,
                     &mut count as *mut i32 as *mut c_void,
                 ];
-                dispatches.push(launch(&gpu, K_QUANTIZE, xs.numel(), &mut params)?);
+                dispatches.push(launch(gpu,K_QUANTIZE, xs.numel(), &mut params)?);
             }
             OpKind::DequantizeLinear { scale, zero_point } => {
                 let xs = shape_of(&shapes, node.inputs[0])?;
@@ -1270,7 +1774,7 @@ fn run_on_device(
                     &mut zero_arg as *mut i32 as *mut c_void,
                     &mut count as *mut i32 as *mut c_void,
                 ];
-                dispatches.push(launch(&gpu, K_DEQUANTIZE, xs.numel(), &mut params)?);
+                dispatches.push(launch(gpu,K_DEQUANTIZE, xs.numel(), &mut params)?);
             }
         }
     }
@@ -1290,42 +1794,72 @@ fn run_on_device(
             ))
             .into());
         }
-        let source = handle_for(&slot_of, &handles, id)?;
-        dispatches.push(device_copy(&gpu, staging_handle, source, bytes)?);
+        // E03: the output already sits at a known byte offset inside its slot
+        // allocation, so it is read straight out of that allocation instead of
+        // first copying it into the staging buffer (one fewer kernel and one
+        // fewer full-size device copy per declared output).
+        let slot = *slot_of.get(&id).ok_or_else(|| {
+            GraphError::TensorMismatch(format!("tensor {id} has no planned slot"))
+        })?;
+        let offset = slot_offsets[slot];
         let mut host = vec![0u8; bytes];
-        gpu.download_buffer(&staging, &mut host)?;
+        gpu.download_buffer_at(&state.slots()[slot], offset, &mut host)?;
         d2h_bytes += bytes as u64;
         outputs.push(TensorBuffer::from_bytes(dtype, shape, host)?);
     }
 
-    // Invariant: the only device-to-host copies are the declared outputs, and
-    // they all follow the last operator kernel. An intermediate readback would
-    // break both halves — the count and its position in the schedule.
+    // Invariant: no declared output is staged through a device copy any more —
+    // each is read straight out of its slot — so every copy in the schedule is
+    // a host-to-device fill, and none of them follows the last operator kernel.
     let kernel_launch_count = dispatches.iter().filter(|d| d.kernel != K_COPY).count();
     let device_copy_count = dispatches.len() - kernel_launch_count;
     debug_assert_eq!(
+        device_copy_count, h2d_copies,
+        "every device copy must be one host-to-device upload"
+    );
+    debug_assert!(
         dispatches
             .iter()
             .rposition(|d| d.kernel != K_COPY)
-            .map_or(graph.outputs.len(), |last| dispatches[last + 1..]
-                .iter()
-                .filter(|d| d.kernel == K_COPY)
-                .count()),
-        graph.outputs.len(),
-        "device-to-host copies must be exactly the declared outputs"
+            .is_none_or(|last| dispatches[last + 1..].iter().all(|d| d.kernel != K_COPY)),
+        "no copy may follow the last operator kernel"
     );
 
+    // A constant is resident once this execution uploaded it, so the next
+    // execution of the same graph can skip it. Only exclusive slots are
+    // recorded: a shared slot is overwritten by another tenant before the next
+    // execution could read it again.
+    for input in uploaded.iter().copied() {
+        if runtime_inputs.contains_key(&input) || !graph.constants.contains_key(&input) {
+            continue;
+        }
+        if slot_of
+            .get(&input)
+            .is_some_and(|slot| exclusive_slots.contains(slot))
+        {
+            state.mark_resident(input);
+        }
+    }
+
+    fusion.lowered_nodes = graph.nodes.len();
     let stats = CudaExecutionStats {
         arena_slot_count: capacity.len(),
         arena_allocated_bytes,
         arena_reused_bytes,
         host_to_device_bytes: h2d_bytes,
         device_to_host_bytes: d2h_bytes,
-        host_to_device_copies: uploaded.len(),
+        host_to_device_copies: h2d_copies,
         device_to_host_copies: graph.outputs.len(),
         kernel_launch_count,
         device_copy_count,
+        device_allocations,
+        fused_conv_batchnorm_pairs: fusion.fused_conv_batchnorm_pairs,
+        folded_constant_nodes: fusion.folded_constant_nodes,
+        device_state_reused: state.reused,
     };
+    // The arena returns to the cache here, before the receipt is built, so the
+    // next execution sees it no matter which path this one took.
+    drop(state);
 
     Ok(CudaGraphExecution {
         backend: Backend::Cuda,
@@ -1341,13 +1875,236 @@ fn run_on_device(
         config: *config,
         tensor_core,
         stats,
+        fusion,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// E03: device-state cache
+// ---------------------------------------------------------------------------
+//
+// A native-inference execution allocates one device buffer per planned slot
+// plus a staging buffer, and uploads every constant. For a session that runs
+// the same model repeatedly — the preview case — both are pure overhead after
+// the first call. The cache below keys one arena by the exact graph shape and
+// keeps the constants it uploaded, so a second execution allocates nothing and
+// copies only the runtime inputs.
+
+/// One cached arena plus the identity it was built for.
+struct CachedDeviceState {
+    key: u64,
+    /// Slot buffers, indexed by plan slot, each sized to that slot's capacity.
+    slots: Vec<DeviceBuffer<'static>>,
+    /// Byte offset inside `slots[i]` where the slot's data starts. The arena is
+    /// one allocation per slot, so this is always zero today; keeping it
+    /// explicit is what lets a readback address a slot directly.
+    slot_offsets: Vec<usize>,
+    /// The staging buffer every upload goes through.
+    staging: DeviceBuffer<'static>,
+    /// Constants already uploaded into their slots.
+    resident: HashSet<usize>,
+}
+
+/// This execution's borrow of one arena.
+///
+/// Dropping it files the arena back into the cache, so an error path cannot
+/// strand device memory and a successful run leaves the next one a warm hit.
+struct DeviceState {
+    key: u64,
+    /// `None` only while the guard is being dropped.
+    entry: Option<CachedDeviceState>,
+    /// The cache served this arena instead of allocating a new one.
+    reused: bool,
+    /// Device-state reuse was enabled for this execution.
+    cacheable: bool,
+}
+
+impl DeviceState {
+    fn slots(&self) -> &[DeviceBuffer<'static>] {
+        &self.entry.as_ref().expect("arena alive").slots
+    }
+
+    fn slot_offsets(&self) -> &[usize] {
+        &self.entry.as_ref().expect("arena alive").slot_offsets
+    }
+
+    fn staging(&self) -> &DeviceBuffer<'static> {
+        &self.entry.as_ref().expect("arena alive").staging
+    }
+
+    fn resident(&self) -> &HashSet<usize> {
+        &self.entry.as_ref().expect("arena alive").resident
+    }
+
+    /// Records a constant as uploaded, so the next execution skips its copy.
+    fn mark_resident(&mut self, tensor: usize) {
+        self.entry
+            .as_mut()
+            .expect("arena alive")
+            .resident
+            .insert(tensor);
+    }
+}
+
+impl Drop for DeviceState {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        if !self.cacheable {
+            return;
+        }
+        // The cache is a reuse optimisation only: a poisoned mutex means some
+        // other execution panicked while holding it, and the honest response is
+        // to let these buffers drop, not to panic again inside a destructor.
+        let Ok(mut states) = device_states().lock() else {
+            return;
+        };
+        // A concurrent execution may have re-inserted this key meanwhile; keep
+        // one entry per key.
+        if let Some(index) = states.iter().position(|state| state.key == self.key) {
+            states.remove(index);
+        }
+        if states.len() >= DEVICE_STATE_SLOTS {
+            states.remove(0);
+        }
+        states.push(entry);
+    }
+}
+
+/// One arena per graph shape, process-wide.
+///
+/// Two slots cover the common preview/export interleaving, exactly like the
+/// driver layer's own pools; a third shape evicts the least recently used.
+const DEVICE_STATE_SLOTS: usize = 2;
+
+static DEVICE_STATES: OnceLock<Mutex<Vec<CachedDeviceState>>> = OnceLock::new();
+
+fn device_states() -> &'static Mutex<Vec<CachedDeviceState>> {
+    DEVICE_STATES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Stable identity of one execution's arena.
+///
+/// Must cover everything that decides *what the arena holds*: the graph's node
+/// structure, every constant's exact bytes, the runtime inputs' shapes and
+/// dtypes, and the slot capacities the planner chose. Hashing the constant
+/// bytes is what makes a cache hit safe when a caller rebuilds an identical
+/// graph — and a miss when it only *looks* identical but a weight changed.
+fn device_state_key(
+    graph: &Graph,
+    runtime_inputs: &HashMap<usize, TensorBuffer>,
+    capacity: &[usize],
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    graph.nodes.len().hash(&mut hasher);
+    graph.outputs.hash(&mut hasher);
+    for node in &graph.nodes {
+        // `OpKind` has no `Hash` impl; its derived `Debug` form is stable for
+        // one build and covers every attribute (stride, epsilon, weight ids…),
+        // which a discriminant alone would not.
+        format!("{:?}", node.op).hash(&mut hasher);
+        node.inputs.hash(&mut hasher);
+        node.output.hash(&mut hasher);
+    }
+    let mut constants: Vec<usize> = graph.constants.keys().copied().collect();
+    constants.sort_unstable();
+    for id in constants {
+        id.hash(&mut hasher);
+        let tensor = &graph.constants[&id];
+        tensor.dtype.hash(&mut hasher);
+        tensor.shape.hash(&mut hasher);
+        fnv1a(tensor.bytes.as_slice()).hash(&mut hasher);
+    }
+    let mut inputs: Vec<usize> = runtime_inputs.keys().copied().collect();
+    inputs.sort_unstable();
+    for id in inputs {
+        id.hash(&mut hasher);
+        let tensor = &runtime_inputs[&id];
+        tensor.shape.hash(&mut hasher);
+        tensor.dtype.hash(&mut hasher);
+        tensor.bytes.len().hash(&mut hasher);
+    }
+    capacity.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// FNV-1a over a byte slice: a content fingerprint for constant tensors.
+///
+/// Faster than `DefaultHasher`, which matters because the weights of a whole
+/// model are hashed on every cached execution.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Returns this execution's arena, reusing a cached one when it matches.
+fn device_state(
+    gpu: &'static Nvidia,
+    graph: &Graph,
+    runtime_inputs: &HashMap<usize, TensorBuffer>,
+    capacity: &[usize],
+    config: &NativeInferCudaConfig,
+) -> Result<DeviceState, CudaError> {
+    if !config.reuse_device_state {
+        // Nothing is cached, so no key is computed and nothing is filed back.
+        return Ok(DeviceState {
+            key: 0,
+            entry: Some(fresh_device_state(gpu, 0, capacity)?),
+            reused: false,
+            cacheable: false,
+        });
+    }
+    let key = device_state_key(graph, runtime_inputs, capacity);
+    let mut states = device_states()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(index) = states.iter().position(|state| state.key == key) {
+        let entry = states.remove(index);
+        return Ok(DeviceState {
+            key,
+            entry: Some(entry),
+            reused: true,
+            cacheable: true,
+        });
+    }
+    drop(states);
+    Ok(DeviceState {
+        key,
+        entry: Some(fresh_device_state(gpu, key, capacity)?),
+        reused: false,
+        cacheable: true,
+    })
+}
+
+fn fresh_device_state(
+    gpu: &'static Nvidia,
+    key: u64,
+    capacity: &[usize],
+) -> Result<CachedDeviceState, CudaError> {
+    let mut slots = Vec::with_capacity(capacity.len());
+    for bytes in capacity {
+        slots.push(gpu.alloc_buffer((*bytes).max(4))?);
+    }
+    let max_bytes = capacity.iter().copied().max().unwrap_or(0).max(4);
+    let staging = gpu.alloc_buffer(max_bytes)?;
+    Ok(CachedDeviceState {
+        key,
+        slots,
+        slot_offsets: vec![0; capacity.len()],
+        staging,
+        resident: HashSet::new(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_infer_graph::{fold_conv_batchnorm, max_abs_diff, Node};
+    use crate::native_infer_graph::Node;
 
     fn param(len: usize, values: &[f32]) -> TensorBuffer {
         assert_eq!(values.len(), len);
@@ -1981,10 +2738,21 @@ mod tests {
                 image_has_tensor_core_kernel(NATIVE_INFER_PTX)
             );
             // Advertising a candidate is not the same as running one: the
-            // lowering claim follows the image, never the device.
+            // lowering claim follows the image *and* the FP32 parity gate,
+            // never the device alone.
             assert_eq!(
                 report.uses_tensor_core(),
-                report.candidate_enabled && report.image_has_tensor_core_kernel
+                report.candidate_enabled
+                    && report.image_has_tensor_core_kernel
+                    && report.fp32_parity.permits()
+            );
+            assert_eq!(
+                report.fp32_parity,
+                if report.image_has_tensor_core_kernel {
+                    Fp32ParityGate::Pending
+                } else {
+                    Fp32ParityGate::NotRequired
+                }
             );
         }
 
@@ -2064,6 +2832,144 @@ mod tests {
         );
     }
 
+    // -- E03: FP32 numeric-parity gate for a Tensor Core candidate ----------
+
+    #[test]
+    fn fp32_parity_gate_blocks_an_unverified_candidate() {
+        let shape = TensorShape::vector(4);
+        let reference =
+            vec![TensorBuffer::from_f32(shape, &[1.0, 2.0, 3.0, 4.0]).unwrap()];
+
+        // An unmeasured candidate is not evidence, even though the hardware and
+        // the image both support one.
+        assert!(!Fp32ParityGate::Pending.permits());
+        assert!(!Fp32ParityGate::NotRequired.permits());
+        assert!(Fp32ParityGate::Pending.note().contains("not yet compared"));
+
+        // A candidate whose output matches the FP32 lowering passes.
+        let same =
+            vec![TensorBuffer::from_f32(shape, &[1.0, 2.0, 3.0, 4.0]).unwrap()];
+        assert_eq!(
+            Fp32ParityGate::measure(&reference, &same),
+            Fp32ParityGate::Passed { max_abs: 0.0 }
+        );
+        assert!(Fp32ParityGate::measure(&reference, &same).permits());
+
+        // A candidate that drifts is refused with the measured difference.
+        let drifted =
+            vec![TensorBuffer::from_f32(shape, &[1.0, 2.0, 3.0, 4.5]).unwrap()];
+        assert_eq!(
+            Fp32ParityGate::measure(&reference, &drifted),
+            Fp32ParityGate::Failed { max_abs: 0.5 }
+        );
+        assert!(!Fp32ParityGate::measure(&reference, &drifted).permits());
+
+        // A NaN on only one side fails instead of slipping through a tolerance.
+        let broken =
+            vec![TensorBuffer::from_f32(shape, &[1.0, 2.0, f32::NAN, 4.0]).unwrap()];
+        assert_eq!(
+            Fp32ParityGate::measure(&reference, &broken),
+            Fp32ParityGate::Failed {
+                max_abs: f32::INFINITY
+            }
+        );
+
+        // An output set of the wrong length can never pass.
+        assert_eq!(
+            Fp32ParityGate::measure(&reference, &[]),
+            Fp32ParityGate::Failed {
+                max_abs: f32::INFINITY
+            }
+        );
+    }
+
+    #[test]
+    fn fp32_parity_gate_compares_integer_outputs_byte_for_byte() {
+        let shape = TensorShape::vector(2);
+        let int32_bytes = |values: [i32; 2]| {
+            values
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<u8>>()
+        };
+        let reference = vec![
+            TensorBuffer::from_bytes(DType::Int32, shape, int32_bytes([7, -3])).unwrap(),
+        ];
+        // Identical integer payloads pass with zero measured difference.
+        let same = vec![
+            TensorBuffer::from_bytes(DType::Int32, shape, int32_bytes([7, -3])).unwrap(),
+        ];
+        assert_eq!(
+            Fp32ParityGate::measure(&reference, &same),
+            Fp32ParityGate::Passed { max_abs: 0.0 }
+        );
+
+        // Same dtype, same shape, same byte length — different contents. A
+        // comparison that only checked the length would let this through;
+        // byte-wise comparison must fail it.
+        let rewritten = vec![
+            TensorBuffer::from_bytes(DType::Int32, shape, int32_bytes([7, -2])).unwrap(),
+        ];
+        assert_eq!(
+            rewritten[0].bytes.len(),
+            reference[0].bytes.len(),
+            "the test must differ in content, not length"
+        );
+        let verdict = Fp32ParityGate::measure(&reference, &rewritten);
+        assert_eq!(
+            verdict,
+            Fp32ParityGate::Failed {
+                max_abs: f32::INFINITY
+            }
+        );
+        assert!(!verdict.permits());
+
+        // `QuantizeLinear` outputs are Int8; the same byte-exact rule applies.
+        let q_shape = TensorShape::vector(4);
+        let quantized = vec![
+            TensorBuffer::from_bytes(DType::Int8, q_shape, vec![1, 2, 3, 4]).unwrap(),
+        ];
+        let requantized = vec![
+            TensorBuffer::from_bytes(DType::Int8, q_shape, vec![1, 2, 3, 5]).unwrap(),
+        ];
+        assert_eq!(
+            Fp32ParityGate::measure(&quantized, &requantized),
+            Fp32ParityGate::Failed {
+                max_abs: f32::INFINITY
+            }
+        );
+        assert_eq!(
+            Fp32ParityGate::measure(&quantized, &quantized),
+            Fp32ParityGate::Passed { max_abs: 0.0 }
+        );
+    }
+
+    #[test]
+    fn a_tensor_core_candidate_is_not_reported_used_without_parity() {
+        // Simulate a device and an image that both support a candidate. The
+        // report must still say `fp32-simt` because no parity was recorded.
+        let mut report = tensor_core_report(
+            Some((8, 9)),
+            &NativeInferCudaConfig::DEFAULT,
+            1 << 20,
+        );
+        assert!(report.candidate_enabled);
+        report.image_has_tensor_core_kernel = true;
+        report.fp32_parity = Fp32ParityGate::Pending;
+        assert!(!report.uses_tensor_core());
+        assert_eq!(report.lowering(), "fp32-simt");
+
+        // Only a measured pass flips it.
+        report.fp32_parity = Fp32ParityGate::Passed { max_abs: 0.0 };
+        assert!(report.uses_tensor_core());
+        assert_eq!(report.lowering(), "tensor-core");
+
+        // ...and a measured failure flips it back.
+        report.fp32_parity = Fp32ParityGate::Failed { max_abs: 0.25 };
+        assert!(!report.uses_tensor_core());
+        assert_eq!(report.lowering(), "fp32-simt");
+    }
+
     // -- Arena accounting ---------------------------------------------------
 
     #[test]
@@ -2141,11 +3047,13 @@ mod tests {
         );
         assert!(execution.stats.host_to_device_bytes > 0);
 
-        // Every operator kernel is one node; every other dispatch is a copy.
+        // Every operator kernel is one node; every other dispatch is a
+        // host-to-device fill. E03 reads each output straight out of its slot,
+        // so no output is staged through a device copy any more.
         assert_eq!(execution.stats.kernel_launch_count, graph.nodes.len());
         assert_eq!(
             execution.stats.device_copy_count,
-            execution.stats.host_to_device_copies + execution.stats.device_to_host_copies
+            execution.stats.host_to_device_copies
         );
         assert_eq!(
             execution.stats.kernel_launch_count + execution.stats.device_copy_count,
@@ -2171,19 +3079,23 @@ mod tests {
         assert_eq!(execution.stats.device_to_host_copies, graph.outputs.len());
         assert_eq!(execution.stats.device_to_host_copies, execution.outputs.len());
 
-        // Structurally: every download sits after the last operator kernel, so
-        // no value is pulled back mid-graph and re-uploaded.
+        // Structurally: no copy sits after the last operator kernel, so no
+        // value is pulled back mid-graph, re-uploaded or staged for readback.
         let last_operator = execution
             .dispatches
             .iter()
             .rposition(|dispatch| dispatch.kernel != K_COPY)
             .expect("at least one operator kernel");
-        let tail = &execution.dispatches[last_operator + 1..];
-        assert_eq!(tail.len(), graph.outputs.len());
-        assert!(tail.iter().all(|dispatch| dispatch.kernel == K_COPY));
-        // All uploads happen up front or on first read, never after that tail.
+        assert!(
+            execution.dispatches[last_operator + 1..]
+                .iter()
+                .all(|dispatch| dispatch.kernel != K_COPY),
+            "no copy may follow the last operator kernel"
+        );
+        // Every copy is a host-to-device fill of a constant or runtime input.
         assert_eq!(
-            execution.dispatches[..=last_operator]
+            execution
+                .dispatches
                 .iter()
                 .filter(|dispatch| dispatch.kernel == K_COPY)
                 .count(),
@@ -2257,5 +3169,254 @@ mod tests {
         assert_eq!(refused.tensor_core.sm, execution.tensor_core.sm);
         // The config never changes the arithmetic.
         compare_outputs(&refused, &reference, 1e-4, "gemm-fp32-only");
+    }
+
+    // -- E03: host-side fusion and device-state reuse -----------------------
+
+    #[test]
+    fn fusion_report_defaults_off_and_names_the_reason() {
+        // The default lowering is exactly the caller's graph, so no pass runs
+        // and the report says so instead of pretending a fusion happened.
+        let config = NativeInferCudaConfig::DEFAULT;
+        assert!(!config.fuse_operators);
+        assert!(!config.verify_fusion);
+        assert!(!config.reuse_device_state);
+
+        let graph = conv_batchnorm_graph();
+        let (lowered, report) = prepare_graph(&graph, &HashMap::new(), &config);
+        assert!(lowered.is_none(), "fusion off must not clone the graph");
+        assert!(!report.applied);
+        assert_eq!(report.removed_nodes(), 0);
+        assert_eq!(report.original_nodes, graph.nodes.len());
+        assert!(!report.fusion_in_effect());
+        assert!(report.summary().contains("fusion off"));
+    }
+
+    #[test]
+    fn fusion_folds_conv_batchnorm_on_the_host() {
+        let config = NativeInferCudaConfig::DEFAULT.with_fusion(true);
+        let graph = conv_batchnorm_graph();
+        let inputs = runtime_inputs_for(&graph);
+        let (lowered, report) = prepare_graph(&graph, &inputs, &config);
+        assert!(report.applied, "conv+bn must fold");
+        assert!(report.fusion_in_effect());
+        assert_eq!(report.fused_conv_batchnorm_pairs, 1);
+        let lowered = lowered.expect("a fused graph is returned");
+        assert_eq!(report.lowered_nodes, lowered.nodes.len());
+        assert_eq!(report.removed_nodes(), 1);
+        assert!(lowered.nodes.len() < graph.nodes.len());
+        // The fold is structural: it never needs the runtime input's value.
+        assert!(report.summary().contains("fusion applied"));
+    }
+
+    #[test]
+    fn fusion_leaves_a_graph_without_foldable_pairs_untouched() {
+        let config = NativeInferCudaConfig::DEFAULT.with_fusion(true);
+        // runtime input -> Relu: no Conv+BN pair and no constant-only node, so
+        // the passes have nothing to do and the graph is handed over as-is.
+        let mut graph = Graph::new();
+        let input = graph.fresh_id();
+        graph.declare_runtime_input(input);
+        let out = graph.fresh_id();
+        graph.add_node(Node::new(OpKind::Relu, vec![input], out, "relu"));
+        graph.set_outputs(vec![out]);
+        let inputs = runtime_inputs_for(&graph);
+        let (lowered, report) = prepare_graph(&graph, &inputs, &config);
+        assert!(lowered.is_none());
+        assert!(!report.applied);
+        assert_eq!(report.refused_reason, None);
+    }
+
+    #[test]
+    fn fusion_refuses_to_turn_a_declared_output_into_a_constant() {
+        let config = NativeInferCudaConfig::DEFAULT.with_fusion(true);
+        // Every operand is a constant, so constant folding would delete the
+        // only node and leave the declared output as a constant. The GPU
+        // executor has no node left to write that output's slot, so the pass
+        // must be refused rather than lowering a graph it cannot run.
+        let graph = gemm_graph(8, 8, 8);
+        let (lowered, report) = prepare_graph(&graph, &HashMap::new(), &config);
+        assert!(lowered.is_none(), "the caller's graph must be kept");
+        assert!(!report.applied);
+        assert_eq!(
+            report.refused_reason,
+            Some("fused graph does not lower identically")
+        );
+        assert!(!report.fusion_in_effect());
+    }
+
+    #[test]
+    fn fusion_parity_accepts_matching_outputs_and_rejects_drift() {
+        let shape = TensorShape::new(1, 2, 1, 1);
+        let make = |values: [f32; 2]| CudaGraphExecution {
+            backend: Backend::Cuda,
+            outputs: vec![TensorBuffer::from_f32(shape, &values).unwrap()],
+            plan: MemoryPlan {
+                lifetimes: Vec::new(),
+                slot_count: 0,
+                naive_peak_bytes: 0,
+                reused_peak_bytes: 0,
+                total_tensors: 0,
+            },
+            dispatches: Vec::new(),
+            timing: BackendTiming::default(),
+            fallback_reason: None,
+            config: NativeInferCudaConfig::DEFAULT,
+            tensor_core: TensorCoreReport::no_device(&NativeInferCudaConfig::DEFAULT),
+            stats: CudaExecutionStats::default(),
+            fusion: FusionReport::default(),
+        };
+        let exact = fusion_parity(&make([1.0, -2.0]), &make([1.0, -2.0]));
+        assert_eq!(exact, Ok(0.0));
+
+        let near = fusion_parity(&make([1.0 + 1e-6, -2.0]), &make([1.0, -2.0]));
+        assert!(near.is_ok());
+        assert!(near.unwrap() < FUSION_VERIFY_TOLERANCE);
+
+        let drifted = fusion_parity(&make([1.5, -2.0]), &make([1.0, -2.0]));
+        assert_eq!(drifted, Err(0.5));
+    }
+
+    #[test]
+    fn fused_graph_matches_the_unfolded_graph_on_the_device() {
+        if skip_without_device("fused_graph_matches_the_unfolded_graph_on_the_device") {
+            return;
+        }
+        let graph = conv_batchnorm_graph();
+        let inputs = runtime_inputs_for(&graph);
+        let reference = execute_graph(&graph, &inputs).unwrap();
+
+        let fused = execute_graph_cuda_with(
+            &graph,
+            &inputs,
+            ExecutionMode::Strict,
+            &NativeInferCudaConfig::preview_fused(),
+        )
+        .expect("fused cuda execution");
+        assert!(fused.fusion.fusion_in_effect());
+        assert!(fused.fusion.verified);
+        assert!(
+            fused.fusion.verify_max_abs.unwrap_or(f32::INFINITY) <= FUSION_VERIFY_TOLERANCE
+        );
+        // The fused graph removed the BatchNorm node, so it launches one fewer
+        // kernel and produces the same pixels.
+        assert_eq!(fused.stats.kernel_launch_count, graph.nodes.len() - 1);
+        assert_eq!(fused.stats.fused_conv_batchnorm_pairs, 1);
+        compare_outputs(&fused, &reference, 1e-4, "fused");
+
+        // The unfused lowering of the same graph keeps every node.
+        let plain = execute_graph_cuda_with(
+            &graph,
+            &inputs,
+            ExecutionMode::Strict,
+            &NativeInferCudaConfig::DEFAULT,
+        )
+        .expect("plain cuda execution");
+        assert!(!plain.fusion.applied);
+        assert_eq!(plain.stats.kernel_launch_count, graph.nodes.len());
+        compare_outputs(&plain, &reference, 1e-4, "unfused");
+    }
+
+    #[test]
+    fn device_state_cache_reuses_the_arena_on_the_second_run() {
+        if skip_without_device("device_state_cache_reuses_the_arena_on_the_second_run") {
+            return;
+        }
+        let graph = mini_portrait_network();
+        let inputs = runtime_inputs_for(&graph);
+        let config = NativeInferCudaConfig::DEFAULT.with_device_state_reuse(true);
+
+        let first = execute_graph_cuda_with(&graph, &inputs, ExecutionMode::Strict, &config)
+            .expect("first execution");
+        assert!(!first.stats.device_state_reused);
+        assert!(first.stats.device_allocations > 0);
+        let first_h2d = first.stats.host_to_device_bytes;
+        assert!(first_h2d > 0);
+
+        let second = execute_graph_cuda_with(&graph, &inputs, ExecutionMode::Strict, &config)
+            .expect("second execution");
+        assert!(second.stats.device_state_reused);
+        assert_eq!(second.stats.device_allocations, 0);
+        // Constants whose slot the planner shares are overwritten by the later
+        // tenant, so they are re-uploaded; the cache must never *increase* the
+        // traffic and never drop a copy it promised.
+        assert!(second.stats.host_to_device_bytes <= first_h2d);
+        assert_eq!(
+            second.stats.host_to_device_copies,
+            second.stats.device_copy_count
+        );
+        // Same pixels, cache hit or not.
+        for (cold, warm) in first.outputs.iter().zip(&second.outputs) {
+            assert_eq!(cold.dtype, warm.dtype);
+            assert_eq!(cold.shape, warm.shape);
+            let diff = max_abs_diff(cold, warm).expect("comparable outputs");
+            assert!(diff < 1e-5, "cache hit changed the output by {diff}");
+        }
+    }
+
+    #[test]
+    fn exclusive_slots_only_cover_single_tenant_storage() {
+        let lifetime = |tensor: usize, slot: usize| crate::native_infer_graph::Lifetime {
+            tensor,
+            shape: TensorShape::vector(4),
+            dtype: DType::Fp32,
+            start: 0,
+            end: 1,
+            slot,
+        };
+        let plan = MemoryPlan {
+            lifetimes: vec![lifetime(0, 0), lifetime(1, 1), lifetime(2, 1)],
+            slot_count: 2,
+            naive_peak_bytes: 48,
+            reused_peak_bytes: 32,
+            total_tensors: 3,
+        };
+        let exclusive = exclusive_slot_indices(&plan);
+        // Slot 0 has one tenant; slot 1 is shared by tensors 1 and 2, so a
+        // constant left there cannot be trusted on the next execution.
+        assert!(exclusive.contains(&0));
+        assert!(!exclusive.contains(&1));
+        assert_eq!(exclusive.len(), 1);
+    }
+
+    #[test]
+    fn device_state_cache_can_be_disabled() {
+        if skip_without_device("device_state_cache_can_be_disabled") {
+            return;
+        }
+        let graph = mini_portrait_network();
+        let inputs = runtime_inputs_for(&graph);
+        let config = NativeInferCudaConfig::DEFAULT.with_device_state_reuse(false);
+        let first = execute_graph_cuda_with(&graph, &inputs, ExecutionMode::Strict, &config)
+            .expect("first execution");
+        let second = execute_graph_cuda_with(&graph, &inputs, ExecutionMode::Strict, &config)
+            .expect("second execution");
+        assert!(!first.stats.device_state_reused);
+        assert!(!second.stats.device_state_reused);
+        assert_eq!(second.stats.device_allocations, first.stats.device_allocations);
+        assert_eq!(
+            second.stats.host_to_device_bytes,
+            first.stats.host_to_device_bytes
+        );
+    }
+
+    #[test]
+    fn device_state_key_separates_shapes_and_runtime_inputs() {
+        let graph = mini_portrait_network();
+        let capacity = vec![4096usize, 8192];
+        let base = device_state_key(&graph, &HashMap::new(), &capacity);
+        assert_eq!(base, device_state_key(&graph, &HashMap::new(), &capacity));
+
+        // A different arena size is a different key.
+        let other_capacity = vec![4096usize, 16384];
+        assert_ne!(base, device_state_key(&graph, &HashMap::new(), &other_capacity));
+
+        // A different runtime-input shape is a different key.
+        let inputs = runtime_inputs_for(&graph);
+        assert_ne!(base, device_state_key(&graph, &inputs, &capacity));
+
+        // A structurally different graph is a different key.
+        let other = gemm_graph(8, 8, 8);
+        assert_ne!(base, device_state_key(&other, &HashMap::new(), &capacity));
     }
 }

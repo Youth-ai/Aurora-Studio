@@ -5,17 +5,23 @@
 # generate byte-identical synthetic assets and reserve the same component slots.
 # See the PowerShell script's comment-based help for the full contract.
 #
+# Targets: windows-x64, windows-arm64, macos-arm64, linux-x64, linux-arm64,
+# android-arm64, ios, ipados, harmonyos. ios and ipados share the
+# aarch64-apple-ios static library; the target name labels the device family.
+#
 # Usage:
 #   ./scripts/package_test_bundle.sh --dry-run
 #   ./scripts/package_test_bundle.sh --target linux-x64 --bin-dir target/x86_64-unknown-linux-gnu/release
 #   ./scripts/package_test_bundle.sh --target android-arm64 --candidates-source /path/to/candidates.json
+#   ./scripts/package_test_bundle.sh --target ipados --allow-missing-binaries
 #   ./scripts/package_test_bundle.sh --target windows-x64 --dot-aape-source /path/to/dot-aape.json
 #
 # The bundle-manifest.json records version, Git SHA, toolchain, the AAPE backend
 # vocabulary, the SHA256 of every checked-in kernel source, the legal model
-# allowlist, runtime dependencies, diagnostic tools, test assets, the privacy
-# summary and the Dot AAPE slot state. Missing binaries are marked reserved or
-# missing; this script never writes a stub executable or fake data.
+# allowlist, runtime dependencies, diagnostic tools, device entry points, the
+# four test checklists, test assets, the privacy summary and the Dot AAPE slot
+# state. Missing binaries are marked reserved or missing; this script never
+# writes a stub executable or fake data, and it runs nothing on a device.
 #
 set -euo pipefail
 umask 022
@@ -60,7 +66,7 @@ while [ "$#" -gt 0 ]; do
         --force)             FORCE=1; shift ;;
         --allow-missing-binaries) ALLOW_MISSING=1; shift ;;
         -h|--help)
-            sed -n '2,25p' "$0"
+            sed -n '2,24p' "$0"
             exit 0 ;;
         *) fail "unknown argument: $1 (try --help)" ;;
     esac
@@ -114,8 +120,9 @@ target_triple() {
         linux-arm64)   printf 'aarch64-unknown-linux-gnu' ;;
         android-arm64) printf 'aarch64-linux-android' ;;
         ios)           printf 'aarch64-apple-ios' ;;
+        ipados)        printf 'aarch64-apple-ios' ;;
         harmonyos)     printf 'aarch64-unknown-linux-ohos' ;;
-        *) fail "unknown target: $1 (windows-x64, windows-arm64, macos-arm64, linux-x64, linux-arm64, android-arm64, ios, harmonyos)" ;;
+        *) fail "unknown target: $1 (windows-x64, windows-arm64, macos-arm64, linux-x64, linux-arm64, android-arm64, ios, ipados, harmonyos)" ;;
     esac
 }
 
@@ -126,6 +133,7 @@ target_platform() {
         linux-*) printf 'linux' ;;
         android-*) printf 'android' ;;
         ios) printf 'ios' ;;
+        ipados) printf 'ipados' ;;
         harmonyos) printf 'harmonyos' ;;
     esac
 }
@@ -142,7 +150,7 @@ target_main_artifacts() {
         windows-x64|windows-arm64) printf 'aurora-studio.exe' ;;
         macos-arm64|linux-x64|linux-arm64) printf 'aurora-studio' ;;
         android-arm64) printf 'libaurora_portrait_ffi.so libaurora_portrait.a' ;;
-        ios) printf 'libaurora_portrait.a' ;;
+        ios|ipados) printf 'libaurora_portrait.a' ;;
         harmonyos) printf 'libaurora_portrait_ohos.so libaurora_portrait.a' ;;
     esac
 }
@@ -236,7 +244,7 @@ backend_has_sources() {
 primary_backend() {
     case "$1" in
         windows) printf 'dx12' ;;
-        macos|ios) printf 'metal' ;;
+        macos|ios|ipados) printf 'metal' ;;
         android|harmonyos|linux) printf 'vulkan' ;;
         *) printf 'cpu' ;;
     esac
@@ -407,12 +415,13 @@ d3d12.dll / dxgi.dll / d3dcompiler_47.dll|Direct3D 12 compute|ships with Windows
 OpenCL.dll|optional OpenCL probe|ships with the GPU driver
 Microsoft Visual C++ Redistributable|MSVC C/C++ runtime|required on the test machine'
             ;;
-        macos|ios)
+        macos|ios|ipados)
             RUNTIME_DEPENDENCIES='libonnxruntime*.dylib|AI inference runtime|operator-supplied; discovered via the libonnxruntime search list
-Metal / Metal Performance Shaders|GPU compute|ships with macOS / iOS'
+Metal / Metal Performance Shaders|GPU compute|ships with macOS / iOS / iPadOS'
             ;;
         android)
-            RUNTIME_DEPENDENCIES='libEGL.so / libGLESv3.so / Vulkan loader|GPU compute|ships with Android'
+            RUNTIME_DEPENDENCIES='libEGL.so / libGLESv3.so / Vulkan loader|GPU compute|ships with Android
+libc++_static.a (NDK)|C++ runtime the JNI bridge is linked against|linked statically at build time by scripts/build_all_platforms.ps1 (-DANDROID_STL=c++_static); nothing to install on the device'
             ;;
         harmonyos)
             RUNTIME_DEPENDENCIES='Vulkan loader / NNRt|GPU compute and neural runtime|ships with HarmonyOS NEXT'
@@ -427,12 +436,145 @@ Vulkan loader (libvulkan.so.1)|GPU compute|ships with the GPU driver'
     esac
 }
 
+# --- device entry points and test checklists (G06/J02) ----------------------
+# The same C ABI surface is used by iOS/iPadOS, Android and HarmonyOS. The
+# harness that drives it differs per platform; none of it is built or run here.
+FFI_HEADER="$ROOT/crates/portrait/native/include/aurora_portrait_ffi.h"
+FFI_HEADER_PRESENT=0
+FFI_SYMBOL_COUNT=0
+FFI_SYMBOLS=()
+collect_ffi_symbols() {
+    [ -f "$FFI_HEADER" ] || return 0
+    FFI_HEADER_PRESENT=1
+    # No \b: BSD grep (macOS) does not portably support it, and every symbol
+    # starts with aurora_, so the prefix is the boundary.
+    extracted="$(grep -oE 'aurora_[a-z0-9_]+[[:space:]]*\(' "$FFI_HEADER" 2>/dev/null | sed 's/[[:space:]]*($//' | LC_ALL=C sort -u)"
+    if [ -n "$extracted" ]; then
+        while IFS= read -r name; do
+            [ -n "$name" ] && FFI_SYMBOLS+=("$name")
+        done <<EOF
+$extracted
+EOF
+    fi
+    FFI_SYMBOL_COUNT="${#FFI_SYMBOLS[@]}"
+}
+
+# Device harness state. DEVICE_HARNESS_FILE is resolved after the target is.
+DEVICE_HARNESS_STATUS='reserved'
+DEVICE_HARNESS_PATH=''
+collect_device_harness() {
+    if path="$(find_artifact "$DEVICE_HARNESS_FILE")"; then
+        DEVICE_HARNESS_STATUS='included'
+        DEVICE_HARNESS_PATH="$path"
+    fi
+}
+
+# Small label helpers, so no printf nests another printf in its arguments.
+device_state_label() {
+    if [ "$DEVICE_HARNESS_STATUS" = included ]; then printf 'INCLUDED'; else printf 'RESERVED'; fi
+}
+ffi_present_label() {
+    if [ "$FFI_HEADER_PRESENT" -eq 1 ]; then printf 'present'; else printf 'missing'; fi
+}
+ffi_present_json() {
+    if [ "$FFI_HEADER_PRESENT" -eq 1 ]; then printf 'true'; else printf 'false'; fi
+}
+device_included_json() {
+    if [ "$DEVICE_HARNESS_STATUS" = included ]; then printf '3'; else printf '0'; fi
+}
+
+# One line per checklist item: id|driver|expect
+# The four checklists mirror Get-TestChecklists in package_test_bundle.ps1.
+CHECK_THERMAL=(
+    'thermal-nominal|aurora_notify_thermal_state(Nominal)|dispatch_budget_percent = 100; accelerator backends allowed'
+    'thermal-fair|aurora_notify_thermal_state(Fair)|budget = 80%; at most 2 in-flight dispatches'
+    'thermal-serious|aurora_notify_thermal_state(Serious)|budget = 50%; GPU backends rejected (RejectedThermal); NPU still allowed'
+    'thermal-critical|aurora_notify_thermal_state(Critical)|budget = 25%; every accelerator rejected; CPU reference keeps working'
+    'thermal-recovery|aurora_notify_thermal_state(Nominal) after Critical|budget returns to 100%; the previous plan is not reused as evidence'
+    'thermal-invalid|aurora_notify_thermal_state(99)|returns AURORA_STATUS_INVALID_ARGUMENT; state unchanged'
+)
+CHECK_LOW_MEMORY=(
+    'memory-normal|aurora_notify_memory_pressure(Normal)|VRAM 100%, staging 100%'
+    'memory-warning|aurora_notify_memory_pressure(Warning)|VRAM 35%, staging 25%, budget 60%'
+    'memory-critical|aurora_notify_memory_pressure(Critical)|VRAM 10%, staging 5%, budget 25%; accelerators rejected (RejectedMemory)'
+    'memory-tiled-fallback|aurora_process_rgba8 under Warning|receipt.tiled_fallback = 1; pixels still byte-exact against the CPU reference'
+    'memory-combined|Fair + Warning|budget = 48% (80% * 60%), one in-flight dispatch'
+    'memory-invalid|aurora_notify_memory_pressure(7)|returns AURORA_STATUS_INVALID_ARGUMENT; state unchanged'
+)
+CHECK_LONG_RUN=(
+    'soak-session-churn|create/destroy sessions and cancel tokens in a loop|no handle leak (aurora_session_destroy of a stale handle returns InvalidHandle), no panic across the FFI'
+    'soak-steady-render|repeat aurora_process_rgba8 at a fixed resolution for the soak window|RSS and VRAM plateau; no monotonic growth in receipt.memory_passes'
+    'soak-thermal-cycle|cycle thermal states Nominal..Critical while rendering|each transition applies the documented budget; no torn frames'
+    'soak-pressure-cycle|cycle memory pressure Normal..Critical while rendering|tiled fallback engages and releases; output stays byte-exact'
+    'soak-long-run|run for the configured long-run duration|no crash, no watchdog kill, device temperature reported by the OS not inferred'
+)
+CHECK_CANCELLATION=(
+    'cancel-before-dispatch|aurora_cancel_token_cancel then aurora_process_rgba8 with cancel_token|AURORA_STATUS_CANCELLED; destination buffer is not written'
+    'cancel-idempotent|aurora_cancel_token_cancel twice|both calls return AURORA_STATUS_OK'
+    'cancel-unknown-token|aurora_cancel_token_is_cancelled(u64::MAX)|AURORA_STATUS_INVALID_HANDLE; no pixels touched'
+    'cancel-token-destroy|aurora_cancel_token_destroy twice|first OK, second INVALID_HANDLE'
+    'cancel-mid-flight|cancel a token while a dispatch is in flight|the in-flight frame may finish; no later frame uses the cancelled token; pending keeps only the newest value'
+    'cancel-strict-mode|cancel under ExecutionMode::Strict|cancellation is not reported as StrictRejected; status is CANCELLED'
+)
+
+# Escape the six JSON-significant ASCII characters; the payload is ASCII.
+# Defined before the checklist writers so they do not depend on a later
+# definition, and before the manifest that also uses it.
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' -e 's/\r/\\r/g'
+}
+
+# Emit one checklist JSON file. $1 = file name stem, $2 = title, $3.. = items.
+emit_checklist() {
+    stem="$1"
+    title="$2"
+    shift 2
+    {
+        printf '{\n'
+        printf '  "schema": "aurora-studio-test-checklist/1",\n'
+        printf '  "name": "%s",\n' "$stem"
+        printf '  "title": "%s",\n' "$title"
+        printf '  "target": "%s",\n' "$TARGET"
+        printf '  "targetTriple": "%s",\n' "$TRIPLE"
+        printf '  "platform": "%s",\n' "$PLATFORM"
+        printf '  "items": [\n'
+        first=1
+        for item in "$@"; do
+            id="${item%%|*}"
+            rest="${item#*|}"
+            driver="${rest%%|*}"
+            expect="${rest#*|}"
+            [ "$first" -eq 1 ] || printf ',\n'
+            printf '    {"id": "%s", "driver": "%s", "expect": "%s"}' "$id" "$(json_escape "$driver")" "$(json_escape "$expect")"
+            first=0
+        done
+        printf '\n  ],\n'
+        printf '  "executed": false,\n'
+        printf '  "note": "Checklist only. The packager runs nothing on a device and marks no item passed."\n'
+        printf '}\n'
+    } > "$BUNDLE_DIR/test-checklists/$stem.json"
+}
+
 # --- resolve plan -----------------------------------------------------------
 [ -n "$TARGET" ] || TARGET="$(default_target)"
 TRIPLE="$(target_triple "$TARGET")"
 PLATFORM="$(target_platform "$TARGET")"
 KIND="$(target_kind "$TARGET")"
 MAIN_ARTIFACTS="$(target_main_artifacts "$TARGET")"
+
+# The harness name and the checklist headers depend on TARGET/TRIPLE/PLATFORM,
+# so they are resolved only after those are known (the arrays above are
+# target-independent data). DEVICE_HARNESS keeps its default for desktop.
+DEVICE_HARNESS='aurora-device-check'
+case "$TARGET" in
+    android-*) DEVICE_HARNESS='aurora-device-check-android' ;;
+    ios)       DEVICE_HARNESS='aurora-device-check-ios' ;;
+    ipados)    DEVICE_HARNESS='aurora-device-check-ipados' ;;
+    harmonyos) DEVICE_HARNESS='aurora-device-check-ohos' ;;
+esac
+DEVICE_ENTRY_EXE=''
+case "$TARGET" in windows-*) DEVICE_ENTRY_EXE='.exe' ;; esac
+DEVICE_HARNESS_FILE="$DEVICE_HARNESS$DEVICE_ENTRY_EXE"
 
 if [ -z "$VERSION" ]; then
     VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
@@ -623,6 +765,8 @@ collect_kernel_hashes
 collect_model_allowlist
 collect_diagnostic_tools
 collect_runtime_dependencies
+collect_ffi_symbols
+collect_device_harness
 PRIMARY_BACKEND="$(primary_backend "$PLATFORM")"
 
 # --- deterministic synthetic assets ----------------------------------------
@@ -863,10 +1007,26 @@ if [ "$DRY_RUN" -eq 1 ]; then
             printf '    %-30s MISSING    bin/tools/%s%s\n' "${TOOL_NAMES[$index]}" "${TOOL_NAMES[$index]}" "$exe"
         fi
     done
+    printf '\n  device entry points (G06/J02)\n'
+    device_label="$(device_state_label)"
+    printf '    %-20s %-9s %s\n' 'device-detection' "$device_label" "$DEVICE_HARNESS_FILE"
+    printf '    %-20s %-9s %s\n' 'correctness' "$device_label" "$DEVICE_HARNESS_FILE"
+    printf '    %-20s %-9s %s\n' 'performance' "$device_label" "$DEVICE_HARNESS_FILE"
+    if [ "$FFI_HEADER_PRESENT" -eq 1 ]; then
+        printf '    %-20s %-9s %s symbol(s) declared\n' 'ffi header' 'PRESENT' "$FFI_SYMBOL_COUNT"
+    else
+        printf '    %-20s %-9s %s\n' 'ffi header' 'MISSING' 'crates/portrait/native/include/aurora_portrait_ffi.h'
+    fi
+    printf '  test checklists/\n'
+    printf '    %-20s %s item(s)  test-checklists/thermal.json\n' 'thermal' "${#CHECK_THERMAL[@]}"
+    printf '    %-20s %s item(s)  test-checklists/lowMemory.json\n' 'lowMemory' "${#CHECK_LOW_MEMORY[@]}"
+    printf '    %-20s %s item(s)  test-checklists/longRun.json\n' 'longRun' "${#CHECK_LONG_RUN[@]}"
+    printf '    %-20s %s item(s)  test-checklists/cancellation.json\n' 'cancellation' "${#CHECK_CANCELLATION[@]}"
+    printf '  device-support.json     would be written (min API, ABI, thermal signal)\n'
     printf '  PRIVACY-NOTICE.md       would be written (uploads off by default)\n'
     printf '  bundle-manifest.json    would be written (version, Git SHA, toolchain, backends,\n'
     printf '                          kernel hashes, model allowlist, runtime deps, diagnostics,\n'
-    printf '                          Dot AAPE slot, target, SHA256)\n'
+    printf '                          device entry points, test checklists, Dot AAPE slot, target, SHA256)\n'
     printf '  SHA256SUMS.txt          would be written\n'
     printf '\ndry-run: no directories, copies, manifests or checksum files were written.\n'
     exit 0
@@ -891,7 +1051,7 @@ if [ -e "$BUNDLE_DIR" ]; then
 fi
 
 # --- build the tree ---------------------------------------------------------
-mkdir -p -- "$BUNDLE_DIR/bin" "$BUNDLE_DIR/bin/tools" "$BUNDLE_DIR/autotune" "$BUNDLE_DIR/dot-aape" "$BUNDLE_DIR/assets" "$BUNDLE_DIR/candidates"
+mkdir -p -- "$BUNDLE_DIR/bin" "$BUNDLE_DIR/bin/tools" "$BUNDLE_DIR/autotune" "$BUNDLE_DIR/dot-aape" "$BUNDLE_DIR/assets" "$BUNDLE_DIR/candidates" "$BUNDLE_DIR/test-checklists"
 
 for entry in "${FOUND_MAIN[@]}"; do
     cp -- "${entry#*|}" "$BUNDLE_DIR/bin/${entry%%|*}"
@@ -911,6 +1071,10 @@ while [ "$index" -lt "${#TOOL_NAMES[@]}" ]; do
     fi
     index=$((index + 1))
 done
+# A real device harness, when found. Never a stub.
+if [ "$DEVICE_HARNESS_STATUS" = included ]; then
+    cp -- "$DEVICE_HARNESS_PATH" "$BUNDLE_DIR/bin/tools/$DEVICE_HARNESS_FILE"
+fi
 
 # bin/README.txt
 {
@@ -953,11 +1117,18 @@ done
         fi
         index=$((index + 1))
     done
+    printf '\nDevice entry points (G06/J02) - device detection / correctness / performance:\n'
+    device_label="$(device_state_label)"
+    printf '  %-20s %-9s %s\n' 'device-detection' "$device_label" "bin/tools/$DEVICE_HARNESS_FILE"
+    printf '  %-20s %-9s %s\n' 'correctness' "$device_label" "bin/tools/$DEVICE_HARNESS_FILE"
+    printf '  %-20s %-9s %s\n' 'performance' "$device_label" "bin/tools/$DEVICE_HARNESS_FILE"
     cat <<'BIN_EOF'
 
 Reserved entries are slots only. This packager never creates stub
 executables or fake data. Build a component, place the artifact in a
 search directory (or pass a bin-dir option), then rerun packaging.
+Test checklists (thermal, low-memory, long-run, cancellation) live in
+../test-checklists/ and name the ABI entry point each item drives.
 Machine-readable status: ../bundle-manifest.json
 BIN_EOF
 } > "$BUNDLE_DIR/bin/README.txt"
@@ -1126,6 +1297,110 @@ fi
 
 printf '%s\n' "$PRIVACY_NOTICE" > "$BUNDLE_DIR/PRIVACY-NOTICE.md"
 
+# --- test-checklists/ (G06/J02) --------------------------------------------
+emit_checklist thermal 'Thermal management' "${CHECK_THERMAL[@]}"
+emit_checklist lowMemory 'Low-memory pressure' "${CHECK_LOW_MEMORY[@]}"
+emit_checklist longRun 'Long-running soak' "${CHECK_LONG_RUN[@]}"
+emit_checklist cancellation 'Cancellation' "${CHECK_CANCELLATION[@]}"
+
+cat > "$BUNDLE_DIR/test-checklists/README.md" <<'CHECKLISTS_EOF'
+# Test checklists (thermal, low-memory, long-run, cancellation)
+
+Each `*.json` file is a scenario list for the device/correctness harness. The
+items name the C ABI entry point they drive and the expected observation; they
+are checklists, not results. `executed` is always `false` here because the
+packager runs nothing on a device.
+
+Device entry points the checklists assume (see `../bin/README.txt`):
+
+- device detection  - declares the real accelerator set and prints the plan;
+- correctness       - synthetic patterns through the fused path vs the CPU reference;
+- performance       - warm/cold P50/P95 with the backend that actually ran.
+
+A checklist item is passed only when a real run on a real device produced the
+expected observation. Do not copy an expectation into a results file.
+CHECKLISTS_EOF
+
+# --- device-support.json ----------------------------------------------------
+# Per-platform facts a tester needs before running anything. Recorded, not
+# verified: packaging never touches a device.
+case "$PLATFORM" in
+    android)
+        DS_MIN_API='31 (ADPF + 16 KB page support); dlopen-based ADPF keeps older APIs loading'
+        DS_ABI='arm64-v8a'
+        DS_LIB='libaurora_portrait_ffi.so loaded with System.loadLibrary("aurora_portrait_ffi")'
+        DS_THERMAL='AThermal status/headroom read from libandroid.so; ADPF session via dlopen'
+        DS_NOTES='The JNI bridge is linked with the NDK c++_static runtime; no vendor NPU/GPU library is vendored.'
+        ;;
+    ios)
+        DS_MIN_API='iOS 16 (Package.swift platforms)'
+        DS_ABI='arm64 device; simulator needs its own aarch64-apple-ios-sim build'
+        DS_LIB='libaurora_portrait.a linked into the app through the SwiftPM bridge'
+        DS_THERMAL='ProcessInfo.thermalState / NSProcessInfo memory pressure reported by the host'
+        DS_NOTES='PhotoKit access is read-only; Core ML compute-unit choice does not claim ANE execution.'
+        ;;
+    ipados)
+        DS_MIN_API='iPadOS 16 (same Package.swift platforms entry as iOS)'
+        DS_ABI='arm64 device; the tablet device family is selected by the app bundle'
+        DS_LIB='libaurora_portrait.a linked into the app through the SwiftPM bridge'
+        DS_THERMAL='ProcessInfo.thermalState / NSProcessInfo memory pressure reported by the host'
+        DS_NOTES='Shares the aarch64-apple-ios static library with iOS; no separate compilation.'
+        ;;
+    harmonyos)
+        DS_MIN_API='HarmonyOS NEXT with the OHOS Native SDK (NAPI)'
+        DS_ABI='arm64 (aarch64-linux-ohos)'
+        DS_LIB='libaurora_portrait_ohos.so loaded through NAPI'
+        DS_THERMAL='thermal and memory notifications supplied by the OHOS host; no Android/QNN symbol is linked'
+        DS_NOTES='scripts/build_ohos_native.ps1 owns the ABI/ELF probes; it never runs on a device.'
+        ;;
+    *)
+        DS_MIN_API='not applicable'
+        DS_ABI="$TRIPLE"
+        DS_LIB='not applicable'
+        DS_THERMAL='not applicable'
+        DS_NOTES='Desktop target; use the desktop diagnostic tools instead.'
+        ;;
+esac
+
+{
+    printf '{\n'
+    printf '  "schema": "aurora-studio-device-support/1",\n'
+    printf '  "target": "%s",\n' "$TARGET"
+    printf '  "targetTriple": "%s",\n' "$TRIPLE"
+    printf '  "platform": "%s",\n' "$PLATFORM"
+    printf '  "kind": "%s",\n' "$KIND"
+    printf '  "support": {\n'
+    printf '    "minApiLevel": "%s",\n' "$(json_escape "$DS_MIN_API")"
+    printf '    "abi": "%s",\n' "$(json_escape "$DS_ABI")"
+    printf '    "systemLibrary": "%s",\n' "$(json_escape "$DS_LIB")"
+    printf '    "thermalSignal": "%s",\n' "$(json_escape "$DS_THERMAL")"
+    printf '    "notes": "%s"\n  },\n' "$(json_escape "$DS_NOTES")"
+    printf '  "ffiHeader": {\n'
+    printf '    "present": %s,\n' "$(ffi_present_json)"
+    printf '    "path": "crates/portrait/native/include/aurora_portrait_ffi.h",\n'
+    printf '    "symbolCount": %s,\n' "$FFI_SYMBOL_COUNT"
+    printf '    "symbols": ['
+    first=1
+    if [ "$FFI_HEADER_PRESENT" -eq 1 ] && [ "$FFI_SYMBOL_COUNT" -gt 0 ]; then
+        for symbol in "${FFI_SYMBOLS[@]}"; do
+            [ "$first" -eq 1 ] || printf ', '
+            printf '"%s"' "$(json_escape "$symbol")"
+            first=0
+        done
+    fi
+    printf ']\n  },\n'
+    printf '  "entryPoints": [\n'
+    printf '    {"id": "device-detection", "entry": "%s", "expectedFile": "bin/tools/%s", "status": "%s"},\n' \
+        "$DEVICE_HARNESS_FILE" "$DEVICE_HARNESS_FILE" "$DEVICE_HARNESS_STATUS"
+    printf '    {"id": "correctness", "entry": "%s", "expectedFile": "bin/tools/%s", "status": "%s"},\n' \
+        "$DEVICE_HARNESS_FILE" "$DEVICE_HARNESS_FILE" "$DEVICE_HARNESS_STATUS"
+    printf '    {"id": "performance", "entry": "%s --mode performance", "expectedFile": "bin/tools/%s", "status": "%s"}\n' \
+        "$DEVICE_HARNESS_FILE" "$DEVICE_HARNESS_FILE" "$DEVICE_HARNESS_STATUS"
+    printf '  ],\n'
+    printf '  "note": "What the built artifact needs on a real device. Recorded so a tester can prepare the machine; packaging verifies none of it."\n'
+    printf '}\n'
+} > "$BUNDLE_DIR/device-support.json"
+
 # --- relative file list and hashes -----------------------------------------
 # `mapfile` is Bash 4+; macOS still ships Bash 3.2. Read the sorted list into
 # an array with a portable while loop, and use sed rather than find -printf.
@@ -1140,11 +1415,6 @@ done < <(
 [ "${#PAYLOAD_FILES[@]}" -gt 0 ] || fail 'no payload files were generated'
 
 CREATED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-
-json_escape() {
-    # Escape the six JSON-significant ASCII characters; the payload is ASCII.
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' -e 's/\r/\\r/g'
-}
 
 {
     printf '{\n'
@@ -1174,7 +1444,9 @@ json_escape() {
     printf '    "autotune": "autotune/autotune-slot.json",\n'
     printf '    "assets": "assets/assets-manifest.json",\n'
     printf '    "candidates": "%s",\n' "$CANDIDATE_FILE"
-    printf '    "dotAape": "%s"\n  },\n' "$DOT_AAPE_FILE"
+    printf '    "dotAape": "%s",\n' "$DOT_AAPE_FILE"
+    printf '    "deviceSupport": "device-support.json",\n'
+    printf '    "testChecklists": "test-checklists/"\n  },\n'
     printf '  "privacy": {\n'
     printf '    "notice": "PRIVACY-NOTICE.md",\n'
     printf '    "defaultUpload": false,\n'
@@ -1293,6 +1565,25 @@ EOF
         CANDIDATE_COUNT_JSON="$CANDIDATE_COUNT"
     fi
     printf '  "candidates": {\n    "status": "%s",\n    "count": %s,\n    "file": "%s"\n  },\n' "$CANDIDATE_STATE" "$CANDIDATE_COUNT_JSON" "$CANDIDATE_FILE"
+    printf '  "deviceSupport": {\n'
+    printf '    "minApiLevel": "%s",\n' "$(json_escape "$DS_MIN_API")"
+    printf '    "abi": "%s",\n' "$(json_escape "$DS_ABI")"
+    printf '    "systemLibrary": "%s",\n' "$(json_escape "$DS_LIB")"
+    printf '    "thermalSignal": "%s"\n  },\n' "$(json_escape "$DS_THERMAL")"
+    printf '  "deviceEntryPoints": {\n'
+    printf '    "file": "device-support.json",\n'
+    printf '    "included": %s,\n' "$(device_included_json)"
+    printf '    "total": 3,\n'
+    printf '    "ffiHeaderPresent": %s,\n' "$(ffi_present_json)"
+    printf '    "ffiHeaderPath": "crates/portrait/native/include/aurora_portrait_ffi.h",\n'
+    printf '    "note": "Entry points are named with the C ABI symbols they must reach. An entry point that was not built is reserved; no stub is shipped."\n  },\n'
+    printf '  "testChecklists": {\n'
+    printf '    "directory": "test-checklists/",\n'
+    printf '    "files": ["thermal.json", "lowMemory.json", "longRun.json", "cancellation.json"],\n'
+    printf '    "counts": {"thermal": %s, "lowMemory": %s, "longRun": %s, "cancellation": %s},\n' \
+        "${#CHECK_THERMAL[@]}" "${#CHECK_LOW_MEMORY[@]}" "${#CHECK_LONG_RUN[@]}" "${#CHECK_CANCELLATION[@]}"
+    printf '    "executed": false,\n'
+    printf '    "note": "Checklists only. The packager runs nothing on a device and marks no item passed."\n  },\n'
     printf '  "components": [\n'
     printf '    {\n'
     printf '      "name": "Aurora Studio",\n      "role": "primary",\n'
@@ -1361,6 +1652,29 @@ EOF
         printf '    }'
         index=$((index + 1))
     done
+    for entry_id in device-detection correctness performance; do
+        if [ "$DEVICE_HARNESS_STATUS" = included ]; then
+            dev_status='included'
+            dev_files="[\"bin/tools/$DEVICE_HARNESS_FILE\"]"
+            dev_reason=''
+        else
+            dev_status='reserved'
+            dev_files='[]'
+            dev_reason="the $entry_id harness has no build target in this repository yet; the ABI symbols it must reach are recorded in device-support.json"
+        fi
+        case "$entry_id" in
+            performance) dev_entry="$DEVICE_HARNESS_FILE --mode performance" ;;
+            *) dev_entry="$DEVICE_HARNESS_FILE" ;;
+        esac
+        printf ',\n    {\n'
+        printf '      "name": "%s",\n      "role": "device-entry-point",\n' "$entry_id"
+        printf '      "status": "%s",\n      "required": false,\n' "$dev_status"
+        printf '      "files": %s,\n' "$dev_files"
+        printf '      "expectedFiles": ["bin/tools/%s"],\n' "$DEVICE_HARNESS_FILE"
+        printf '      "entry": "%s",\n' "$(json_escape "$dev_entry")"
+        printf '      "reason": "%s"\n' "$(json_escape "$dev_reason")"
+        printf '    }'
+    done
     printf '\n  ],\n'
     printf '  "files": [\n'
     index=0
@@ -1382,6 +1696,7 @@ EOF
     printf '    "Assets are synthetic ASCII Netpbm files generated deterministically by this script.",\n'
     printf '    "Kernel hashes cover checked-in sources only; no compiled kernel was executed.",\n'
     printf '    "The model allowlist names third-party ONNX models that are never bundled or downloaded.",\n'
+    printf '    "Device entry points and test checklists are data: no item was executed and none is marked passed.",\n'
     printf '    "Manifest paths are relative; no host username, home directory or absolute path is recorded.",\n'
     printf '    "Uploads are off by default; see PRIVACY-NOTICE.md."\n'
     printf '  ]\n}\n'
@@ -1414,6 +1729,11 @@ printf '  dot-aape    : %s (contract %s)\n' "$DOT_AAPE_STATE" "$CONTRACT_VERSION
 printf '  kernels     : %s checked-in source(s) hashed\n' "$KERNEL_COUNT"
 printf '  models      : %s name(s) allowlisted; 0 bundled\n' "$MODEL_COUNT"
 printf '  diagnostics : %s/%s included\n' "$TOOL_INCLUDED" "${#TOOL_NAMES[@]}"
+printf '  device      : %s/3 entry point(s) included; FFI header %s\n' \
+    "$(device_included_json)" "$(ffi_present_label)"
+printf '  device file : %s\n' "$BUNDLE_DIR/device-support.json"
+printf '  checklists  : thermal %s, low-memory %s, long-run %s, cancellation %s item(s) (not executed)\n' \
+    "${#CHECK_THERMAL[@]}" "${#CHECK_LOW_MEMORY[@]}" "${#CHECK_LONG_RUN[@]}" "${#CHECK_CANCELLATION[@]}"
 printf '  toolchain   : %s / %s\n' "$TOOLCHAIN_RUSTC" "$TOOLCHAIN_CARGO"
 if [ "$MAIN_INCLUDED" -eq 1 ]; then
     printf '  primary     : %s\n' "$(for entry in "${FOUND_MAIN[@]}"; do printf 'bin/%s ' "${entry%%|*}"; done)"

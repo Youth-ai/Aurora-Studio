@@ -36,7 +36,7 @@ pub(crate) use services::frame_has_device_fallback;
 /// (not in `lib.rs`) because only this engine can supply the decoded frame and
 /// its identity, and it stays private to the engine.
 #[path = "portrait_runtime_probe.rs"]
-mod portrait_runtime_probe;
+pub(crate) mod portrait_runtime_probe;
 
 /// Longest side kept for a decoded source; larger files are downscaled.
 const SOURCE_LONG_SIDE: u32 = crate::raw_cache::PREVIEW_LONG_SIDE;

@@ -389,7 +389,7 @@ unsafe fn pack_rgb_from_rgba_neon(src: *const u8, dst: *mut u8, pixels: usize) {
         let packed = vqtbl1q_u8(v, table);
         let out = dst.add(i * 3);
         vst1_u64(out as *mut u64, vreinterpret_u64_u8(vget_low_u8(packed)));
-        vst1q_lane_u32::<0>(out.add(8) as *mut u32, vreinterpretq_u32_u8(packed));
+        vst1q_lane_u32::<2>(out.add(8) as *mut u32, vreinterpretq_u32_u8(packed));
         i += 4;
     }
     while i < pixels {
@@ -487,7 +487,7 @@ unsafe fn compact_rgba_to_rgb_neon(buf: *mut u8, pixels: usize) {
         let packed = vqtbl1q_u8(v, table);
         let out = buf.add(i * 3);
         vst1_u64(out as *mut u64, vreinterpret_u64_u8(vget_low_u8(packed)));
-        vst1q_lane_u32::<0>(out.add(8) as *mut u32, vreinterpretq_u32_u8(packed));
+        vst1q_lane_u32::<2>(out.add(8) as *mut u32, vreinterpretq_u32_u8(packed));
         i += 4;
     }
     while i < pixels {

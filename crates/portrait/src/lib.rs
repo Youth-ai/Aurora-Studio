@@ -79,6 +79,7 @@ pub mod metal_smile;
 pub mod wgpu_backend;
 pub mod effect_router;
 pub mod shader_catalog;
+pub mod viewport_coord;
 pub mod native_infer;
 
 // Cross-platform compute layers (platform-agnostic CPU oracle + vendor adapters).

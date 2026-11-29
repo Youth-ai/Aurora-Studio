@@ -7,6 +7,22 @@
 //! one batch keeps queued, and it can be changed while the batch runs by an
 //! upper layer (a ResourceGovernor) through [`Batch::set_max_concurrency`].
 //!
+//! ## Protecting the foreground (I05)
+//!
+//! A count alone is not enough: four 24 MP TIFF exports can hold more memory
+//! than the whole preview working set. Every started image therefore also
+//! acquires an estimated-bytes permit from the batch's memory budget
+//! ([`BatchLimits::max_in_flight_bytes`], or the governed default), so the
+//! **peak** in-flight memory stays under the budget no matter how many workers
+//! exist. An image that cannot fit waits until an in-flight one finishes; when
+//! nothing is in flight one image is always admitted, so a budget smaller than
+//! one image degrades to serial export instead of deadlocking.
+//!
+//! While an interactive render runs ([`begin_foreground_interaction`], raised
+//! by the preview path) a batch stops *starting* new images. In-flight exports
+//! always finish; no staged file is abandoned. The guard is process-wide and on
+//! by default; `AURORA_BATCH_FOREGROUND=0` disables it for throughput runs.
+//!
 //! Concurrency never changes the recipe: the same [`ProcessRecipe`] (format,
 //! bit depth, quality, scale, sharpening, output name) is handed to every
 //! image. The engine writes each image into a staging folder on the
@@ -18,7 +34,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::{ExportJob, ImageEngine, ImageId, ImageInfo, JobStatus, ProcessRecipe};
@@ -33,11 +49,29 @@ const MAX_RETAINED_FINISHED_BATCHES: usize = 128;
 /// engine's admission gate remains the authority on real resource use.
 pub const MAX_BATCH_CONCURRENCY: usize = 8;
 
+/// Process-wide default for the estimated in-flight export bytes one batch may
+/// hold. Conservative on purpose: the preview working set and the decoded
+/// source cache must stay resident while a batch runs.
+pub const DEFAULT_BATCH_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Source dimensions assumed when the catalog has no usable size, so an
+/// unmeasured image is never priced as free.
+const UNKNOWN_IMAGE_WIDTH: u32 = 6000;
+const UNKNOWN_IMAGE_HEIGHT: u32 = 4000;
+/// Channels and resident planes one export is charged for: the source frame,
+/// the developed frame and the encoded output.
+const EXPORT_CHANNELS: u64 = 4;
+const EXPORT_PLANES: u64 = 3;
+
 static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 static NEXT_COMPLETED: AtomicU64 = AtomicU64::new(1);
 static DEFAULT_CONCURRENCY: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_MEMORY_BUDGET: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: OnceLock<Mutex<HashMap<BatchId, Arc<BatchState>>>> = OnceLock::new();
+/// Interactive renders currently in progress, process-wide. Batch workers only
+/// read it; the preview path raises and lowers it.
+static FOREGROUND_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BatchId(pub u64);
@@ -70,6 +104,78 @@ impl Default for BatchJob {
     }
 }
 
+/// Resource limits one batch runs under.
+///
+/// The concurrency ceiling lives on [`BatchJob`]; these limits bound the
+/// *memory* one batch may hold in flight and say whether interactive renders
+/// pause new starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchLimits {
+    /// Estimated bytes one batch may hold in flight. `0` asks for the governed
+    /// default ([`Batch::default_memory_budget`]). The value is a hard budget:
+    /// an image is only started when its estimated charge fits (or when
+    /// nothing else is in flight).
+    pub max_in_flight_bytes: u64,
+    /// Yield new starts while an interactive render is in progress. On by
+    /// default; throughput-only runs may turn it off per batch.
+    pub respect_foreground: bool,
+}
+
+impl BatchLimits {
+    pub const fn new(max_in_flight_bytes: u64) -> Self {
+        Self { max_in_flight_bytes, respect_foreground: true }
+    }
+
+    /// Keeps the memory budget but ignores interactive renders.
+    pub const fn without_foreground_guard(max_in_flight_bytes: u64) -> Self {
+        Self { max_in_flight_bytes, respect_foreground: false }
+    }
+}
+
+impl Default for BatchLimits {
+    fn default() -> Self {
+        Self { max_in_flight_bytes: 0, respect_foreground: true }
+    }
+}
+
+/// One interactive render in progress. Dropping it releases the signal; clone
+/// is deliberately not implemented so the count cannot drift.
+#[derive(Debug)]
+pub struct ForegroundInteraction {
+    active: bool,
+}
+
+impl ForegroundInteraction {
+    fn new() -> Self {
+        let enabled = !std::env::var_os("AURORA_BATCH_FOREGROUND")
+            .and_then(|value| value.to_str().map(|text| text.trim().to_owned()))
+            .is_some_and(|text| text == "0");
+        if enabled {
+            FOREGROUND_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        }
+        Self { active: enabled }
+    }
+}
+
+impl Drop for ForegroundInteraction {
+    fn drop(&mut self) {
+        if self.active {
+            FOREGROUND_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Marks one interactive render (a preview frame) in progress so budgeted
+/// batches stop starting new images until it is dropped.
+pub fn begin_foreground_interaction() -> ForegroundInteraction {
+    ForegroundInteraction::new()
+}
+
+/// Whether at least one interactive render is in progress.
+pub fn foreground_active() -> bool {
+    FOREGROUND_ACTIVE.load(Ordering::SeqCst) > 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BatchProgress {
     /// Images exported successfully.
@@ -92,6 +198,10 @@ pub struct BatchProgress {
     pub interrupted_images: Vec<ImageId>,
     /// Images the batch never started because it was cancelled before them.
     pub not_started: usize,
+    /// Estimated bytes of the exports in flight right now.
+    pub in_flight_bytes: u64,
+    /// Highest value [`Self::in_flight_bytes`] ever reached for this batch.
+    pub peak_in_flight_bytes: u64,
 }
 
 struct BatchState {
@@ -104,9 +214,40 @@ struct BatchState {
     /// Next image index claimed by any worker.
     next_index: AtomicUsize,
     workers: Mutex<WorkerBook>,
+    /// Estimated in-flight bytes and the hard budget they are admitted against.
+    memory: Mutex<MemoryBook>,
+    memory_ready: Condvar,
+    memory_budget: AtomicU64,
+    peak_in_flight_bytes: AtomicU64,
+    /// Whether interactive renders pause new starts for this batch.
+    respect_foreground: bool,
     /// Held only while the batch is active so a finished batch does not pin the
     /// engine (or its catalog) for as long as its progress record is retained.
     context: Mutex<Option<Arc<BatchContext>>>,
+}
+
+/// Estimated bytes currently leased by in-flight exports.
+#[derive(Clone, Copy, Debug, Default)]
+struct MemoryBook {
+    in_flight_bytes: u64,
+    holders: usize,
+}
+
+/// One admitted export's memory lease. Dropping it releases the bytes, so a
+/// failed, cancelled or panicking worker can never leak the budget.
+struct MemoryPermit {
+    state: Arc<BatchState>,
+    charge: u64,
+}
+
+impl Drop for MemoryPermit {
+    fn drop(&mut self) {
+        let mut book = self.state.memory.lock().unwrap();
+        book.in_flight_bytes = book.in_flight_bytes.saturating_sub(self.charge);
+        book.holders = book.holders.saturating_sub(1);
+        drop(book);
+        self.state.memory_ready.notify_all();
+    }
 }
 
 struct WorkerBook {
@@ -128,11 +269,60 @@ impl BatchState {
     }
 
     fn snapshot(&self) -> BatchProgress {
-        self.progress.lock().unwrap().clone()
+        let mut progress = self.progress.lock().unwrap().clone();
+        progress.in_flight_bytes = self.memory.lock().unwrap().in_flight_bytes;
+        progress.peak_in_flight_bytes = self.peak_in_flight_bytes.load(Ordering::Relaxed);
+        progress
     }
 
     fn requested_concurrency(&self) -> usize {
         self.max_concurrency.load(Ordering::Acquire).clamp(1, MAX_BATCH_CONCURRENCY)
+    }
+
+    /// Waits while an interactive render is in progress, so a slider drag is
+    /// not competing with a new export for CPU or memory. Returns `false` when
+    /// the batch was cancelled while waiting. In-flight exports are untouched.
+    fn wait_for_foreground(&self) -> bool {
+        if !self.respect_foreground || !foreground_active() {
+            return true;
+        }
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            if !foreground_active() {
+                return true;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
+    /// Admits one export of `charge` estimated bytes, waiting until it fits.
+    /// Nothing in flight always admits, so a budget below one image degrades to
+    /// serial export rather than a deadlock. `None` means the batch was
+    /// cancelled while waiting.
+    fn acquire_memory(self: &Arc<Self>, charge: u64) -> Option<MemoryPermit> {
+        let budget = self.memory_budget.load(Ordering::Acquire).max(1);
+        let charge = charge.clamp(1, budget);
+        let mut book = self.memory.lock().unwrap();
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            if book.holders == 0 || book.in_flight_bytes.saturating_add(charge) <= budget {
+                book.in_flight_bytes = book.in_flight_bytes.saturating_add(charge);
+                book.holders += 1;
+                self.peak_in_flight_bytes
+                    .fetch_max(book.in_flight_bytes, Ordering::Relaxed);
+                return Some(MemoryPermit { state: Arc::clone(self), charge });
+            }
+            let (guard, _timeout) = self.memory_ready.wait_timeout(book, POLL).unwrap();
+            book = guard;
+        }
+    }
+
+    fn notify_memory_changed(&self) {
+        self.memory_ready.notify_all();
     }
 
     /// Called by a worker before claiming another image. Returns `true` when
@@ -192,7 +382,16 @@ impl BatchState {
 pub struct Batch;
 
 impl Batch {
+    /// Starts a batch with the governed defaults ([`BatchLimits::default`]).
     pub fn start(engine: Arc<dyn ImageEngine>, job: BatchJob) -> BatchId {
+        Self::start_with_limits(engine, job, BatchLimits::default())
+    }
+
+    /// Starts a batch under explicit resource limits. Returns immediately; work
+    /// happens on a bounded pool of background workers. Images are handed to
+    /// the engine concurrently, up to the batch's (clamped) concurrency ceiling
+    /// and its in-flight memory budget.
+    pub fn start_with_limits(engine: Arc<dyn ImageEngine>, job: BatchJob, limits: BatchLimits) -> BatchId {
         let id = BatchId(NEXT_BATCH.fetch_add(1, Ordering::Relaxed));
         let total = job.images.len();
         let requested = if job.max_concurrency == 0 {
@@ -201,6 +400,12 @@ impl Batch {
             job.max_concurrency
         }
         .clamp(1, MAX_BATCH_CONCURRENCY);
+        let budget = if limits.max_in_flight_bytes == 0 {
+            Self::default_memory_budget()
+        } else {
+            limits.max_in_flight_bytes
+        }
+        .max(1);
         let state = Arc::new(BatchState {
             progress: Mutex::new(BatchProgress { total, ..Default::default() }),
             cancel: AtomicBool::new(false),
@@ -208,6 +413,11 @@ impl Batch {
             max_concurrency: AtomicUsize::new(requested),
             next_index: AtomicUsize::new(0),
             workers: Mutex::new(WorkerBook { alive: 0, finalised: false }),
+            memory: Mutex::new(MemoryBook::default()),
+            memory_ready: Condvar::new(),
+            memory_budget: AtomicU64::new(budget),
+            peak_in_flight_bytes: AtomicU64::new(0),
+            respect_foreground: limits.respect_foreground,
             context: Mutex::new(None),
         });
         registry().lock().unwrap().insert(id, state.clone());
@@ -217,7 +427,7 @@ impl Batch {
         }
 
         // The catalog is read once and shared; every worker needs it only for
-        // the legacy temp-file cleanup on failure.
+        // the legacy temp-file cleanup on failure and for the memory estimate.
         let infos = Arc::new(engine.images());
         let context = Arc::new(BatchContext { engine, job: Arc::new(job), infos });
         *state.context.lock().unwrap() = Some(context.clone());
@@ -271,6 +481,40 @@ impl Batch {
         registry().lock().unwrap().get(&id).map(|state| state.requested_concurrency())
     }
 
+    /// The in-flight memory budget currently applied to a batch, or `None` for
+    /// an unknown id.
+    pub fn memory_budget(id: BatchId) -> Option<u64> {
+        registry()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|state| state.memory_budget.load(Ordering::Acquire))
+    }
+
+    /// Changes a running batch's in-flight memory budget. Lowering it never
+    /// abandons an in-flight image: the new budget applies to the next start.
+    /// Returns whether the batch exists.
+    pub fn set_memory_budget(id: BatchId, max_in_flight_bytes: u64) -> bool {
+        let Some(state) = registry().lock().unwrap().get(&id).cloned() else {
+            return false;
+        };
+        state
+            .memory_budget
+            .store(max_in_flight_bytes.max(1), Ordering::Release);
+        state.notify_memory_changed();
+        true
+    }
+
+    /// Highest estimated in-flight bytes this batch ever held, or `None` for an
+    /// unknown id. Also carried in [`BatchProgress::peak_in_flight_bytes`].
+    pub fn peak_in_flight_bytes(id: BatchId) -> Option<u64> {
+        registry()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|state| state.peak_in_flight_bytes.load(Ordering::Relaxed))
+    }
+
     /// Process-wide default used when a [`BatchJob`] asks for `0`. Derived from
     /// `AURORA_BATCH_CONCURRENCY`, then the machine's parallelism, clamped to
     /// `1..=4`; never above the hard ceiling.
@@ -299,6 +543,28 @@ impl Batch {
             max_concurrency.clamp(1, MAX_BATCH_CONCURRENCY)
         };
         DEFAULT_CONCURRENCY.store(stored, Ordering::Release);
+    }
+
+    /// Process-wide default in-flight memory budget. `AURORA_BATCH_MEMORY_MB`
+    /// overrides [`DEFAULT_BATCH_MEMORY_BUDGET_BYTES`]; the value is clamped to
+    /// at least 16 MiB so a typo cannot serialise every batch to one byte.
+    pub fn default_memory_budget() -> u64 {
+        let configured = DEFAULT_MEMORY_BUDGET.load(Ordering::Acquire);
+        if configured != 0 {
+            return configured.max(16 * 1024 * 1024);
+        }
+        if let Some(mb) = std::env::var_os("AURORA_BATCH_MEMORY_MB")
+            .and_then(|value| value.to_str().and_then(|text| text.trim().parse::<u64>().ok()))
+        {
+            return mb.saturating_mul(1024 * 1024).max(16 * 1024 * 1024);
+        }
+        DEFAULT_BATCH_MEMORY_BUDGET_BYTES
+    }
+
+    /// Overrides the process-wide memory default for batches started
+    /// afterwards; `0` restores the automatic default.
+    pub fn set_default_memory_budget(max_in_flight_bytes: u64) {
+        DEFAULT_MEMORY_BUDGET.store(max_in_flight_bytes, Ordering::Release);
     }
 }
 
@@ -379,6 +645,11 @@ fn worker_loop(context: Arc<BatchContext>, state: Arc<BatchState>) {
         if state.leave_for_shrink() {
             return; // the slot was already released
         }
+        // A slider drag or a settled preview is in progress: do not start a new
+        // export until it finishes. In-flight exports keep running.
+        if !state.wait_for_foreground() {
+            break;
+        }
         // Claim the next image. The atomic index guarantees each image is
         // handed to the engine exactly once, regardless of worker scheduling.
         let index = state.next_index.fetch_add(1, Ordering::SeqCst);
@@ -389,6 +660,15 @@ fn worker_loop(context: Arc<BatchContext>, state: Arc<BatchState>) {
             break; // claimed but never started: counted as not_started
         }
         let image = context.job.images[index];
+        // Memory admission: the permit lives until this iteration ends, so the
+        // peak in-flight estimate can never exceed the batch's budget.
+        let charge = estimated_export_charge(
+            &context.job.recipe,
+            context.infos.iter().find(|info| info.id == image),
+        );
+        let Some(_permit) = state.acquire_memory(charge) else {
+            break; // cancelled while waiting for room
+        };
         state.update(|p| p.current = Some(image));
         let job_id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
         let started = context.engine.start_export(ExportJob {
@@ -420,6 +700,27 @@ fn worker_loop(context: Arc<BatchContext>, state: Arc<BatchState>) {
         }
     }
     state.worker_exited();
+}
+
+/// Conservative host bytes one export is expected to hold while in flight.
+///
+/// The estimate is catalog-only, so it is known before a pixel is decoded: the
+/// recipe's output size (its scale mode applied to the catalog dimensions) at
+/// the recipe's bit depth, times the resident planes. An unmeasured image is
+/// priced at [`UNKNOWN_IMAGE_WIDTH`] x [`UNKNOWN_IMAGE_HEIGHT`] rather than
+/// free, so a missing measurement can never lift the budget.
+pub(crate) fn estimated_export_charge(recipe: &ProcessRecipe, info: Option<&ImageInfo>) -> u64 {
+    let (width, height) = info
+        .filter(|info| info.width > 0 && info.height > 0)
+        .map(|info| (info.width, info.height))
+        .unwrap_or((UNKNOWN_IMAGE_WIDTH, UNKNOWN_IMAGE_HEIGHT));
+    let (width, height) = crate::recipe::output_size(recipe, (width, height));
+    let bytes_per_channel = if recipe.bit_depth > 8 { 2 } else { 1 };
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(EXPORT_CHANNELS)
+        .saturating_mul(bytes_per_channel)
+        .saturating_mul(EXPORT_PLANES)
 }
 
 fn wait(engine: &dyn ImageEngine, job_id: u64, state: &BatchState) -> Outcome {
@@ -483,6 +784,11 @@ mod tests {
                 max_concurrency: AtomicUsize::new(1),
                 next_index: AtomicUsize::new(0),
                 workers: Mutex::new(WorkerBook { alive: 0, finalised: true }),
+                memory: Mutex::new(MemoryBook::default()),
+                memory_ready: Condvar::new(),
+                memory_budget: AtomicU64::new(DEFAULT_BATCH_MEMORY_BUDGET_BYTES),
+                peak_in_flight_bytes: AtomicU64::new(0),
+                respect_foreground: false,
                 context: Mutex::new(None),
             });
             entries.insert(BatchId(id), state);
@@ -494,6 +800,11 @@ mod tests {
             max_concurrency: AtomicUsize::new(2),
             next_index: AtomicUsize::new(0),
             workers: Mutex::new(WorkerBook { alive: 1, finalised: false }),
+            memory: Mutex::new(MemoryBook::default()),
+            memory_ready: Condvar::new(),
+            memory_budget: AtomicU64::new(DEFAULT_BATCH_MEMORY_BUDGET_BYTES),
+            peak_in_flight_bytes: AtomicU64::new(0),
+            respect_foreground: false,
             context: Mutex::new(None),
         });
         entries.insert(BatchId(10_000), active);
@@ -632,6 +943,11 @@ mod tests {
 
         fn peak_in_flight(&self) -> usize {
             self.peak_in_flight.load(Ordering::SeqCst)
+        }
+
+        /// The in-flight charge the batch will compute for one of these images.
+        fn charge(&self, recipe: &ProcessRecipe) -> u64 {
+            estimated_export_charge(recipe, self.infos.first())
         }
 
         /// Marks a job terminal exactly once and releases its live slot.
@@ -1057,5 +1373,175 @@ mod tests {
         let progress = wait_done(id);
         assert!(progress.finished && !progress.cancelled);
         assert_eq!(progress.total, 0);
+    }
+
+    // ---- in-flight memory and foreground protection (I05) ----------------
+
+    #[test]
+    fn estimated_charge_is_conservative_and_scales_with_bit_depth() {
+        let engine = MockEngine::new(1, &[], 0);
+        let info = engine.infos.first();
+        let eight = ProcessRecipe::default();
+        let mut sixteen = ProcessRecipe::default();
+        sixteen.bit_depth = 16;
+
+        let eight_charge = estimated_export_charge(&eight, info);
+        assert!(eight_charge > 0);
+        assert_eq!(
+            estimated_export_charge(&sixteen, info),
+            eight_charge * 2,
+            "a 16-bit output holds twice the bytes of an 8-bit one"
+        );
+
+        // A missing catalog size is priced at the documented floor, never free.
+        let unknown = estimated_export_charge(&eight, None);
+        assert!(unknown > eight_charge);
+        assert_eq!(
+            unknown,
+            u64::from(UNKNOWN_IMAGE_WIDTH)
+                * u64::from(UNKNOWN_IMAGE_HEIGHT)
+                * EXPORT_CHANNELS
+                * EXPORT_PLANES
+        );
+    }
+
+    #[test]
+    fn memory_budget_caps_the_peak_in_flight_bytes() {
+        let engine = MockEngine::new(8, &[], 40);
+        let recipe = ProcessRecipe::default();
+        let charge = engine.charge(&recipe);
+        assert!(charge > 0);
+
+        let id = Batch::start_with_limits(
+            engine.clone(),
+            job_with(&(1..=8).collect::<Vec<_>>(), 4),
+            BatchLimits::new(charge),
+        );
+        let progress = wait_done(id);
+
+        assert_eq!((progress.done, progress.failed, progress.total), (8, 0, 8));
+        assert_eq!(
+            engine.peak_in_flight(),
+            1,
+            "one image's budget must admit exactly one export at a time"
+        );
+        assert_eq!(progress.peak_in_flight_bytes, charge);
+        assert_eq!(Batch::peak_in_flight_bytes(id), Some(charge));
+        assert_eq!(Batch::memory_budget(id), Some(charge));
+        assert_eq!(
+            progress.in_flight_bytes, 0,
+            "every memory lease must be released before the batch finishes"
+        );
+    }
+
+    #[test]
+    fn memory_budget_admits_exactly_what_fits() {
+        let engine = MockEngine::new(10, &[], 80);
+        let recipe = ProcessRecipe::default();
+        let charge = engine.charge(&recipe);
+        let budget = charge * 2;
+
+        let id = Batch::start_with_limits(
+            engine.clone(),
+            job_with(&(1..=10).collect::<Vec<_>>(), 4),
+            BatchLimits::new(budget),
+        );
+        let progress = wait_done(id);
+
+        assert_eq!((progress.done, progress.failed), (10, 0));
+        let peak = engine.peak_in_flight();
+        assert!(peak >= 2, "a two-image budget must overlap exports, peak {peak}");
+        assert!(peak <= 2, "the memory budget was exceeded: peak {peak}");
+        assert!(
+            progress.peak_in_flight_bytes <= budget,
+            "peak {} exceeded the {} byte budget",
+            progress.peak_in_flight_bytes,
+            budget
+        );
+    }
+
+    #[test]
+    fn a_budget_smaller_than_one_image_still_completes() {
+        // The budget is clamped to the first image, so the batch degrades to
+        // serial export instead of deadlocking.
+        let engine = MockEngine::new(4, &[], 20);
+        let id = Batch::start_with_limits(
+            engine.clone(),
+            job_with(&[1, 2, 3, 4], 4),
+            BatchLimits::new(1),
+        );
+        let progress = wait_done(id);
+        assert_eq!((progress.done, progress.failed), (4, 0));
+        assert_eq!(engine.peak_in_flight(), 1);
+    }
+
+    #[test]
+    fn memory_budget_can_change_while_the_batch_runs() {
+        let engine = MockEngine::new(6, &[], 60);
+        let recipe = ProcessRecipe::default();
+        let charge = engine.charge(&recipe);
+        let id = Batch::start_with_limits(
+            engine.clone(),
+            job_with(&(1..=6).collect::<Vec<_>>(), 2),
+            BatchLimits::new(charge * 2),
+        );
+        assert!(Batch::set_memory_budget(id, charge));
+        assert_eq!(Batch::memory_budget(id), Some(charge));
+        let progress = wait_done(id);
+        assert_eq!((progress.done, progress.failed), (6, 0));
+        assert!(!Batch::set_memory_budget(BatchId(99_999), 1), "unknown ids are reported");
+    }
+
+    #[test]
+    fn foreground_interaction_defers_new_starts() {
+        if std::env::var_os("AURORA_BATCH_FOREGROUND").as_deref()
+            == Some(std::ffi::OsStr::new("0"))
+        {
+            return; // the operator disabled foreground protection for this run
+        }
+        let engine = MockEngine::new(6, &[], 10);
+        // Another concurrently running test may already hold a preview render;
+        // only the assertions about *our* guard are conditional on an idle start.
+        let foreground_idle = !foreground_active();
+        let guard = begin_foreground_interaction();
+        if foreground_idle {
+            assert!(foreground_active());
+        }
+
+        let id = Batch::start_with_limits(
+            engine.clone(),
+            job_with(&(1..=6).collect::<Vec<_>>(), 2),
+            BatchLimits::default(),
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            engine.started().is_empty(),
+            "no export may start while an interactive render is in progress"
+        );
+        assert_eq!(Batch::progress(id).unwrap().done, 0);
+
+        drop(guard);
+        if foreground_idle {
+            assert!(!foreground_active());
+        }
+        let progress = wait_done(id);
+        assert_eq!((progress.done, progress.failed), (6, 0));
+    }
+
+    #[test]
+    fn default_memory_budget_is_positive_and_overridable() {
+        let original = Batch::default_memory_budget();
+        assert!(original >= 16 * 1024 * 1024);
+
+        Batch::set_default_memory_budget(64 * 1024 * 1024);
+        assert_eq!(Batch::default_memory_budget(), 64 * 1024 * 1024);
+        Batch::set_default_memory_budget(1);
+        assert_eq!(
+            Batch::default_memory_budget(),
+            16 * 1024 * 1024,
+            "a tiny override is floored so a batch cannot serialise to a byte"
+        );
+        Batch::set_default_memory_budget(0);
+        assert_eq!(Batch::default_memory_budget(), original);
     }
 }

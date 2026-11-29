@@ -1006,6 +1006,141 @@ void cs_repeat_axis(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     u0.Store(idx * 4, s0.Load(src * 4));
 }
 
+// --------------------------------------------------------- indexing and fill
+
+// Integers above this are not exactly representable in an f32 tensor slot, so
+// the host refuses any index plan that would need one. It doubles as the
+// `reduction=none` sentinel in `cs_scatter_nd` ("keep the base value"), which
+// therefore can never collide with a real update index.
+#define MAX_EXACT_SLOT 16777216
+
+// Gather over any axis, any rank, with an index tensor of any rank.
+// The index table arrives pre-normalised: every entry is already in
+// `0..P(3)`, so this kernel never clamps, rounds or reinterprets an index — the
+// plan refuses an out-of-range index before the device opens.
+//
+// Layout: for one leading block `o`, one index position `i` and one inner
+// position `j`
+//   out[(o * I + i) * inner + j] = data[(o * axis_len + index[i]) * inner + j]
+// with `I = P(1)`, `inner = prod(data.shape[axis + 1..])` and
+// `outer = prod(data.shape[..axis])`.
+// P(0)=output element count P(1)=index count P(2)=inner size P(3)=axis length
+// P(4)=outer block count
+[numthreads(NT, 1, 1)]
+void cs_gather(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    uint idx = linear_id(gid, tid);
+    if (idx >= P(0))
+    {
+        return;
+    }
+    uint inner = P(2);
+    uint index_count = P(1);
+    uint axis_len = P(3);
+    uint outer = P(4);
+    uint j = idx % inner;
+    uint block = idx / inner;
+    uint i = block % index_count;
+    uint o = block / index_count;
+    if (o >= outer)
+    {
+        return;
+    }
+    uint selected = (uint)f32_at(s1, i);
+    if (selected >= axis_len)
+    {
+        return;
+    }
+    uint src = ((o * axis_len + selected) * inner) + j;
+    u0.Store(idx * 4, s0.Load(src * 4));
+}
+
+// ScatterND over exact integer coordinates.
+//
+// `s1` is a per-output-element table built at plan time; `s0` holds the updates
+// and `s2` the base data. No atomics are used, so the result never depends on
+// dispatch or wave order. The table and the reductions keep the integer
+// coordinates out of the float tensor slots entirely.
+//
+//   reduction none : table[o] is the update element that overwrites `o`, or
+//                    MAX_EXACT_SLOT when `o` keeps its base value. Duplicate
+//                    targets are refused at plan time, so this write is
+//                    deterministic.
+//   reduction add/mul/max/min : table[0..N] is the identity
+//                    (0 for add, 1 for mul, -inf for max, +inf for min), table
+//                    [base..base+S] lists, in a fixed order, the output element
+//                    each update targets, and table[base+S..base+2S] the
+//                    matching update elements. Each output element scans the
+//                    target list, so the result does not depend on dispatch or
+//                    wave order. The max/min seeds are -inf/+inf so an
+//                    all-negative (max) or all-positive (min) update set is not
+//                    clamped by a 0.0 seed.
+// P(0)=output element count P(1)=reduction P(2)=target-list base offset
+// P(3)=update count S (number of scattered update elements)
+[numthreads(NT, 1, 1)]
+void cs_scatter_nd(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    uint idx = linear_id(gid, tid);
+    uint count = P(0);
+    if (idx >= count)
+    {
+        return;
+    }
+    uint reduction = P(1);
+    uint sources = P(3);
+    if (reduction == 0u)
+    {
+        uint source = (uint)f32_at(s1, idx);
+        float base = f32_at(s2, idx);
+        u0.Store(idx * 4, source < (uint)MAX_EXACT_SLOT ? s0.Load(source * 4) : asuint(base));
+        return;
+    }
+    float value = f32_at(s1, idx);
+    uint base = P(2);
+    for (uint i = 0; i < sources; ++i)
+    {
+        uint target = (uint)f32_at(s1, base + i);
+        if (target != idx)
+        {
+            continue;
+        }
+        // The source list follows the whole target list, so its offset is
+        // `base + sources`, not `entry + sources`.
+        float update = f32_at(s0, (uint)f32_at(s1, base + sources + i));
+        if (reduction == 1u)
+        {
+            value += update;
+        }
+        else if (reduction == 2u)
+        {
+            value *= update;
+        }
+        else if (reduction == 3u)
+        {
+            value = max(value, update);
+        }
+        else
+        {
+            value = min(value, update);
+        }
+    }
+    u0.Store(idx * 4, asuint(value));
+}
+
+// ConstantOfShape: fills every element with one constant. No source buffer is
+// read; the value is bit-cast from the parameter block, so the fill is exact.
+// P(0)=element count P(1)=fill value bits
+[numthreads(NT, 1, 1)]
+void cs_fill(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    uint idx = linear_id(gid, tid);
+    if (idx >= P(0))
+    {
+        return;
+    }
+    u0.Store(idx * 4, P(1));
+}
+
 // -------------------------------------------------------------------- Resize
 
 // Static, deterministic NCHW Resize. Only coordinate modes that have a closed

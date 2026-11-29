@@ -598,6 +598,34 @@ fn invalidate_source(path: &Path) {
     crate::preview_cache::invalidate_source_identity();
 }
 
+/// What a change between two [`DecodeRoute`]s invalidates, in pipeline terms.
+///
+/// The RAW decode is only upstream of the processing stages: it depends on the
+/// source bytes and the decoder route, never on an [`crate::AdjustmentSet`].
+/// Editing a colour/tone slider therefore must not invalidate it, and
+/// [`crate::preview_cache::PipelineStage::RawDecode`] is not downstream of any
+/// parameter stage. This function is the decode-side statement of that rule;
+/// it is what the cache key already encodes through [`cache_name16_for_identity`].
+///
+/// `None` when the two routes decode identically, so the existing entries stay
+/// valid. `Some(mask)` otherwise; the mask always names
+/// [`crate::preview_cache::PipelineStage::RawDecode`] and everything after it,
+/// and never [`crate::preview_cache::PipelineStage::Source`] — a route change
+/// re-decodes the same bytes, while a different file behind the same path is
+/// caught separately by [`tracked_identity`], which bumps the source epoch.
+#[allow(dead_code)] // exposed for the stage-cache wiring; tests pin the semantics
+pub(crate) fn route_inval_mask(
+    before: &DecodeRoute,
+    after: &DecodeRoute,
+) -> Option<crate::preview_cache::InvalMask> {
+    use crate::preview_cache::{InvalMask, PipelineStage};
+
+    if before == after {
+        return None;
+    }
+    Some(InvalMask::for_stage(PipelineStage::RawDecode))
+}
+
 #[cfg(test)]
 fn read_cached16_png(file: &Path) -> Option<(u32, u32, Vec<u16>)> {
     let image = image::open(file).ok()?.to_rgba16();
@@ -3173,5 +3201,65 @@ mod tests {
             ),
             write
         );
+    }
+
+    // ── Invalidation dependency mask (I04) ──────────────────────────────
+
+    /// An unchanged route keeps every decode entry; a changed route
+    /// invalidates the decode and everything downstream of it, but never the
+    /// source stage (the bytes did not change, only how they are decoded).
+    #[test]
+    fn route_changes_invalidate_only_the_decode_and_its_dependents() {
+        use crate::preview_cache::{InvalMask, PipelineStage};
+
+        let base = test_route(true, true);
+        assert_eq!(route_inval_mask(&base, &base), None);
+
+        let mut variants = Vec::new();
+        let mut c1_off = base;
+        c1_off.c1_raw_enabled = false;
+        variants.push(c1_off);
+        let mut no_libraw = base;
+        no_libraw.libraw_available = false;
+        variants.push(no_libraw);
+        let mut opencl = base;
+        opencl.opencl = crate::raw::OpenClRouteState::Unavailable;
+        variants.push(opencl);
+        let mut demosaic = base;
+        demosaic.demosaic = 0;
+        variants.push(demosaic);
+        let mut fingerprint = base;
+        fingerprint.pipeline_fingerprint += 1;
+        variants.push(fingerprint);
+
+        for route in variants {
+            let mask = route_inval_mask(&base, &route).expect("a route change is a change");
+            assert_eq!(mask, InvalMask::for_stage(PipelineStage::RawDecode));
+            assert!(mask.invalidates_raw_decode());
+            assert!(mask.contains(PipelineStage::Tile));
+            assert!(
+                !mask.invalidates_source(),
+                "the source bytes are unchanged; only the decode route moved"
+            );
+        }
+    }
+
+    /// The decode stage is not downstream of any parameter stage: no
+    /// adjustment edit can reach it through the mask.
+    #[test]
+    fn no_parameter_stage_invalidates_the_raw_decode() {
+        use crate::preview_cache::{InvalMask, PipelineStage};
+
+        for stage in PipelineStage::ALL {
+            if stage == PipelineStage::Source || stage == PipelineStage::RawDecode {
+                continue;
+            }
+            assert!(
+                !InvalMask::for_stage(stage).invalidates_raw_decode(),
+                "{stage:?} must not invalidate the RAW decode"
+            );
+        }
+        // Only the source stage itself reaches the decode.
+        assert!(InvalMask::for_stage(PipelineStage::Source).invalidates_raw_decode());
     }
 }

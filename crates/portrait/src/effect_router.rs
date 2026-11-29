@@ -1,4 +1,5 @@
-//! Routing surface for the sixteen effect-level CUDA adapters.
+//! Routing surface for the sixteen audited effect-level CUDA adapters and the
+//! PF30096 skin-temperature entry.
 //!
 //! Product dispatch lives in `aurora_engine::portrait_stage`, which calls part
 //! of the adapters in `cuda_*.rs` directly. This module gives all sixteen one
@@ -13,6 +14,12 @@
 //! A CUDA result without a [`Dispatch`] is not accepted as evidence. The one
 //! adapter that used to discard its dispatch (`PF30009` texture blend) now
 //! exposes [`crate::cuda_texture_blend::Blend::apply_with_dispatch`].
+//!
+//! PF30096 skin temperature is exposed as [`SkinTemperature`] in
+//! [`EXTRA_ADAPTERS`]. It keeps its own f64 oracle and
+//! `skin_temperature_kernel`; folding it into [`SkinAdjustLut`] would silently
+//! change bytes, and adding it to the sixteen-row audit list would change a
+//! locked registry.
 
 use crate::cuda::{CudaError, Dispatch};
 use crate::kernels::eye_bag;
@@ -135,8 +142,68 @@ pub const ADAPTERS: &[AdapterMeta] = &[
     meta!(EyeBag),
 ];
 
+/// Router adapters that are real but outside the sixteen-row audit list.
+///
+/// PF30096 exposes a distinct CPU oracle (`kernels::face_detail::skin_temperature`,
+/// f64 sampling and blend) and a distinct kernel
+/// (`skin_temperature_kernel`). It must not be folded into [`SkinAdjustLut`]:
+/// that adapter is the fixed-point SkinAdjustV2 law, a different oracle that
+/// can differ by one byte. The integration test `tests/effect_router.rs` locks
+/// [`ADAPTERS`] at sixteen rows, so this row is kept separate instead of
+/// silently changing that audited set.
+pub const EXTRA_ADAPTERS: &[AdapterMeta] = &[meta!(SkinTemperature)];
+
 pub fn adapter(name: &str) -> Option<&'static AdapterMeta> {
-    ADAPTERS.iter().find(|meta| meta.name == name)
+    ADAPTERS
+        .iter()
+        .chain(EXTRA_ADAPTERS.iter())
+        .find(|meta| meta.name == name)
+}
+
+/// PF90005 skin whitening.
+pub const PF_SKIN_WHITEN: u32 = 90005;
+/// PF90007 skin rosy (ruddy).
+pub const PF_SKIN_ROSY: u32 = 90007;
+/// PF30096 skin temperature.
+pub const PF_SKIN_TEMPERATURE: u32 = crate::cuda_lut::PF_TEMPERATURE;
+
+/// PFs served by the fixed-point SkinAdjustV2 law.
+pub const SKIN_ADJUST_PFS: &[u32] = &[PF_SKIN_WHITEN, PF_SKIN_ROSY];
+
+fn check_skin_adjust_pf(pf: u32) -> Result<(), Refusal> {
+    if SKIN_ADJUST_PFS.contains(&pf) {
+        Ok(())
+    } else {
+        Err(Refusal::UnknownEffect(pf))
+    }
+}
+
+/// A masked skin effect must carry a same-job, per-pixel mask.
+///
+/// An empty plane is a missing input and a wrong length is a shape error.
+/// Neither is ever replaced by a synthetic full-frame mask: that would apply a
+/// local skin effect to the whole image. A present all-zero plane is valid and
+/// keeps the source, because `mask/255*mix` stays at or below the `0.001` gate.
+fn check_skin_mask(source: &Image, mask_r: &[u8]) -> Result<(), Refusal> {
+    if mask_r.is_empty() {
+        return Err(Refusal::MissingInput("skin mask"));
+    }
+    if mask_r.len() != source.pixel_count() {
+        return Err(Refusal::ShapeMismatch("mask_r"));
+    }
+    Ok(())
+}
+
+/// Maps a stored PF30096 `degree` in `0.0..=1.0` to the signed kernel UI.
+///
+/// `0.5` is neutral, `0.0` is full cold and `1.0` is full warm. Values outside
+/// the slider range are clamped exactly as the product stage does; non-finite
+/// values are refused instead of silently becoming neutral.
+pub fn skin_temperature_ui(degree: f32) -> Result<f32, Refusal> {
+    if !degree.is_finite() {
+        return Err(Refusal::ValueOutOfRange("degree"));
+    }
+    Ok(((degree - 0.5) * 200.0).clamp(-100.0, 100.0))
 }
 
 fn smile_refusal(refusal: smile_warp::Refusal) -> Refusal {
@@ -477,15 +544,21 @@ pub struct SkinAdjustLut;
 
 pub struct SkinLutInput<'a> {
     pub source: &'a Image,
+    /// Same-job skin mask, one byte per source pixel. An empty or mismatched
+    /// plane is refused; it is never treated as "apply everywhere".
     pub mask_r: &'a [u8],
+    /// Packed 512x512x3 atlas: 8x8 tiles of 64x64, selected by blue.
     pub lut_rgb512: &'a [u8],
+    /// Stored `degree` for PF90005/PF90007, already in `0.0..=1.0`.
     pub mix: f32,
+    /// [`PF_SKIN_WHITEN`] or [`PF_SKIN_ROSY`]. Both share the fixed-point law.
+    /// PF30096 is refused here and served by [`SkinTemperature`].
     pub pf: u32,
 }
 
 impl CudaEffect for SkinAdjustLut {
     const NAME: &'static str = "skin_adjust_lut";
-    const PFS: &'static [u32] = &[90005, 90007];
+    const PFS: &'static [u32] = SKIN_ADJUST_PFS;
     const KERNELS: &'static [&'static str] = &[crate::cuda_lut::KERNEL];
     const CPU_ENTRY: &'static str = "kernels::makeup::skin_adjust_lut";
 
@@ -493,10 +566,17 @@ impl CudaEffect for SkinAdjustLut {
     type Output = Image;
 
     fn cpu(input: &Self::Input<'_>) -> Result<Image, Refusal> {
+        // The CPU lane used to ignore `pf`, so a PF outside this adapter ran
+        // the fixed-point law while the CUDA lane refused it. Validate both
+        // lanes identically; `pf` is the effect identity, not a comment.
+        check_skin_adjust_pf(input.pf)?;
+        check_skin_mask(input.source, input.mask_r)?;
         makeup::skin_adjust_lut(input.source, input.mask_r, input.lut_rgb512, input.mix)
     }
 
     fn cuda(input: &Self::Input<'_>) -> Result<(Image, Vec<Dispatch>), CudaError> {
+        check_skin_adjust_pf(input.pf).map_err(CudaError::Refused)?;
+        check_skin_mask(input.source, input.mask_r).map_err(CudaError::Refused)?;
         #[cfg(windows)]
         {
             let gpu = crate::cuda_lut::SkinLut::open()?;
@@ -506,6 +586,70 @@ impl CudaEffect for SkinAdjustLut {
                 input.lut_rgb512,
                 input.mix,
                 input.pf,
+            )
+            .map(|(image, dispatch)| (image, vec![dispatch]))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = input;
+            Err(CudaError::Unavailable("NVIDIA CUDA host"))
+        }
+    }
+}
+
+/// PF30096 skin temperature.
+///
+/// This is deliberately not [`SkinAdjustLut`]. The CPU oracle is
+/// `kernels::face_detail::skin_temperature`: f64 LUT sampling, f64 blend and
+/// ties-to-even bytes. Folding it into the fixed-point SkinAdjustV2 adapter
+/// would keep the mask semantics but silently change pixel bytes.
+pub struct SkinTemperature;
+
+pub struct SkinTemperatureInput<'a> {
+    pub source: &'a Image,
+    /// Same-job skin mask, one byte per source pixel. Empty or mismatched
+    /// planes are refused, never expanded to a full-frame mask.
+    pub mask_r: &'a [u8],
+    /// Cold atlas, used when `ui < 0`.
+    pub cold_lut: &'a [u8],
+    /// Warm atlas, used when `ui >= 0`.
+    pub warm_lut: &'a [u8],
+    /// Signed vendor UI in `-100.0..=100.0`. The stored `degree` in `0.0..=1.0`
+    /// maps as `((degree - 0.5) * 200.0)`, so `0.5` is the identity.
+    pub ui: f32,
+}
+
+impl CudaEffect for SkinTemperature {
+    const NAME: &'static str = "skin_temperature_pf30096";
+    const PFS: &'static [u32] = &[PF_SKIN_TEMPERATURE];
+    const KERNELS: &'static [&'static str] = &[crate::cuda_lut::TEMPERATURE_KERNEL];
+    const CPU_ENTRY: &'static str = "kernels::face_detail::skin_temperature";
+
+    type Input<'a> = SkinTemperatureInput<'a>;
+    type Output = Image;
+
+    fn cpu(input: &Self::Input<'_>) -> Result<Image, Refusal> {
+        check_skin_mask(input.source, input.mask_r)?;
+        face_detail::skin_temperature(
+            input.source,
+            input.mask_r,
+            input.cold_lut,
+            input.warm_lut,
+            input.ui,
+        )
+    }
+
+    fn cuda(input: &Self::Input<'_>) -> Result<(Image, Vec<Dispatch>), CudaError> {
+        check_skin_mask(input.source, input.mask_r).map_err(CudaError::Refused)?;
+        #[cfg(windows)]
+        {
+            let gpu = crate::cuda_lut::SkinLut::open()?;
+            gpu.temperature(
+                input.source,
+                input.mask_r,
+                input.cold_lut,
+                input.warm_lut,
+                input.ui,
             )
             .map(|(image, dispatch)| (image, vec![dispatch]))
         }
@@ -1064,6 +1208,450 @@ impl CudaEffect for MeshAttribute {
         {
             let _ = input;
             Err(CudaError::Unavailable("NVIDIA CUDA host"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LUT_BYTES: usize = crate::cuda_lut::LUT_BYTES;
+
+    fn flat_lut(value: u8) -> Vec<u8> {
+        vec![value; LUT_BYTES]
+    }
+
+    /// Deterministic frame whose channels and alpha are all distinct and well
+    /// below the flat atlas value, so a wrongly applied effect is visible.
+    fn varied(width: u32, height: u32) -> Image {
+        let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(&[
+                    (10 + x) as u8,
+                    (20 + y) as u8,
+                    30,
+                    (40 + x + y) as u8,
+                ]);
+            }
+        }
+        Image::new(width, height, bytes).expect("varied frame")
+    }
+
+    /// Real packed atlas from the private `metal_skin` fixture set.
+    fn real_atlas(name: &str) -> Vec<u8> {
+        let path = crate::private_assets::path(&format!(
+            "fixtures/portrait/metal_skin/atlases/{name}.rgb8"
+        ))
+        .expect("needs private-assets/");
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert_eq!(bytes.len(), LUT_BYTES, "{name} atlas size");
+        bytes
+    }
+
+    #[test]
+    fn skin_adjust_refuses_a_missing_or_mismatched_mask() {
+        let source = varied(3, 2);
+        let lut = flat_lut(200);
+        let empty: [u8; 0] = [];
+        let input = SkinLutInput {
+            source: &source,
+            mask_r: &empty,
+            lut_rgb512: &lut,
+            mix: 1.0,
+            pf: PF_SKIN_WHITEN,
+        };
+        assert_eq!(
+            route::<SkinAdjustLut>(&input, Backend::Cpu),
+            Err(RouteError::Cpu(Refusal::MissingInput("skin mask"))),
+            "an absent mask must never become a full-frame application"
+        );
+
+        let short = vec![255u8; source.pixel_count() - 1];
+        let input = SkinLutInput {
+            mask_r: &short,
+            ..input
+        };
+        assert_eq!(
+            route::<SkinAdjustLut>(&input, Backend::Cpu),
+            Err(RouteError::Cpu(Refusal::ShapeMismatch("mask_r")))
+        );
+    }
+
+    #[test]
+    fn skin_adjust_zero_mask_keeps_the_source() {
+        let source = varied(7, 5);
+        let mask = vec![0u8; source.pixel_count()];
+        let lut = flat_lut(200);
+        for (pf, mix) in [(PF_SKIN_WHITEN, 1.0f32), (PF_SKIN_ROSY, 0.9)] {
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask,
+                lut_rgb512: &lut,
+                mix,
+                pf,
+            };
+            let routed = route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap();
+            assert_eq!(routed.backend, BackendUsed::Cpu);
+            assert_eq!(routed.output, source, "PF{pf} zero mask must be identity");
+        }
+    }
+
+    #[test]
+    fn skin_adjust_mask_boundary_is_local_and_preserves_alpha() {
+        let (width, height) = (7u32, 5u32);
+        let source = varied(width, height);
+        let lut = flat_lut(200);
+        let mut mask = vec![0u8; source.pixel_count()];
+        let (x0, y0, x1, y1) = (2u32, 1u32, 5u32, 4u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                mask[(y * width + x) as usize] = 255;
+            }
+        }
+        let input = SkinLutInput {
+            source: &source,
+            mask_r: &mask,
+            lut_rgb512: &lut,
+            mix: 1.0,
+            pf: PF_SKIN_ROSY,
+        };
+        let output = route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap().output;
+        for y in 0..height {
+            for x in 0..width {
+                let index = ((y * width + x) * 4) as usize;
+                let inside = (x0..x1).contains(&x) && (y0..y1).contains(&y);
+                if inside {
+                    for channel in 0..3 {
+                        assert_eq!(
+                            output.pixels[index + channel], 200,
+                            "masked pixel ({x},{y}) channel {channel}"
+                        );
+                    }
+                } else {
+                    for channel in 0..4 {
+                        assert_eq!(
+                            output.pixels[index + channel],
+                            source.pixels[index + channel],
+                            "unmasked pixel ({x},{y}) channel {channel} must not move"
+                        );
+                    }
+                }
+                assert_eq!(
+                    output.pixels[index + 3],
+                    source.pixels[index + 3],
+                    "alpha at ({x},{y}) must be copied"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skin_adjust_pf_is_validated_before_the_fixed_point_law() {
+        let source = Image::solid(1, 1, [10, 20, 30, 255]);
+        let mask = [255u8; 1];
+        let lut = flat_lut(200);
+        for pf in SKIN_ADJUST_PFS.iter().copied() {
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask,
+                lut_rgb512: &lut,
+                mix: 0.0,
+                pf,
+            };
+            assert_eq!(
+                route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap().output,
+                source,
+                "PF{pf} at mix 0 must be identity"
+            );
+        }
+        for pf in [PF_SKIN_TEMPERATURE, 90006, 21015] {
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask,
+                lut_rgb512: &lut,
+                mix: 0.5,
+                pf,
+            };
+            assert_eq!(
+                route::<SkinAdjustLut>(&input, Backend::Cpu),
+                Err(RouteError::Cpu(Refusal::UnknownEffect(pf))),
+                "PF{pf} is not the fixed-point SkinAdjust law"
+            );
+            assert_eq!(check_skin_adjust_pf(pf), Err(Refusal::UnknownEffect(pf)));
+        }
+    }
+
+    #[test]
+    fn skin_temperature_degree_maps_to_signed_ui() {
+        assert_eq!(skin_temperature_ui(0.5).unwrap(), 0.0);
+        assert_eq!(skin_temperature_ui(0.0).unwrap(), -100.0);
+        assert_eq!(skin_temperature_ui(1.0).unwrap(), 100.0);
+        assert_eq!(skin_temperature_ui(0.25).unwrap(), -50.0);
+        assert_eq!(skin_temperature_ui(0.75).unwrap(), 50.0);
+        assert_eq!(skin_temperature_ui(-0.5).unwrap(), -100.0);
+        assert_eq!(skin_temperature_ui(1.5).unwrap(), 100.0);
+        for degree in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                skin_temperature_ui(degree),
+                Err(Refusal::ValueOutOfRange("degree"))
+            );
+        }
+    }
+
+    fn temperature_input<'a>(
+        source: &'a Image,
+        mask: &'a [u8],
+        cold: &'a [u8],
+        warm: &'a [u8],
+        ui: f32,
+    ) -> SkinTemperatureInput<'a> {
+        SkinTemperatureInput {
+            source,
+            mask_r: mask,
+            cold_lut: cold,
+            warm_lut: warm,
+            ui,
+        }
+    }
+
+    #[test]
+    fn skin_temperature_zero_ui_is_identity_and_sign_selects_the_atlas() {
+        let source = varied(2, 2);
+        let mask = vec![255u8; source.pixel_count()];
+        let cold = flat_lut(0);
+        let warm = flat_lut(255);
+
+        assert_eq!(
+            route::<SkinTemperature>(
+                &temperature_input(&source, &mask, &cold, &warm, 0.0),
+                Backend::Cpu
+            )
+            .unwrap()
+            .output,
+            source,
+            "stored degree 0.5 maps to ui 0 and must not move pixels"
+        );
+
+        let cold_out = route::<SkinTemperature>(
+            &temperature_input(&source, &mask, &cold, &warm, -100.0),
+            Backend::Cpu,
+        )
+        .unwrap()
+        .output;
+        let warm_out = route::<SkinTemperature>(
+            &temperature_input(&source, &mask, &cold, &warm, 100.0),
+            Backend::Cpu,
+        )
+        .unwrap()
+        .output;
+        for pixel in 0..source.pixel_count() {
+            for channel in 0..3 {
+                assert_eq!(cold_out.pixels[pixel * 4 + channel], 0);
+                assert_eq!(warm_out.pixels[pixel * 4 + channel], 255);
+            }
+            assert_eq!(cold_out.pixels[pixel * 4 + 3], source.pixels[pixel * 4 + 3]);
+            assert_eq!(warm_out.pixels[pixel * 4 + 3], source.pixels[pixel * 4 + 3]);
+        }
+        assert_ne!(cold_out, warm_out);
+    }
+
+    #[test]
+    fn skin_temperature_refuses_missing_mask_and_out_of_range_ui() {
+        let source = varied(2, 2);
+        let cold = flat_lut(0);
+        let warm = flat_lut(255);
+        let empty: [u8; 0] = [];
+        let input = SkinTemperatureInput {
+            source: &source,
+            mask_r: &empty,
+            cold_lut: &cold,
+            warm_lut: &warm,
+            ui: 10.0,
+        };
+        assert_eq!(
+            route::<SkinTemperature>(&input, Backend::Cpu),
+            Err(RouteError::Cpu(Refusal::MissingInput("skin mask")))
+        );
+
+        let mask = vec![255u8; source.pixel_count()];
+        for ui in [101.0f32, -101.0, f32::NAN] {
+            let input = SkinTemperatureInput {
+                source: &source,
+                mask_r: &mask,
+                cold_lut: &cold,
+                warm_lut: &warm,
+                ui,
+            };
+            assert_eq!(
+                route::<SkinTemperature>(&input, Backend::Cpu),
+                Err(RouteError::Cpu(Refusal::ValueOutOfRange("ui")))
+            );
+        }
+
+        let zero = vec![0u8; source.pixel_count()];
+        let input = SkinTemperatureInput {
+            source: &source,
+            mask_r: &zero,
+            cold_lut: &cold,
+            warm_lut: &warm,
+            ui: 80.0,
+        };
+        assert_eq!(
+            route::<SkinTemperature>(&input, Backend::Cpu)
+                .unwrap()
+                .output,
+            source,
+            "a zero skin mask must keep the source"
+        );
+    }
+
+    #[test]
+    fn skin_temperature_is_discoverable_outside_the_locked_sixteen() {
+        assert!(
+            ADAPTERS
+                .iter()
+                .all(|meta| meta.name != "skin_temperature_pf30096"),
+            "the sixteen-row audit list is locked by tests/effect_router.rs"
+        );
+        let meta = adapter("skin_temperature_pf30096").expect("PF30096 adapter");
+        assert_eq!(meta.pfs.len(), 1);
+        assert_eq!(meta.pfs[0], PF_SKIN_TEMPERATURE);
+        assert_eq!(meta.kernels, &[crate::cuda_lut::TEMPERATURE_KERNEL][..]);
+        assert_eq!(meta.cpu_entry, "kernels::face_detail::skin_temperature");
+    }
+
+    /// No Metal device is needed to lock the source-level contract: the kernel
+    /// must copy the source before any mask-gated write, and an absent mask
+    /// must fall through to that copy.
+    #[test]
+    fn metal_whiten_kernel_treats_an_absent_mask_as_identity() {
+        const MSL: &str = include_str!("../native/metal/o3b_masked_lut_whiten.metal");
+        assert!(MSL.contains("constant uint O3_WHITEN_NO_MASK"));
+        assert!(MSL.contains("(p.flags & O3_WHITEN_NO_MASK) != 0u"));
+        assert!(MSL.contains("p.mask_width == 0u"));
+        assert!(MSL.contains("mask_dx >= p.mask_width"));
+        let copy = MSL
+            .find("destination_bgra[index + 0u] = b;")
+            .expect("unconditional source copy");
+        let gate = MSL
+            .find("(p.flags & O3_WHITEN_NO_MASK) != 0u")
+            .expect("no-mask gate");
+        assert!(
+            copy < gate,
+            "the source copy must precede every mask-gated write"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
+    fn real_atlases_match_the_router_cpu_oracle_and_preserve_alpha() {
+        let whiten = real_atlas("whiten");
+        let ruddy = real_atlas("ruddy");
+        let source = varied(9, 7);
+        let mask: Vec<u8> = (0..source.pixel_count())
+            .map(|index| [0u8, 64, 128, 255][index % 4])
+            .collect();
+        for (pf, lut) in [
+            (PF_SKIN_WHITEN, whiten.as_slice()),
+            (PF_SKIN_ROSY, ruddy.as_slice()),
+        ] {
+            let mix = 0.73f32;
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask,
+                lut_rgb512: lut,
+                mix,
+                pf,
+            };
+            let routed = route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap();
+            assert_eq!(routed.backend, BackendUsed::Cpu);
+            assert_eq!(
+                routed.output,
+                crate::kernels::makeup::skin_adjust_lut(&source, &mask, lut, mix).unwrap(),
+                "PF{pf} router must call the fixed-point oracle unchanged"
+            );
+            for (actual, original) in routed
+                .output
+                .pixels
+                .chunks_exact(4)
+                .zip(source.pixels.chunks_exact(4))
+            {
+                assert_eq!(actual[3], original[3], "PF{pf} alpha");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
+    fn real_atlas_router_cuda_is_byte_identical_to_cpu() {
+        let whiten = real_atlas("whiten");
+        let ruddy = real_atlas("ruddy");
+        let source = varied(9, 7);
+        let mask: Vec<u8> = (0..source.pixel_count())
+            .map(|index| [0u8, 64, 128, 255][index % 4])
+            .collect();
+
+        for (pf, lut) in [
+            (PF_SKIN_WHITEN, whiten.as_slice()),
+            (PF_SKIN_ROSY, ruddy.as_slice()),
+        ] {
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask,
+                lut_rgb512: lut,
+                mix: 0.73,
+                pf,
+            };
+            let cpu = route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap();
+            match route::<SkinAdjustLut>(&input, Backend::Cuda) {
+                Ok(gpu) => {
+                    assert_eq!(gpu.backend, BackendUsed::Cuda);
+                    assert!(!gpu.dispatches.is_empty());
+                    assert_eq!(gpu.output, cpu.output, "PF{pf} CPU/GPU mismatch");
+                }
+                Err(RouteError::Cuda(CudaError::Unavailable(reason))) => {
+                    assert!(
+                        std::env::var_os("PORTRAIT_CUDA_REQUIRED").is_none(),
+                        "CUDA required but unavailable: {reason}"
+                    );
+                    eprintln!("SKIP_NO_NVIDIA_DRIVER: {reason}");
+                    return;
+                }
+                Err(other) => panic!("NVIDIA path present but broken: {other:?}"),
+            }
+        }
+
+        // Two distinct real atlases exercise the signed cold/warm selection on
+        // the f64 temperature kernel; this is a law check, not a claim that
+        // these fixture atlases are the vendor temperature tables.
+        for ui in [-42.0f32, 67.5] {
+            let input = SkinTemperatureInput {
+                source: &source,
+                mask_r: &mask,
+                cold_lut: whiten.as_slice(),
+                warm_lut: ruddy.as_slice(),
+                ui,
+            };
+            let cpu = route::<SkinTemperature>(&input, Backend::Cpu).unwrap();
+            match route::<SkinTemperature>(&input, Backend::Cuda) {
+                Ok(gpu) => {
+                    assert!(!gpu.dispatches.is_empty());
+                    assert_eq!(gpu.output, cpu.output, "PF30096 ui {ui} CPU/GPU mismatch");
+                }
+                Err(RouteError::Cuda(CudaError::Unavailable(reason))) => {
+                    assert!(
+                        std::env::var_os("PORTRAIT_CUDA_REQUIRED").is_none(),
+                        "CUDA required but unavailable: {reason}"
+                    );
+                    eprintln!("SKIP_NO_NVIDIA_DRIVER: {reason}");
+                    return;
+                }
+                Err(other) => panic!("NVIDIA path present but broken: {other:?}"),
+            }
         }
     }
 }

@@ -4,6 +4,23 @@
 //! region and output size always produce the same bytes. A slider drag that
 //! lands on a value already rendered (or a repaint of an unchanged frame) can
 //! reuse the pixels instead of running the pipeline again.
+//!
+//! # Invalidation dependency mask (I04)
+//!
+//! The frame cache is deliberately all-or-nothing: any input change misses.
+//! Stage and tile caches above the decoder need a finer answer, so
+//! [`PipelineStage`] names the pipeline stages with their own cache lifetime
+//! and [`InvalMask`] is the bit set of stages a change invalidates.
+//! [`PreviewKey::inval_mask_between`] maps two requests onto that mask, always
+//! naming the changed stage *and* everything downstream of it. Editing a
+//! colour/tone slider therefore invalidates develop, detail, local, portrait
+//! composite and the tile, but leaves the source and the RAW decode intact,
+//! and leaves face/skin inference intact as well: the decode is not downstream
+//! of any parameter stage.
+//!
+//! A mask can only ever over-invalidate (a needless cache miss costs work).
+//! It can never make the frame cache serve a stale frame, because
+//! [`PreviewCache::get`] still requires exact [`PreviewKey`] equality.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,6 +119,73 @@ impl PreviewKey {
             && self.mask_overlay == other.mask_overlay
             && self.fast == other.fast
             && self.params.same_except_graph(&other.params)
+    }
+
+    /// The pipeline stages whose cached output these two requests disagree on,
+    /// including every stage downstream of a changed one.
+    ///
+    /// This is the per-stage half of the frame key: [`PreviewKey`] equality is
+    /// still all-or-nothing, but a stage cache can ask "does my input actually
+    /// differ?" instead of re-serialising the whole [`AdjustmentSet`]. In
+    /// particular a develop change (a single colour/tone slider) does not name
+    /// [`PipelineStage::RawDecode`] or [`PipelineStage::PortraitInference`], so
+    /// the decoded source and the face/skin inference results stay valid.
+    ///
+    /// Over-invalidating is allowed (a cache miss only costs work);
+    /// under-invalidating is not. The non-parameter inputs are therefore
+    /// mapped conservatively: a different image or engine build clears every
+    /// stage, a different in-memory source snapshot clears the decode, and a
+    /// different portrait source snapshot clears the inference.
+    #[allow(dead_code)] // the stage/tile caches that consume this are not wired yet
+    pub(crate) fn inval_mask_between(&self, other: &Self) -> InvalMask {
+        if self.build != other.build || self.image != other.image {
+            return InvalMask::ALL;
+        }
+        let mut mask = InvalMask::NONE;
+        if self.source_snapshot != other.source_snapshot {
+            mask = mask.with_stage(PipelineStage::Source);
+        }
+        if self.portrait_snapshot != other.portrait_snapshot {
+            mask = mask.with_stage(PipelineStage::PortraitInference);
+        }
+        // Region, output size, mask overlay and draft mode only change what is
+        // rendered from the same source, never the decode itself.
+        if self.region != other.region
+            || self.long_side != other.long_side
+            || self.mask_overlay != other.mask_overlay
+            || self.fast != other.fast
+        {
+            mask = mask.with_stage(PipelineStage::Tile);
+        }
+        if self.bypass != other.bypass {
+            // Bypass skips the adjustment chain, so every stage after the RAW
+            // decode is recomputed (`InvalMask::after_decode`). The stage graph
+            // places portrait inference downstream of geometry, so the
+            // conservative mask recomputes it too: over-invalidating costs
+            // work, a stale mask would be wrong.
+            mask = mask.with_stage(PipelineStage::Characterization);
+        }
+        let params = &self.params;
+        let previous = &other.params;
+        if params.characterization != previous.characterization {
+            mask = mask.with_stage(PipelineStage::Characterization);
+        }
+        if params.geometry != previous.geometry {
+            mask = mask.with_stage(PipelineStage::Geometry);
+        }
+        if params.develop != previous.develop {
+            mask = mask.with_stage(PipelineStage::Develop);
+        }
+        if params.detail != previous.detail {
+            mask = mask.with_stage(PipelineStage::Detail);
+        }
+        if params.local != previous.local {
+            mask = mask.with_stage(PipelineStage::Local);
+        }
+        if params.portrait != previous.portrait {
+            mask = mask.with_stage(PipelineStage::PortraitComposite);
+        }
+        mask
     }
 }
 
@@ -341,9 +425,10 @@ pub(crate) fn persistent_digest(
 /// key itself.
 ///
 /// The groups are disjoint and every field of [`AdjustmentSet`] belongs to
-/// exactly one of them. `preview_cache::tests` enforces that against the
-/// serialized schema and against a fully populated set, and also pins the
-/// fields that are deliberately excluded because they never reach a pixel.
+/// exactly one of them: the typed top-level fields, the flattened
+/// `extensions` map of preserved unknown keys, and nested `#[serde(skip)]`
+/// pixel inputs that are hashed by hand. `preview_cache::tests` enforces that
+/// against the serialized schema and against a fully populated set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ParamsFingerprint {
     /// Input profile, film curve, tone-curve preset and style selector.
@@ -354,17 +439,19 @@ pub(crate) struct ParamsFingerprint {
     develop: u64,
     /// Sharpening, noise reduction and moire.
     detail: u64,
-    /// Spots, layers, masks and node topology.
+    /// Spots, reflection removal, layers, masks and node topology.
     local: u64,
-    /// The non-graph half of [`Self::local`] (spots). Two requests that agree
-    /// here and on every group above differ at most in their layer rows and
-    /// node topology, which [`NodeGraph::dirty_between`] then adjudicates.
+    /// The non-graph half of [`Self::local`]: spots and reflection removal
+    /// (`dereflect`, applied after dust detection and before retouch). Two
+    /// requests that agree here and on every group above differ at most in
+    /// their layer rows and node topology, which [`NodeGraph::dirty_between`]
+    /// then adjudicates.
     local_rest: u64,
     /// The layer-row and node-topology half of [`Self::local`]. Kept separate
     /// so the preview can ask "did only the graph move?" without treating a
     /// pruned edit as a frame miss.
     local_graph: u64,
-    /// Retouch faces, portrait contract parameters and producer inputs.
+    /// Retouch faces and portrait contract parameters (`extra`).
     portrait: u64,
 }
 
@@ -393,6 +480,205 @@ impl ParamsFingerprint {
             && self.detail == other.detail
             && self.portrait == other.portrait
             && self.local_rest == other.local_rest
+    }
+}
+
+/// One stage of the preview pipeline whose output has its own cache lifetime.
+///
+/// [`Self::ALL`] is ordered so that every stage appears after all of its
+/// dependencies; [`Self::direct_dependencies`] is the single table of edges and
+/// [`InvalMask::for_stage`] relies on that ordering to propagate a change
+/// downstream in one pass. The preview frame cache does not consult any of
+/// this: [`PreviewKey`] equality still decides a frame hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+#[allow(dead_code)] // consumed by the stage/tile caches; tests pin the graph
+pub(crate) enum PipelineStage {
+    /// The bytes behind the source path (content identity + decode route).
+    Source = 0,
+    /// The RAW demosaic / linear decode that [`crate::raw_cache`] persists.
+    /// Never downstream of a parameter stage, so no adjustment edit can
+    /// invalidate a decoded frame.
+    RawDecode = 1,
+    /// Input profile, film curve, tone-curve preset and style selector.
+    Characterization = 2,
+    /// Crop, orientation, keystone and lens geometry/resampling.
+    Geometry = 3,
+    /// White balance, tone, colour and vignetting point/near-point chain.
+    Develop = 4,
+    /// Sharpening, noise reduction and moire.
+    Detail = 5,
+    /// Face/skin/AI-mask inference results. Its cache key is the decoded,
+    /// geometry-aligned frame, so it is deliberately *not* downstream of
+    /// [`Self::Develop`], [`Self::Detail`], [`Self::Local`] or
+    /// [`Self::PortraitComposite`]: a colour, sharpening or layer slider must
+    /// not throw the inference away. It is downstream of [`Self::Geometry`]
+    /// (and therefore of [`Self::Characterization`]), which is the
+    /// conservative choice: a needless inference miss costs work, a stale
+    /// mask does not.
+    PortraitInference = 6,
+    /// Spots, reflection removal, layers, masks and node topology.
+    Local = 7,
+    /// Retouch faces and portrait contract parameters (`extra`).
+    PortraitComposite = 8,
+    /// The rendered output tile handed to the display.
+    Tile = 9,
+}
+
+#[allow(dead_code)] // consumed by the stage/tile caches; tests pin the graph
+impl PipelineStage {
+    /// Every stage, dependencies before dependents.
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Source,
+        Self::RawDecode,
+        Self::Characterization,
+        Self::Geometry,
+        Self::Develop,
+        Self::Detail,
+        Self::PortraitInference,
+        Self::Local,
+        Self::PortraitComposite,
+        Self::Tile,
+    ];
+
+    pub(crate) const COUNT: usize = Self::ALL.len();
+
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::RawDecode => "raw_decode",
+            Self::Characterization => "characterization",
+            Self::Geometry => "geometry",
+            Self::Develop => "develop",
+            Self::Detail => "detail",
+            Self::PortraitInference => "portrait_inference",
+            Self::Local => "local",
+            Self::PortraitComposite => "portrait_composite",
+            Self::Tile => "tile",
+        }
+    }
+
+    /// The stages this stage reads directly. Every entry has a lower
+    /// [`Self::index`] than `self`; `tests::stage_graph_is_topological` pins
+    /// that, and it is what lets [`InvalMask::for_stage`] run one forward pass.
+    pub(crate) fn direct_dependencies(self) -> &'static [Self] {
+        match self {
+            Self::Source => &[],
+            Self::RawDecode => &[Self::Source],
+            Self::Characterization => &[Self::RawDecode],
+            Self::Geometry => &[Self::RawDecode, Self::Characterization],
+            Self::Develop => &[Self::Geometry],
+            Self::Detail => &[Self::Develop],
+            Self::PortraitInference => &[Self::RawDecode, Self::Geometry],
+            Self::Local => &[Self::Detail],
+            Self::PortraitComposite => &[Self::Local, Self::PortraitInference],
+            Self::Tile => &[Self::PortraitComposite],
+        }
+    }
+}
+
+/// Bit set of [`PipelineStage`]s invalidated by a change.
+///
+/// A stage cache uses this instead of comparing whole [`AdjustmentSet`]s: it
+/// only needs the bits at or above its own stage. A change always names its
+/// own stage plus everything downstream, never an upstream stage, which is why
+/// dragging a colour slider leaves the RAW decode (and the portrait inference
+/// keyed on the decoded frame) intact.
+///
+/// The mask is *advisory metadata*: [`PreviewCache`] still keys whole frames on
+/// [`PreviewKey`] equality, so a mask can never make the frame cache return a
+/// stale frame. It exists for the stage/tile caches that sit above the decoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[allow(dead_code)] // consumed by the stage/tile caches; tests pin the mask
+pub(crate) struct InvalMask(u16);
+
+#[allow(dead_code)] // consumed by the stage/tile caches; tests pin the mask
+impl InvalMask {
+    /// Nothing changed.
+    pub(crate) const NONE: Self = Self(0);
+    /// Every stage, including the source bytes and the RAW decode.
+    pub(crate) const ALL: Self = Self((1u16 << PipelineStage::COUNT) - 1);
+
+    pub(crate) const fn bit(stage: PipelineStage) -> Self {
+        Self(1u16 << stage.index())
+    }
+
+    pub(crate) const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) const fn contains(self, stage: PipelineStage) -> bool {
+        self.0 & Self::bit(stage).0 != 0
+    }
+
+    /// `self` plus `stage` and every stage downstream of it.
+    pub(crate) fn with_stage(self, stage: PipelineStage) -> Self {
+        Self(self.0 | Self::for_stage(stage).0)
+    }
+
+    /// `stage` and every stage that transitively reads it.
+    ///
+    /// One forward pass over [`PipelineStage::ALL`] suffices because
+    /// dependencies always have a lower index than their dependents.
+    pub(crate) fn for_stage(stage: PipelineStage) -> Self {
+        let mut mask = Self::bit(stage);
+        for candidate in PipelineStage::ALL {
+            if mask.contains(candidate) {
+                for dependent in PipelineStage::ALL {
+                    if dependent.direct_dependencies().contains(&candidate) {
+                        mask.0 |= Self::bit(dependent).0;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    /// Every stage after the RAW decode: a change that leaves the source bytes
+    /// and the decode untouched but may alter any processing stage.
+    pub(crate) fn after_decode() -> Self {
+        Self::ALL
+            .without(PipelineStage::Source)
+            .without(PipelineStage::RawDecode)
+    }
+
+    pub(crate) const fn without(self, stage: PipelineStage) -> Self {
+        Self(self.0 & !Self::bit(stage).0)
+    }
+
+    /// The cached RAW decode is stale.
+    pub(crate) const fn invalidates_raw_decode(self) -> bool {
+        self.contains(PipelineStage::RawDecode)
+    }
+
+    /// The bytes behind the source path changed.
+    pub(crate) const fn invalidates_source(self) -> bool {
+        self.contains(PipelineStage::Source)
+    }
+
+    /// Face/skin/AI-mask inference results are stale.
+    pub(crate) const fn invalidates_portrait_inference(self) -> bool {
+        self.contains(PipelineStage::PortraitInference)
+    }
+
+    /// The rendered output tile is stale.
+    pub(crate) const fn invalidates_tile(self) -> bool {
+        self.contains(PipelineStage::Tile)
+    }
+
+    /// The invalidated stages, in pipeline order.
+    pub(crate) fn stages(self) -> impl Iterator<Item = PipelineStage> {
+        PipelineStage::ALL
+            .into_iter()
+            .filter(move |stage| self.contains(*stage))
     }
 }
 
@@ -525,6 +811,12 @@ fn characterization_fingerprint(adj: &AdjustmentSet) -> u64 {
     };
     hash.json("base", &base);
     hash.json("style", &adj.style);
+    // `extensions` holds top-level keys this build does not understand
+    // (`#[serde(flatten)]`). They are document data that another writer may
+    // mean to affect any stage, so they are folded into the earliest group:
+    // every stage cache then sees the change, which can only cost work. This
+    // engine renders no extension key, so today the effect is a frame miss.
+    hash.json("extensions", &adj.extensions);
     hash.0
 }
 
@@ -590,11 +882,15 @@ fn detail_fingerprint(adj: &AdjustmentSet) -> u64 {
 }
 
 /// Local inputs that are not a layer row or the node graph. The graph half is
-/// re-derived by [`NodeGraph::dirty_between`]; spots are not, so they must
-/// still match before a frame can be reused.
+/// re-derived by [`NodeGraph::dirty_between`]; spots and reflection removal are
+/// not, so they must still match before a frame can be reused.
 fn local_rest_fingerprint(adj: &AdjustmentSet) -> u64 {
     let mut hash = Fnv::new("local-rest-v1");
     hash.json("spots", &adj.spots);
+    // Reflection removal runs after dust detection and before retouch, so the
+    // Local stage is where it belongs: a change must not reach the decode or
+    // the face/skin inference, but must reach every later stage.
+    hash.json("dereflect", &adj.dereflect);
     hash.0
 }
 
@@ -653,10 +949,13 @@ fn portrait_fingerprint(adj: &AdjustmentSet) -> u64 {
 /// Fingerprints of the parameter groups that run before automatic dust
 /// detection reads the developed frame.
 ///
-/// `Local` (spots/layers/nodes) and `Portrait` (retouch/extras) are applied
-/// after dust consumes the frame, so they must not invalidate its cache.
-/// Everything else — `Characterization` (base/style), `Geometry` (geometry and
-/// the whole lens group, including LCC and diffraction), `Develop` (white
+/// `Local` (spots, reflection removal, layers/nodes) and `Portrait`
+/// (retouch/extras) are applied after dust consumes the frame, so they must not
+/// invalidate its cache.
+/// Everything else — `Characterization` (base/style; preserved unknown keys in
+/// `extensions` are folded in conservatively, so an extension edit can only
+/// over-invalidate this key, never hide a pixel change), `Geometry` (geometry
+/// and the whole lens group, including LCC and diffraction), `Develop` (white
 /// balance through film grain) and `Detail` (sharpening/NR/moire) — changes the
 /// pixels the model sees. The schema test above assigns every top-level
 /// `AdjustmentSet` field to exactly one group, so a new field cannot silently
@@ -667,6 +966,19 @@ pub(crate) struct DustInputFingerprint {
     pub geometry: u64,
     pub develop: u64,
     pub detail: u64,
+}
+
+impl DustInputFingerprint {
+    /// Whether a change between these two inputs can alter what dust detection
+    /// sees: exactly the stages at or before `Detail`. A `Local` or `Portrait`
+    /// edit runs after dust reads the frame, so it returns `false`.
+    #[cfg_attr(not(test), allow(dead_code))] // callers compare the fields directly
+    pub(crate) fn differs(self, other: &Self) -> bool {
+        self.characterization != other.characterization
+            || self.geometry != other.geometry
+            || self.develop != other.develop
+            || self.detail != other.detail
+    }
 }
 
 pub(crate) fn dust_input_fingerprint(adj: &AdjustmentSet) -> DustInputFingerprint {
@@ -758,6 +1070,7 @@ mod tests {
         ("lens", ParamGroup::Geometry),
         ("geometry", ParamGroup::Geometry),
         ("spots", ParamGroup::Local),
+        ("dereflect", ParamGroup::Local),
         ("retouch", ParamGroup::Portrait),
         ("layers", ParamGroup::Local),
         ("nodes", ParamGroup::Local),
@@ -767,8 +1080,17 @@ mod tests {
 
     /// Top-level fields hidden from the document by `serde(skip)`; they are
     /// still assigned to a group and hashed by hand where the value is known.
-    const NON_SERIALIZED_FIELDS: &[(&str, ParamGroup)] =
-        &[("portrait_producer_inputs", ParamGroup::Portrait)];
+    /// Empty today: per-job runtime inputs live in `crate::document::RuntimeInputs`,
+    /// not in `AdjustmentSet`.
+    const NON_SERIALIZED_FIELDS: &[(&str, ParamGroup)] = &[];
+
+    /// Fields that never appear as a key of their own in the serialized object
+    /// because they are `#[serde(flatten)]`-ed, yet are still document data
+    /// with an owning group. `extensions` carries unknown top-level keys from
+    /// another writer, so a change must move the frame key and must not be
+    /// adjudicated by `NodeGraph::dirty_between`.
+    const FLATTENED_FIELDS: &[(&str, ParamGroup)] =
+        &[("extensions", ParamGroup::Characterization)];
 
     fn group_of(fingerprint: ParamsFingerprint, group: ParamGroup) -> u64 {
         match group {
@@ -882,6 +1204,9 @@ mod tests {
             y: 0.5,
             radius: 0.1,
         });
+        adj.dereflect.enabled = true;
+        adj.dereflect.amount = 60;
+        adj.dereflect.quality = crate::DereflectQuality::Best;
         adj.retouch.push(crate::RetouchFace { skin_amount: 10.0, ..Default::default() });
         adj.layers.push(crate::Layer {
             id: 7,
@@ -927,9 +1252,20 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(keys, expected, "GROUPED_FIELDS must list every serialized top-level field");
 
+        // A flattened field is serialized as its *entries*, never as a key of
+        // its own, so listing it in GROUPED_FIELDS would break the equality
+        // above; it still has to name a group.
+        for &(field, _) in FLATTENED_FIELDS {
+            assert!(
+                !expected.iter().any(|key| key.as_str() == field),
+                "{field} is flattened and must not also appear as its own key"
+            );
+        }
+
         let mut all: Vec<&str> = GROUPED_FIELDS
             .iter()
             .chain(NON_SERIALIZED_FIELDS.iter())
+            .chain(FLATTENED_FIELDS.iter())
             .map(|(field, _)| *field)
             .collect();
         all.sort_unstable();
@@ -963,6 +1299,60 @@ mod tests {
             let after = ParamsFingerprint::of(&cleared);
             assert_eq!(changed_groups(before, after), vec![*group], "field {field}");
         }
+    }
+
+    /// `extensions` is flattened, so its entries are top-level keys of the
+    /// document while the map itself is never emitted under its own name. That
+    /// is why it cannot be listed in `GROUPED_FIELDS` yet still owns a group.
+    #[test]
+    fn flattened_extensions_serialize_as_top_level_keys() {
+        let _serial = serial();
+        let mut adj = AdjustmentSet::default();
+        adj.extensions.insert("vendor:probe".into(), serde_json::json!("x"));
+        let value = serde_json::to_value(&adj).unwrap();
+        assert_eq!(value.get("vendor:probe"), Some(&serde_json::json!("x")));
+        assert!(value.get("extensions").is_none(), "the map itself is flattened away");
+    }
+
+    /// Preserved unknown keys are document data. Two documents that differ only
+    /// in such a key must not share a frame, even though no typed field moved.
+    #[test]
+    fn extension_keys_change_the_preview_key() {
+        let _serial = serial();
+        let mut adj = populated();
+        let before = key_of(&adj);
+
+        adj.extensions.insert("vendor:probe".into(), serde_json::json!({ "gain": 1 }));
+        let after = key_of(&adj);
+        assert_ne!(before, after, "an unknown top-level key must miss the frame");
+
+        let mut changed = adj.clone();
+        changed.extensions.insert("vendor:probe".into(), serde_json::json!({ "gain": 2 }));
+        assert_ne!(after, key_of(&changed), "the value of an unknown key counts too");
+
+        // The old `portrait_producer_inputs` field can only arrive this way.
+        let mut legacy = populated();
+        legacy
+            .extensions
+            .insert("portrait_producer_inputs".into(), serde_json::json!({ "job": 7 }));
+        assert_ne!(before, key_of(&legacy));
+    }
+
+    /// Reflection removal is a serialized pixel field applied after dust, so it
+    /// must move the frame key through the local group.
+    #[test]
+    fn reflection_removal_changes_exactly_the_local_group() {
+        let _serial = serial();
+        let base = populated();
+        let before = ParamsFingerprint::of(&base);
+
+        let mut changed = base.clone();
+        changed.dereflect.amount -= 1;
+        assert_eq!(
+            changed_groups(before, ParamsFingerprint::of(&changed)),
+            vec![ParamGroup::Local]
+        );
+        assert_ne!(key_of(&base), key_of(&changed), "and the frame key moves");
     }
 
     fn assert_ui_only(
@@ -1341,6 +1731,22 @@ mod tests {
         });
         assert_eq!(gate.reuse(&key_of(&spotted), &repaired(&spotted), &spotted.layers), None);
 
+        // Reflection removal and preserved unknown keys sit outside the graph
+        // too, so the gate must not carry a frame across their edits.
+        let mut dereflected = adj.clone();
+        dereflected.dereflect.enabled = true;
+        assert_eq!(
+            gate.reuse(&key_of(&dereflected), &repaired(&dereflected), &dereflected.layers),
+            None
+        );
+
+        let mut extended = adj.clone();
+        extended.extensions.insert("vendor:probe".into(), serde_json::json!(1));
+        assert_eq!(
+            gate.reuse(&key_of(&extended), &repaired(&extended), &extended.layers),
+            None
+        );
+
         // A different image must never reuse.
         let other_image = super::key(ImageId(2), &adj, NormRect::FULL, 1400, false, None, false);
         assert_eq!(gate.reuse(&other_image, &repaired(&adj), &adj.layers), None);
@@ -1359,5 +1765,303 @@ mod tests {
         // Repair reconnects 1 straight to the output; the removed layer's
         // contribution is gone even though no current layer replaced it.
         assert_eq!(gate.reuse(&key_of(&edited), &repaired(&edited), &edited.layers), None);
+    }
+
+    // ── Invalidation dependency mask (I04) ──────────────────────────────
+
+    /// Every dependency edge points at a lower index, which is what lets
+    /// [`InvalMask::for_stage`] propagate downstream in one forward pass.
+    #[test]
+    fn stage_graph_is_topological() {
+        let _serial = serial();
+        assert_eq!(PipelineStage::ALL.len(), PipelineStage::COUNT);
+        for (index, stage) in PipelineStage::ALL.into_iter().enumerate() {
+            assert_eq!(stage.index(), index, "{stage:?} must sit at its index");
+            for dependency in stage.direct_dependencies() {
+                assert!(
+                    dependency.index() < stage.index(),
+                    "{stage:?} depends on {dependency:?}, which is not upstream"
+                );
+            }
+        }
+        assert!(PipelineStage::Source.direct_dependencies().is_empty());
+    }
+
+    /// The stage graph is acyclic and `for_stage` equals the transitive
+    /// closure of `direct_dependencies` computed independently.
+    #[test]
+    fn invalidating_a_stage_reaches_exactly_its_dependents() {
+        let _serial = serial();
+        for stage in PipelineStage::ALL {
+            let mut expected = vec![stage];
+            let mut cursor = 0;
+            while cursor < expected.len() {
+                let current = expected[cursor];
+                cursor += 1;
+                for candidate in PipelineStage::ALL {
+                    if candidate.direct_dependencies().contains(&current)
+                        && !expected.contains(&candidate)
+                    {
+                        expected.push(candidate);
+                    }
+                }
+            }
+            let mask = InvalMask::for_stage(stage);
+            for candidate in PipelineStage::ALL {
+                assert_eq!(
+                    mask.contains(candidate),
+                    expected.contains(&candidate),
+                    "invalidating {stage:?}: {candidate:?}"
+                );
+            }
+            assert!(!mask.is_empty());
+        }
+    }
+
+    /// The core I04 requirement: moving a single develop slider invalidates
+    /// the develop stage and everything downstream, but not the RAW decode or
+    /// the portrait inference that reads the decoded frame.
+    #[test]
+    fn a_develop_slider_does_not_invalidate_the_decode_or_portrait_inference() {
+        let _serial = serial();
+        let base = populated();
+        let before = key_of(&base);
+
+        let mut edited = base.clone();
+        edited.exposure.exposure += 0.25;
+        let mask = key_of(&edited).inval_mask_between(&before);
+
+        assert!(mask.contains(PipelineStage::Develop));
+        assert!(mask.contains(PipelineStage::Detail));
+        assert!(mask.contains(PipelineStage::Local));
+        assert!(mask.contains(PipelineStage::PortraitComposite));
+        assert!(mask.contains(PipelineStage::Tile));
+        assert!(!mask.invalidates_raw_decode(), "the RAW decode must survive");
+        assert!(!mask.invalidates_source());
+        assert!(
+            !mask.invalidates_portrait_inference(),
+            "a colour slider must not throw the face/skin inference away"
+        );
+        assert!(!mask.contains(PipelineStage::Characterization));
+        assert!(!mask.contains(PipelineStage::Geometry));
+
+        // And the frame key still moves, so the mask never lets a stale frame
+        // be served by the frame cache.
+        assert_ne!(before, key_of(&edited));
+    }
+
+    /// Every semantic group invalidates its own stage and only downstream
+    /// stages; the upstream half stays clear.
+    #[test]
+    fn each_group_invalidates_its_stage_and_downstream_only() {
+        let _serial = serial();
+        let base = populated();
+        let before = key_of(&base);
+        let cases: [(ParamGroup, PipelineStage, &[PipelineStage]); 6] = [
+            (
+                ParamGroup::Characterization,
+                PipelineStage::Characterization,
+                &[PipelineStage::Source, PipelineStage::RawDecode],
+            ),
+            (
+                ParamGroup::Geometry,
+                PipelineStage::Geometry,
+                &[
+                    PipelineStage::Source,
+                    PipelineStage::RawDecode,
+                    PipelineStage::Characterization,
+                ],
+            ),
+            (
+                ParamGroup::Develop,
+                PipelineStage::Develop,
+                &[
+                    PipelineStage::Source,
+                    PipelineStage::RawDecode,
+                    PipelineStage::Characterization,
+                    PipelineStage::Geometry,
+                    PipelineStage::PortraitInference,
+                ],
+            ),
+            (
+                ParamGroup::Detail,
+                PipelineStage::Detail,
+                &[
+                    PipelineStage::Source,
+                    PipelineStage::RawDecode,
+                    PipelineStage::Characterization,
+                    PipelineStage::Geometry,
+                    PipelineStage::Develop,
+                    PipelineStage::PortraitInference,
+                ],
+            ),
+            (
+                ParamGroup::Local,
+                PipelineStage::Local,
+                &[
+                    PipelineStage::Source,
+                    PipelineStage::RawDecode,
+                    PipelineStage::Characterization,
+                    PipelineStage::Geometry,
+                    PipelineStage::Develop,
+                    PipelineStage::Detail,
+                    PipelineStage::PortraitInference,
+                ],
+            ),
+            (
+                ParamGroup::Portrait,
+                PipelineStage::PortraitComposite,
+                &[
+                    PipelineStage::Source,
+                    PipelineStage::RawDecode,
+                    PipelineStage::Characterization,
+                    PipelineStage::Geometry,
+                    PipelineStage::Develop,
+                    PipelineStage::Detail,
+                    PipelineStage::PortraitInference,
+                    PipelineStage::Local,
+                ],
+            ),
+        ];
+        assert_eq!(cases.len(), ParamGroup::ALL.len());
+
+        for (group, stage, untouched) in cases {
+            let mut edited = base.clone();
+            match group {
+                ParamGroup::Characterization => edited.base.icc_profile = Some("Other".into()),
+                ParamGroup::Geometry => edited.geometry.rotation += 0.5,
+                ParamGroup::Develop => edited.dehaze.amount += 0.5,
+                ParamGroup::Detail => edited.sharpening.amount += 10.0,
+                ParamGroup::Local => edited.layers[0].opacity = 42.0,
+                ParamGroup::Portrait => edited.retouch[0].skin_amount = 20.0,
+            }
+            let after_key = key_of(&edited);
+            assert_ne!(before, after_key, "{group:?} must move the frame key");
+            let mask = after_key.inval_mask_between(&before);
+            assert_eq!(
+                mask.stages().collect::<Vec<_>>(),
+                InvalMask::for_stage(stage).stages().collect::<Vec<_>>(),
+                "{group:?} must invalidate {stage:?} and downstream"
+            );
+            for upstream in untouched {
+                assert!(
+                    !mask.contains(*upstream),
+                    "{group:?} must not invalidate upstream {upstream:?}"
+                );
+            }
+        }
+    }
+
+    /// Non-parameter inputs map onto the same mask conservatively.
+    #[test]
+    fn non_parameter_inputs_map_onto_the_mask() {
+        let _serial = serial();
+        let base = key_of(&populated());
+        let same = base.inval_mask_between(&base);
+        assert!(same.is_empty(), "an identical request invalidates nothing");
+
+        let other_image = super::key(ImageId(2), &populated(), NormRect::FULL, 1400, false, None, false);
+        assert_eq!(
+            other_image.inval_mask_between(&base),
+            InvalMask::ALL,
+            "a different image clears every stage"
+        );
+
+        let other_build = PreviewKey {
+            build: build_fingerprint_of("9.9.9", RENDER_VERSION),
+            ..base
+        };
+        assert_eq!(other_build.inval_mask_between(&base), InvalMask::ALL);
+
+        let other_source = base.with_source(7);
+        let mask = other_source.inval_mask_between(&base);
+        assert!(mask.invalidates_source());
+        assert!(mask.invalidates_raw_decode());
+        assert!(mask.invalidates_portrait_inference());
+
+        let other_portrait = base.with_portrait_source(Some(3));
+        let mask = other_portrait.inval_mask_between(&base);
+        assert!(mask.invalidates_portrait_inference());
+        assert!(!mask.invalidates_raw_decode(), "the decode is unchanged");
+
+        let resized = super::key(ImageId(1), &populated(), NormRect::FULL, 700, false, None, false);
+        let mask = resized.inval_mask_between(&base);
+        assert!(mask.invalidates_tile());
+        assert!(!mask.invalidates_raw_decode());
+        assert!(!mask.invalidates_portrait_inference());
+
+        let bypassed = super::key(ImageId(1), &populated(), NormRect::FULL, 1400, true, None, false);
+        let mask = bypassed.inval_mask_between(&base);
+        // Bypass skips the adjustment chain, which the dependency graph models
+        // as "everything after the RAW decode", inference included.
+        assert_eq!(mask, InvalMask::after_decode());
+        assert!(mask.contains(PipelineStage::Characterization));
+        assert!(mask.contains(PipelineStage::Tile));
+        assert!(!mask.invalidates_raw_decode());
+        assert!(
+            mask.invalidates_portrait_inference(),
+            "bypass changes the whole chain, so inference is recomputed too"
+        );
+    }
+
+    /// The mask helpers themselves.
+    #[test]
+    fn mask_bits_and_predicates() {
+        let _serial = serial();
+        assert!(InvalMask::NONE.is_empty());
+        assert_eq!(InvalMask::ALL.stages().count(), PipelineStage::COUNT);
+        assert!(!InvalMask::ALL.without(PipelineStage::Tile).invalidates_tile());
+
+        let after = InvalMask::after_decode();
+        assert!(!after.invalidates_source());
+        assert!(!after.invalidates_raw_decode());
+        assert!(after.invalidates_portrait_inference());
+        assert!(after.invalidates_tile());
+
+        let decode = InvalMask::bit(PipelineStage::RawDecode);
+        assert!(decode.invalidates_raw_decode());
+        assert!(!decode.invalidates_source());
+        assert_eq!(decode.bits(), 1 << PipelineStage::RawDecode.index());
+
+        // A decode invalidation necessarily propagates to every consumer.
+        let propagated = InvalMask::NONE.with_stage(PipelineStage::RawDecode);
+        assert_eq!(propagated, InvalMask::for_stage(PipelineStage::RawDecode));
+        assert!(propagated.contains(PipelineStage::Characterization));
+        assert!(propagated.contains(PipelineStage::Tile));
+    }
+
+    /// The mask agrees with the dust-detection key: dust sees exactly the
+    /// stages at or before `Detail`.
+    #[test]
+    fn dust_inputs_match_the_mask_up_to_detail() {
+        let _serial = serial();
+        let base = populated();
+        let dust_before = dust_input_fingerprint(&base);
+        assert!(!dust_before.differs(&dust_input_fingerprint(&base)));
+
+        let mut developed = base.clone();
+        developed.exposure.exposure += 0.5;
+        let dust_after = dust_input_fingerprint(&developed);
+        assert!(dust_before.differs(&dust_after));
+        assert!(
+            InvalMask::for_stage(PipelineStage::Develop).contains(PipelineStage::Detail),
+            "a develop change reaches dust through detail"
+        );
+
+        // Local and portrait edits are after dust and must not invalidate it.
+        let mut local = base.clone();
+        local.layers[0].opacity = 12.0;
+        assert!(!dust_before.differs(&dust_input_fingerprint(&local)));
+        let mut portrait = base.clone();
+        portrait.retouch[0].skin_amount = 1.0;
+        assert!(!dust_before.differs(&dust_input_fingerprint(&portrait)));
+        assert!(
+            InvalMask::for_stage(PipelineStage::Local).invalidates_tile(),
+            "a local edit still reaches the rendered tile"
+        );
+        assert!(
+            !InvalMask::for_stage(PipelineStage::Develop).contains(PipelineStage::PortraitInference),
+            "dust and inference both sit after develop's own output; neither is downstream of it"
+        );
     }
 }
