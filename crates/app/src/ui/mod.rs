@@ -14,6 +14,7 @@ pub mod prefs;
 pub mod print;
 pub mod second_viewer;
 pub mod slideshow;
+pub mod floating;
 pub mod stages;
 pub mod cull;
 pub mod merge;

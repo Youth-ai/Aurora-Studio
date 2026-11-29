@@ -191,7 +191,9 @@ impl Browser {
             .child(div().flex_1())
             .when(mode == BrowserMode::Grid, |this| {
                 this.child(
-                    div().w(px(140.0)).child(
+                    // Label (64) + value (46) + padding and gaps take ~150 px, so
+                    // anything near that leaves the track no width to drag.
+                    div().w(px(250.0)).flex_shrink_0().child(
                         crate::widgets::ParamSlider::new("thumb-size", t("Size", "大小"), thumb, 80.0, 320.0)
                             .compact_label()
                             .on_change(move |v, _, cx| {

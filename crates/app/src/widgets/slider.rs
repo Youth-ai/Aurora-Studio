@@ -496,12 +496,19 @@ impl RenderOnce for ParamSlider {
                     .rounded_full()
                     .overflow_hidden()
                     .opacity(0.85)
+                    // `overflow_hidden` clips to a rectangle, so round the end
+                    // segments themselves or the gradient shows square ends.
                     .children((0..n).map(|i| {
-                        div().h_full().flex_1().bg(linear_gradient(
-                            90.0,
-                            linear_color_stop(stops[i], 0.0),
-                            linear_color_stop(stops[(i + 1).min(stops.len() - 1)], 1.0),
-                        ))
+                        div()
+                            .h_full()
+                            .flex_1()
+                            .when(i == 0, |d| d.rounded_l_full())
+                            .when(i + 1 == n, |d| d.rounded_r_full())
+                            .bg(linear_gradient(
+                                90.0,
+                                linear_color_stop(stops[i], 0.0),
+                                linear_color_stop(stops[(i + 1).min(stops.len() - 1)], 1.0),
+                            ))
                     }))
                     .into_any_element()
             }

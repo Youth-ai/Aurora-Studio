@@ -934,7 +934,9 @@ impl Render for Workspace {
                 }
             })
             // The welcome page has nothing for the status bar to report.
-            .when(!showing && !welcome, |d| d.child(statusbar::status_bar(&self.state, notice, self.notice_serial, window, cx)));
+            .when(!showing && !welcome, |d| d.child(statusbar::status_bar(&self.state, notice, self.notice_serial, window, cx)))
+            // Floating tool panels sit over every stage, as in Adobe's apps.
+            .when(!showing && !welcome && !culling, |d| d.children(super::floating::layer(&self.state, window, cx)));
         // Finder file drops reach GPUI as an `ExternalPaths` drag
         // (gpui-pre-macos forwards the platform file URLs); import them.
         #[cfg(target_os = "macos")]

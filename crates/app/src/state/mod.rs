@@ -21,6 +21,7 @@ mod nodes;
 mod analysis;
 mod cull;
 mod cull_ops;
+pub mod floating;
 mod stage;
 mod ahead;
 mod tasks;
@@ -2223,6 +2224,7 @@ impl AppState {
             panel_order: self.prefs.settings.workspace.panel_order.clone(),
             pinned_panels: self.prefs.settings.workspace.pinned_panels.clone(),
             user_tabs: self.prefs.settings.workspace.user_tabs.clone(),
+            floating: self.prefs.settings.workspace.floating.clone(),
             tab_labels: self.prefs.settings.workspace.tab_labels,
             tab: tab_id(self.tool_tab),
             inspector_width: self.prefs.view.inspector_width,

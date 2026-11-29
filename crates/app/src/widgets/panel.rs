@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::MotionReveal;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
+    scroll::ScrollableElement as _,
     menu::{ContextMenuExt as _, PopupMenuItem},
     tooltip::Tooltip,
     v_flex,
@@ -151,9 +152,89 @@ impl ToolPanel {
     }
 }
 
+impl ToolPanel {
+    /// The panel floated over the window: its header moves it and can put it
+    /// back; the content is always open and scrolls under the header.
+    fn render_floating(self, cx: &App) -> AnyElement {
+        let p = pal(cx).clone();
+        let id = self.id;
+        let st = self.state.clone();
+        let button = |key: &str, icon: IconName, tip: SharedString, active: bool, f: Handler| {
+            div()
+                .id(SharedString::from(format!("float-{id}-{key}")))
+                .size(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.0))
+                .text_color(if active { p.accent } else { p.text_subtle })
+                .hover(|s| s.bg(p.pressed).text_color(p.text))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                // Buttons in the header do not start a move.
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    f(window, cx)
+                })
+                .child(Icon::new(icon).xsmall())
+        };
+        let header = h_flex()
+            .id(SharedString::from(format!("float-{id}-header")))
+            .h(px(metrics::panel_header() + 2.0))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1p5()
+            .bg(p.raised)
+            .border_b_1()
+            .border_color(p.divider)
+            .cursor_grab()
+            .child(Icon::new(IconName::GripVertical).xsmall().text_color(p.text_subtle))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(self.title.clone()),
+            )
+            .when_some(self.badge.clone(), |this, b| {
+                this.child(div().px_1().rounded(px(3.0)).bg(p.well).text_xs().text_color(p.text_muted).child(b))
+            })
+            .children(self.actions.into_iter().map(|a| button(a.id, a.icon, a.tip.clone(), a.active, a.on_click.clone())))
+            .child(button(
+                "dock",
+                IconName::PanelRightClose,
+                crate::i18n::t("Put Back in Sidebar", "放回侧栏").into(),
+                false,
+                Rc::new(move |_, cx| st.update(cx, |s, cx| s.dock_panel(id, cx))),
+            ));
+        let header = crate::ui::floating::header_drag(header, &self.state, id);
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(
+                div()
+                    .id(SharedString::from(format!("float-{id}-scroll")))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(v_flex().w_full().when(self.padded, |this| this.py_1p5()).bg(p.panel).children(self.content)),
+            )
+            .into_any_element()
+    }
+}
+
 impl RenderOnce for ToolPanel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = pal(cx).clone();
+        if crate::tools::floatable(self.id).is_some() && self.state.read(cx).panel_floating(self.id) {
+            return self.render_floating(cx);
+        }
+        let floatable = crate::tools::floatable(self.id).is_some();
         let open = self.force_open || !self.state.read(cx).prefs.panels.collapsed.contains(self.id);
         let progress = motion::toggle(motion::key(self.id, "open"), open, motion::PANEL, window, cx);
         let id = self.id;
@@ -273,6 +354,29 @@ impl RenderOnce for ToolPanel {
                         st.update(cx, |s, cx| s.toggle_pin(id, cx))
                     })
                     .child(Icon::new(IconName::Pin).xsmall())
+            })
+            .when(floatable, |this| {
+                // Float the panel over the window; shown on hover like the pin.
+                let st = self.state.clone();
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("panel-{id}-float")))
+                        .size(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.0))
+                        .text_color(p.text_subtle)
+                        .opacity(0.0)
+                        .group_hover(group.clone(), |s| s.opacity(1.0))
+                        .hover(|s| s.bg(p.pressed).text_color(p.text))
+                        .tooltip(|window, cx| Tooltip::new(crate::i18n::t("Float Panel", "浮动面板")).build(window, cx))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            st.update(cx, |s, cx| s.float_panel(id, cx))
+                        })
+                        .child(Icon::new(IconName::ExternalLink).xsmall()),
+                )
             });
 
         // Right-click: pin, fold the others, or put this panel on the Quick tab.
@@ -286,10 +390,15 @@ impl RenderOnce for ToolPanel {
                     let current = s.tool_tab;
                     let in_current = s.tab_panels(current).iter().any(|p| p == id);
                     let (d, e, f, g, h) = (st.clone(), st.clone(), st.clone(), st.clone(), st.clone());
-                    let menu = menu.item(
-                        PopupMenuItem::new(if pinned { crate::i18n::t("Unpin", "取消置顶") } else { crate::i18n::t("Pin to Top", "置顶") })
-                            .on_click(move |_, _, cx| g.update(cx, |s, cx| s.toggle_pin(id, cx))),
-                    );
+                    let fl = st.clone();
+                    let menu = menu
+                        .item(
+                            PopupMenuItem::new(if pinned { crate::i18n::t("Unpin", "取消置顶") } else { crate::i18n::t("Pin to Top", "置顶") })
+                                .on_click(move |_, _, cx| g.update(cx, |s, cx| s.toggle_pin(id, cx))),
+                        )
+                        .when(floatable, |m| {
+                            m.item(PopupMenuItem::new(crate::i18n::t("Float Panel", "浮动面板")).on_click(move |_, _, cx| fl.update(cx, |s, cx| s.float_panel(id, cx))))
+                        });
                     if !quickable {
                         return menu;
                     }
@@ -340,6 +449,7 @@ impl RenderOnce for ToolPanel {
             .border_color(p.divider)
             .child(header)
             .child(MotionReveal::new(SharedString::from(format!("panel-{id}-reveal")), progress, body))
+            .into_any_element()
     }
 }
 
@@ -447,6 +557,10 @@ impl PanelStack {
         };
         let mut col = v_flex().w_full().children(self.head);
         for (i, id) in order.into_iter().enumerate() {
+            // A floated panel is over the window, not in the sidebar.
+            if self.state.read(cx).panel_floating(id) {
+                continue;
+            }
             let Some(at) = items.iter().position(|(n, _)| *n == id) else { continue };
             let (_, el) = items.swap_remove(at);
             let (st, st_drop, shown) = (self.state.clone(), self.state.clone(), shown.clone());
