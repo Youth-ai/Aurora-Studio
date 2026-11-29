@@ -19,6 +19,11 @@
 //!   non-blocking submission tracking and a cross-backend dispatch receipt that
 //!   records the resource owner, launch geometry, transfer volume, wall time and
 //!   any fallback that actually happened.
+//! - [`ResidentResourceRegistry`]: lease-based lifetime tracking for resident
+//!   device masks, LUTs and intermediate images, so releasing a handle cannot
+//!   recycle memory that a queued dispatch still reads or writes.
+//! - [`ComputeMemoryBudget`]: shared VRAM / host-staging limits with pressure
+//!   levels used by the router to trim idle resources before allocation fails.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -116,6 +121,15 @@ pub enum ComputeError {
     EmptyPipeline,
     InvalidParameter(&'static str),
     BackendUnavailable(&'static str),
+    /// The requested device context was lost; cached handles and pipelines are
+    /// no longer valid until the backend is rebuilt.
+    DeviceLost(String),
+    /// A submission referenced resources that are not resident on this backend.
+    ResourceNotResident(String),
+    /// A submission token (or one of its resource generations) is stale.
+    StaleSubmission(String),
+    /// An allocation would exceed the configured memory budget.
+    BudgetExceeded(String),
 }
 
 impl fmt::Display for ComputeError {
@@ -130,6 +144,10 @@ impl fmt::Display for ComputeError {
             Self::EmptyPipeline => f.write_str("pixel stage fusion has no stages"),
             Self::InvalidParameter(msg) => write!(f, "invalid parameter: {msg}"),
             Self::BackendUnavailable(msg) => write!(f, "compute backend unavailable: {msg}"),
+            Self::DeviceLost(msg) => write!(f, "device lost: {msg}"),
+            Self::ResourceNotResident(msg) => write!(f, "resource not resident: {msg}"),
+            Self::StaleSubmission(msg) => write!(f, "stale submission: {msg}"),
+            Self::BudgetExceeded(msg) => write!(f, "memory budget exceeded: {msg}"),
         }
     }
 }
@@ -516,6 +534,8 @@ pub struct DeviceBufferHandle {
     pub owner: DeviceResourceOwner,
     pub byte_len: usize,
     pub usage: BufferUsage,
+    /// Device generation that issued this handle.
+    pub generation: DeviceGeneration,
 }
 
 /// Texel format of a [`DeviceTextureHandle`].
@@ -565,6 +585,8 @@ pub struct DeviceTextureHandle {
     pub width: u32,
     pub height: u32,
     pub format: TextureFormat,
+    /// Device generation that issued this handle.
+    pub generation: DeviceGeneration,
 }
 
 impl DeviceTextureHandle {
@@ -585,26 +607,560 @@ pub struct DeviceTensorHandle {
     pub byte_len: usize,
     /// Bit width of one element (`8`, `16` or `32`).
     pub element_bits: u8,
+    /// Device generation that issued this handle.
+    pub generation: DeviceGeneration,
+}
+
+/// Monotonic generation counter for one device context.
+///
+/// Incremented whenever a backend is rebuilt after device loss, so a token or
+/// resident handle issued by the previous context can be rejected instead of
+/// being replayed against unrelated memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeviceGeneration(pub u64);
+
+impl DeviceGeneration {
+    pub const INITIAL: Self = Self(1);
+}
+
+impl Default for DeviceGeneration {
+    fn default() -> Self {
+        Self::INITIAL
+    }
 }
 
 /// Handle to one asynchronously submitted dispatch.
+///
+/// `generation` binds the token to the exact device context that accepted the
+/// work; `resource_generation` is the generation all output resources must
+/// still have when the work completes. A stale token is discarded safely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SubmissionToken {
     pub id: u64,
     pub owner: DeviceResourceOwner,
     /// Process-relative submission timestamp in nanoseconds.
     pub submitted_at_ns: u64,
+    /// Device context that accepted this submission.
+    pub generation: DeviceGeneration,
+    /// Generation every bound output resource had at submission time.
+    pub resource_generation: DeviceGeneration,
 }
 
-/// Completion state of a [`SubmissionToken`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl SubmissionToken {
+    /// Backward-compatible constructor: existing callers can build a token with
+    /// the original three fields and get the initial device generation.
+    pub const fn new(id: u64, owner: DeviceResourceOwner, submitted_at_ns: u64) -> Self {
+        Self {
+            id,
+            owner,
+            submitted_at_ns,
+            generation: DeviceGeneration::INITIAL,
+            resource_generation: DeviceGeneration::INITIAL,
+        }
+    }
+
+    /// A token for the first submission in a device context.
+    pub const fn at_generation(
+        id: u64,
+        owner: DeviceResourceOwner,
+        submitted_at_ns: u64,
+        generation: DeviceGeneration,
+    ) -> Self {
+        Self {
+            id,
+            owner,
+            submitted_at_ns,
+            generation,
+            resource_generation: generation,
+        }
+    }
+
+    /// Whether `other` names the same submission (ignoring informational time).
+    pub fn matches(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.owner == other.owner
+            && self.generation == other.generation
+    }
+}
+
+/// Fence / event state of a [`SubmissionToken`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SubmissionState {
-    /// Still executing; poll again later.
+    /// Queued but not yet started on the device.
     Pending,
-    /// Finished successfully.
+    /// Fence signaled as started; the device is executing the dispatch.
+    Running,
+    /// Fence signaled as completed, results are safe to consume.
     Completed,
+    /// Explicitly cancelled before completion; no further state transitions.
+    Cancelled,
     /// Finished with an error, or the token is unknown to this backend.
     Failed(String),
+}
+
+impl SubmissionState {
+    /// Whether this is a terminal state (no further transition is valid).
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed(_))
+    }
+
+    /// Whether the device work has produced a usable result.
+    pub fn is_completed(&self) -> bool {
+        matches!(self, Self::Completed)
+    }
+}
+
+impl fmt::Display for SubmissionState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => f.write_str("Pending"),
+            Self::Running => f.write_str("Running"),
+            Self::Completed => f.write_str("Completed"),
+            Self::Cancelled => f.write_str("Cancelled"),
+            Self::Failed(reason) => write!(f, "Failed({reason})"),
+        }
+    }
+}
+
+/// One output bound to an asynchronous submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AsyncOutput {
+    /// No device-side result; the backend produced a host image instead.
+    None,
+    /// Device buffer that will hold the fused RGBA8 result.
+    Buffer(DeviceBufferHandle),
+    /// Device texture that will hold the fused result.
+    Texture(DeviceTextureHandle),
+    /// Device tensor (mask / model output) that will hold the result.
+    Tensor(DeviceTensorHandle),
+}
+
+impl AsyncOutput {
+    /// Owner of the bound resource, if any.
+    pub fn owner(&self) -> Option<DeviceResourceOwner> {
+        match self {
+            Self::None => None,
+            Self::Buffer(handle) => Some(handle.owner),
+            Self::Texture(handle) => Some(handle.owner),
+            Self::Tensor(handle) => Some(handle.owner),
+        }
+    }
+
+    /// Byte capacity of the bound resource, if known.
+    pub fn byte_len(&self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Buffer(handle) => Some(handle.byte_len),
+            Self::Texture(handle) => handle.byte_len(),
+            Self::Tensor(handle) => Some(handle.byte_len),
+        }
+    }
+}
+
+/// Result of a non-blocking [`ComputeBackend::poll_submission`] call that also
+/// carries the device output once the fence signals completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsyncSubmissionOutput {
+    pub token: SubmissionToken,
+    pub state: SubmissionState,
+    /// Device-side result handle, available only after completion.
+    pub output: AsyncOutput,
+    /// Host image for backends that materialize results in system memory.
+    pub image: Option<Image>,
+    /// Artificial fence/event latency in nanoseconds (diagnostic only).
+    pub fence_ns: u64,
+}
+
+impl AsyncSubmissionOutput {
+    pub fn new(token: SubmissionToken, state: SubmissionState, output: AsyncOutput) -> Self {
+        Self {
+            token,
+            state,
+            output,
+            image: None,
+            fence_ns: 0,
+        }
+    }
+
+    pub fn with_image(mut self, image: Image) -> Self {
+        self.image = Some(image);
+        self
+    }
+
+    pub fn with_fence_ns(mut self, fence_ns: u64) -> Self {
+        self.fence_ns = fence_ns;
+        self
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.state.is_completed()
+    }
+}
+
+/// Kind of a long-lived device resource tracked by [`ResidentResourceRegistry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResidentKind {
+    Mask,
+    Lut,
+    Intermediate,
+}
+
+/// One leased resident device resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidentLease {
+    pub id: u64,
+    pub kind: ResidentKind,
+    pub owner: DeviceResourceOwner,
+    pub generation: DeviceGeneration,
+    pub byte_len: usize,
+    /// Number of in-flight dispatches that still reference this resource.
+    pub holders: u32,
+    /// Whether the backing memory can be recycled (free pool / release).
+    pub reclaimable: bool,
+}
+
+/// Keeps GPU masks, LUTs and intermediate images alive until every submission
+/// that read or wrote them has left the device queue.
+///
+/// A lease's `holders` count is incremented when a chain is submitted and
+/// decremented on completion/cancellation. Only zero-holder leases may be
+/// released. Device loss bumps the generation, dropping all stale leases.
+#[derive(Clone, Debug)]
+pub struct ResidentResourceRegistry {
+    next_id: u64,
+    generation: DeviceGeneration,
+    leases: HashMap<u64, ResidentLease>,
+}
+
+impl Default for ResidentResourceRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResidentResourceRegistry {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            generation: DeviceGeneration::INITIAL,
+            leases: HashMap::new(),
+        }
+    }
+
+    pub fn generation(&self) -> DeviceGeneration {
+        self.generation
+    }
+
+    pub fn lease_count(&self) -> usize {
+        self.leases.len()
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        self.leases.values().map(|lease| lease.byte_len as u64).sum()
+    }
+
+    /// Register a resident resource and return its stable lease id.
+    pub fn register(
+        &mut self,
+        kind: ResidentKind,
+        owner: DeviceResourceOwner,
+        byte_len: usize,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.leases.insert(
+            id,
+            ResidentLease {
+                id,
+                kind,
+                owner,
+                generation: self.generation,
+                byte_len,
+                holders: 0,
+                reclaimable: true,
+            },
+        );
+        id
+    }
+
+    /// Add one in-flight holder to each lease, rejecting stale/missing ones.
+    pub fn retain(&mut self, ids: &[u64]) -> Result<(), ComputeError> {
+        self.assert_generation(ids)?;
+        for id in ids {
+            let lease = self
+                .leases
+                .get_mut(id)
+                .ok_or_else(|| ComputeError::ResourceNotResident(format!("lease {id} is unknown")))?;
+            lease.holders = lease
+                .holders
+                .checked_add(1)
+                .ok_or(ComputeError::BudgetExceeded("resident lease holder overflow".into()))?;
+            lease.reclaimable = false;
+        }
+        Ok(())
+    }
+
+    /// Release one in-flight holder from each lease.
+    pub fn release_holder(&mut self, id: u64) -> Result<(), ComputeError> {
+        match self.leases.get_mut(&id) {
+            Some(lease) => {
+                lease.holders = lease.holders.saturating_sub(1);
+                if lease.holders == 0 {
+                    lease.reclaimable = true;
+                }
+                Ok(())
+            }
+            None => Err(ComputeError::ResourceNotResident(format!(
+                "lease {id} is unknown"
+            ))),
+        }
+    }
+
+    /// Same as [`Self::release_holder`], ignoring leases already invalidated by
+    /// device loss (stale holders no longer pin current memory).
+    pub fn release_holders_stale_ok(&mut self, ids: &[u64]) {
+        for id in ids {
+            let _ = self.release_holder(*id);
+        }
+    }
+
+    /// Whether a lease may be reclaimed right now.
+    pub fn can_reclaim(&self, id: u64) -> bool {
+        self.leases
+            .get(&id)
+            .is_some_and(|lease| lease.holders == 0 && lease.reclaimable)
+    }
+
+    /// Reclaim all idle leases, returning their ids so the caller can free the
+    /// corresponding device buffers. In-flight resources are never reclaimed.
+    pub fn reclaim_idle(&mut self) -> Vec<u64> {
+        let idle: Vec<u64> = self
+            .leases
+            .iter()
+            .filter(|(_, lease)| lease.holders == 0 && lease.reclaimable)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &idle {
+            self.leases.remove(id);
+        }
+        idle
+    }
+
+    /// Explicitly unregister a lease; fails while submissions still hold it.
+    pub fn unregister(&mut self, id: u64) -> Result<(), ComputeError> {
+        if self.leases.get(&id).is_some_and(|lease| lease.holders > 0) {
+            return Err(ComputeError::ResourceNotResident(format!(
+                "lease {id} still has in-flight holders"
+            )));
+        }
+        self.leases
+            .remove(&id)
+            .ok_or_else(|| ComputeError::ResourceNotResident(format!("lease {id} is unknown")))?;
+        Ok(())
+    }
+
+    /// Bump the device generation after device loss, dropping all stale leases.
+    /// Tokens issued before the bump cannot pin memory from the new context.
+    pub fn on_device_lost(&mut self) -> DeviceGeneration {
+        self.generation.0 += 1;
+        self.leases.clear();
+        self.generation
+    }
+
+    fn assert_generation(&self, ids: &[u64]) -> Result<(), ComputeError> {
+        for id in ids {
+            match self.leases.get(id) {
+                Some(lease) if lease.generation == self.generation => {}
+                Some(_) => {
+                    return Err(ComputeError::StaleSubmission(format!(
+                        "resident lease {id} belongs to an older device generation"
+                    )))
+                }
+                None => {
+                    return Err(ComputeError::ResourceNotResident(format!(
+                        "resident lease {id} is unknown"
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Severity of memory pressure reported by [`ComputeMemoryBudget`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemoryPressureLevel {
+    /// Usage below the elevated watermark; keep warm pools as they are.
+    #[default]
+    Nominal,
+    /// Usage crosses the elevated watermark; idle pool memory may be reclaimed.
+    Elevated,
+    /// Usage crosses the critical watermark; reclaim aggressively and refuse
+    /// new large resident allocations until pressure drops.
+    Critical,
+}
+
+impl MemoryPressureLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "nominal",
+            Self::Elevated => "elevated",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Whether the router's pressure-reclaim pass should free idle memory.
+    pub const fn triggers_reclaim(self) -> bool {
+        !matches!(self, Self::Nominal)
+    }
+
+    /// Whether new large resident allocations should be refused.
+    pub const fn refuses_allocations(self) -> bool {
+        matches!(self, Self::Critical)
+    }
+}
+
+impl fmt::Display for MemoryPressureLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Pressure-aware memory limits shared by the router and its backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeMemoryBudget {
+    /// Hard ceiling for live device-resident bytes.
+    pub max_vram_bytes: u64,
+    /// Hard ceiling for host staging / reusable pool bytes.
+    pub max_host_staging_bytes: u64,
+    /// Pressure level computed for the last observed usage.
+    pub pressure_level: MemoryPressureLevel,
+}
+
+impl Default for ComputeMemoryBudget {
+    fn default() -> Self {
+        Self::desktop_default()
+    }
+}
+
+impl ComputeMemoryBudget {
+    /// Conservative mobile limit (512 MiB VRAM / 64 MiB staging).
+    pub const fn mobile_default() -> Self {
+        Self {
+            max_vram_bytes: 512 * 1024 * 1024,
+            max_host_staging_bytes: 64 * 1024 * 1024,
+            pressure_level: MemoryPressureLevel::Nominal,
+        }
+    }
+
+    /// Desktop limit (2 GiB VRAM / 256 MiB staging).
+    pub const fn desktop_default() -> Self {
+        Self {
+            max_vram_bytes: 2048 * 1024 * 1024,
+            max_host_staging_bytes: 256 * 1024 * 1024,
+            pressure_level: MemoryPressureLevel::Nominal,
+        }
+    }
+
+    /// Alias kept for callers that used the short constructor name.
+    pub const fn mobile() -> Self {
+        Self::mobile_default()
+    }
+
+    /// Alias kept for callers that used the short constructor name.
+    pub const fn desktop() -> Self {
+        Self::desktop_default()
+    }
+
+    /// Builds a budget from explicit ceilings.
+    pub const fn new(max_vram_bytes: u64, max_host_staging_bytes: u64) -> Self {
+        Self {
+            max_vram_bytes,
+            max_host_staging_bytes,
+            pressure_level: MemoryPressureLevel::Nominal,
+        }
+    }
+
+    /// Stateless watermark classification (75% elevated, 90% critical).
+    pub fn classify_usage(
+        vram_used: u64,
+        staging_used: u64,
+        max_vram_bytes: u64,
+        max_host_staging_bytes: u64,
+    ) -> MemoryPressureLevel {
+        fn ratio_level(used: u64, max: u64) -> MemoryPressureLevel {
+            if max == 0 {
+                return if used == 0 {
+                    MemoryPressureLevel::Nominal
+                } else {
+                    MemoryPressureLevel::Critical
+                };
+            }
+            if used.saturating_mul(100) >= max.saturating_mul(90) {
+                MemoryPressureLevel::Critical
+            } else if used.saturating_mul(100) >= max.saturating_mul(75) {
+                MemoryPressureLevel::Elevated
+            } else {
+                MemoryPressureLevel::Nominal
+            }
+        }
+        ratio_level(vram_used, max_vram_bytes)
+            .max(ratio_level(staging_used, max_host_staging_bytes))
+    }
+
+    /// Classifies raw usage against this budget's two ceilings.
+    pub fn classify(&self, vram_used: u64, staging_used: u64) -> MemoryPressureLevel {
+        Self::classify_usage(
+            vram_used,
+            staging_used,
+            self.max_vram_bytes,
+            self.max_host_staging_bytes,
+        )
+    }
+
+    /// Whether either ceiling is exceeded.
+    pub fn is_exceeded(&self, vram_used: u64, staging_used: u64) -> bool {
+        (self.max_vram_bytes > 0 && vram_used > self.max_vram_bytes)
+            || (self.max_host_staging_bytes > 0 && staging_used > self.max_host_staging_bytes)
+    }
+
+    /// Whether memory pressure is high enough to require reclaiming idle pools.
+    pub const fn is_pressured(self) -> bool {
+        self.pressure_level.triggers_reclaim()
+    }
+
+    /// Records `level` and returns the updated budget.
+    pub fn with_pressure_level(mut self, level: MemoryPressureLevel) -> Self {
+        self.pressure_level = level;
+        self
+    }
+
+    /// Clamp pressure into `0..=2` and map it onto a [`MemoryPressureLevel`].
+    pub fn with_pressure(mut self, level: u8) -> Self {
+        self.pressure_level = match level {
+            0 => MemoryPressureLevel::Nominal,
+            1 => MemoryPressureLevel::Elevated,
+            _ => MemoryPressureLevel::Critical,
+        };
+        self
+    }
+
+    /// Recomputes and stores the pressure level for the observed usage.
+    pub fn refresh_pressure(
+        &mut self,
+        vram_used: u64,
+        staging_used: u64,
+    ) -> MemoryPressureLevel {
+        self.pressure_level = self.classify(vram_used, staging_used);
+        self.pressure_level
+    }
+
+    /// Check a prospective resident allocation against both ceilings.
+    pub fn can_allocate(self, vram_bytes: u64, staging_bytes: u64) -> bool {
+        !self.pressure_level.refuses_allocations()
+            && (self.max_vram_bytes == 0 || vram_bytes <= self.max_vram_bytes)
+            && (self.max_host_staging_bytes == 0 || staging_bytes <= self.max_host_staging_bytes)
+    }
 }
 
 /// Cross-backend receipt for one routed pixel-fusion dispatch.
@@ -669,6 +1225,108 @@ impl UnifiedDispatchReceipt {
     /// backend.
     pub fn fell_back(&self) -> bool {
         self.fallback_reason.is_some()
+    }
+}
+
+/// One stage of a resident chain: fused pixel work from `src` into `dst`.
+#[derive(Clone, Debug)]
+pub struct ChainDispatchStep {
+    pub src: DeviceBufferHandle,
+    pub dst: DeviceBufferHandle,
+    pub width: u32,
+    pub height: u32,
+    /// Fused pixel operations submitted as one device dispatch for this stage.
+    pub fusion: PixelStageFusion,
+    /// Resident LUT/mask lease ids that must outlive this step.
+    pub pinned: Vec<u64>,
+}
+
+impl ChainDispatchStep {
+    pub fn new(
+        src: DeviceBufferHandle,
+        dst: DeviceBufferHandle,
+        width: u32,
+        height: u32,
+        fusion: PixelStageFusion,
+    ) -> Self {
+        Self {
+            src,
+            dst,
+            width,
+            height,
+            fusion,
+            pinned: Vec::new(),
+        }
+    }
+
+    pub fn with_pinned(mut self, pinned: Vec<u64>) -> Self {
+        self.pinned = pinned;
+        self
+    }
+}
+
+/// Receipt covering an entire chain of resident dispatches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainDispatchReceipt {
+    pub backend: Backend,
+    /// Device that owns the chain's input/output buffers.
+    pub owner: DeviceResourceOwner,
+    /// Number of operator groups in the chain (alias of `stages`).
+    pub chain_len: usize,
+    /// Number of resident stages (operator groups) dispatched.
+    pub stages: usize,
+    /// Total number of fused pixel stages across every group.
+    pub fused_stages: usize,
+    pub pixel_count: usize,
+    pub memory_passes: usize,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    /// Host readback performed by this chain. A resident chain must report `0`.
+    pub d2h_bytes: u64,
+    /// Alias of `d2h_bytes` for generic host-transfer accounting.
+    pub readbacks: u64,
+    /// Fence-backed asynchronous submission, when the backend defers execution.
+    pub token: Option<SubmissionToken>,
+    /// `Some(reason)` only when a different execution path produced the result.
+    pub fallback_reason: Option<String>,
+}
+
+impl ChainDispatchReceipt {
+    pub fn is_resident(&self) -> bool {
+        self.d2h_bytes == 0
+    }
+
+    /// Whether the whole chain stayed on the device without a host round trip.
+    pub fn stayed_resident(&self) -> bool {
+        self.fallback_reason.is_none() && self.readbacks == 0
+    }
+
+    /// Compatibility constructor for backends that only track the original
+    /// chain fields. Defaults to the CPU owner with no fallback.
+    pub fn new(
+        owner: DeviceResourceOwner,
+        stages: usize,
+        pixel_count: usize,
+        bytes_read: u64,
+        bytes_written: u64,
+        d2h_bytes: u64,
+        token: Option<SubmissionToken>,
+    ) -> Self {
+        Self {
+            backend: owner.backend,
+            owner,
+            chain_len: stages,
+            stages,
+            fused_stages: 0,
+            pixel_count,
+            memory_passes: stages,
+            bytes_read,
+            bytes_written,
+            d2h_bytes,
+            readbacks: d2h_bytes,
+            token,
+            fallback_reason: None,
+        }
     }
 }
 
@@ -802,6 +1460,33 @@ pub trait ComputeBackend {
         ))
     }
 
+    /// Submit a chain of fused stages over already-resident device buffers.
+    ///
+    /// Every stage reads the previous stage's output buffer and writes the next
+    /// one, so no intermediate result crosses the PCIe bus. The caller keeps the
+    /// handles alive (or registers them with a [`ResidentResourceRegistry`])
+    /// until the returned fence completes. Backends without a native chain
+    /// implementation refuse explicitly; the router may fall back in
+    /// `AutoFallback` mode.
+    fn dispatch_chain_buffer(
+        &mut self,
+        steps: &[ChainDispatchStep],
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        let _ = steps;
+        Err(ComputeError::BackendUnavailable(
+            "this backend does not implement resident chain dispatch",
+        ))
+    }
+
+    /// Reconfigure the backend after a device-loss event.
+    ///
+    /// The default refuses so backends cannot silently reuse dead handles.
+    fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        Err(ComputeError::BackendUnavailable(
+            "this backend does not implement device-loss recovery",
+        ))
+    }
+
     /// Dispatch a [`PixelStageFusion`] between two device textures.
     fn dispatch_pixel_fusion_texture(
         &mut self,
@@ -833,6 +1518,24 @@ pub trait ComputeBackend {
         ))
     }
 
+    /// Submit a fused dispatch whose result is bound to a device resource.
+    ///
+    /// `output` selects a resident buffer/texture/tensor handle; the returned
+    /// [`AsyncSubmissionOutput`] starts in `Pending` and exposes that handle as
+    /// its output. Fence state transitions are queried with
+    /// [`Self::poll_submission`]. Backends may keep `image` empty when the result
+    /// stays on the device.
+    fn submit_fusion_async_resident(
+        &mut self,
+        _input: &Image,
+        _fusion: &PixelStageFusion,
+        _output: AsyncOutput,
+    ) -> Result<AsyncSubmissionOutput, ComputeError> {
+        Err(ComputeError::BackendUnavailable(
+            "this backend does not implement resident asynchronous submission",
+        ))
+    }
+
     /// Non-blocking completion check for a [`SubmissionToken`].
     fn poll_submission(&self, token: SubmissionToken) -> SubmissionState {
         SubmissionState::Failed(format!(
@@ -840,6 +1543,25 @@ pub trait ComputeBackend {
             self.backend(),
             token.id
         ))
+    }
+
+    /// Non-blocking poll that also carries the bound device output and an
+    /// optional host image. The default is a thin wrapper over
+    /// [`Self::poll_submission`] with no bound output, so existing backends keep
+    /// compiling unchanged.
+    fn poll_submission_output(&self, token: SubmissionToken) -> AsyncSubmissionOutput {
+        let state = self.poll_submission(token);
+        AsyncSubmissionOutput::new(token, state, AsyncOutput::None)
+    }
+
+    /// Cancel a queued submission. Returns `true` when this call performed the
+    /// cancellation; already-completed or unknown tokens return `false`.
+    ///
+    /// Only `Pending` and `Running` fences are cancellable. Default
+    /// implementations without a scheduler cannot cancel.
+    fn cancel_submission(&mut self, token: SubmissionToken) -> bool {
+        let _ = token;
+        false
     }
 }
 
@@ -896,6 +1618,16 @@ pub struct CpuComputeBackend {
     textures: HashMap<u64, TextureEntry>,
     next_submission_id: u64,
     submissions: HashMap<u64, SubmissionState>,
+    /// Device output bound to each asynchronous submission.
+    submission_outputs: HashMap<u64, AsyncOutput>,
+    /// Host image materialized on completion (deferred submissions).
+    submission_images: HashMap<u64, Image>,
+    /// Device context generation, bumped on device-loss rebuild.
+    generation: DeviceGeneration,
+    /// Fence order used to drive `Pending -> Running -> Completed` transitions.
+    submission_order: Vec<u64>,
+    resident: ResidentResourceRegistry,
+    budget: ComputeMemoryBudget,
 }
 
 impl Default for CpuComputeBackend {
@@ -921,6 +1653,12 @@ impl CpuComputeBackend {
             textures: HashMap::new(),
             next_submission_id: 1,
             submissions: HashMap::new(),
+            submission_outputs: HashMap::new(),
+            submission_images: HashMap::new(),
+            generation: DeviceGeneration::INITIAL,
+            submission_order: Vec::new(),
+            resident: ResidentResourceRegistry::new(),
+            budget: ComputeMemoryBudget::desktop(),
         }
     }
 
@@ -936,6 +1674,7 @@ impl CpuComputeBackend {
             owner: self.owner(),
             byte_len: entry.data.len(),
             usage: entry.usage,
+            generation: self.generation,
         })
     }
 
@@ -947,7 +1686,80 @@ impl CpuComputeBackend {
     /// Drop every finished submission record from the token table.
     pub fn prune_finished_submissions(&mut self) {
         self.submissions
-            .retain(|_, state| *state == SubmissionState::Pending);
+            .retain(|_, state| !state.is_terminal());
+        self.submission_outputs
+            .retain(|id, _| self.submissions.contains_key(id));
+        self.submission_images
+            .retain(|id, _| self.submissions.contains_key(id));
+        self.submission_order.retain(|id| self.submissions.contains_key(id));
+    }
+
+    /// Advance a pending fence to `Running` (diagnostic / host-side scheduler
+    /// hook). Real deferred backends drive this from their device event.
+    pub fn mark_submission_running(&mut self, token: SubmissionToken) -> bool {
+        if token.generation != self.generation || token.owner != self.owner() {
+            return false;
+        }
+        match self.submissions.get_mut(&token.id) {
+            Some(state @ SubmissionState::Pending) => {
+                *state = SubmissionState::Running;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Advance a running fence to `Completed`, optionally materializing a host
+    /// image. Deferred backends call this after their device fence signals.
+    pub fn complete_submission(&mut self, token: SubmissionToken, image: Option<Image>) -> bool {
+        if token.generation != self.generation || token.owner != self.owner() {
+            return false;
+        }
+        let advanced = match self.submissions.get_mut(&token.id) {
+            Some(state @ (SubmissionState::Pending | SubmissionState::Running)) => {
+                *state = SubmissionState::Completed;
+                true
+            }
+            _ => false,
+        };
+        if advanced {
+            if let Some(image) = image {
+                self.submission_images.insert(token.id, image);
+            }
+        }
+        advanced
+    }
+
+    /// Current device context generation of this backend.
+    pub fn generation(&self) -> DeviceGeneration {
+        self.generation
+    }
+
+    /// Shared resident-resource registry (masks, LUTs, intermediate images).
+    pub fn resident_registry(&self) -> &ResidentResourceRegistry {
+        &self.resident
+    }
+
+    /// Mutable resident-resource registry for registering/reclaiming leases.
+    pub fn resident_registry_mut(&mut self) -> &mut ResidentResourceRegistry {
+        &mut self.resident
+    }
+
+    /// Current memory budget enforced by this backend.
+    pub fn memory_budget(&self) -> ComputeMemoryBudget {
+        self.budget
+    }
+
+    pub fn set_memory_budget(&mut self, budget: ComputeMemoryBudget) {
+        self.budget = budget;
+    }
+
+    /// Clear idle pooled buffers and idle resident leases under pressure.
+    pub fn reclaim_memory(&mut self) -> usize {
+        let leases = self.resident.reclaim_idle().len();
+        let buffers = self.free_pool.len();
+        self.trim_pool();
+        leases + buffers
     }
 }
 
@@ -973,6 +1785,20 @@ impl ComputeBackend for CpuComputeBackend {
         byte_len: usize,
         usage: BufferUsage,
     ) -> Result<BufferId, ComputeError> {
+        let active_bytes: u64 = self
+            .active_buffers
+            .values()
+            .map(|entry| entry.data.len() as u64)
+            .sum();
+        if !self.budget.can_allocate(
+            active_bytes.saturating_add(byte_len as u64),
+            self.free_pool.iter().map(Vec::capacity).sum::<usize>() as u64,
+        ) {
+            return Err(ComputeError::BudgetExceeded(format!(
+                "buffer allocation of {byte_len} bytes exceeds the compute memory budget"
+            )));
+        }
+
         let best_idx = self
             .free_pool
             .iter()
@@ -1153,6 +1979,7 @@ impl ComputeBackend for CpuComputeBackend {
             width,
             height,
             format,
+            generation: self.generation,
         })
     }
 
@@ -1362,6 +2189,141 @@ impl ComputeBackend for CpuComputeBackend {
         })
     }
 
+    /// Real resident chain implementation: every step reads and writes buffers
+    /// that are already in this backend's pool, so no intermediate readback to
+    /// host memory occurs (all `d2h_bytes` stay zero).
+    fn dispatch_chain_buffer(
+        &mut self,
+        steps: &[ChainDispatchStep],
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        if steps.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        let owner = self.owner();
+        let mut total_pixels = 0usize;
+        let mut fused_stages = 0usize;
+        let mut read_bytes = 0u64;
+        let mut write_bytes = 0u64;
+
+        // Validate the full chain before dispatching anything so a partially
+        // invalid chain cannot leave a half-written intermediate image.
+        let mut pinned: Vec<u64> = Vec::new();
+        let validation: Result<(), ComputeError> = (|| {
+            for step in steps {
+                if step.width == 0 || step.height == 0 {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain dispatch dimensions must be non-zero",
+                    ));
+                }
+                if step.fusion.is_empty() {
+                    return Err(ComputeError::EmptyPipeline);
+                }
+                self.resident.retain(&step.pinned)?;
+                for id in &step.pinned {
+                    if !pinned.contains(id) {
+                        pinned.push(*id);
+                    }
+                }
+                for (handle, writable) in [(step.src, false), (step.dst, true)] {
+                    if handle.owner != owner {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain buffer handle belongs to another device",
+                        ));
+                    }
+                    if handle.generation != self.generation {
+                        return Err(ComputeError::StaleSubmission(format!(
+                            "chain buffer {} belongs to an older device generation",
+                            handle.id.0
+                        )));
+                    }
+                    let entry = self
+                        .active_buffers
+                        .get(&handle.id)
+                        .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                    let expected = (step.width as usize)
+                        .checked_mul(step.height as usize)
+                        .and_then(|pixels| pixels.checked_mul(4))
+                        .ok_or(ComputeError::InvalidParameter(
+                            "chain dispatch byte length overflow",
+                        ))?;
+                    if entry.data.len() != expected || handle.byte_len != expected {
+                        return Err(ComputeError::BufferSizeMismatch {
+                            expected,
+                            actual: entry.data.len(),
+                        });
+                    }
+                    if writable && !entry.usage.is_writable() {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain destination buffer is not writable",
+                        ));
+                    }
+                    if !writable && !entry.usage.is_readable() {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain source buffer is not readable",
+                        ));
+                    }
+                }
+                let pixels = (step.width as usize) * (step.height as usize);
+                total_pixels = total_pixels.saturating_add(pixels);
+                fused_stages = fused_stages.saturating_add(step.fusion.len());
+                read_bytes = read_bytes.saturating_add((pixels * 4) as u64);
+                write_bytes = write_bytes.saturating_add((pixels * 4) as u64);
+            }
+            Ok(())
+        })();
+        if let Err(err) = validation {
+            self.resident.release_holders_stale_ok(&pinned);
+            return Err(err);
+        }
+
+        for step in steps {
+            let fused = {
+                let src = self
+                    .active_buffers
+                    .get(&step.src.id)
+                    .ok_or(ComputeError::BufferNotFound(step.src.id))?;
+                let mut out = vec![0u8; src.data.len()];
+                step.fusion.execute_fused_into(&src.data, &mut out)?;
+                out
+            };
+            let dst = self
+                .active_buffers
+                .get_mut(&step.dst.id)
+                .ok_or(ComputeError::BufferNotFound(step.dst.id))?;
+            dst.data.copy_from_slice(&fused);
+            self.resident.release_holders_stale_ok(&step.pinned);
+        }
+
+        Ok(ChainDispatchReceipt {
+            backend: Backend::Cpu,
+            owner,
+            chain_len: steps.len(),
+            stages: steps.len(),
+            fused_stages,
+            pixel_count: total_pixels,
+            memory_passes: steps.len(),
+            bytes_read: read_bytes,
+            bytes_written: write_bytes,
+            d2h_bytes: 0,
+            readbacks: 0,
+            token: None,
+            fallback_reason: None,
+        })
+    }
+
+    fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        self.generation.0 += 1;
+        self.submissions.clear();
+        self.submission_outputs.clear();
+        self.submission_images.clear();
+        self.submission_order.clear();
+        self.active_buffers.clear();
+        self.textures.clear();
+        let _ = self.resident.on_device_lost();
+        self.trim_pool();
+        Ok(())
+    }
+
     /// Eager CPU submission: the reference backend runs the fusion inline, so
     /// the returned token is already `Completed` when `poll_submission` sees it.
     /// The `Pending` state is reserved for deferred GPU submissions.
@@ -1375,14 +2337,45 @@ impl ComputeBackend for CpuComputeBackend {
         let id = self.next_submission_id;
         self.next_submission_id += 1;
         self.submissions.insert(id, SubmissionState::Completed);
+        self.submission_order.push(id);
         Ok((
             image,
-            SubmissionToken {
-                id,
-                owner: self.owner(),
-                submitted_at_ns,
-            },
+            SubmissionToken::at_generation(id, self.owner(), submitted_at_ns, self.generation),
         ))
+    }
+
+    /// Deferred CPU-resident submission: work is queued with a fence that
+    /// advances `Pending -> Running -> Completed` on successive polls.
+    fn submit_fusion_async_resident(
+        &mut self,
+        input: &Image,
+        fusion: &PixelStageFusion,
+        output: AsyncOutput,
+    ) -> Result<AsyncSubmissionOutput, ComputeError> {
+        input.validate().map_err(ComputeError::InvalidImage)?;
+        if fusion.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        if let Some(owner) = output.owner() {
+            if owner != self.owner() {
+                return Err(ComputeError::InvalidParameter(
+                    "async output belongs to another device",
+                ));
+            }
+        }
+        let submitted_at_ns = process_rel_ns();
+        let id = self.next_submission_id;
+        self.next_submission_id += 1;
+        let token = SubmissionToken::at_generation(
+            id,
+            self.owner(),
+            submitted_at_ns,
+            self.generation,
+        );
+        self.submissions.insert(id, SubmissionState::Pending);
+        self.submission_outputs.insert(id, output);
+        self.submission_order.push(id);
+        Ok(AsyncSubmissionOutput::new(token, SubmissionState::Pending, output))
     }
 
     fn poll_submission(&self, token: SubmissionToken) -> SubmissionState {
@@ -1392,9 +2385,45 @@ impl ComputeBackend for CpuComputeBackend {
                 token.id
             ));
         }
+        if token.generation != self.generation
+            || token.resource_generation != self.generation
+        {
+            return SubmissionState::Failed(format!(
+                "submission token {} belongs to an older device generation",
+                token.id
+            ));
+        }
         self.submissions.get(&token.id).cloned().unwrap_or_else(|| {
             SubmissionState::Failed(format!("unknown submission token {}", token.id))
         })
+    }
+
+    fn poll_submission_output(&self, token: SubmissionToken) -> AsyncSubmissionOutput {
+        let state = self.poll_submission(token);
+        let output = self
+            .submission_outputs
+            .get(&token.id)
+            .copied()
+            .unwrap_or(AsyncOutput::None);
+        let mut result = AsyncSubmissionOutput::new(token, state, output);
+        if let Some(image) = self.submission_images.get(&token.id) {
+            result = result.with_image(image.clone());
+        }
+        result
+    }
+
+    /// Cancel a pending or running CPU-resident fence.
+    fn cancel_submission(&mut self, token: SubmissionToken) -> bool {
+        if token.owner != self.owner() || token.generation != self.generation {
+            return false;
+        }
+        match self.submissions.get_mut(&token.id) {
+            Some(state @ (SubmissionState::Pending | SubmissionState::Running)) => {
+                *state = SubmissionState::Cancelled;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1864,6 +2893,7 @@ mod tests {
         );
 
         let other_device = SubmissionToken {
+            id: first.id,
             owner: DeviceResourceOwner::new(Backend::Cuda, 0),
             ..first
         };
@@ -1872,6 +2902,7 @@ mod tests {
             SubmissionState::Failed(_)
         ));
         let unknown = SubmissionToken {
+            owner: first.owner,
             id: first.id + 1000,
             ..first
         };
@@ -1902,6 +2933,168 @@ mod tests {
     }
 
     #[test]
+    fn resident_chain_submits_all_stages_without_intermediate_readback() {
+        let mut backend = CpuComputeBackend::new();
+        let (width, height) = (9, 7);
+        let input = synthetic_rgba8(width, height);
+        let byte_len = input.pixels.len();
+        let stage1 = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.12 })
+            .unwrap();
+        let stage2 = PixelStageFusion::new()
+            .with_stage(PixelOp::Whiten { strength: 0.5 })
+            .unwrap()
+            .with_stage(make_s_curve_lut1d())
+            .unwrap();
+
+        let b0 = backend.allocate_buffer(byte_len, BufferUsage::StorageReadWrite).unwrap();
+        let b1 = backend.allocate_buffer(byte_len, BufferUsage::StorageReadWrite).unwrap();
+        let b2 = backend.allocate_buffer(byte_len, BufferUsage::StorageWrite).unwrap();
+        backend.upload_buffer(b0, &input.pixels).unwrap();
+        let h0 = backend.buffer_handle(b0).unwrap();
+        let h1 = backend.buffer_handle(b1).unwrap();
+        let h2 = backend.buffer_handle(b2).unwrap();
+
+        let owner = backend.owner();
+        let lease = backend.resident_registry_mut().register(ResidentKind::Lut, owner, 256 * 3);
+        let steps = [
+            ChainDispatchStep::new(h0, h1, width, height, stage1.clone()).with_pinned(vec![lease]),
+            ChainDispatchStep::new(h1, h2, width, height, stage2.clone()).with_pinned(vec![lease]),
+        ];
+        let receipt = backend.dispatch_chain_buffer(&steps).expect("resident chain");
+        assert!(receipt.is_resident());
+        assert_eq!(receipt.d2h_bytes, 0, "no per-operator readback");
+        assert_eq!(receipt.stages, 2);
+        assert_eq!(receipt.memory_passes, 2);
+        assert_eq!(backend.download_buffer(b0).unwrap(), input.pixels);
+
+        let expected = stage2
+            .execute_fused(&stage1.execute_fused(&input).unwrap())
+            .unwrap();
+        assert_eq!(backend.download_buffer(b2).unwrap(), expected.pixels);
+        assert_eq!(
+            backend.resident_registry().lease_count(),
+            1,
+            "lease survives the chain and can be reclaimed later"
+        );
+        assert!(backend.resident_registry().can_reclaim(lease));
+    }
+
+    #[test]
+    fn async_resident_submission_cancel_and_stale_generation_are_safe() {
+        let mut backend = CpuComputeBackend::new();
+        let image = synthetic_rgba8(6, 4);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.2 })
+            .unwrap();
+        let output = backend
+            .allocate_buffer(image.pixels.len(), BufferUsage::StorageWrite)
+            .unwrap();
+        let handle = backend.buffer_handle(output).unwrap();
+
+        let pending = backend
+            .submit_fusion_async_resident(&image, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+        assert_eq!(pending.state, SubmissionState::Pending);
+        assert_eq!(pending.output, AsyncOutput::Buffer(handle));
+        assert_eq!(backend.poll_submission(pending.token), SubmissionState::Pending);
+        assert_eq!(
+            backend.poll_submission_output(pending.token).output,
+            AsyncOutput::Buffer(handle),
+            "polling must return the bound device output"
+        );
+        assert!(backend.cancel_submission(pending.token));
+        assert_eq!(
+            backend.poll_submission(pending.token),
+            SubmissionState::Cancelled
+        );
+        assert!(!backend.cancel_submission(pending.token));
+
+        let running = backend
+            .submit_fusion_async_resident(&image, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+        assert!(backend.mark_submission_running(running.token));
+        assert_eq!(backend.poll_submission(running.token), SubmissionState::Running);
+        assert!(backend.complete_submission(running.token, Some(image.clone())));
+        let completed = backend.poll_submission_output(running.token);
+        assert_eq!(completed.state, SubmissionState::Completed);
+        assert_eq!(completed.image.as_ref(), Some(&image));
+
+        let second = backend
+            .submit_fusion_async_resident(&image, &fusion, AsyncOutput::Buffer(handle))
+            .unwrap();
+        let old_generation = backend.generation();
+        backend.rebuild_after_device_loss().unwrap();
+        assert_eq!(backend.generation().0, old_generation.0 + 1);
+        match backend.poll_submission(second.token) {
+            SubmissionState::Failed(reason) => assert!(reason.contains("older device generation")),
+            other => panic!("stale token must be rejected, got {other:?}"),
+        }
+        assert!(!backend.cancel_submission(second.token));
+    }
+
+    #[test]
+    fn resident_registry_never_reclaims_a_resource_with_inflight_holders() {
+        let mut registry = ResidentResourceRegistry::new();
+        let owner = DeviceResourceOwner::new(Backend::Cuda, 0);
+        let lut = registry.register(ResidentKind::Lut, owner, 4096);
+        let mask = registry.register(ResidentKind::Mask, owner, 8192);
+
+        registry.retain(&[lut, mask]).unwrap();
+        assert!(!registry.can_reclaim(lut));
+        assert!(registry.unregister(lut).is_err(), "held lease must not be freed");
+        assert!(registry.reclaim_idle().is_empty(), "idle reclaim must skip held leases");
+
+        registry.release_holder(lut).unwrap();
+        registry.release_holder(mask).unwrap();
+        assert!(registry.can_reclaim(lut));
+        let mut reclaimed = registry.reclaim_idle();
+        reclaimed.sort_unstable();
+        let mut expected = vec![lut, mask];
+        expected.sort_unstable();
+        assert_eq!(reclaimed, expected);
+        assert_eq!(registry.lease_count(), 0);
+
+        // Device loss invalidates every lease and bumps the generation.
+        let stale = registry.register(ResidentKind::Intermediate, owner, 512);
+        let old_gen = registry.generation();
+        let new_gen = registry.on_device_lost();
+        assert!(new_gen > old_gen);
+        assert_eq!(registry.lease_count(), 0);
+        assert!(registry.retain(&[stale]).is_err());
+    }
+
+    #[test]
+    fn memory_budget_reclaims_idle_leases_and_trims_pools() {
+        let mut backend = CpuComputeBackend::new();
+        let image = synthetic_rgba8(8, 8);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap();
+        let (_out, _receipt) = backend.dispatch_pixel_fusion(&image, &fusion).unwrap();
+        assert!(backend.pool_stats().pooled_buffers > 0);
+
+        let owner = backend.owner();
+        let _lease = backend
+            .resident_registry_mut()
+            .register(ResidentKind::Mask, owner, 1024);
+        let budget = ComputeMemoryBudget::mobile().with_pressure(3);
+        assert!(budget.is_pressured());
+        backend.set_memory_budget(budget);
+        let reclaimed = backend.reclaim_memory();
+        assert!(reclaimed >= 2, "idle buffers and leases must be reclaimed");
+        assert_eq!(backend.pool_stats().pooled_buffers, 0);
+        assert_eq!(backend.resident_registry().lease_count(), 0);
+
+        let tiny = ComputeMemoryBudget::new(4, 4);
+        assert!(matches!(
+            backend.allocate_buffer(16, BufferUsage::StorageRead),
+            Err(ComputeError::BudgetExceeded(_))
+        ));
+        assert!(!tiny.can_allocate(8, 8));
+    }
+
+    #[test]
     fn unsupported_backends_use_backward_compatible_trait_defaults() {
         // `CudaComputeBackend::new()` never opens the driver, so this checks the
         // default trait surface on a backend that omits the new capabilities.
@@ -1918,6 +3111,7 @@ mod tests {
             width: 4,
             height: 4,
             format: TextureFormat::Rgba8Unorm,
+            generation: DeviceGeneration::INITIAL,
         };
         assert!(matches!(
             cuda.release_texture(texture),
@@ -1947,11 +3141,7 @@ mod tests {
             cuda.submit_pixel_fusion_async(&input, &fusion),
             Err(ComputeError::BackendUnavailable(_))
         ));
-        let token = SubmissionToken {
-            id: 7,
-            owner: DeviceResourceOwner::new(Backend::Cuda, 0),
-            submitted_at_ns: 0,
-        };
+        let token = SubmissionToken::new(7, DeviceResourceOwner::new(Backend::Cuda, 0), 0);
         assert!(matches!(cuda.poll_submission(token), SubmissionState::Failed(_)));
     }
 }

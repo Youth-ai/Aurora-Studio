@@ -1,8 +1,15 @@
 # Aurora Portrait — Android NDK minimal JNI build (arm64-v8a).
 #
-# Builds libaurora_portrait_ffi.so from aurora_jni.c against the Rust static
+# Builds libaurora_portrait_ffi.so from aurora_jni.cpp against the Rust static
 # library. The output name matches System.loadLibrary("aurora_portrait_ffi")
 # in AuroraPortraitBridge.kt.
+#
+# aurora_jni.cpp supersedes the earlier aurora_jni.c translation unit: both
+# export the same Java_com_aurora_portrait_AuroraPortraitSession_* symbols, so
+# exactly one of them may be compiled into the shared library. Only the C++
+# unit is listed below; the C file stays in the tree as the historical minimal
+# bridge and is deliberately not built (linking both would fail on duplicate
+# symbols).
 #
 # EVIDENCE LEVEL: build wiring only. Nothing here proves GPU/NPU execution,
 # real-photo quality or vendor parity. Linking and on-device runs require the
@@ -11,8 +18,8 @@
 #
 # Prerequisites
 #   1. Android NDK r26+ (API 31 recommended: ADPF symbols and 16 KB page
-#      support). Older NDKs work, but the ADPF path in aurora_jni.c is
-#      dlopen-based, so API < 31 still loads.
+#      support). Older NDKs work, but the ADPF/AThermal path in aurora_jni.cpp
+#      is dlopen-based, so API < 31 still loads.
 #   2. Rust staticlib for the device ABI, produced with:
 #        cargo rustc -p aurora-portrait --release \
 #            --target aarch64-linux-android --crate-type staticlib
@@ -25,11 +32,12 @@
 #         -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build/android-arm64
 #
-# Vendor NPU/GPU libraries (libQnnHtp.so, libOpenCL.so, ...) are NOT linked or
-# vendored here: the Rust QNN loader dlopen()s them at runtime on the device.
+# Vendor NPU/GPU libraries (libQnnHtp.so, libvulkan.so, libOpenCL.so, ...) are
+# NOT linked or vendored here: the Rust QNN/Vulkan loaders dlopen() them at
+# runtime on the device.
 
 cmake_minimum_required(VERSION 3.22)
-project(aurora_portrait_android C)
+project(aurora_portrait_android LANGUAGES C CXX)
 
 if(NOT ANDROID)
   message(FATAL_ERROR
@@ -72,14 +80,16 @@ set_target_properties(aurora_portrait PROPERTIES
 
 find_library(ANDROID_LOG_LIB log REQUIRED)
 
-add_library(aurora_jni SHARED aurora_jni.c)
+add_library(aurora_jni SHARED aurora_jni.cpp)
 set_target_properties(aurora_jni PROPERTIES
-    C_STANDARD 11
-    C_STANDARD_REQUIRED ON
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
     POSITION_INDEPENDENT_CODE ON
     # System.loadLibrary("aurora_portrait_ffi") in AuroraPortraitBridge.kt
     OUTPUT_NAME "aurora_portrait_ffi")
 
+# Android log is used only under __ANDROID__ (the macro guards the include).
 target_include_directories(aurora_jni PRIVATE "${AURORA_NATIVE_DIR}/include")
 target_compile_options(aurora_jni PRIVATE -Wall -Wextra -fvisibility=hidden)
 target_link_libraries(aurora_jni PRIVATE

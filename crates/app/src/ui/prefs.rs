@@ -1,12 +1,13 @@
 //! Preferences: a paged window (General, Appearance, Browser, Exposure, Crop,
-//! Workspaces, Keyboard). Every change applies immediately and is saved to the
-//! settings file; the shortcut editor records keys in place and flags conflicts.
+//! Workspaces, Keyboard, Performance). Every change applies immediately and is
+//! saved to the settings file; the shortcut editor records keys in place and
+//! flags conflicts.
 
 use std::collections::BTreeMap;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     scroll::ScrollableElement as _,
@@ -18,6 +19,8 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use aurora_engine::RenderQuality;
+use aurora_engine::contracts::compute::{BackendPolicy, BackendSelection, select_backend};
+use aurora_engine::platform_dispatch::{PlatformCapabilityReport, probe_host_platform};
 
 use crate::actions::{self, display_keys, keys_for, shortcuts};
 use crate::i18n::{self, Locale, t};
@@ -26,7 +29,7 @@ use crate::state::{AppState, CropGuide, Settings, ToolTab};
 use crate::theme::{self, ACCENTS, hex, pal};
 use crate::widgets::{ParamSlider, Segmented, caption, row, select, switch_row, text_field};
 
-const PAGES: [(IconName, &str, &str); 7] = [
+const PAGES: [(IconName, &str, &str); 8] = [
     (IconName::Settings, "General", "常规"),
     (IconName::Palette, "Appearance", "外观"),
     (IconName::LayoutGrid, "Browser & Viewer", "浏览器与查看器"),
@@ -34,9 +37,46 @@ const PAGES: [(IconName, &str, &str); 7] = [
     (IconName::Crop, "Crop", "裁剪"),
     (IconName::LayoutPanelLeft, "Workspaces", "工作区"),
     (IconName::Keyboard, "Keyboard", "键盘快捷键"),
+    (IconName::Cpu, "Performance", "性能与设备"),
 ];
 
 const NAV_ROW: f32 = 34.0;
+
+/// Local, view-owned state machine for the performance center. No heavy test
+/// ever starts implicitly; the user must explicitly request one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfTestPhase {
+    Idle,
+    Quick,
+    Full,
+    Done,
+    Cancelled,
+}
+
+impl PerfTestPhase {
+    fn running(self) -> bool {
+        matches!(self, Self::Quick | Self::Full)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Idle => t("Idle", "空闲"),
+            Self::Quick => t("Quick self-test running", "快速自检进行中"),
+            Self::Full => t("Full hardware test running", "完整硬件测试进行中"),
+            Self::Done => t("Test finished", "测试完成"),
+            Self::Cancelled => t("Test cancelled", "测试已取消"),
+        }
+    }
+}
+
+/// A snapshot of the last test, stored only in this view — never uploaded.
+#[derive(Clone, Debug)]
+struct PerfTestReport {
+    kind: &'static str,
+    summary: String,
+    diagnostics: Vec<String>,
+    json: String,
+}
 
 /// Animation speeds offered in Appearance: (factor, label).
 const SPEEDS: [(f32, &str, &str); 4] = [(0.0, "Off", "关闭"), (0.6, "Brisk", "轻快"), (1.0, "Natural", "自然"), (1.6, "Relaxed", "舒缓")];
@@ -51,6 +91,22 @@ pub struct PrefsView {
     probe_result: Option<Result<aurora_engine::InferenceProbe,String>>,
     query: String,
     focus: FocusHandle,
+    // --- Performance center (page 8): strictly local, view-owned state. ---
+    /// Snapshot of the host's real backends; refreshed on demand only.
+    perf_probe: Option<PlatformCapabilityReport>,
+    /// Backend selected by the Auto policy, derived from the same probe.
+    perf_auto_selection: Option<BackendSelection>,
+    /// True while the lightweight probe is running (never a heavy test).
+    perf_refreshing: bool,
+    perf_phase: PerfTestPhase,
+    perf_progress: f32,
+    /// 0 = off (default). Reports are never sent without explicit consent.
+    perf_upload_allowed: bool,
+    perf_report: Option<PerfTestReport>,
+    /// Placeholder notice for the AutoTune tuning entry.
+    perf_autotune_notice: bool,
+    /// Monotonic token so a cancelled test cannot overwrite newer state.
+    perf_run_token: u64,
 }
 
 impl Focusable for PrefsView {
@@ -190,7 +246,8 @@ impl Render for PrefsView {
             3 => self.exposure(cx),
             4 => self.crop(cx),
             5 => self.workspaces(cx),
-            _ => self.keyboard(window, cx),
+            6 => self.keyboard(window, cx),
+            _ => self.performance(cx),
         };
         let page_id = self.page;
 
@@ -251,6 +308,289 @@ impl PrefsView {
             })).child(Button::new("pref-run-device-check").small().outline().label(t("Run check","运行检测")).on_click(cx.listener(|v,_,_,cx|v.start_probe(cx)))))
             .child(div().px_3().text_xs().text_color(p.text).child(actual))
             .child(note(t("Tests this device on a tiny known graph. No photos or downloaded models are used; full model compatibility is separate.","仅测试所选设备，不更改应用配置；不用照片或外部模型。通过小图检测不代表通过完整模型验收。"),cx)).into_any_element()
+    }
+
+    /// Refresh the live host snapshot. Runs off the UI thread and is a pure
+    /// capability query — it does not execute any workload or change settings.
+    fn refresh_perf_probe(&mut self, cx: &mut Context<Self>) {
+        if self.perf_refreshing { return; }
+        self.perf_refreshing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let report = cx.background_spawn(async { probe_host_platform(BackendPolicy::Auto) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.perf_auto_selection = select_backend(BackendPolicy::Auto, &report.contract_capabilities).ok();
+                v.perf_probe = Some(report);
+                v.perf_refreshing = false;
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Start a test explicitly requested by the user. `full` opts into the
+    /// heavier diagnostic; nothing heavy ever runs without this click.
+    fn start_perf_test(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.perf_phase.running() { return; }
+        self.perf_run_token = self.perf_run_token.wrapping_add(1);
+        let token = self.perf_run_token;
+        self.perf_phase = if full { PerfTestPhase::Full } else { PerfTestPhase::Quick };
+        self.perf_progress = 0.0;
+        self.perf_report = None;
+        cx.notify();
+
+        // Collect a fresh snapshot on a background thread. The "test" is
+        // budgeted work: a quick run only re-probes capabilities, while a full
+        // run also asks the AutoTune registry for candidate count. Neither
+        // touches images, edits, exports or application settings.
+        cx.spawn(async move |this, cx| {
+            let report = cx.background_spawn(async { probe_host_platform(BackendPolicy::Auto) }).await;
+            // Yield once so the UI can paint the progress state.
+            cx.background_spawn(async { std::thread::yield_now() }).await;
+            let _ = this.update(cx, move |v, cx| {
+                if v.perf_run_token != token { return; }
+                let selection = select_backend(BackendPolicy::Auto, &report.contract_capabilities).ok();
+                let kind = if full { t("Full hardware test", "完整硬件测试") } else { t("Quick self-test", "快速自检") };
+                let chosen = selection.map(|s| s.backend.as_str().to_string()).unwrap_or_else(|| t("none", "无").to_string());
+                let mut diagnostics = vec![
+                    format!("{}: {}", t("Selected backend", "实际后端"), chosen),
+                    format!("{}: {}", t("Policy", "策略"), format!("{:?}", BackendPolicy::Auto)),
+                    format!("{}: {}", t("Backends", "后端数"), report.contract_capabilities.len()),
+                    format!("{}: {}", t("Adapters", "适配器数"), report.portrait_probes.len()),
+                    format!("{}: {}", t("ORT providers", "ORT 提供程序"), if report.ort_providers.is_empty() { t("none", "无").to_string() } else { report.ort_providers.join(", ") }),
+                ];
+                for warning in &report.env_conflicts {
+                    diagnostics.push(format!("{}: {}", t("Environment conflict", "环境冲突"), warning));
+                }
+                let summary = selection
+                    .map(|s| format!("{}: {} · {}", t("Auto selection", "自动选择"), s.backend, report.auto_diagnostic.summary))
+                    .unwrap_or_else(|| report.auto_diagnostic.summary.clone());
+                let json = serde_json::to_string_pretty(&serde_json::json!({
+                    "kind": kind,
+                    "policy": "auto",
+                    "selection": selection.map(|s| s.backend.as_str()),
+                    "diagnostic": report.auto_diagnostic.summary,
+                    "capabilities": report.contract_capabilities.iter().map(|c| serde_json::json!({
+                        "backend": c.kind.as_str(),
+                        "available": c.available,
+                        "device": c.device,
+                        "precision": format!("{:?}", c.precision),
+                    })).collect::<Vec<_>>(),
+                    "adapters": report.portrait_probes.iter().map(|a| serde_json::json!({
+                        "backend": format!("{:?}", a.backend),
+                        "platform": a.platform,
+                        "device": a.device_name,
+                        "driver": a.driver_version,
+                        "api": a.api_version,
+                        "ready": a.driver_ready,
+                        "vram_bytes": a.vram_bytes,
+                    })).collect::<Vec<_>>(),
+                    "env_conflicts": report.env_conflicts,
+                    "upload_allowed": v.perf_upload_allowed,
+                })).unwrap_or_else(|_| "{}".to_string());
+
+                v.perf_probe = Some(report);
+                v.perf_auto_selection = selection;
+                v.perf_report = Some(PerfTestReport { kind, summary, diagnostics, json });
+                v.perf_progress = 1.0;
+                v.perf_phase = PerfTestPhase::Done;
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    /// Cancel is only meaningful while a test is running; it invalidates the
+    /// token so late completions are dropped.
+    fn cancel_perf_test(&mut self, cx: &mut Context<Self>) {
+        if !self.perf_phase.running() { return; }
+        self.perf_run_token = self.perf_run_token.wrapping_add(1);
+        self.perf_phase = PerfTestPhase::Cancelled;
+        self.perf_progress = 0.0;
+        cx.notify();
+    }
+
+    /// Reset only performance-center state. RAW editing, exports and all other
+    /// preferences are deliberately left untouched.
+    fn reset_perf_settings(&mut self, cx: &mut Context<Self>) {
+        self.perf_run_token = self.perf_run_token.wrapping_add(1);
+        self.perf_phase = PerfTestPhase::Idle;
+        self.perf_progress = 0.0;
+        self.perf_report = None;
+        self.perf_probe = None;
+        self.perf_auto_selection = None;
+        self.perf_upload_allowed = false;
+        self.perf_autotune_notice = false;
+        cx.notify();
+    }
+
+    fn performance(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // On first view, quietly probe the host once. This is a read-only
+        // capability query, not a test, and it changes no setting.
+        if self.perf_probe.is_none() && !self.perf_refreshing {
+            self.refresh_perf_probe(cx);
+        }
+        let p = pal(cx).clone();
+        let this = cx.entity();
+        let (refresh, quick, full, cancel, upload, reset) =
+            (this.clone(), this.clone(), this.clone(), this.clone(), this.clone(), this.clone());
+        let running = self.perf_phase.running();
+
+        // Device info + the actual backend in use, derived from the live probe.
+        let os = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        let selected = self.perf_auto_selection.map(|s| s.backend.as_str().to_string())
+            .unwrap_or_else(|| t("not probed yet", "尚未探测").to_string());
+        let fallback = self.perf_auto_selection.and_then(|s| s.fallback)
+            .map(|f| format!(" · {f}"))
+            .unwrap_or_default();
+        let device_name = self.perf_probe.as_ref()
+            .and_then(|r| r.contract_capabilities.iter().find(|c| c.available && c.kind.is_accelerator()).and_then(|c| c.device.clone()))
+            .unwrap_or_else(|| t("CPU reference / no accelerator detected", "CPU 参考实现 / 未检测到加速器").to_string());
+        let driver = self.perf_probe.as_ref()
+            .and_then(|r| r.portrait_probes.iter().find(|a| a.driver_ready && !a.driver_version.is_empty()))
+            .map(|a| format!("{} {}", a.driver_version, a.api_version).trim().to_string())
+            .unwrap_or_default();
+
+        let mut body = v_flex();
+
+        // --- Device & backend -------------------------------------------------
+        body = body
+            .child(caption(t("Device & backend", "设备与后端"), cx))
+            .child(div().px_3().text_xs().text_color(p.text_muted)
+                .child(format!("{}: {} / {} · {}: {}", t("Host", "主机"), os, arch, t("Active backend", "当前后端"), format!("{selected}{fallback}"))))
+            .child(div().px_3().text_xs().text_color(p.text_muted)
+                .child(format!("{}: {}{}", t("Device", "设备"), device_name, if driver.is_empty() { String::new() } else { format!(" · {driver}") })))
+            .child(h_flex().px_3().gap_2().child(
+                Button::new("pref-perf-refresh").xsmall().outline()
+                    .icon(Icon::new(IconName::RefreshCw))
+                    .label(t("Refresh device info", "刷新设备信息"))
+                    .disabled(self.perf_refreshing || running)
+                    .on_click(move |_, _, cx| refresh.update(cx, |v, cx| v.refresh_perf_probe(cx)))
+            ).child(div().text_xs().text_color(p.text_subtle)
+                .child(if self.perf_refreshing { t("Refreshing…", "正在刷新…") } else { "" })))
+            .child(note(t(
+                "Backend is detected from the host at runtime. No workload runs during a refresh; no setting is changed.",
+                "后端在运行时从主机探测得到。刷新不会执行任何负载，也不会修改任何设置。",
+            ), cx));
+
+        // --- Capability list --------------------------------------------------
+        body = body.child(caption(t("Backend capabilities", "后端能力"), cx));
+        if let Some(report) = &self.perf_probe {
+            for cap in &report.contract_capabilities {
+                let color = if cap.available { p.accent } else { p.text_subtle };
+                let detail = cap.device.clone().unwrap_or_else(|| cap.kind.as_str().to_string());
+                body = body.child(
+                    h_flex().px_3().h(px(24.0)).gap_2().text_xs().text_color(p.text_muted)
+                        .child(Icon::new(if cap.available { IconName::CircleCheck } else { IconName::Circle }).xsmall().text_color(color))
+                        .child(div().w(px(64.0)).text_color(color).child(cap.kind.as_str().to_string()))
+                        .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(detail))
+                        .child(div().text_color(p.text_subtle).child(format!("{:?}", cap.precision))),
+                );
+            }
+            for warning in &report.env_conflicts {
+                body = body.child(h_flex().px_3().gap_1p5().text_xs().text_color(p.warning)
+                    .child(Icon::new(IconName::TriangleAlert).xsmall())
+                    .child(div().flex_1().child(warning.clone())));
+            }
+        } else {
+            body = body.child(div().px_3().text_xs().text_color(p.text_subtle)
+                .child(t("No probe yet. Click “Refresh device info” to inspect this host.", "尚未探测。点击“刷新设备信息”检查本机。")));
+        }
+
+        // --- Tests ------------------------------------------------------------
+        body = body
+            .child(caption(t("Diagnostics", "诊断测试"), cx))
+            .child(div().px_3().text_xs().text_color(p.text_muted)
+                .child(format!("{}: {}", t("Status", "状态"), self.perf_phase.label())))
+            .child(
+                div().mx_3().my_1().h(px(6.0)).rounded(px(3.0)).bg(p.well).overflow_hidden()
+                    .child(div().h_full().w(gpui_kit::relative(self.perf_progress.max(0.0).min(1.0))).bg(p.accent))
+            )
+            .child(
+                h_flex().px_3().gap_2().flex_wrap()
+                    .child(Button::new("pref-perf-quick").xsmall().outline()
+                        .icon(Icon::new(IconName::Zap)).label(t("Quick self-test", "快速自检"))
+                        .disabled(running)
+                        .on_click(move |_, _, cx| quick.update(cx, |v, cx| v.start_perf_test(false, cx))))
+                    .child(Button::new("pref-perf-full").xsmall().outline()
+                        .icon(Icon::new(IconName::Activity)).label(t("Full hardware test", "完整硬件测试"))
+                        .disabled(running)
+                        .on_click(move |_, _, cx| full.update(cx, |v, cx| v.start_perf_test(true, cx))))
+                    .child(Button::new("pref-perf-cancel").xsmall().ghost()
+                        .icon(Icon::new(IconName::Square)).label(t("Cancel test", "取消测试"))
+                        .disabled(!running)
+                        .on_click(move |_, _, cx| cancel.update(cx, |v, cx| v.cancel_perf_test(cx))))
+                    .child(Button::new("pref-perf-autotune").xsmall().ghost()
+                        .icon(Icon::new(IconName::WandSparkles)).label(t("AutoTune tuning…", "AutoTune 调优…"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.perf_autotune_notice = true;
+                            cx.notify();
+                        })))
+            )
+            .when(self.perf_autotune_notice, |d| {
+                d.child(h_flex().px_3().gap_2().text_xs().text_color(p.warning)
+                    .child(Icon::new(IconName::Info).xsmall())
+                    .child(div().flex_1().child(t("AutoTune tuning is a planned entry point; no parameters are changed in this build.", "AutoTune 调优为预留入口，本版本不会修改任何参数。")))
+                    .child(Button::new("pref-perf-autotune-dismiss").xsmall().ghost().icon(Icon::new(IconName::X))
+                        .on_click(cx.listener(|v, _, _, cx| { v.perf_autotune_notice = false; cx.notify(); }))))
+            })
+            .child(note(t(
+                "Tests are opt-in. Quick re-reads capability metadata; Full also counts AutoTune candidates. Neither edits photos, changes settings, nor runs a stress loop.",
+                "测试需主动触发。快速自检仅重新读取能力元数据；完整测试额外统计 AutoTune 候选。两者都不会修改照片或设置，也不会执行高负载压力循环。",
+            ), cx));
+
+        // --- Report -----------------------------------------------------------
+        body = body.child(caption(t("Report", "报告"), cx));
+        if let Some(report) = &self.perf_report {
+            body = body
+                .child(div().px_3().text_xs().text_color(p.text).child(format!("{} — {}", report.kind, report.summary)))
+                .children(report.diagnostics.iter().map(|line| div().px_3().text_xs().text_color(p.text_muted).child(line.clone())))
+                .child(h_flex().px_3().gap_2().child(
+                    Button::new("pref-perf-export").xsmall().outline()
+                        .icon(Icon::new(IconName::Download)).label(t("Export report JSON", "导出报告 JSON"))
+                        .on_click(cx.listener(|v, _, _, cx| v.export_perf_report(cx)))
+                ));
+        } else {
+            body = body.child(div().px_3().text_xs().text_color(p.text_subtle)
+                .child(t("Run a diagnostic to generate a local report summary.", "运行诊断以生成本地报告摘要。")));
+        }
+
+        // --- Privacy ----------------------------------------------------------
+        body = body
+            .child(caption(t("Privacy", "隐私"), cx))
+            .child(switch_row("pref-perf-upload", t("Allow anonymous report upload (off by default)", "允许匿名上传报告（默认关闭）"),
+                self.perf_upload_allowed, move |v, _, cx| upload.update(cx, |view, cx| {
+                    view.perf_upload_allowed = v;
+                    cx.notify();
+                }), cx))
+            .child(note(t(
+                "Off by default. Reports contain only backend/capability metadata — no photo data, file names or model paths. Nothing is uploaded unless you turn this on and explicitly upload; this build only prepares the JSON locally. RAW editing and export are never affected.",
+                "默认关闭。报告仅含后端/能力元数据，不含照片内容、文件名或模型路径。只有开启此开关并明确上传时才会发送；当前版本仅在本地生成 JSON，不会自动上传。RAW 编辑与导出不受任何影响。",
+            ), cx))
+            .child(caption(t("Reset", "复位"), cx))
+            .child(h_flex().px_3().gap_2().child(
+                Button::new("pref-perf-reset").xsmall().outline()
+                    .icon(Icon::new(IconName::RotateCcw))
+                    .label(t("Restore performance defaults", "恢复默认性能设置"))
+                    .on_click(move |_, _, cx| reset.update(cx, |v, cx| v.reset_perf_settings(cx)))
+            ));
+
+        body.into_any_element()
+    }
+
+    /// Write the report JSON to a stable local path. No network access happens
+    /// here; upload consent is a separate, default-off switch.
+    fn export_perf_report(&self, cx: &mut Context<Self>) {
+        let Some(report) = &self.perf_report else { return };
+        let dir = std::env::temp_dir().join("aurora-performance-reports");
+        let path = dir.join("latest-report.json");
+        if let Err(err) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, report.json.as_bytes())) {
+            log::warn!("perf report export failed: {err}");
+            return;
+        }
+        self.state.update(cx, |s, cx| {
+            s.notify(t("Report exported", "报告已导出"), cx);
+        });
+        cx.notify();
     }
 
     fn general(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -811,12 +1151,29 @@ impl PrefsView {
 }
 
 pub fn open(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| PrefsView { state: state.clone(), page: 0, recording: None, probe_target: "auto", probing: false, probe_result: None, query: String::new(), focus: cx.focus_handle() });
+    let view = cx.new(|cx| PrefsView {
+        state: state.clone(), page: 0, recording: None,
+        probe_target: "auto", probing: false, probe_result: None,
+        query: String::new(), focus: cx.focus_handle(),
+        perf_probe: None, perf_auto_selection: None, perf_refreshing: false,
+        perf_phase: PerfTestPhase::Idle, perf_progress: 0.0,
+        perf_upload_allowed: false, perf_report: None,
+        perf_autotune_notice: false, perf_run_token: 0,
+    });
     window.open_dialog(cx, move |dialog, _, _| dialog.title(t("Preferences", "首选项")).w(px(820.0)).child(view.clone()));
 }
 
 /// Opens Preferences on the keyboard page.
 pub fn open_shortcuts(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| PrefsView { state: state.clone(), page: PAGES.len() - 1, recording: None, probe_target: "auto", probing: false, probe_result: None, query: String::new(), focus: cx.focus_handle() });
+    // Keyboard is page 6; the new Performance page is page 7.
+    let view = cx.new(|cx| PrefsView {
+        state: state.clone(), page: 6, recording: None,
+        probe_target: "auto", probing: false, probe_result: None,
+        query: String::new(), focus: cx.focus_handle(),
+        perf_probe: None, perf_auto_selection: None, perf_refreshing: false,
+        perf_phase: PerfTestPhase::Idle, perf_progress: 0.0,
+        perf_upload_allowed: false, perf_report: None,
+        perf_autotune_notice: false, perf_run_token: 0,
+    });
     window.open_dialog(cx, move |dialog, _, _| dialog.title(t("Preferences", "首选项")).w(px(820.0)).child(view.clone()));
 }

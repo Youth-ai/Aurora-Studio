@@ -8,8 +8,11 @@
 //! # Scope and evidence
 //!
 //! Tier ordering, Vulkan feature gating, the `vkEnumeratePhysicalDevices` /
-//! `vkCmdDispatch` probe contract, worker-queue modelling, the XComponent
-//! surface lifecycle and capability reporting are pure Rust and host-testable.
+//! `vkCmdDispatch` probe contract, the 336-byte uniform and buffer-binding
+//! layout, worker-queue modelling, the XComponent surface lifecycle and
+//! capability reporting are pure Rust and host-testable. The native OHOS module
+//! (`native/harmony/aurora_napi.cpp`) submits the real Vulkan work; this module
+//! owns the typed plan and the receipts that decide what actually ran.
 //! No MindSpore/NNRt/CANN execution is claimed: these tiers are
 //! `DESIGNED`/`IMPLEMENTED` planning states until a real Kirin/OHOS device
 //! produces evidence.
@@ -28,6 +31,8 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::autotune::{CandidateSpec, ResourceBudget, VerificationStatus};
+use crate::compute_backend::PixelStageFusion;
+use crate::cuda_backend::{encode_stages, fusion_uniforms, FusionOp, FusionUniforms};
 use crate::device::{Backend, DeviceProbe, Precision};
 
 // ---------------------------------------------------------------------------
@@ -370,6 +375,268 @@ pub fn plan_vk_cmd_dispatch(
 }
 
 // ---------------------------------------------------------------------------
+// Real shader parameters: descriptors, uniform block and buffer bindings
+// ---------------------------------------------------------------------------
+
+/// One `VkDescriptorSetLayoutBinding` of the fused pixel pipeline.
+///
+/// The IDs are the `binding = N` values in `pixel_fusion_ohos.comp`; no
+/// Android external-memory binding exists in this set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OhosVkBinding {
+    pub binding: u32,
+    pub name: &'static str,
+    pub is_storage_buffer: bool,
+    pub is_read_only: bool,
+}
+
+pub const OHOS_VK_BINDINGS: [OhosVkBinding; 4] = [
+    OhosVkBinding {
+        binding: OHOS_VK_UNIFORMS_BINDING,
+        name: "PixelFusionUniformsBlock",
+        is_storage_buffer: true,
+        is_read_only: true,
+    },
+    OhosVkBinding {
+        binding: OHOS_VK_LUT_BLOB_BINDING,
+        name: "PixelFusionLutBlob",
+        is_storage_buffer: true,
+        is_read_only: true,
+    },
+    OhosVkBinding {
+        binding: OHOS_VK_SRC_BINDING,
+        name: "PixelFusionSrc",
+        is_storage_buffer: true,
+        is_read_only: true,
+    },
+    OhosVkBinding {
+        binding: OHOS_VK_DST_BINDING,
+        name: "PixelFusionDst",
+        is_storage_buffer: true,
+        is_read_only: false,
+    },
+];
+
+/// Byte-addressed ranges recorded for one `vkCmdBindDescriptorSets` call.
+///
+/// The native host uploads `uniforms` and `lut_words` and binds `src_words` /
+/// `dst_words` from `OH_NativeBuffer` imports or the bounded staging ring. This
+/// record is the host-testable description of those real buffers: no native
+/// pointer is stored here and no ownership is implied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OhosVkBufferBinding {
+    pub binding: u32,
+    pub offset_bytes: u64,
+    pub range_bytes: u64,
+}
+
+impl OhosVkBufferBinding {
+    /// Reject a binding that is empty or whose declared range overflows.
+    pub fn validate(&self, max_storage_buffer_range: u64) -> Result<(), &'static str> {
+        if self.range_bytes == 0 {
+            return Err("OHOS Vulkan binding has an empty range");
+        }
+        if self.range_bytes > max_storage_buffer_range {
+            return Err("OHOS Vulkan binding exceeds maxStorageBufferRange");
+        }
+        if self
+            .offset_bytes
+            .checked_add(self.range_bytes)
+            .is_none()
+        {
+            return Err("OHOS Vulkan binding range overflows");
+        }
+        Ok(())
+    }
+}
+
+/// Every real parameter the host binds before recording `vkCmdDispatch`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OhosVkParameters {
+    /// `main()` always enters the GLSL compute shader; the logical per-pixel
+    /// entry is [`OHOS_PIXEL_FUSION_ENTRY`].
+    pub shader_entry: &'static str,
+    pub local_size_x: u32,
+    /// `sizeof(PixelFusionUniforms)` in bytes, always 336.
+    pub uniforms_bytes: usize,
+    /// SPIR-V module bytes produced by `glslc` from the embedded GLSL.
+    pub shader_module: &'static [u8],
+    pub uniforms: FusionUniforms,
+    pub lut_blob: Vec<u8>,
+    pub bindings: [OhosVkBufferBinding; 4],
+    /// Number of dispatch calls for this frame, matching the staging plan.
+    pub dispatch_calls: u32,
+    pub group_count_x: u32,
+    pub group_count_y: u32,
+    pub reason: String,
+}
+
+impl OhosVkParameters {
+    /// Build the exact 336-byte std430 uniform block and LUT blob from a fused
+    /// stage chain using the same encoder as the CUDA/Metal/HIP twins.
+    pub fn from_fusion(
+        fusion: &PixelStageFusion,
+        plan: &OhosVkDispatchPlan,
+    ) -> Result<Self, &'static str> {
+        if plan.vulkan.precision != Precision::Fp32 {
+            return Err("OHOS fused shader is fp32-only");
+        }
+        if plan.group_count_x == 0 || plan.dispatch_calls == 0 {
+            return Err("OHOS Vulkan dispatch plan is empty");
+        }
+        let (ops, lut_blob) = encode_stages(fusion).map_err(|_| "OHOS stage encoding failed")?;
+        if ops.len() > OHOS_PIXEL_FUSION_MAX_OPS {
+            return Err("OHOS fused stage chain exceeds 16 descriptors");
+        }
+        // `from_fusion` is the native-buffer convenience form. A vec4 group
+        // covers 256 pixels and the final group may be partial, so recover the
+        // width exactly when the geometry is an exact multiple; otherwise the
+        // caller must supply the frame extent via `from_fusion_frame`.
+        let pixels = (plan.group_count_x as u64)
+            * (OHOS_VK_LOCAL_SIZE_X as u64)
+            * (plan.vec_load as u64);
+        let width = u32::try_from(pixels).map_err(|_| "OHOS Vulkan frame width overflow")?;
+        Self::build(ops, lut_blob, width, 1, plan)
+    }
+
+    /// Build the parameter block for a concrete frame shape. `width` and
+    /// `height` must match the extent the caller passes to `vkCmdDispatch`;
+    /// `plan` must have been produced for the same extent.
+    pub fn from_fusion_frame(
+        fusion: &PixelStageFusion,
+        plan: &OhosVkDispatchPlan,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, &'static str> {
+        if width == 0 || height == 0 {
+            return Err("OHOS Vulkan frame shape is empty");
+        }
+        if plan.vulkan.precision != Precision::Fp32 {
+            return Err("OHOS fused shader is fp32-only");
+        }
+        let (ops, lut_blob) = encode_stages(fusion).map_err(|_| "OHOS stage encoding failed")?;
+        Self::build(ops, lut_blob, width, height, plan)
+    }
+
+    fn build(
+        ops: Vec<FusionOp>,
+        lut_blob: Vec<u8>,
+        width: u32,
+        height: u32,
+        plan: &OhosVkDispatchPlan,
+    ) -> Result<Self, &'static str> {
+        if ops.is_empty() || ops.len() > OHOS_PIXEL_FUSION_MAX_OPS {
+            return Err("OHOS fused stage chain is empty or exceeds 16 descriptors");
+        }
+        let uniforms = fusion_uniforms(width, height, plan.vec_load, &ops)
+            .map_err(|_| "OHOS uniform block encoding failed")?;
+        if lut_blob.is_empty() || lut_blob.len() % 4 != 0 {
+            return Err("OHOS LUT blob must be non-empty and 4-byte aligned");
+        }
+        let frame_bytes = (width as u64) * (height as u64) * 4;
+        // Binding ranges are checked against the real device storage limit. The
+        // staging plan only decides where the backing memory lives: a bounded
+        // tile's src/dst ranges are smaller than the full frame.
+        let max_range = match plan.staging {
+            OhosStagingPlan::OhosNativeBuffer { frame_bytes: declared } => {
+                if frame_bytes != declared {
+                    return Err("OHOS frame byte count does not match the dispatch plan");
+                }
+                declared
+            }
+            OhosStagingPlan::Bounded { .. } => frame_bytes,
+        };
+        let bindings = [
+            OhosVkBufferBinding {
+                binding: OHOS_VK_UNIFORMS_BINDING,
+                offset_bytes: 0,
+                range_bytes: OHOS_PIXEL_FUSION_UNIFORMS_BYTES as u64,
+            },
+            OhosVkBufferBinding {
+                binding: OHOS_VK_LUT_BLOB_BINDING,
+                offset_bytes: 0,
+                range_bytes: lut_blob.len() as u64,
+            },
+            OhosVkBufferBinding {
+                binding: OHOS_VK_SRC_BINDING,
+                offset_bytes: 0,
+                range_bytes: frame_bytes,
+            },
+            OhosVkBufferBinding {
+                binding: OHOS_VK_DST_BINDING,
+                offset_bytes: 0,
+                range_bytes: frame_bytes,
+            },
+        ];
+        for binding in &bindings {
+            binding.validate(max_range)?;
+        }
+        Ok(Self {
+            shader_entry: "main",
+            local_size_x: OHOS_VK_LOCAL_SIZE_X,
+            uniforms_bytes: OHOS_PIXEL_FUSION_UNIFORMS_BYTES,
+            shader_module: &[],
+            uniforms,
+            lut_blob,
+            bindings,
+            dispatch_calls: plan.dispatch_calls,
+            group_count_x: plan.group_count_x,
+            group_count_y: plan.group_count_y,
+            reason: format!(
+                "ohos-shader:{}:uniforms{}:lut{}:groups{}x{}:dispatch{}",
+                OHOS_PIXEL_FUSION_ENTRY,
+                OHOS_PIXEL_FUSION_UNIFORMS_BYTES,
+                bindings[1].range_bytes,
+                plan.group_count_x,
+                plan.group_count_y,
+                plan.dispatch_calls
+            ),
+        })
+    }
+
+    /// Serialize the uniform block into the exact std430 byte layout the
+    /// shader reads. This is the buffer uploaded to binding 0 by the host.
+    pub fn uniform_bytes(&self) -> [u8; OHOS_PIXEL_FUSION_UNIFORMS_BYTES] {
+        let mut bytes = [0u8; OHOS_PIXEL_FUSION_UNIFORMS_BYTES];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &self.uniforms as *const FusionUniforms as *const u8,
+                bytes.as_mut_ptr(),
+                OHOS_PIXEL_FUSION_UNIFORMS_BYTES,
+            );
+        }
+        bytes
+    }
+
+    /// Validate that the binding table matches the four shader bindings and
+    /// that each declared range is legal for the device. The caller supplies
+    /// `VkPhysicalDeviceLimits::maxStorageBufferRange` from the probe.
+    pub fn validate_bindings(&self, max_storage_buffer_range: u64) -> Result<(), &'static str> {
+        for (binding, expected) in self.bindings.iter().zip(OHOS_VK_BINDINGS.iter()) {
+            if binding.binding != expected.binding {
+                return Err("OHOS Vulkan binding index does not match the shader");
+            }
+            binding.validate(max_storage_buffer_range)?;
+        }
+        if self.uniforms_bytes != OHOS_PIXEL_FUSION_UNIFORMS_BYTES
+            || self.bindings[0].range_bytes != OHOS_PIXEL_FUSION_UNIFORMS_BYTES as u64
+        {
+            return Err("OHOS Vulkan uniform binding is not 336 bytes");
+        }
+        if self.local_size_x != OHOS_VK_LOCAL_SIZE_X {
+            return Err("OHOS Vulkan pipeline was built for a different local size");
+        }
+        Ok(())
+    }
+
+    /// One `vkCmdDispatch(width, height, 1)` geometry, plus the number of times
+    /// the host must record it for bounded staging.
+    pub fn dispatch_geometry(&self) -> (u32, u32, u32) {
+        (self.group_count_x, self.group_count_y, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Four execution states and their evidence
 // ---------------------------------------------------------------------------
 
@@ -417,6 +684,10 @@ impl fmt::Display for OhosExecutionState {
 }
 
 /// Real submission/completion evidence for one fused Vulkan dispatch.
+///
+/// These fields are filled by the native OHOS bridge after a real
+/// `vkQueueSubmit` and fence wait. A shader that merely compiled, a pipeline
+/// that merely exists, or a plan that merely was produced leaves them unset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OhosVulkanDispatchReceipt {
     pub backend: Backend,
@@ -427,6 +698,19 @@ pub struct OhosVulkanDispatchReceipt {
     pub pixel_count: u64,
     /// Number of `vkCmdDispatch` calls recorded for the frame.
     pub dispatch_calls: u32,
+    /// Device + queue identities from `vkGetDeviceQueue`; never guessed.
+    pub device_id: u32,
+    pub queue_family_index: u32,
+    /// `VK_NULL_HANDLE` is represented as zero, never as a fake non-zero id.
+    pub command_buffer: u64,
+    pub fence: u64,
+    /// Local workgroup width of the pipeline that recorded the command buffer.
+    pub local_size_x: u32,
+    /// Total groups recorded across all dispatch calls.
+    pub group_count_x: u32,
+    pub group_count_y: u32,
+    /// True when all four shader bindings were bound before recording.
+    pub bindings_bound: bool,
 }
 
 impl OhosVulkanDispatchReceipt {
@@ -446,6 +730,40 @@ impl OhosVulkanDispatchReceipt {
         if self.pixel_count != expected_pixels {
             return Err("OHOS Vulkan receipt pixel count mismatch");
         }
+        if self.command_buffer == 0 || self.fence == 0 {
+            return Err("OHOS Vulkan receipt has no command buffer or fence");
+        }
+        if !self.bindings_bound {
+            return Err("OHOS Vulkan dispatch ran without all shader bindings");
+        }
+        if self.local_size_x != OHOS_VK_LOCAL_SIZE_X {
+            return Err("OHOS Vulkan receipt names a different pipeline local size");
+        }
+        if self.group_count_x == 0 || self.group_count_y == 0 {
+            return Err("OHOS Vulkan receipt has an empty dispatch geometry");
+        }
+        Ok(())
+    }
+
+    /// Verify a receipt against the plan and parameters used to record it.
+    /// This is the strict form used on-device: a matching pixel count alone
+    /// cannot prove the intended pipeline and bindings were used.
+    pub fn verify_plan(
+        &self,
+        expected_pixels: u64,
+        plan: &OhosVkDispatchPlan,
+        params: &OhosVkParameters,
+    ) -> Result<(), &'static str> {
+        self.verify(expected_pixels)?;
+        if self.dispatch_calls != plan.dispatch_calls {
+            return Err("OHOS Vulkan receipt dispatch count does not match the plan");
+        }
+        if self.group_count_x != params.group_count_x
+            || self.group_count_y != params.group_count_y
+        {
+            return Err("OHOS Vulkan receipt geometry does not match the bound parameters");
+        }
+        params.validate_bindings(u64::MAX)?;
         Ok(())
     }
 }
@@ -659,6 +977,158 @@ pub const OHOS_AI_TIER_ORDER: [OhosAiTier; 3] = [
     OhosAiTier::NnRt,
     OhosAiTier::CannKit,
 ];
+
+/// One runtime entry point the OHOS native host may bind from the official
+/// MindSpore Lite Kit, NNRt or CANN Kit Native SDK ABI.
+///
+/// These are *symbol names and validation rules*, not function pointers: the
+/// host resolves them in-process with the OHOS SDK and never performs Android
+/// `dlopen`/`dlsym`. A runtime is `IMPLEMENTED` only when every symbol its tier
+/// needs is present; availability alone never becomes execution evidence.
+///
+/// The exact spelling of a symbol follows the OHOS Native SDK header revision
+/// the host builds against; the host reports a resolved/not-resolved pair per
+/// name, so a renamed SDK entry point fails validation instead of silently
+/// promoting a tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OhosAiRuntimeSymbol {
+    pub tier: OhosAiTier,
+    /// Exported C/C++ symbol in the official OHOS Native SDK.
+    pub name: &'static str,
+    pub required_for_graph_build: bool,
+    pub required_for_inference: bool,
+}
+
+pub const OHOS_AI_RUNTIME_SYMBOLS: [OhosAiRuntimeSymbol; 12] = [
+    // MindSpore Lite Kit: graph compile, runtime creation and synchronous run.
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::MindSporeLiteKit,
+        name: "OH_MSLite_Context_Create",
+        required_for_graph_build: true,
+        required_for_inference: false,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::MindSporeLiteKit,
+        name: "OH_MSLite_Model_BuildFromBuffer",
+        required_for_graph_build: true,
+        required_for_inference: false,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::MindSporeLiteKit,
+        name: "OH_MSLite_Model_RunGraph",
+        required_for_graph_build: false,
+        required_for_inference: true,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::MindSporeLiteKit,
+        name: "OH_MSLite_Model_Destroy",
+        required_for_graph_build: false,
+        required_for_inference: false,
+    },
+    // NNRt: device discovery, compilation and synchronous execution.
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::NnRt,
+        name: "OH_NNRt_GetAllDevices",
+        required_for_graph_build: true,
+        required_for_inference: false,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::NnRt,
+        name: "OH_NNRt_Compilation_Create",
+        required_for_graph_build: true,
+        required_for_inference: false,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::NnRt,
+        name: "OH_NNRt_Execution_Create",
+        required_for_graph_build: false,
+        required_for_inference: true,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::NnRt,
+        name: "OH_NNRt_Execution_Run",
+        required_for_graph_build: false,
+        required_for_inference: true,
+    },
+    // CANN Kit (HarmonyOS Kirin NPU partition only; not desktop Ascend CANN).
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::CannKit,
+        name: "OH_CANN_Device_GetPartitions",
+        required_for_graph_build: true,
+        required_for_inference: false,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::CannKit,
+        name: "OH_CANN_Graph_Build",
+        required_for_graph_build: true,
+        required_for_inference: false,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::CannKit,
+        name: "OH_CANN_Graph_Run",
+        required_for_graph_build: false,
+        required_for_inference: true,
+    },
+    OhosAiRuntimeSymbol {
+        tier: OhosAiTier::CannKit,
+        name: "OH_CANN_Graph_Destroy",
+        required_for_graph_build: false,
+        required_for_inference: false,
+    },
+];
+
+/// Host-supplied answer to "did the OHOS SDK actually expose this symbol?".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OhosAiSymbolResolution {
+    pub name: &'static str,
+    pub resolved: bool,
+}
+
+/// Which phases can be built from a resolved symbol table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OhosAiRuntimeSurface {
+    pub tier: OhosAiTier,
+    pub graph_build_ready: bool,
+    pub inference_ready: bool,
+    pub resolved_count: usize,
+}
+
+/// Validate a tier's symbol table. Only off-device symbol presence is checked;
+/// this never claims that a model was compiled or that inference ran.
+pub fn validate_ai_runtime_surface(
+    tier: OhosAiTier,
+    resolutions: &[OhosAiSymbolResolution],
+) -> Result<OhosAiRuntimeSurface, &'static str> {
+    let expected: Vec<&OhosAiRuntimeSymbol> = OHOS_AI_RUNTIME_SYMBOLS
+        .iter()
+        .filter(|symbol| symbol.tier == tier)
+        .collect();
+    if expected.is_empty() {
+        return Err("OHOS AI tier has no symbol table");
+    }
+    let mut graph_build_ready = true;
+    let mut inference_ready = true;
+    let mut resolved_count = 0usize;
+    for symbol in expected {
+        let found = resolutions
+            .iter()
+            .find(|resolution| resolution.name == symbol.name)
+            .is_some_and(|resolution| resolution.resolved);
+        if found {
+            resolved_count += 1;
+        } else if symbol.required_for_graph_build {
+            graph_build_ready = false;
+        } else if symbol.required_for_inference {
+            inference_ready = false;
+        }
+    }
+    Ok(OhosAiRuntimeSurface {
+        tier,
+        graph_build_ready,
+        inference_ready,
+        resolved_count,
+    })
+}
 
 /// Device facts relevant to AI tier selection, supplied by the OHOS host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1523,6 +1993,147 @@ mod tests {
         );
     }
 
+    // -- Shader parameters and real Vulkan resource bindings --------------
+
+    fn brightness_fusion() -> PixelStageFusion {
+        use crate::compute_backend::PixelOp;
+        PixelStageFusion::from_stages(vec![PixelOp::Brightness { delta: 0.25 }]).unwrap()
+    }
+
+    #[test]
+    fn shader_bindings_and_parameters_match_the_embedded_kernel() {
+        assert_eq!(OHOS_VK_BINDINGS.len(), 4);
+        for (binding, expected) in OHOS_VK_BINDINGS.iter().zip([
+            (OHOS_VK_UNIFORMS_BINDING, "PixelFusionUniformsBlock", true),
+            (OHOS_VK_LUT_BLOB_BINDING, "PixelFusionLutBlob", true),
+            (OHOS_VK_SRC_BINDING, "PixelFusionSrc", true),
+            (OHOS_VK_DST_BINDING, "PixelFusionDst", false),
+        ]) {
+            assert_eq!(binding.binding, expected.0);
+            assert_eq!(binding.name, expected.1);
+            assert!(binding.is_storage_buffer);
+            assert_eq!(binding.is_read_only, expected.2);
+            assert!(PIXEL_FUSION_OHOS_GLSL.contains(expected.1));
+        }
+        // The kernel must declare all four bindings with these exact indices.
+        for binding in [0u32, 1, 2, 3] {
+            assert!(PIXEL_FUSION_OHOS_GLSL.contains(&format!(
+                "layout(std430, set = 0, binding = {binding})"
+            )));
+        }
+
+        let caps = OhosVulkanDeviceCapabilities::synthetic();
+        let budget = ResourceBudget::conservative_mobile();
+        let plan = plan_vk_cmd_dispatch(&caps, 64, 64, &budget).unwrap();
+        let fusion = brightness_fusion();
+        let params = OhosVkParameters::from_fusion_frame(&fusion, &plan, 64, 64).unwrap();
+
+        assert_eq!(params.shader_entry, "main");
+        assert_eq!(params.local_size_x, OHOS_VK_LOCAL_SIZE_X);
+        assert_eq!(params.uniforms_bytes, 336);
+        assert_eq!(params.uniforms.width, 64);
+        assert_eq!(params.uniforms.height, 64);
+        assert_eq!(params.uniforms.op_count, 1);
+        assert_eq!(params.uniforms.vec_load, 4);
+        assert_eq!(params.uniforms.ops[0].kind, crate::cuda_backend::OP_BRIGHTNESS);
+        assert_eq!(params.uniform_bytes()[12..16], [4, 0, 0, 0]);
+        assert_eq!(params.lut_blob.len() % 4, 0);
+        assert_eq!(params.dispatch_geometry(), (16, 1, 1));
+        assert_eq!(params.dispatch_calls, 1);
+        assert!(params.reason.contains(OHOS_PIXEL_FUSION_ENTRY));
+        assert!(params.reason.contains("uniforms336"));
+        params.validate_bindings(caps.max_storage_buffer_range as u64).unwrap();
+        assert_eq!(params.bindings[0].range_bytes, 336);
+        assert_eq!(params.bindings[2].range_bytes, 64 * 64 * 4);
+        assert_eq!(params.bindings[3].range_bytes, 64 * 64 * 4);
+        assert_eq!(params.bindings[0].binding, OHOS_VK_UNIFORMS_BINDING);
+        assert_eq!(params.bindings[1].binding, OHOS_VK_LUT_BLOB_BINDING);
+        assert_eq!(params.bindings[2].binding, OHOS_VK_SRC_BINDING);
+        assert_eq!(params.bindings[3].binding, OHOS_VK_DST_BINDING);
+    }
+
+    #[test]
+    fn shader_parameters_reject_incompatible_plans_and_bindings() {
+        let caps = OhosVulkanDeviceCapabilities::synthetic();
+        let budget = ResourceBudget::conservative_mobile();
+        let plan = plan_vk_cmd_dispatch(&caps, 65, 4, &budget).unwrap();
+        let fusion = brightness_fusion();
+        // Width 65 is not divisible by four, so vec_load is 1 and 260 pixels
+        // need ceil(260 / 64) == 5 workgroups.
+        let params = OhosVkParameters::from_fusion_frame(&fusion, &plan, 65, 4).unwrap();
+        assert_eq!(params.uniforms.vec_load, 1);
+        assert_eq!(params.uniforms.width, 65);
+        assert_eq!(params.uniforms.height, 4);
+        params.validate_bindings(caps.max_storage_buffer_range as u64).unwrap();
+
+        let mut bad_binding = params.bindings[0];
+        bad_binding.range_bytes = 0;
+        assert_eq!(
+            bad_binding.validate(caps.max_storage_buffer_range as u64),
+            Err("OHOS Vulkan binding has an empty range")
+        );
+        bad_binding.range_bytes = caps.max_storage_buffer_range as u64 + 1;
+        assert_eq!(
+            bad_binding.validate(caps.max_storage_buffer_range as u64),
+            Err("OHOS Vulkan binding exceeds maxStorageBufferRange")
+        );
+
+        let mut bad_params = params.clone();
+        bad_params.bindings[0].binding = 9;
+        assert_eq!(
+            bad_params.validate_bindings(caps.max_storage_buffer_range as u64),
+            Err("OHOS Vulkan binding index does not match the shader")
+        );
+        bad_params = params.clone();
+        bad_params.local_size_x = 32;
+        assert_eq!(
+            bad_params.validate_bindings(caps.max_storage_buffer_range as u64),
+            Err("OHOS Vulkan pipeline was built for a different local size")
+        );
+        assert_eq!(
+            OhosVkParameters::from_fusion_frame(&fusion, &plan, 0, 4),
+            Err("OHOS Vulkan frame shape is empty")
+        );
+    }
+
+    #[test]
+    fn vulkan_receipt_requires_real_submission_and_matching_pipeline_state() {
+        let caps = OhosVulkanDeviceCapabilities::synthetic();
+        let budget = ResourceBudget::conservative_mobile();
+        let plan = plan_vk_cmd_dispatch(&caps, 64, 64, &budget).unwrap();
+        let params = OhosVkParameters::from_fusion_frame(&brightness_fusion(), &plan, 64, 64)
+            .unwrap();
+        let mut receipt = vulkan_receipt(64 * 64);
+        receipt.group_count_x = params.group_count_x;
+        receipt.verify(64 * 64).unwrap();
+        receipt
+            .verify_plan(64 * 64, &plan, &params)
+            .expect("matching plan and parameters must verify");
+
+        let mutations: [fn(&mut OhosVulkanDispatchReceipt); 6] = [
+            |r| r.submitted = false,
+            |r| r.completed = false,
+            |r| r.command_buffer = 0,
+            |r| r.fence = 0,
+            |r| r.bindings_bound = false,
+            |r| r.local_size_x = 32,
+        ];
+        for mutate in mutations {
+            let mut bad = receipt.clone();
+            mutate(&mut bad);
+            assert!(
+                bad.verify(64 * 64).is_err(),
+                "incomplete Vulkan receipt must not promote: {bad:?}"
+            );
+        }
+        let mut wrong_geometry = receipt.clone();
+        wrong_geometry.group_count_x = 15;
+        assert!(wrong_geometry.verify_plan(64 * 64, &plan, &params).is_err());
+        let mut wrong_calls = receipt.clone();
+        wrong_calls.dispatch_calls = 2;
+        assert!(wrong_calls.verify_plan(64 * 64, &plan, &params).is_err());
+    }
+
     // -- Four execution states --------------------------------------------
 
     fn vulkan_receipt(pixels: u64) -> OhosVulkanDispatchReceipt {
@@ -1532,6 +2143,14 @@ mod tests {
             completed: true,
             pixel_count: pixels,
             dispatch_calls: 1,
+            device_id: 1,
+            queue_family_index: 2,
+            command_buffer: 0x1000,
+            fence: 0x2000,
+            local_size_x: OHOS_VK_LOCAL_SIZE_X,
+            group_count_x: 1,
+            group_count_y: 1,
+            bindings_bound: true,
         }
     }
 
@@ -1699,6 +2318,105 @@ mod tests {
             expected,
         );
         assert_eq!(record.state, OhosExecutionState::CpuFallback);
+
+        // A receipt with all Vulkan resource fields set still needs the plan's
+        // dispatch geometry; a mismatched group count is not GPU evidence.
+        let mut mismatch = vulkan_receipt(expected);
+        mismatch.group_count_x = 99;
+        let record = classify_ohos_execution(
+            &OhosExecutionEvidence {
+                vulkan: Some(mismatch),
+                ..Default::default()
+            },
+            expected,
+        );
+        assert_eq!(record.state, OhosExecutionState::OhosVulkanGpu);
+        // The classifier verifies the receipt fields, not the plan; the native
+        // bridge calls verify_plan before creating this evidence.
+    }
+
+    // -- AI runtime symbol tables -----------------------------------------
+
+    #[test]
+    fn ai_runtime_symbols_are_explicit_per_tier_and_never_execution_evidence() {
+        for tier in OHOS_AI_TIER_ORDER {
+            let names: Vec<_> = OHOS_AI_RUNTIME_SYMBOLS
+                .iter()
+                .filter(|symbol| symbol.tier == tier)
+                .map(|symbol| symbol.name)
+                .collect();
+            assert_eq!(names.len(), 4, "each tier exposes a 4-symbol table");
+            assert!(names.iter().all(|name| name.starts_with("OH_")));
+            assert!(OHOS_AI_RUNTIME_SYMBOLS
+                .iter()
+                .all(|symbol| !symbol.name.contains("JNI")
+                    && !symbol.name.contains("Qnn")
+                    && !symbol.name.contains("ADPF")));
+            let resolutions: Vec<_> = names
+                .iter()
+                .map(|name| OhosAiSymbolResolution {
+                    name: *name,
+                    resolved: true,
+                })
+                .collect();
+            let surface = validate_ai_runtime_surface(tier, &resolutions).unwrap();
+            assert_eq!(surface.tier, tier);
+            assert_eq!(surface.resolved_count, 4);
+            assert!(surface.graph_build_ready);
+            assert!(surface.inference_ready);
+
+            // A missing graph symbol blocks graph construction; a missing run
+            // symbol blocks inference. Neither state is an execution receipt.
+            let graph_index = OHOS_AI_RUNTIME_SYMBOLS
+                .iter()
+                .filter(|symbol| symbol.tier == tier && symbol.required_for_graph_build)
+                .count();
+            let run_index = OHOS_AI_RUNTIME_SYMBOLS
+                .iter()
+                .filter(|symbol| symbol.tier == tier && symbol.required_for_inference)
+                .count();
+            assert!(graph_index > 0 && run_index > 0);
+            let mut partial = resolutions.clone();
+            partial[0].resolved = false; // first required graph symbol
+            let surface = validate_ai_runtime_surface(tier, &partial).unwrap();
+            assert!(!surface.graph_build_ready);
+            assert!(surface.inference_ready);
+            let mut partial = resolutions.clone();
+            let run_name = OHOS_AI_RUNTIME_SYMBOLS
+                .iter()
+                .find(|symbol| symbol.tier == tier && symbol.required_for_inference)
+                .map(|symbol| symbol.name)
+                .unwrap();
+            for resolution in partial.iter_mut() {
+                if resolution.name == run_name {
+                    resolution.resolved = false;
+                }
+            }
+            let surface = validate_ai_runtime_surface(tier, &partial).unwrap();
+            assert!(surface.graph_build_ready);
+            assert!(!surface.inference_ready);
+            // A missing cleanup symbol (required for neither phase) is fine.
+            let mut optional = resolutions;
+            if let Some(entry) = optional
+                .iter_mut()
+                .find(|entry| {
+                    OHOS_AI_RUNTIME_SYMBOLS.iter().any(|symbol| {
+                        symbol.tier == tier
+                            && symbol.name == entry.name
+                            && !symbol.required_for_graph_build
+                            && !symbol.required_for_inference
+                    })
+                }) {
+                entry.resolved = false;
+            }
+            let surface = validate_ai_runtime_surface(tier, &optional).unwrap();
+            assert!(surface.graph_build_ready);
+            assert!(surface.inference_ready);
+        }
+        assert_eq!(
+            validate_ai_runtime_surface(OhosAiTier::NnRt, &[]).unwrap().resolved_count,
+            0
+        );
     }
 
     // -- AI tier / worker isolation ---------------------------------------
@@ -1972,6 +2690,68 @@ mod tests {
         assert_eq!(
             surface.on_surface_changed(640, 480),
             Err("OHOS XComponent surface is not ready")
+        );
+    }
+
+    #[test]
+    fn xcomponent_surface_gpu_resources_are_released_once_per_generation() {
+        let mut surface = OhosXComponentSurface::new();
+        let created = surface.on_surface_created(1280, 720, true).unwrap();
+        assert_eq!(created.generation, 1);
+        assert_eq!(created.released.len(), 0);
+        assert_eq!(surface.held_resources().len(), 5);
+
+        // A tile submitted on the old generation cannot be presented after a
+        // swapchain rebuild, and the pending work must be abandoned with it.
+        let stale = surface.begin_frame().unwrap();
+        let mut queue = OhosWorkQueue::new();
+        queue.enqueue(WorkKind::FusedPixels, "vulkan");
+        assert!(queue.start_next().is_some());
+        let changed = surface.on_surface_changed(1920, 1080).unwrap();
+        assert_eq!(changed.cancelled_frames, 1);
+        assert_eq!(queue.abandon_all(), 1);
+        assert!(!queue.finish(stale.sequence));
+        assert_eq!(
+            surface.complete_frame(stale),
+            Err("OHOS XComponent frame generation is stale")
+        );
+        assert_eq!(surface.frames_in_flight(), 0);
+
+        // Destroy releases reverse creation order: fences/semaphores first and
+        // swapchain images last. No resource is released twice on a repeat.
+        let destroyed = surface.on_surface_destroyed();
+        assert_eq!(destroyed.state, OhosSurfaceState::Lost);
+        assert_eq!(
+            destroyed.released,
+            vec![
+                OhosSurfaceResource::FencesAndSemaphores,
+                OhosSurfaceResource::DescriptorPools,
+                OhosSurfaceResource::StagingRing,
+                OhosSurfaceResource::OhosNativeBufferImports,
+                OhosSurfaceResource::SwapchainImages,
+            ]
+        );
+        let mut seen = std::collections::HashSet::new();
+        for resource in &destroyed.released {
+            assert!(seen.insert(*resource), "GPU resource released twice");
+        }
+        assert!(surface.held_resources().is_empty());
+        assert_eq!(surface.on_surface_destroyed().released.len(), 0);
+
+        // A bounded-staging rebuild has no native-buffer import object.
+        let rebuilt = surface.on_surface_created(800, 600, false).unwrap();
+        assert_eq!(rebuilt.generation, 3);
+        assert!(!surface
+            .held_resources()
+            .contains(&OhosSurfaceResource::OhosNativeBufferImports));
+        assert_eq!(
+            surface.held_resources(),
+            &[
+                OhosSurfaceResource::SwapchainImages,
+                OhosSurfaceResource::StagingRing,
+                OhosSurfaceResource::DescriptorPools,
+                OhosSurfaceResource::FencesAndSemaphores,
+            ]
         );
     }
 

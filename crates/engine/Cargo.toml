@@ -18,6 +18,10 @@ path = "src/aurora_raw/z6iii/cli.rs"
 required-features = ["z6iii-raw-export"]
 
 [[bin]]
+name = "aurora-hardware-registry"
+path = "src/bin/aurora_hardware_registry.rs"
+
+[[bin]]
 name = "z6iii-color-trace"
 path = "src/aurora_raw/z6iii/color_trace_cli.rs"
 required-features = ["z6iii-raw-export"]

@@ -1,7 +1,11 @@
 //! Engine-level cross-platform capability probe, policy installation, and
 //! unified AutoTune candidate registry.
 
-use aurora_portrait::autotune::{AdapterProbeRecord, CandidateSpec, TimingSummary};
+use std::fmt;
+
+use aurora_portrait::autotune::{
+    AdapterProbeRecord, CandidateSpec, ExecutionMode, TimingSummary, VerificationStatus,
+};
 use aurora_portrait::device::Backend as PortraitBackend;
 use aurora_portrait::platform_runtime::{all_autotune_candidates, probe_all_backends};
 
@@ -12,7 +16,7 @@ use crate::compute::mode::ComputeMode as ProductComputeMode;
 use crate::compute::policy::install_capabilities;
 use crate::contracts::compute::{
     diagnose_backend_selection, BackendCapability, BackendDiagnostic, BackendKind, BackendPolicy,
-    Precision as ContractPrecision,
+    FallbackReason, Precision as ContractPrecision,
 };
 #[cfg(feature = "wgpu-backend")]
 use crate::gpu_crossplatform::CrossPlatformGpuEngine;
@@ -36,6 +40,37 @@ impl PlatformCapabilityReport {
     /// Compatibility alias for [`Self::env_conflicts`].
     pub fn env_conflict_warnings(&self) -> &[String] {
         &self.env_conflicts
+    }
+
+    /// Honest per-adapter evidence, one record per probe.
+    ///
+    /// `driver_ready`, `device_available`, `kernel_compiled` and
+    /// `execution_verified` are kept independent: a driver that answered is not
+    /// evidence that this stage's kernel compiled, and neither of them is
+    /// evidence that a real dispatch succeeded.
+    pub fn backend_truth_records(&self) -> Vec<BackendTruthRecord> {
+        self.portrait_probes
+            .iter()
+            .map(BackendTruthRecord::from_probe_record)
+            .collect()
+    }
+
+    /// Just the independent evidence levels, in probe order.
+    pub fn execution_evidence(&self) -> Vec<AdapterExecutionEvidence> {
+        self.portrait_probes
+            .iter()
+            .map(AdapterExecutionEvidence::from_probe_record)
+            .collect()
+    }
+
+    /// First probe that maps onto `identity`, if the host reported one.
+    ///
+    /// This is the only channel-safe lookup: `Backend::Metal` has two records
+    /// (native MSL and `wgpu` Metal) and they are never interchangeable.
+    pub fn probe_for_identity(&self, identity: BackendIdentity) -> Option<&AdapterProbeRecord> {
+        self.portrait_probes
+            .iter()
+            .find(|probe| BackendIdentity::from_probe_record(probe) == identity)
     }
 }
 
@@ -129,6 +164,141 @@ fn compute_mode_requires_gpu(value: Option<&str>) -> bool {
     })
 }
 
+/// Direction a group of environment switches asks for.
+///
+/// Render switches (`AURORA_GPU`, `AURORA_PORTRAIT_FORCE_CPU`,
+/// `AURORA_COMPUTE_MODE`) and inference switches (`AURORA_ORT_PROVIDERS`)
+/// are parsed into the same vocabulary, so the two halves of the process can
+/// be compared without one of them owning a special case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConfigDirection {
+    /// No switch carries a direction.
+    Unspecified,
+    /// The switches ask for the CPU reference only.
+    CpuOnly,
+    /// The switches prefer an accelerator, but may still fall back.
+    GpuPreferred,
+    /// The switches require an accelerator (`strict_gpu` semantics).
+    GpuRequired,
+}
+
+impl ConfigDirection {
+    /// Stable lowercase identifier for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::CpuOnly => "cpu_only",
+            Self::GpuPreferred => "gpu_preferred",
+            Self::GpuRequired => "gpu_required",
+        }
+    }
+
+    /// Whether this direction forbids accelerators.
+    pub const fn is_cpu_only(self) -> bool {
+        matches!(self, Self::CpuOnly)
+    }
+
+    /// Whether this direction asks for an accelerator.
+    pub const fn is_gpu(self) -> bool {
+        matches!(self, Self::GpuPreferred | Self::GpuRequired)
+    }
+
+    /// Whether this direction forbids any downgrade to the CPU.
+    pub const fn is_required_gpu(self) -> bool {
+        matches!(self, Self::GpuRequired)
+    }
+}
+
+impl fmt::Display for ConfigDirection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Typed reason a render/inference configuration is contradictory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackendConfigViolationKind {
+    /// Rendering is CPU-only while inference asks for GPU providers.
+    RenderCpuVsInferenceGpu,
+    /// Rendering asks for a GPU while inference forces the CPU EP.
+    RenderGpuVsInferenceCpu,
+    /// `strict_gpu` rendering while `AURORA_PORTRAIT_FORCE_CPU` is set.
+    StrictRenderWithForceCpu,
+    /// `strict_gpu` rendering while native CUDA graph execution is disabled.
+    StrictRenderWithCudaGraphDisabled,
+    /// GPU inference while native CUDA graph execution is disabled.
+    InferenceGpuWithCudaGraphDisabled,
+}
+
+impl BackendConfigViolationKind {
+    /// Stable lowercase identifier for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RenderCpuVsInferenceGpu => "render_cpu_vs_inference_gpu",
+            Self::RenderGpuVsInferenceCpu => "render_gpu_vs_inference_cpu",
+            Self::StrictRenderWithForceCpu => "strict_render_with_force_cpu",
+            Self::StrictRenderWithCudaGraphDisabled => "strict_render_with_cuda_graph_disabled",
+            Self::InferenceGpuWithCudaGraphDisabled => "inference_gpu_with_cuda_graph_disabled",
+        }
+    }
+}
+
+impl fmt::Display for BackendConfigViolationKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One contradictory switch combination, with its human-readable explanation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendConfigViolation {
+    /// Stable machine-readable cause.
+    pub kind: BackendConfigViolationKind,
+    /// The same sentence [`detect_compute_env_conflicts`] reports.
+    pub message: String,
+}
+
+/// Unified render/inference configuration report.
+///
+/// `requested_execution_mode` is what the switches asked for and
+/// `effective_execution_mode` is what a dispatcher must use. The two are always
+/// equal: a `strict_gpu` request is never rewritten to `AutoFallback` merely
+/// because a contradictory switch is also set — that contradiction is reported
+/// as a violation instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendConfigReport {
+    /// Execution mode the environment requested.
+    pub requested_execution_mode: ExecutionMode,
+    /// Execution mode a dispatcher must honour.
+    pub effective_execution_mode: ExecutionMode,
+    /// What the render switches ask for.
+    pub render_direction: ConfigDirection,
+    /// What the inference switches ask for.
+    pub inference_direction: ConfigDirection,
+    /// Contradictions, typed and never silently resolved.
+    pub violations: Vec<BackendConfigViolation>,
+    /// Compatibility view of [`Self::violations`] for the existing detector.
+    pub warnings: Vec<String>,
+}
+
+impl BackendConfigReport {
+    /// `true` when render and inference agree.
+    pub fn is_consistent(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// `true` when a strict request survived validation as strict.
+    pub fn strict_preserved(&self) -> bool {
+        !(self.requested_execution_mode == ExecutionMode::Strict
+            && self.effective_execution_mode != ExecutionMode::Strict)
+    }
+
+    /// The violation messages, in report order.
+    pub fn violation_messages(&self) -> impl Iterator<Item = &str> + '_ {
+        self.violations.iter().map(|violation| violation.message.as_str())
+    }
+}
+
 /// Detects contradictory compute environment switches.
 ///
 /// The render side is `AURORA_GPU`, `AURORA_PORTRAIT_FORCE_CPU` and
@@ -145,17 +315,35 @@ fn compute_mode_requires_gpu(value: Option<&str>) -> bool {
 /// CoreML provider means GPU, a list of only `cpu` means CPU. An unset switch
 /// carries no direction, so the default host is never reported as a conflict.
 pub fn detect_compute_env_conflicts() -> Vec<String> {
-    detect_compute_env_conflicts_from(&[
+    detect_compute_env_conflicts_from(&capture_compute_env())
+}
+
+/// Captures the five switches that decide render and inference direction.
+fn capture_compute_env() -> [EnvVarSnapshot; 5] {
+    [
         EnvVarSnapshot::capture("AURORA_GPU"),
         EnvVarSnapshot::capture("AURORA_PORTRAIT_FORCE_CPU"),
         EnvVarSnapshot::capture("AURORA_COMPUTE_MODE"),
         EnvVarSnapshot::capture("AURORA_ORT_PROVIDERS"),
         EnvVarSnapshot::capture("AURORA_NATIVE_CUDA_GRAPH"),
-    ])
+    ]
+}
+
+/// Validates the live render/inference configuration.
+pub fn validate_backend_configuration() -> BackendConfigReport {
+    validate_backend_configuration_from(&capture_compute_env())
 }
 
 fn detect_compute_env_conflicts_from(vars: &[EnvVarSnapshot]) -> Vec<String> {
-    let mut warnings = Vec::new();
+    validate_backend_configuration_from(vars).warnings
+}
+
+/// Single source of truth for render/inference switch semantics.
+///
+/// Both [`detect_compute_env_conflicts_from`] and
+/// [`validate_backend_configuration`] are views of this function, so the string
+/// warnings and the typed violations can never drift apart.
+fn validate_backend_configuration_from(vars: &[EnvVarSnapshot]) -> BackendConfigReport {
     let gpu = vars.iter().find(|v| v.name == "AURORA_GPU");
     let force_cpu = vars.iter().find(|v| v.name == "AURORA_PORTRAIT_FORCE_CPU");
     let mode = vars.iter().find(|v| v.name == "AURORA_COMPUTE_MODE");
@@ -171,37 +359,595 @@ fn detect_compute_env_conflicts_from(vars: &[EnvVarSnapshot]) -> Vec<String> {
     let ort_cpu_only = ort.is_some_and(|v| ort_providers_use_cpu_only(v.value()));
     let graph_off = cuda_graph.is_some_and(EnvVarSnapshot::is_off);
 
+    // A required GPU keeps its direction even when a contradictory switch also
+    // asks for the CPU: the contradiction is a violation, not a downgrade.
+    let render_direction = if mode_requires_gpu {
+        ConfigDirection::GpuRequired
+    } else if render_cpu_only {
+        ConfigDirection::CpuOnly
+    } else if gpu.is_some_and(EnvVarSnapshot::implies_gpu) {
+        ConfigDirection::GpuPreferred
+    } else {
+        ConfigDirection::Unspecified
+    };
+    let inference_direction = if ort_gpu {
+        ConfigDirection::GpuPreferred
+    } else if ort_cpu_only {
+        ConfigDirection::CpuOnly
+    } else {
+        ConfigDirection::Unspecified
+    };
+
+    let requested_execution_mode = if mode_requires_gpu {
+        ExecutionMode::Strict
+    } else {
+        ExecutionMode::AutoFallback
+    };
+    let effective_execution_mode = guard_execution_mode(
+        requested_execution_mode,
+        execution_mode_for_policy(if mode_requires_gpu {
+            BackendPolicy::StrictGpu
+        } else {
+            BackendPolicy::Auto
+        }),
+    );
+
+    let mut warnings = Vec::new();
+    let mut violations = Vec::new();
+    let mut push = |kind: BackendConfigViolationKind, message: String| {
+        violations.push(BackendConfigViolation { kind, message: message.clone() });
+        warnings.push(message);
+    };
+
     if render_cpu_only && ort_gpu {
-        warnings.push(format!(
-            "AURORA_GPU/AURORA_PORTRAIT_FORCE_CPU/AURORA_COMPUTE_MODE request CPU-only rendering, but AURORA_ORT_PROVIDERS={} selects GPU inference providers",
-            ort.and_then(EnvVarSnapshot::value).unwrap_or("")
-        ));
+        push(
+            BackendConfigViolationKind::RenderCpuVsInferenceGpu,
+            format!(
+                "AURORA_GPU/AURORA_PORTRAIT_FORCE_CPU/AURORA_COMPUTE_MODE request CPU-only rendering, but AURORA_ORT_PROVIDERS={} selects GPU inference providers",
+                ort.and_then(EnvVarSnapshot::value).unwrap_or("")
+            ),
+        );
     }
     if render_gpu && ort_cpu_only {
-        warnings.push(format!(
-            "AURORA_GPU/AURORA_COMPUTE_MODE request GPU rendering, but AURORA_ORT_PROVIDERS={} forces CPU inference",
-            ort.and_then(EnvVarSnapshot::value).unwrap_or("")
-        ));
+        push(
+            BackendConfigViolationKind::RenderGpuVsInferenceCpu,
+            format!(
+                "AURORA_GPU/AURORA_COMPUTE_MODE request GPU rendering, but AURORA_ORT_PROVIDERS={} forces CPU inference",
+                ort.and_then(EnvVarSnapshot::value).unwrap_or("")
+            ),
+        );
     }
     if mode_requires_gpu && force_cpu_on {
-        warnings.push(
+        push(
+            BackendConfigViolationKind::StrictRenderWithForceCpu,
             "AURORA_COMPUTE_MODE=strict_gpu requires a GPU, but AURORA_PORTRAIT_FORCE_CPU is set"
                 .to_owned(),
         );
     }
     if graph_off && mode_requires_gpu {
-        warnings.push(
+        push(
+            BackendConfigViolationKind::StrictRenderWithCudaGraphDisabled,
             "AURORA_COMPUTE_MODE=strict_gpu requires a GPU, but AURORA_NATIVE_CUDA_GRAPH disables native CUDA graph execution"
                 .to_owned(),
         );
     }
     if graph_off && ort_gpu {
-        warnings.push(
+        push(
+            BackendConfigViolationKind::InferenceGpuWithCudaGraphDisabled,
             "AURORA_ORT_PROVIDERS selects GPU providers, but AURORA_NATIVE_CUDA_GRAPH disables native CUDA graph execution"
                 .to_owned(),
         );
     }
-    warnings
+
+    BackendConfigReport {
+        requested_execution_mode,
+        effective_execution_mode,
+        render_direction,
+        inference_direction,
+        violations,
+        warnings,
+    }
+}
+
+/// The concrete execution channel behind a portrait [`PortraitBackend`].
+///
+/// `aurora_portrait::device::Backend::Metal` names a *family*, not a channel:
+/// the native Objective-C / MSL bridge ([`Self::NativeMetal`]) and the `wgpu`
+/// Metal backend ([`Self::WgpuOnMetal`]) both report `Backend::Metal`. Treating
+/// them as one backend hides which pipeline actually ran (hand-written MSL vs.
+/// WGSL compiled by `wgpu`), so every evidence, truth and receipt record here
+/// names the channel explicitly.
+///
+/// [`Self::Vulkan`] and [`Self::Dx12`] name the graphics API; in this tree both
+/// are reached through `wgpu`. [`Self::Wgpu`] is the escape hatch for a `wgpu`
+/// adapter whose API is none of Vulkan, Direct3D 12 or Metal, so an unknown
+/// adapter is never labelled as a native lane it does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BackendIdentity {
+    /// The CPU reference / SIMD implementation.
+    Cpu,
+    /// NVIDIA CUDA through the driver API and a loaded PTX module.
+    Cuda,
+    /// Apple Metal through the native Objective-C / MSL bridge.
+    NativeMetal,
+    /// Apple Metal through the `wgpu` Metal backend (WGSL over Metal).
+    WgpuOnMetal,
+    /// Vulkan compute.
+    Vulkan,
+    /// Direct3D 12 compute.
+    Dx12,
+    /// AMD HIP / ROCm.
+    Hip,
+    /// Intel SYCL / Level Zero.
+    Sycl,
+    /// A `wgpu` adapter whose native API is not Vulkan, Direct3D 12 or Metal.
+    Wgpu,
+    /// OpenCL.
+    OpenCl,
+    /// An NPU accelerator family.
+    Npu,
+}
+
+impl BackendIdentity {
+    /// Stable lowercase identifier for diagnostics, logs and receipts.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::NativeMetal => "native_metal",
+            Self::WgpuOnMetal => "wgpu_on_metal",
+            Self::Vulkan => "vulkan",
+            Self::Dx12 => "dx12",
+            Self::Hip => "hip",
+            Self::Sycl => "sycl",
+            Self::Wgpu => "wgpu",
+            Self::OpenCl => "opencl",
+            Self::Npu => "npu",
+        }
+    }
+
+    /// Contract family this channel belongs to.
+    ///
+    /// `NativeMetal` and `WgpuOnMetal` deliberately share [`BackendKind::Metal`]:
+    /// the contract speaks families, while this value carries the channel.
+    /// `Wgpu` maps to `None` because its graphics API is unknown.
+    pub const fn backend_kind(self) -> Option<BackendKind> {
+        match self {
+            Self::Cpu => Some(BackendKind::Cpu),
+            Self::Cuda => Some(BackendKind::Cuda),
+            Self::NativeMetal | Self::WgpuOnMetal => Some(BackendKind::Metal),
+            Self::Vulkan => Some(BackendKind::Vulkan),
+            Self::Dx12 => Some(BackendKind::Dx12),
+            Self::Hip => Some(BackendKind::Hip),
+            Self::Sycl => Some(BackendKind::Sycl),
+            Self::Wgpu => None,
+            Self::OpenCl => Some(BackendKind::OpenCl),
+            Self::Npu => Some(BackendKind::Npu),
+        }
+    }
+
+    /// True only for the native MSL channel, not for `wgpu`'s Metal backend.
+    pub const fn is_native_metal(self) -> bool {
+        matches!(self, Self::NativeMetal)
+    }
+
+    /// True when the channel is hosted by `wgpu`.
+    pub const fn is_wgpu_hosted(self) -> bool {
+        matches!(self, Self::WgpuOnMetal | Self::Vulkan | Self::Dx12 | Self::Wgpu)
+    }
+
+    /// Whether opening this channel already compiles the stage's kernel.
+    ///
+    /// - CPU kernels are compiled into the binary.
+    /// - CUDA readiness loads the compiled PTX module (`device_available()`
+    ///   calls `open_pixel_fusion()`).
+    /// - Native Metal readiness compiles `pixel_fusion.metal` while opening.
+    /// - `wgpu` only opens a device during a probe; its WGSL pipelines are
+    ///   created lazily on first dispatch, so a probe proves nothing about
+    ///   kernel compilation.
+    pub const fn compiles_kernels_on_open(self) -> bool {
+        matches!(self, Self::Cpu | Self::Cuda | Self::NativeMetal)
+    }
+
+    /// Classifies one [`AdapterProbeRecord`] into a channel.
+    ///
+    /// The two Metal producers are told apart by the record the native probe
+    /// emits: its API is `MSL` and its driver is `Metal.framework`. A `wgpu`
+    /// adapter reports the driver string of the `wgpu` backend instead.
+    pub fn from_probe_record(record: &AdapterProbeRecord) -> Self {
+        match record.backend {
+            PortraitBackend::Cpu => Self::Cpu,
+            PortraitBackend::Cuda => Self::Cuda,
+            PortraitBackend::Metal => {
+                if record.api_version.trim().eq_ignore_ascii_case("MSL")
+                    || record
+                        .driver_version
+                        .trim()
+                        .eq_ignore_ascii_case("Metal.framework")
+                {
+                    Self::NativeMetal
+                } else {
+                    Self::WgpuOnMetal
+                }
+            }
+            PortraitBackend::Vulkan => Self::Vulkan,
+            PortraitBackend::Dx12 => Self::Dx12,
+            PortraitBackend::Hip => Self::Hip,
+            PortraitBackend::Sycl => Self::Sycl,
+            PortraitBackend::OpenCl => Self::OpenCl,
+            PortraitBackend::Npu => Self::Npu,
+        }
+    }
+}
+
+impl fmt::Display for BackendIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// `true` when a probe names a concrete device instead of the `"none"` marker.
+fn record_has_real_device(record: &AdapterProbeRecord) -> bool {
+    let name = record.device_name.trim();
+    !name.is_empty() && !name.eq_ignore_ascii_case("none")
+}
+
+/// Four independent capability levels for one adapter channel.
+///
+/// These fields must never be derived from one another:
+///
+/// - `driver_ready`: the runtime loaded and answered.
+/// - `device_available`: a concrete device was enumerated / opened.
+/// - `kernel_compiled`: this stage's kernel image exists for that device.
+/// - `execution_verified`: a real dispatch ran on the device.
+///
+/// A probe enumerates and opens devices but never dispatches work, so
+/// [`Self::from_probe_record`] always reports `execution_verified == false`,
+/// no matter how ready the driver is. Callers that actually dispatched can
+/// promote the field explicitly with [`Self::with_execution_verified`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdapterExecutionEvidence {
+    /// Concrete channel the evidence belongs to.
+    pub identity: BackendIdentity,
+    /// The runtime/driver loaded and answered the probe.
+    pub driver_ready: bool,
+    /// A concrete device was enumerated or opened.
+    pub device_available: bool,
+    /// This stage's kernel image is compiled/loaded for the device.
+    pub kernel_compiled: bool,
+    /// A real device dispatch produced a result.
+    pub execution_verified: bool,
+}
+
+impl AdapterExecutionEvidence {
+    /// No evidence at all for `identity`.
+    pub const fn none(identity: BackendIdentity) -> Self {
+        Self {
+            identity,
+            driver_ready: false,
+            device_available: false,
+            kernel_compiled: false,
+            execution_verified: false,
+        }
+    }
+
+    /// Derives the four independent levels from one probe record.
+    ///
+    /// Driver readiness alone never sets `kernel_compiled`, and neither of
+    /// them ever sets `execution_verified`.
+    pub fn from_probe_record(record: &AdapterProbeRecord) -> Self {
+        let identity = BackendIdentity::from_probe_record(record);
+        let driver_ready = record.driver_ready;
+        let device_available = driver_ready && record_has_real_device(record);
+        let kernel_compiled = device_available && identity.compiles_kernels_on_open();
+        // A probe is not an execution: keep the claim honest instead of
+        // promoting the driver's answer to a dispatch success.
+        let execution_verified = false;
+        Self {
+            identity,
+            driver_ready,
+            device_available,
+            kernel_compiled,
+            execution_verified,
+        }
+    }
+
+    /// Promotes kernel compilation with evidence from a real pipeline build.
+    pub fn with_kernel_compiled(mut self, kernel_compiled: bool) -> Self {
+        self.kernel_compiled = kernel_compiled;
+        self
+    }
+
+    /// Promotes execution with evidence from a real dispatch receipt.
+    pub fn with_execution_verified(mut self, execution_verified: bool) -> Self {
+        self.execution_verified = execution_verified;
+        self
+    }
+
+    /// Device present and this stage's kernel ready.
+    pub const fn is_executable(self) -> bool {
+        self.device_available && self.kernel_compiled
+    }
+
+    /// Executable and proven by a real dispatch.
+    pub const fn is_dispatch_verified(self) -> bool {
+        self.is_executable() && self.execution_verified
+    }
+}
+
+impl From<&AdapterProbeRecord> for AdapterExecutionEvidence {
+    fn from(record: &AdapterProbeRecord) -> Self {
+        Self::from_probe_record(record)
+    }
+}
+
+/// Honest capability record for one adapter channel.
+///
+/// Unlike [`AdapterProbeRecord`], the four evidence levels are carried
+/// independently, so a report can say "driver ready, device present, kernel
+/// not compiled, execution not verified" without inventing a promotion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendTruthRecord {
+    /// Independent evidence levels and channel identity.
+    pub evidence: AdapterExecutionEvidence,
+    /// Verification ladder status claimed by the probe record.
+    pub verification: VerificationStatus,
+    /// Driver version reported by the adapter.
+    pub driver_version: String,
+    /// API / driver-info string reported by the adapter.
+    pub api_version: String,
+    /// Free-form adapter notes, kept verbatim.
+    pub notes: String,
+}
+
+impl BackendTruthRecord {
+    /// Builds a truth record from a probe without promoting any level.
+    pub fn from_probe_record(record: &AdapterProbeRecord) -> Self {
+        Self {
+            evidence: AdapterExecutionEvidence::from_probe_record(record),
+            verification: record.status,
+            driver_version: record.driver_version.clone(),
+            api_version: record.api_version.clone(),
+            notes: record.notes.clone(),
+        }
+    }
+
+    /// Channel this truth record describes.
+    pub fn identity(&self) -> BackendIdentity {
+        self.evidence.identity
+    }
+
+    /// Replaces the evidence, for callers that hold real compile/run proof.
+    pub fn with_evidence(mut self, evidence: AdapterExecutionEvidence) -> Self {
+        self.evidence = evidence;
+        self
+    }
+
+    /// `true` only when a real dispatch proved this channel.
+    pub fn is_dispatch_verified(&self) -> bool {
+        self.evidence.is_dispatch_verified()
+    }
+}
+
+impl From<&AdapterProbeRecord> for BackendTruthRecord {
+    fn from(record: &AdapterProbeRecord) -> Self {
+        Self::from_probe_record(record)
+    }
+}
+
+/// Provenance of one execution receipt.
+///
+/// Three backends can differ inside a single dispatch and must never be
+/// collapsed into one field:
+///
+/// - `requested_backend`: what the caller asked for.
+/// - `resource_owner_backend`: which device owns the buffers/textures/tensors.
+/// - `actual_executed_backend`: which device actually ran the kernel.
+///
+/// A `wgpu` Metal pipeline can, for example, own a buffer while the caller
+/// asked for native Metal, and a refused accelerator can leave resources where
+/// they are while the CPU executes the work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionReceiptProvenance {
+    /// Backend the caller requested, if any.
+    pub requested_backend: Option<BackendIdentity>,
+    /// Backend that owns the resources used by the dispatch.
+    pub resource_owner_backend: BackendIdentity,
+    /// Backend that actually executed the dispatch.
+    pub actual_executed_backend: BackendIdentity,
+    /// Recorded reason when execution did not happen on the requested backend.
+    pub fallback_reason: Option<FallbackReason>,
+}
+
+impl ExecutionReceiptProvenance {
+    /// Constructs a provenance with no fallback recorded.
+    pub const fn new(
+        requested_backend: Option<BackendIdentity>,
+        resource_owner_backend: BackendIdentity,
+        actual_executed_backend: BackendIdentity,
+    ) -> Self {
+        Self {
+            requested_backend,
+            resource_owner_backend,
+            actual_executed_backend,
+            fallback_reason: None,
+        }
+    }
+
+    /// Provenance for a dispatch with no explicit request.
+    pub const fn requested_only(identity: BackendIdentity) -> Self {
+        Self::new(Some(identity), identity, identity)
+    }
+
+    /// Records why execution moved away from the requested backend.
+    pub fn with_fallback_reason(mut self, reason: FallbackReason) -> Self {
+        self.fallback_reason = Some(reason);
+        self
+    }
+
+    /// `true` when execution landed on the requested backend (or none was
+    /// requested).
+    pub fn executed_as_requested(&self) -> bool {
+        self.requested_backend
+            .is_none_or(|requested| requested == self.actual_executed_backend)
+    }
+
+    /// `true` when resources were owned by a different channel than the one
+    /// that executed, i.e. a cross-backend staging copy was required.
+    pub fn resources_moved(&self) -> bool {
+        self.resource_owner_backend != self.actual_executed_backend
+    }
+
+    /// `true` when a Metal request was served by the other Metal channel.
+    ///
+    /// Both channels report `Backend::Metal`, so this substitution is invisible
+    /// in a family-level receipt; this method makes it explicit.
+    pub fn is_metal_channel_substitution(&self) -> bool {
+        matches!(
+            (self.requested_backend, self.actual_executed_backend),
+            (Some(BackendIdentity::NativeMetal), BackendIdentity::WgpuOnMetal)
+                | (Some(BackendIdentity::WgpuOnMetal), BackendIdentity::NativeMetal)
+        )
+    }
+
+    /// Validates the receipt against `mode`.
+    ///
+    /// Strict mode refuses substitution and any recorded fallback. Auto-fallback
+    /// mode allows substitution only when a reason was recorded, so a fallback
+    /// is never silent.
+    pub fn validate(&self, mode: ExecutionMode) -> Result<(), StrictExecutionViolation> {
+        match mode {
+            ExecutionMode::Strict => {
+                let Some(requested) = self.requested_backend else {
+                    return Err(StrictExecutionViolation::MissingRequestedBackend);
+                };
+                if requested != self.actual_executed_backend {
+                    return Err(StrictExecutionViolation::BackendSubstituted {
+                        requested,
+                        actual: self.actual_executed_backend,
+                    });
+                }
+                if self.fallback_reason.is_some() {
+                    return Err(StrictExecutionViolation::FallbackRecordedUnderStrict {
+                        requested,
+                        actual: self.actual_executed_backend,
+                    });
+                }
+                Ok(())
+            }
+            ExecutionMode::AutoFallback => {
+                if let Some(requested) = self.requested_backend {
+                    if requested != self.actual_executed_backend && self.fallback_reason.is_none() {
+                        return Err(StrictExecutionViolation::UnrecordedFallback {
+                            requested,
+                            actual: self.actual_executed_backend,
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Typed refusal from [`ExecutionReceiptProvenance::validate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrictExecutionViolation {
+    /// Strict mode requires an explicit requested backend.
+    MissingRequestedBackend,
+    /// Strict mode executed on a channel other than the requested one.
+    BackendSubstituted {
+        /// Channel the caller requested.
+        requested: BackendIdentity,
+        /// Channel that actually executed.
+        actual: BackendIdentity,
+    },
+    /// Strict mode recorded a fallback even though it executed as requested.
+    FallbackRecordedUnderStrict {
+        /// Channel the caller requested.
+        requested: BackendIdentity,
+        /// Channel that actually executed.
+        actual: BackendIdentity,
+    },
+    /// Auto-fallback substituted a backend without recording why.
+    UnrecordedFallback {
+        /// Channel the caller requested.
+        requested: BackendIdentity,
+        /// Channel that actually executed.
+        actual: BackendIdentity,
+    },
+}
+
+impl fmt::Display for StrictExecutionViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingRequestedBackend => {
+                formatter.write_str("strict execution requires a requested backend")
+            }
+            Self::BackendSubstituted { requested, actual } => write!(
+                formatter,
+                "strict execution requested {requested}, but {actual} executed"
+            ),
+            Self::FallbackRecordedUnderStrict { requested, actual } => write!(
+                formatter,
+                "strict execution on {requested}/{actual} must not record a fallback"
+            ),
+            Self::UnrecordedFallback { requested, actual } => write!(
+                formatter,
+                "execution moved from {requested} to {actual} without a recorded fallback reason"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StrictExecutionViolation {}
+
+/// Maps a contract policy onto the AutoTune execution mode.
+///
+/// Only [`BackendPolicy::StrictGpu`] demands strict mode. `CpuOnly` is not a
+/// fallback policy either, but it never reaches a GPU dispatcher; callers still
+/// pass it through [`guard_execution_mode`].
+pub const fn execution_mode_for_policy(policy: BackendPolicy) -> ExecutionMode {
+    match policy {
+        BackendPolicy::StrictGpu => ExecutionMode::Strict,
+        _ => ExecutionMode::AutoFallback,
+    }
+}
+
+/// Whether `mode` may substitute another backend.
+pub const fn fallback_permitted(mode: ExecutionMode) -> bool {
+    matches!(mode, ExecutionMode::AutoFallback)
+}
+
+/// Strict is absorbing: no later decision may rewrite it to `AutoFallback`.
+///
+/// Both the requested and proposed modes are considered so a strict request
+/// from either the render half or the inference half survives the merge.
+pub const fn guard_execution_mode(
+    requested: ExecutionMode,
+    proposed: ExecutionMode,
+) -> ExecutionMode {
+    if matches!(requested, ExecutionMode::Strict) || matches!(proposed, ExecutionMode::Strict) {
+        ExecutionMode::Strict
+    } else {
+        ExecutionMode::AutoFallback
+    }
+}
+
+/// Resolves one mode for both halves of the process.
+///
+/// Render and inference each state their own requirement; a strict request in
+/// either half (or from `policy`) wins, so strictness cannot be lost by
+/// merging them.
+pub fn resolve_backend_mode(
+    render_requested: ExecutionMode,
+    inference_requested: ExecutionMode,
+    policy: BackendPolicy,
+) -> ExecutionMode {
+    guard_execution_mode(
+        guard_execution_mode(render_requested, inference_requested),
+        execution_mode_for_policy(policy),
+    )
 }
 
 /// Maps the portrait device vocabulary to the contract [`BackendKind`].
@@ -238,30 +984,49 @@ fn to_compute_backend(backend: PortraitBackend) -> ComputeDeviceBackend {
 
 /// Builds a live [`Capabilities`] record from probed host adapters without
 /// guessing or fabricating hardware capabilities.
+///
+/// `kernel_compiled` comes from [`AdapterExecutionEvidence`], never from
+/// `driver_ready`: a `wgpu` adapter that merely opened a device reports
+/// `kernel_compiled = false`, while CUDA and native Metal report `true` only
+/// because opening them actually loads/compiles the stage kernel.
 pub fn host_compute_capabilities() -> Capabilities {
+    capabilities_from_probes(&probe_all_backends())
+}
+
+/// Pure form of [`host_compute_capabilities`], so evidence mapping is testable
+/// without touching the host's real adapters.
+fn capabilities_from_probes(probes: &[AdapterProbeRecord]) -> Capabilities {
     let mut caps = Capabilities::none();
-    for probe in probe_all_backends() {
+    for probe in probes {
         if probe.backend == PortraitBackend::Cpu {
+            continue;
+        }
+        let evidence = AdapterExecutionEvidence::from_probe_record(probe);
+        // `Backend::Wgpu` has no contract family; never place it in a slot by
+        // guessing which API it would have been.
+        if evidence.identity.backend_kind().is_none() {
             continue;
         }
         let dev_backend = to_compute_backend(probe.backend);
         let dev_kind = dev_backend.kind();
-        // Only overwrite an existing slot if the new probe is usable or the
-        // slot is currently empty.
-        let already_usable = caps.gpu(dev_kind).is_some_and(GpuInfo::usable);
-        if already_usable && !probe.driver_ready {
-            continue;
-        }
-        let name: &'static str = Box::leak(probe.device_name.into_boxed_str());
-        caps = caps.with_gpu(GpuInfo {
+        let name: &'static str = Box::leak(probe.device_name.clone().into_boxed_str());
+        let incoming = GpuInfo {
             backend: dev_backend,
             name,
-            driver_ready: probe.driver_ready,
-            kernel_compiled: probe.driver_ready,
+            driver_ready: evidence.driver_ready,
+            kernel_compiled: evidence.kernel_compiled,
             fp32: probe.supports_fp32,
             fp16: probe.supports_fp16,
             vram_bytes: probe.vram_bytes,
-        });
+        };
+        // Never let a weaker channel overwrite a usable device record. The two
+        // Metal channels share `BackendKind::Metal`, so this also stops a
+        // driver-ready wgpu adapter from clobbering a usable native one.
+        let already_usable = caps.gpu(dev_kind).is_some_and(GpuInfo::usable);
+        if already_usable && !incoming.usable() {
+            continue;
+        }
+        caps = caps.with_gpu(incoming);
     }
     caps
 }
@@ -272,16 +1037,29 @@ pub fn install_host_capabilities() {
     install_capabilities(host_compute_capabilities());
 }
 
+/// Orders two capabilities for the same family: an available one always wins,
+/// and between two available channels the native MSL channel is preferred over
+/// `wgpu`'s Metal backend.
+fn capability_strength(capability: &BackendCapability, identity: BackendIdentity) -> (bool, u8) {
+    (capability.available, u8::from(identity.is_native_metal()))
+}
+
 /// Produces a truthful capability and diagnostic report for the current host.
 pub fn probe_host_platform(policy: BackendPolicy) -> PlatformCapabilityReport {
     let portrait_probes = probe_all_backends();
-    let mut contract_capabilities: Vec<BackendCapability> = portrait_probes
-        .iter()
-        .map(|probe| BackendCapability {
-            kind: from_portrait_backend(probe.backend),
-            available: probe.driver_ready,
-            device: (!probe.device_name.is_empty() && probe.device_name != "none")
-                .then(|| probe.device_name.clone()),
+    // The contract can only name a family, so two Metal channels collapse into
+    // one entry here. Keep the stronger one (native MSL when both are present)
+    // and expose the untouched channels through `backend_truth_records`.
+    let mut entries: Vec<(BackendCapability, BackendIdentity)> = Vec::new();
+    for probe in &portrait_probes {
+        let evidence = AdapterExecutionEvidence::from_probe_record(probe);
+        let capability = BackendCapability {
+            kind: evidence
+                .identity
+                .backend_kind()
+                .unwrap_or_else(|| from_portrait_backend(probe.backend)),
+            available: evidence.device_available,
+            device: record_has_real_device(probe).then(|| probe.device_name.clone()),
             compute_capability: None,
             precision: if probe.supports_fp16 && probe.supports_fp32 {
                 ContractPrecision::Mixed
@@ -290,8 +1068,25 @@ pub fn probe_host_platform(policy: BackendPolicy) -> PlatformCapabilityReport {
             } else {
                 ContractPrecision::F32
             },
-        })
-        .collect();
+        };
+        let index = entries
+            .iter()
+            .position(|(existing, _)| existing.kind == capability.kind);
+        match index {
+            Some(index) => {
+                let (existing, existing_identity) = &mut entries[index];
+                if capability_strength(&capability, evidence.identity)
+                    > capability_strength(existing, *existing_identity)
+                {
+                    *existing = capability;
+                    *existing_identity = evidence.identity;
+                }
+            }
+            None => entries.push((capability, evidence.identity)),
+        }
+    }
+    let mut contract_capabilities: Vec<BackendCapability> =
+        entries.into_iter().map(|(capability, _)| capability).collect();
 
     #[cfg(feature = "wgpu-backend")]
     {
@@ -488,6 +1283,410 @@ mod tests {
             report.env_conflict_warnings() == report.env_conflicts.as_slice(),
             "alias must expose the same warnings"
         );
+    }
+
+    fn probe_record(
+        backend: PortraitBackend,
+        api_version: &str,
+        driver_version: &str,
+        device_name: &str,
+        driver_ready: bool,
+        status: VerificationStatus,
+    ) -> AdapterProbeRecord {
+        AdapterProbeRecord {
+            backend,
+            platform: "test",
+            device_name: device_name.to_owned(),
+            driver_version: driver_version.to_owned(),
+            api_version: api_version.to_owned(),
+            driver_ready,
+            supports_fp32: driver_ready,
+            supports_fp16: driver_ready,
+            supports_int8: false,
+            supports_subgroup: false,
+            max_workgroup_size: [0, 0, 0],
+            max_shared_mem_bytes: 0,
+            vram_bytes: 0,
+            status,
+            notes: String::new(),
+        }
+    }
+
+    fn native_metal_probe() -> AdapterProbeRecord {
+        probe_record(
+            PortraitBackend::Metal,
+            "MSL",
+            "Metal.framework",
+            "Apple Metal Device",
+            true,
+            VerificationStatus::DeviceOk,
+        )
+    }
+
+    fn wgpu_metal_probe() -> AdapterProbeRecord {
+        probe_record(
+            PortraitBackend::Metal,
+            "Apple driver 1.0",
+            "Apple",
+            "Apple M3",
+            true,
+            VerificationStatus::DeviceOk,
+        )
+    }
+
+    #[test]
+    fn execution_evidence_keeps_driver_device_kernel_and_execution_independent() {
+        // A wgpu adapter that opened a device must not be reported as having a
+        // compiled kernel, and no probe may claim a verified dispatch.
+        let wgpu = AdapterExecutionEvidence::from_probe_record(&wgpu_metal_probe());
+        assert_eq!(wgpu.identity, BackendIdentity::WgpuOnMetal);
+        assert!(wgpu.driver_ready);
+        assert!(wgpu.device_available);
+        assert!(
+            !wgpu.kernel_compiled,
+            "wgpu opens a device but compiles WGSL pipelines lazily"
+        );
+        assert!(
+            !wgpu.execution_verified,
+            "a capability probe never dispatches work"
+        );
+
+        // CUDA readiness loads the compiled PTX module, which is genuine
+        // kernel evidence, but still not execution evidence.
+        let cuda = probe_record(
+            PortraitBackend::Cuda,
+            "PTX",
+            "cuda-driver-api",
+            "NVIDIA CUDA Device 0",
+            true,
+            VerificationStatus::DeviceOk,
+        );
+        let cuda_evidence = AdapterExecutionEvidence::from_probe_record(&cuda);
+        assert!(cuda_evidence.driver_ready);
+        assert!(cuda_evidence.kernel_compiled);
+        assert!(!cuda_evidence.execution_verified);
+        assert!(cuda_evidence.is_executable());
+        assert!(!cuda_evidence.is_dispatch_verified());
+
+        // A driver-ready record with no real device still lacks every level.
+        let no_device = probe_record(
+            PortraitBackend::Cuda,
+            "PTX",
+            "unavailable",
+            "none",
+            true,
+            VerificationStatus::Unverified,
+        );
+        let no_device_evidence = AdapterExecutionEvidence::from_probe_record(&no_device);
+        assert!(no_device_evidence.driver_ready);
+        assert!(!no_device_evidence.device_available);
+        assert!(!no_device_evidence.kernel_compiled);
+        assert!(!no_device_evidence.execution_verified);
+
+        // Only real compile/run proof may promote the two higher levels.
+        let promoted = cuda_evidence
+            .with_kernel_compiled(true)
+            .with_execution_verified(true);
+        assert!(promoted.is_dispatch_verified());
+
+        // The capability install path uses the same honest mapping.
+        let caps = capabilities_from_probes(&[wgpu_metal_probe()]);
+        let metal = caps
+            .gpu(ComputeDeviceBackend::Metal(0).kind())
+            .expect("Metal slot is filled");
+        assert!(metal.driver_ready);
+        assert!(
+            !metal.kernel_compiled,
+            "driver readiness must not become kernel compilation"
+        );
+        assert!(!metal.usable());
+
+        // Native Metal genuinely compiles pixel_fusion.metal while opening.
+        let caps = capabilities_from_probes(&[wgpu_metal_probe(), native_metal_probe()]);
+        let metal = caps
+            .gpu(ComputeDeviceBackend::Metal(0).kind())
+            .expect("Metal slot is filled");
+        assert!(metal.kernel_compiled);
+        assert!(metal.usable());
+
+        // A wgpu record arriving last must not clobber the usable native one.
+        let caps = capabilities_from_probes(&[native_metal_probe(), wgpu_metal_probe()]);
+        let metal = caps
+            .gpu(ComputeDeviceBackend::Metal(0).kind())
+            .expect("Metal slot is filled");
+        assert!(metal.usable());
+    }
+
+    #[test]
+    fn backend_identities_separate_metal_channels_and_every_accelerator() {
+        assert_eq!(
+            BackendIdentity::from_probe_record(&native_metal_probe()),
+            BackendIdentity::NativeMetal
+        );
+        assert_eq!(
+            BackendIdentity::from_probe_record(&wgpu_metal_probe()),
+            BackendIdentity::WgpuOnMetal
+        );
+        assert_ne!(BackendIdentity::NativeMetal, BackendIdentity::WgpuOnMetal);
+        // Both are Metal at the contract family level; only the identity
+        // distinguishes the native MSL channel from wgpu's Metal backend.
+        assert_eq!(
+            BackendIdentity::NativeMetal.backend_kind(),
+            BackendIdentity::WgpuOnMetal.backend_kind()
+        );
+        assert_eq!(
+            BackendIdentity::NativeMetal.backend_kind(),
+            Some(BackendKind::Metal)
+        );
+
+        for (backend, expected) in [
+            (PortraitBackend::Cpu, BackendIdentity::Cpu),
+            (PortraitBackend::Cuda, BackendIdentity::Cuda),
+            (PortraitBackend::Vulkan, BackendIdentity::Vulkan),
+            (PortraitBackend::Dx12, BackendIdentity::Dx12),
+            (PortraitBackend::Hip, BackendIdentity::Hip),
+            (PortraitBackend::Sycl, BackendIdentity::Sycl),
+            (PortraitBackend::OpenCl, BackendIdentity::OpenCl),
+            (PortraitBackend::Npu, BackendIdentity::Npu),
+        ] {
+            let record = probe_record(backend, "api", "driver", "device", true, VerificationStatus::DeviceOk);
+            assert_eq!(BackendIdentity::from_probe_record(&record), expected, "{backend}");
+        }
+
+        // `wgpu` is its own identity and never invents a native family.
+        assert_eq!(BackendIdentity::Wgpu.backend_kind(), None);
+        assert_eq!(BackendIdentity::Wgpu.as_str(), "wgpu");
+        assert!(BackendIdentity::Vulkan.is_wgpu_hosted());
+        assert!(BackendIdentity::Dx12.is_wgpu_hosted());
+        assert!(!BackendIdentity::NativeMetal.is_wgpu_hosted());
+        assert!(BackendIdentity::NativeMetal.compiles_kernels_on_open());
+        assert!(!BackendIdentity::WgpuOnMetal.compiles_kernels_on_open());
+        assert!(!BackendIdentity::Hip.compiles_kernels_on_open());
+        assert!(!BackendIdentity::Sycl.compiles_kernels_on_open());
+    }
+
+    #[test]
+    fn truth_records_expose_channel_evidence_without_promotion() {
+        let truth = BackendTruthRecord::from_probe_record(&wgpu_metal_probe());
+        assert_eq!(truth.identity(), BackendIdentity::WgpuOnMetal);
+        assert_eq!(truth.verification, VerificationStatus::DeviceOk);
+        assert!(truth.evidence.driver_ready);
+        assert!(truth.evidence.device_available);
+        assert!(!truth.evidence.kernel_compiled);
+        assert!(!truth.is_dispatch_verified());
+
+        let promoted = truth.clone().with_evidence(
+            truth
+                .evidence
+                .with_kernel_compiled(true)
+                .with_execution_verified(true),
+        );
+        assert!(promoted.is_dispatch_verified());
+        assert_eq!(promoted.identity(), BackendIdentity::WgpuOnMetal);
+    }
+
+    #[test]
+    fn receipt_provenance_separates_requested_owner_and_actual_backend() {
+        use BackendIdentity::{Cpu, NativeMetal, Vulkan, WgpuOnMetal};
+
+        // Same family, different channel: requested native MSL, executed wgpu.
+        let substituted = ExecutionReceiptProvenance::new(
+            Some(NativeMetal),
+            NativeMetal,
+            WgpuOnMetal,
+        );
+        assert!(!substituted.executed_as_requested());
+        assert!(substituted.resources_moved());
+        assert!(substituted.is_metal_channel_substitution());
+        assert_eq!(
+            substituted.validate(ExecutionMode::Strict),
+            Err(StrictExecutionViolation::BackendSubstituted {
+                requested: NativeMetal,
+                actual: WgpuOnMetal,
+            })
+        );
+        // Auto fallback permits the substitution only with a recorded reason.
+        assert_eq!(
+            substituted.validate(ExecutionMode::AutoFallback),
+            Err(StrictExecutionViolation::UnrecordedFallback {
+                requested: NativeMetal,
+                actual: WgpuOnMetal,
+            })
+        );
+        let recorded = substituted
+            .clone()
+            .with_fallback_reason(FallbackReason::Unsupported);
+        assert_eq!(recorded.validate(ExecutionMode::AutoFallback), Ok(()));
+        assert!(recorded.validate(ExecutionMode::Strict).is_err());
+
+        // Resources stay on the GPU while the CPU executes the work.
+        let migrated = ExecutionReceiptProvenance::new(Some(Vulkan), Vulkan, Cpu)
+            .with_fallback_reason(FallbackReason::ExecutionError);
+        assert!(migrated.resources_moved());
+        assert!(!migrated.executed_as_requested());
+        assert!(migrated.validate(ExecutionMode::Strict).is_err());
+        assert_eq!(migrated.validate(ExecutionMode::AutoFallback), Ok(()));
+
+        // A faithful strict dispatch is accepted.
+        let faithful = ExecutionReceiptProvenance::new(Some(Vulkan), Vulkan, Vulkan);
+        assert!(faithful.executed_as_requested());
+        assert!(!faithful.resources_moved());
+        assert_eq!(faithful.validate(ExecutionMode::Strict), Ok(()));
+
+        // Strict must state what it asked for.
+        assert_eq!(
+            ExecutionReceiptProvenance::new(None, Cpu, Cpu).validate(ExecutionMode::Strict),
+            Err(StrictExecutionViolation::MissingRequestedBackend)
+        );
+    }
+
+    #[test]
+    fn strict_mode_is_absorbing_and_never_downgraded_to_auto_fallback() {
+        assert_eq!(
+            execution_mode_for_policy(BackendPolicy::StrictGpu),
+            ExecutionMode::Strict
+        );
+        assert_eq!(
+            execution_mode_for_policy(BackendPolicy::Auto),
+            ExecutionMode::AutoFallback
+        );
+        assert_eq!(
+            execution_mode_for_policy(BackendPolicy::CpuOnly),
+            ExecutionMode::AutoFallback
+        );
+
+        // Strict wins from either side, never the other way round.
+        assert_eq!(
+            guard_execution_mode(ExecutionMode::Strict, ExecutionMode::AutoFallback),
+            ExecutionMode::Strict
+        );
+        assert_eq!(
+            guard_execution_mode(ExecutionMode::AutoFallback, ExecutionMode::Strict),
+            ExecutionMode::Strict
+        );
+        assert_eq!(
+            guard_execution_mode(ExecutionMode::AutoFallback, ExecutionMode::AutoFallback),
+            ExecutionMode::AutoFallback
+        );
+        assert!(!fallback_permitted(ExecutionMode::Strict));
+        assert!(fallback_permitted(ExecutionMode::AutoFallback));
+
+        // Merging render and inference requirements can only tighten the mode.
+        for render in [ExecutionMode::Strict, ExecutionMode::AutoFallback] {
+            for inference in [ExecutionMode::Strict, ExecutionMode::AutoFallback] {
+                for policy in [
+                    BackendPolicy::Auto,
+                    BackendPolicy::CpuOnly,
+                    BackendPolicy::PreferGpu,
+                    BackendPolicy::StrictGpu,
+                ] {
+                    let resolved = resolve_backend_mode(render, inference, policy);
+                    let expects_strict = render == ExecutionMode::Strict
+                        || inference == ExecutionMode::Strict
+                        || policy == BackendPolicy::StrictGpu;
+                    assert_eq!(
+                        resolved == ExecutionMode::Strict,
+                        expects_strict,
+                        "render={render:?} inference={inference:?} policy={policy:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unified_config_validation_preserves_strict_and_matches_conflict_detector() {
+        use BackendConfigViolationKind as Kind;
+
+        let strict_conflict = [
+            EnvVarSnapshot { name: "AURORA_GPU", value: None },
+            EnvVarSnapshot {
+                name: "AURORA_PORTRAIT_FORCE_CPU",
+                value: Some("1".to_owned()),
+            },
+            EnvVarSnapshot {
+                name: "AURORA_COMPUTE_MODE",
+                value: Some("strict_gpu".to_owned()),
+            },
+            EnvVarSnapshot {
+                name: "AURORA_ORT_PROVIDERS",
+                value: Some("cuda".to_owned()),
+            },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: None },
+        ];
+        let report = validate_backend_configuration_from(&strict_conflict);
+        assert_eq!(report.requested_execution_mode, ExecutionMode::Strict);
+        assert_eq!(
+            report.effective_execution_mode,
+            ExecutionMode::Strict,
+            "a contradictory switch must not rewrite strict to auto fallback"
+        );
+        assert!(report.strict_preserved());
+        assert_eq!(report.render_direction, ConfigDirection::GpuRequired);
+        assert_eq!(report.inference_direction, ConfigDirection::GpuPreferred);
+        assert!(report
+            .violations
+            .iter()
+            .any(|violation| violation.kind == Kind::StrictRenderWithForceCpu));
+        assert!(report
+            .violations
+            .iter()
+            .any(|violation| violation.kind == Kind::RenderCpuVsInferenceGpu));
+        assert!(!report.is_consistent());
+        assert_eq!(report.warnings.len(), 2);
+        assert_eq!(
+            detect_compute_env_conflicts_from(&strict_conflict),
+            report.warnings,
+            "the string detector and the typed report must share one source"
+        );
+
+        // A consistent strict configuration stays strict and quiet.
+        let strict_consistent = [
+            EnvVarSnapshot { name: "AURORA_GPU", value: None },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot {
+                name: "AURORA_COMPUTE_MODE",
+                value: Some("strict_gpu".to_owned()),
+            },
+            EnvVarSnapshot {
+                name: "AURORA_ORT_PROVIDERS",
+                value: Some("cuda,cpu".to_owned()),
+            },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: Some("1".to_owned()) },
+        ];
+        let report = validate_backend_configuration_from(&strict_consistent);
+        assert!(report.is_consistent());
+        assert!(report.strict_preserved());
+        assert_eq!(report.effective_execution_mode, ExecutionMode::Strict);
+        assert!(report.warnings.is_empty());
+        assert_eq!(
+            detect_compute_env_conflicts_from(&strict_consistent),
+            report.warnings
+        );
+
+        // Render CPU-only vs GPU inference is typed, not just a string.
+        let render_cpu = [
+            EnvVarSnapshot { name: "AURORA_GPU", value: Some("cpu".to_owned()) },
+            EnvVarSnapshot { name: "AURORA_PORTRAIT_FORCE_CPU", value: None },
+            EnvVarSnapshot { name: "AURORA_COMPUTE_MODE", value: None },
+            EnvVarSnapshot {
+                name: "AURORA_ORT_PROVIDERS",
+                value: Some("tensorrt,cuda".to_owned()),
+            },
+            EnvVarSnapshot { name: "AURORA_NATIVE_CUDA_GRAPH", value: None },
+        ];
+        let report = validate_backend_configuration_from(&render_cpu);
+        assert_eq!(report.render_direction, ConfigDirection::CpuOnly);
+        assert_eq!(report.inference_direction, ConfigDirection::GpuPreferred);
+        assert_eq!(
+            report.violations.first().map(|violation| violation.kind),
+            Some(Kind::RenderCpuVsInferenceGpu)
+        );
+        assert_eq!(
+            report.effective_execution_mode,
+            ExecutionMode::AutoFallback
+        );
+        assert!(report.strict_preserved());
     }
 
     #[test]

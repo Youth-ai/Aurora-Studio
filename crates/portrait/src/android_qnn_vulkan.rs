@@ -23,6 +23,13 @@
 //! * Only [`QnnContextCache::npu_ready`] — a verified HTP partition *and* a
 //!   [`QnnInferenceReceipt`] from real `QnnGraph_execute` calls — says a graph
 //!   ran on the NPU. Byte parity remains a separate claim.
+//! * For Vulkan, [`VulkanExecutionSession::state`] only reaches
+//!   [`VulkanExecutionState::DispatchVerified`] after a
+//!   [`VulkanDispatchReceipt`] recorded from a real `vkCmdDispatch` /
+//!   `vkQueueSubmit` / fence cycle. A resolved symbol table plus a device and
+//!   queue handle ([`VulkanExecutionState::DeviceReady`]) is still not a
+//!   dispatch, and [`require_vulkan_execution_evidence`] refuses the claim in
+//!   both modes until the receipt verifies.
 //!
 //! # Strict independence
 //!
@@ -139,23 +146,34 @@ impl AndroidSocFamily {
             || lower.starts_with("sm8")
             || lower.starts_with("sm7")
             || lower.starts_with("sm6")
+            || lower.starts_with("msm")
+            || lower.starts_with("qcs")
+            || lower.starts_with("qcm")
         {
             Self::Snapdragon
         } else if lower.contains("mediatek")
             || lower.contains("dimensity")
+            || lower.contains("helio")
             || lower.starts_with("mt6")
             || lower.starts_with("mt8")
+            || lower.starts_with("mt9")
         {
             Self::MediaTek
-        } else if lower.contains("samsung") || lower.contains("exynos") || lower.starts_with("s5e")
+        } else if lower.contains("samsung")
+            || lower.contains("exynos")
+            || lower.starts_with("s5e")
+            || lower.starts_with("erd")
         {
             Self::Exynos
         } else if lower.contains("google")
             || lower.contains("tensor")
+            || lower.contains("zumapro")
             || lower.starts_with("gs1")
             || lower.starts_with("gs2")
+            || lower.starts_with("gs3")
             || lower.starts_with("zuma")
             || lower.starts_with("ripcurrent")
+            || lower.starts_with("laguna")
         {
             Self::Tensor
         } else {
@@ -451,7 +469,11 @@ pub struct VulkanCandidate {
     pub reason: String,
 }
 
-static FUSION_PARAMS: &[ParamBound] = &[
+/// Declared `workgroup_x` values. A candidate may only carry a width from this
+/// list, because it is also the set AutoTune is allowed to search.
+pub const FUSION_WORKGROUPS: [u32; 4] = [32, 64, 128, 256];
+
+const FUSION_PARAMS: &[ParamBound] = &[
     ParamBound::DiscreteU32 {
         name: "workgroup_x",
         values: &[32, 64, 128, 256],
@@ -1796,6 +1818,15 @@ struct QnnLoaderState {
     /// Partition verifications that rejected a context, for
     /// [`QnnLoadState::PartitionRejected`].
     rejected_contexts: u64,
+    /// Open handles kept alive for as long as any resolved address may be
+    /// used. Dropping them `dlclose`s the library and invalidates the table.
+    #[cfg(target_os = "android")]
+    htp_library: Option<crate::android_qnn_vulkan::sys::Library>,
+    #[cfg(target_os = "android")]
+    system_library: Option<crate::android_qnn_vulkan::sys::Library>,
+    /// Resolved QAIRT entry points for the loaded HTP backend. Empty on a host
+    /// without the libraries; a non-empty table is not execution evidence.
+    symbols: QnnSymbolTable,
     cache: QnnContextCache,
 }
 
@@ -1839,11 +1870,21 @@ impl QnnDynamicLoader {
     pub fn load(&mut self) -> bool {
         #[cfg(target_os = "android")]
         {
-            let htp = crate::android_qnn_vulkan::sys::load_library(QnnLibraryId::Htp.filename());
-            let system =
+            // Keep the handles for the lifetime of the loader: the symbol
+            // table stores addresses that a `dlclose` would invalidate.
+            self.state.htp_library =
+                crate::android_qnn_vulkan::sys::load_library(QnnLibraryId::Htp.filename());
+            self.state.system_library =
                 crate::android_qnn_vulkan::sys::load_library(QnnLibraryId::System.filename());
-            self.state.htp_loaded = htp.is_some();
-            self.state.system_loaded = system.is_some();
+            self.state.htp_loaded = self.state.htp_library.is_some();
+            self.state.system_loaded = self.state.system_library.is_some();
+            // Resolve the execution entry points against the HTP library. A
+            // missing symbol keeps the table incomplete, which later refuses
+            // `prepare_execute` instead of calling through a null pointer.
+            self.state.symbols = match self.state.htp_library.as_ref() {
+                Some(library) => crate::android_qnn_vulkan::sys::load_qnn_symbols(library),
+                None => QnnSymbolTable::empty(),
+            };
             // CPU backend is loaded only for explicit fallback diagnostics.
             // It is never promoted into an NPU candidate.
             let cpu = crate::android_qnn_vulkan::sys::load_library(QnnLibraryId::Cpu.filename());
@@ -1854,6 +1895,7 @@ impl QnnDynamicLoader {
             self.state.htp_loaded = false;
             self.state.system_loaded = false;
             self.state.cpu_loaded = false;
+            self.state.symbols = QnnSymbolTable::empty();
         }
         self.state.htp_loaded && self.state.system_loaded
     }
@@ -1920,6 +1962,71 @@ impl QnnDynamicLoader {
         self.state.cache.clear();
         self.state.rejected_contexts = 0;
     }
+
+    /// Resolved QAIRT entry points. Presence of a symbol proves only that
+    /// `dlsym` found it.
+    pub fn symbols(&self) -> &QnnSymbolTable {
+        &self.state.symbols
+    }
+
+    /// `true` when the HTP library opened *and* every entry point the execute
+    /// path needs resolved. Still not execution evidence.
+    pub fn execution_ready(&self) -> bool {
+        self.state.htp_loaded && self.state.symbols.is_execution_ready()
+    }
+
+    /// Bind graph tensors to a cached HTP context for a real
+    /// `QnnGraph_execute`.
+    ///
+    /// Refused when the library or symbol table is incomplete, when the cache
+    /// holds no verified context for `key`, or when the tensor plan itself is
+    /// inconsistent. Building a plan never executes a graph.
+    pub fn prepare_execute(
+        &self,
+        key: &QnnContextCacheKey,
+        graph_name: &str,
+        inputs: &[QnnTensorSpec],
+        outputs: &[QnnTensorSpec],
+    ) -> Result<QnnExecutePlan, &'static str> {
+        if !self.state.htp_loaded {
+            return Err("QAIRT HTP backend is not loaded");
+        }
+        if !self.state.symbols.is_execution_ready() {
+            return Err("QAIRT HTP symbol table is incomplete");
+        }
+        let native_context = self
+            .cached_context(key)
+            .ok_or("no verified HTP context for this cache key")?;
+        let plan = QnnExecutePlan {
+            graph_name: graph_name.to_string(),
+            native_context,
+            inputs: inputs.to_vec(),
+            outputs: outputs.to_vec(),
+        };
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    /// Strict mode refuses a QNN HTP claim without a verified inference
+    /// receipt; `AutoFallback` refuses it as well and names the CPU reference
+    /// as the only legal path.
+    pub fn require_npu_ready(
+        &self,
+        key: &QnnContextCacheKey,
+        mode: ExecutionMode,
+    ) -> Result<(), &'static str> {
+        if self.npu_ready(key) {
+            return Ok(());
+        }
+        match mode {
+            ExecutionMode::Strict => {
+                Err("strict mode rejects QNN HTP: no verified NPU inference receipt")
+            }
+            ExecutionMode::AutoFallback => {
+                Err("QNN HTP context is not inference-verified; fall back to the CPU reference")
+            }
+        }
+    }
 }
 
 /// Android-only `dlopen`/`dlsym` shim. Symbols are resolved lazily and kept
@@ -1958,6 +2065,12 @@ pub mod sys {
         }
     }
 
+    impl std::fmt::Debug for Library {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("Library").field(&self.0).finish()
+        }
+    }
+
     pub fn load_library(name: &str) -> Option<Library> {
         let name = CString::new(name).ok()?;
         let ptr = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
@@ -1989,7 +2102,7 @@ pub mod sys {
     ];
 
     /// Pre-release APEX library and spelling that some Android 12 vendor images
-    /// still expose (the same spelling `native/android/aurora_jni.c` loads).
+    /// still expose (the same spelling `native/android/aurora_jni.cpp` loads).
     /// Tried only after the public NDK surface.
     pub const LEGACY_PERFORMANCE_HINT_LIBRARY: &str = "libadaptiveloadhint.so";
     pub const LEGACY_PERFORMANCE_HINT_SYMBOLS: &[&str] = &[
@@ -1999,6 +2112,291 @@ pub mod sys {
         "APerformanceHintSession_reportActualWorkDuration",
         "APerformanceHintSession_close",
     ];
+
+    /// `AThermalStatus` interface exported by `libandroid.so` (API 30+).
+    ///
+    /// The listener pair is required for a push-style budget update; the
+    /// getters alone are enough for the polling path.
+    pub const REQUIRED_THERMAL_SYMBOLS: &[&str] = &[
+        "AThermal_getThermalStatus",
+        "AThermal_getThermalHeadroom",
+        "AThermal_registerThermalStatusListener",
+        "AThermal_unregisterThermalStatusListener",
+    ];
+
+    /// `true` only when `libandroid.so` exports the whole `AThermal*` surface.
+    pub fn probe_thermal() -> bool {
+        match load_library("libandroid.so") {
+            Some(library) => REQUIRED_THERMAL_SYMBOLS
+                .iter()
+                .all(|name| library.symbol(*name).is_some()),
+            None => false,
+        }
+    }
+
+    /// `AThermal_getThermalStatus()` as the raw `AThermalStatus` integer.
+    /// `None` when the symbol is absent or the call cannot be typed safely.
+    pub fn thermal_status() -> Option<i32> {
+        let library = load_library("libandroid.so")?;
+        let symbol = library.symbol("AThermal_getThermalStatus")?;
+        // SAFETY: the symbol is the documented `int AThermal_getThermalStatus(void)`
+        // entry point of libandroid.so; the signature is checked by the caller's
+        // `AdpfThermalStatus::from_i32` range test.
+        let function: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(symbol) };
+        Some(unsafe { function() })
+    }
+
+    /// `AThermal_getThermalHeadroom(forecastSeconds)` in 0.0..=1.0.
+    pub fn thermal_headroom(forecast_seconds: i32) -> Option<f32> {
+        let library = load_library("libandroid.so")?;
+        let symbol = library.symbol("AThermal_getThermalHeadroom")?;
+        // SAFETY: `float AThermal_getThermalHeadroom(int)` from android/thermal.h.
+        let function: unsafe extern "C" fn(i32) -> f32 = unsafe { std::mem::transmute(symbol) };
+        Some(unsafe { function(forecast_seconds) })
+    }
+
+    /// `APerformanceHintManager_getPreferredUpdateRateNanos()`, the refresh
+    /// period the platform recommends for a hint session. Read-only; no
+    /// session is created.
+    pub fn preferred_update_rate_ns() -> Option<i64> {
+        let probes: [(&str, &str); 2] = [
+            (
+                "libandroid.so",
+                "APerformanceHintManager_getPreferredUpdateRateNanos",
+            ),
+            (
+                LEGACY_PERFORMANCE_HINT_LIBRARY,
+                "APerformanceHintManager_getPreferredUpdateRateNanos",
+            ),
+        ];
+        for (library_name, rate_symbol) in probes {
+            let Some(library) = load_library(library_name) else {
+                continue;
+            };
+            let Some(get_manager) = library.symbol("APerformanceHint_getManager") else {
+                continue;
+            };
+            let Some(get_rate) = library.symbol(rate_symbol) else {
+                continue;
+            };
+            // SAFETY: both symbols are the documented NDK signatures
+            // (`APerformanceHintManager* (void)` and `int64_t (APerformanceHintManager*)`).
+            let manager_function: unsafe extern "C" fn() -> *mut c_void =
+                unsafe { std::mem::transmute(get_manager) };
+            let manager = unsafe { manager_function() };
+            if manager.is_null() {
+                continue;
+            }
+            let rate_function: unsafe extern "C" fn(*mut c_void) -> i64 =
+                unsafe { std::mem::transmute(get_rate) };
+            let rate = unsafe { rate_function(manager) };
+            if rate > 0 {
+                return Some(rate);
+            }
+        }
+        None
+    }
+
+    /// Open the Vulkan loader (`libvulkan.so`, then the versioned name some
+    /// vendor images expose). The caller keeps the handle: the resolved entry
+    /// points stay valid only while it is open.
+    pub fn open_vulkan_library() -> Option<Library> {
+        const LIBRARIES: [&str; 2] = ["libvulkan.so", "libvulkan.so.1"];
+        LIBRARIES.iter().find_map(|name| load_library(*name))
+    }
+
+    /// Resolve the fused-pixel dispatch entry points from an opened loader.
+    /// An incomplete table is returned as-is so the caller can report exactly
+    /// which symbols are missing.
+    pub fn resolve_vulkan_dispatch(library: &Library) -> super::VulkanDispatchBindings {
+        let symbol = |name: &str| library.symbol(name).map_or(0, |ptr| ptr as usize);
+        super::VulkanDispatchBindings {
+            get_instance_proc_addr: symbol("vkGetInstanceProcAddr"),
+            create_instance: symbol("vkCreateInstance"),
+            destroy_instance: symbol("vkDestroyInstance"),
+            enumerate_physical_devices: symbol("vkEnumeratePhysicalDevices"),
+            get_physical_device_properties: symbol("vkGetPhysicalDeviceProperties"),
+            get_physical_device_properties2: symbol("vkGetPhysicalDeviceProperties2"),
+            enumerate_device_queue_family_properties: symbol(
+                "vkGetPhysicalDeviceQueueFamilyProperties",
+            ),
+            create_device: symbol("vkCreateDevice"),
+            destroy_device: symbol("vkDestroyDevice"),
+            get_device_queue: symbol("vkGetDeviceQueue"),
+            create_shader_module: symbol("vkCreateShaderModule"),
+            create_compute_pipelines: symbol("vkCreateComputePipelines"),
+            destroy_pipeline: symbol("vkDestroyPipeline"),
+            allocate_command_buffers: symbol("vkAllocateCommandBuffers"),
+            begin_command_buffer: symbol("vkBeginCommandBuffer"),
+            end_command_buffer: symbol("vkEndCommandBuffer"),
+            cmd_bind_pipeline: symbol("vkCmdBindPipeline"),
+            cmd_bind_descriptor_sets: symbol("vkCmdBindDescriptorSets"),
+            cmd_push_constants: symbol("vkCmdPushConstants"),
+            cmd_dispatch: symbol("vkCmdDispatch"),
+            queue_submit: symbol("vkQueueSubmit"),
+            queue_wait_idle: symbol("vkQueueWaitIdle"),
+            create_fence: symbol("vkCreateFence"),
+            wait_for_fences: symbol("vkWaitForFences"),
+            destroy_fence: symbol("vkDestroyFence"),
+            device_wait_idle: symbol("vkDeviceWaitIdle"),
+        }
+    }
+
+    /// Resolve the QAIRT execution symbols against an already opened HTP
+    /// library. Missing entries stay absent from the table.
+    pub fn load_qnn_symbols(library: &Library) -> super::QnnSymbolTable {
+        let entries = super::QNN_EXECUTION_SYMBOLS
+            .iter()
+            .filter_map(|name| library.symbol(name).map(|ptr| (*name, ptr as usize)));
+        super::QnnSymbolTable::from_pairs(entries)
+    }
+
+    /// Typed `APerformanceHintSession` interface (API 31+), resolved from the
+    /// public NDK surface first and the pre-release vendor spelling second.
+    ///
+    /// The session handle stays opaque (`usize`) and the manager is owned by
+    /// the platform. Dropping this value closes the library handle only.
+    pub struct PerformanceHintApi {
+        #[allow(dead_code)]
+        library: Library,
+        manager: *mut c_void,
+        create_session:
+            unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void,
+        update_target: unsafe extern "C" fn(*mut c_void, i64),
+        report_actual: unsafe extern "C" fn(*mut c_void, i64),
+        close_session: unsafe extern "C" fn(*mut c_void),
+        preferred_rate: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    }
+
+    impl std::fmt::Debug for PerformanceHintApi {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("PerformanceHintApi")
+                .field("manager", &self.manager)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl PerformanceHintApi {
+        /// Resolve the whole session surface. Both spellings expose the same
+        /// `APerformanceHintSession*` handle, so either may be used once every
+        /// function the adapter calls resolved.
+        pub fn load() -> Option<Self> {
+            const PROBES: [(&str, &str, &str); 2] = [
+                (
+                    "libandroid.so",
+                    "APerformanceHint_getManager",
+                    "APerformanceHintSession_updateTargetWorkDuration",
+                ),
+                (
+                    LEGACY_PERFORMANCE_HINT_LIBRARY,
+                    "APerformanceHintManager_get",
+                    "APerformanceHintSession_updateTarget",
+                ),
+            ];
+            for (library_name, get_manager_name, update_name) in PROBES {
+                let Some(library) = load_library(library_name) else {
+                    continue;
+                };
+                let (Some(get_manager), Some(create), Some(update), Some(report), Some(close)) = (
+                    library.symbol(get_manager_name),
+                    library.symbol("APerformanceHintManager_createSession"),
+                    library.symbol(update_name),
+                    library.symbol("APerformanceHintSession_reportActualWorkDuration"),
+                    library.symbol("APerformanceHintSession_close"),
+                ) else {
+                    continue;
+                };
+                // SAFETY: the signatures are the documented NDK declarations:
+                // manager getter, createSession, updateTargetWorkDuration,
+                // reportActualWorkDuration and close.
+                let get_manager: unsafe extern "C" fn() -> *mut c_void =
+                    unsafe { std::mem::transmute(get_manager) };
+                let manager = unsafe { get_manager() };
+                if manager.is_null() {
+                    continue;
+                }
+                let create_session: unsafe extern "C" fn(
+                    *mut c_void,
+                    *const i32,
+                    usize,
+                    i64,
+                ) -> *mut c_void = unsafe { std::mem::transmute(create) };
+                let update_target: unsafe extern "C" fn(*mut c_void, i64) =
+                    unsafe { std::mem::transmute(update) };
+                let report_actual: unsafe extern "C" fn(*mut c_void, i64) =
+                    unsafe { std::mem::transmute(report) };
+                let close_session: unsafe extern "C" fn(*mut c_void) =
+                    unsafe { std::mem::transmute(close) };
+                let preferred_rate = library
+                    .symbol("APerformanceHintManager_getPreferredUpdateRateNanos")
+                    .map(|ptr| unsafe {
+                        std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> i64>(
+                            ptr,
+                        )
+                    });
+                return Some(Self {
+                    library,
+                    manager,
+                    create_session,
+                    update_target,
+                    report_actual,
+                    close_session,
+                    preferred_rate,
+                });
+            }
+            None
+        }
+
+        pub fn preferred_update_rate_ns(&self) -> Option<i64> {
+            let function = self.preferred_rate?;
+            // SAFETY: signature checked at load time; `manager` is the handle
+            // the platform returned.
+            let rate = unsafe { function(self.manager) };
+            (rate > 0).then_some(rate)
+        }
+
+        /// `APerformanceHintManager_createSession`. Returns `0` on failure.
+        pub fn create_session(&self, thread_ids: &[i32], target_work_ns: i64) -> usize {
+            if thread_ids.is_empty() {
+                return 0;
+            }
+            // SAFETY: the thread-id pointer is valid for the duration of the
+            // call and the manager handle came from the platform.
+            unsafe {
+                (self.create_session)(
+                    self.manager,
+                    thread_ids.as_ptr(),
+                    thread_ids.len(),
+                    target_work_ns,
+                ) as usize
+            }
+        }
+
+        pub fn update_target(&self, session: usize, target_work_ns: i64) -> bool {
+            if session == 0 || target_work_ns <= 0 {
+                return false;
+            }
+            // SAFETY: `session` is a live handle returned by this adapter.
+            unsafe { (self.update_target)(session as *mut c_void, target_work_ns) };
+            true
+        }
+
+        pub fn report_actual(&self, session: usize, work_ns: i64) -> bool {
+            if session == 0 || work_ns <= 0 {
+                return false;
+            }
+            // SAFETY: `session` is a live handle returned by this adapter.
+            unsafe { (self.report_actual)(session as *mut c_void, work_ns) };
+            true
+        }
+
+        pub fn close(&self, session: usize) {
+            if session != 0 {
+                // SAFETY: closing a handle this adapter created, exactly once.
+                unsafe { (self.close_session)(session as *mut c_void) };
+            }
+        }
+    }
 
     /// `true` only when a library opens *and* every symbol of one spelling
     /// resolves. The handle is dropped immediately: the session state is owned
@@ -2019,6 +2417,1421 @@ pub mod sys {
             symbols.iter().all(|name| library.symbol(name).is_some())
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan device execution contract: instance/device/queue + dispatch symbols
+// ---------------------------------------------------------------------------
+
+/// Opaque native Vulkan handles, kept as `usize` so the host can describe a
+/// device it obtained on the platform without linking `libvulkan.so`.
+///
+/// A complete set still only means "a device and a queue exist". It is not
+/// evidence that any command was recorded or submitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VulkanHandles {
+    pub instance: usize,
+    pub physical_device: usize,
+    pub device: usize,
+    pub queue: usize,
+    pub queue_family_index: u32,
+}
+
+impl VulkanHandles {
+    pub const fn is_complete(&self) -> bool {
+        self.instance != 0 && self.physical_device != 0 && self.device != 0 && self.queue != 0
+    }
+}
+
+/// Entry points the fused-pixel dispatch path needs.
+///
+/// Instance-level creation, device-level pipeline setup, the three command
+/// bindings the shader declares, `vkCmdDispatch`, the queue submit and the
+/// fence the host waits on before reading the imported buffer back.
+pub const REQUIRED_VULKAN_DISPATCH_SYMBOLS: &[&str] = &[
+    "vkGetInstanceProcAddr",
+    "vkCreateInstance",
+    "vkEnumeratePhysicalDevices",
+    "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceQueueFamilyProperties",
+    "vkCreateDevice",
+    "vkGetDeviceQueue",
+    "vkCreateShaderModule",
+    "vkCreateComputePipelines",
+    "vkAllocateCommandBuffers",
+    "vkBeginCommandBuffer",
+    "vkEndCommandBuffer",
+    "vkCmdBindPipeline",
+    "vkCmdBindDescriptorSets",
+    "vkCmdPushConstants",
+    "vkCmdDispatch",
+    "vkQueueSubmit",
+    "vkQueueWaitIdle",
+    "vkCreateFence",
+    "vkWaitForFences",
+];
+
+/// Resolved Vulkan entry points, by name. All-zero entries are unresolved.
+///
+/// The table is a *contract*: the dispatch executor may only be constructed
+/// when [`VulkanDispatchBindings::is_dispatch_ready`] is `true`, so a partially
+/// resolved loader can never be called through a null pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VulkanDispatchBindings {
+    pub get_instance_proc_addr: usize,
+    pub create_instance: usize,
+    pub destroy_instance: usize,
+    pub enumerate_physical_devices: usize,
+    pub get_physical_device_properties: usize,
+    pub get_physical_device_properties2: usize,
+    pub enumerate_device_queue_family_properties: usize,
+    pub create_device: usize,
+    pub destroy_device: usize,
+    pub get_device_queue: usize,
+    pub create_shader_module: usize,
+    pub create_compute_pipelines: usize,
+    pub destroy_pipeline: usize,
+    pub allocate_command_buffers: usize,
+    pub begin_command_buffer: usize,
+    pub end_command_buffer: usize,
+    pub cmd_bind_pipeline: usize,
+    pub cmd_bind_descriptor_sets: usize,
+    pub cmd_push_constants: usize,
+    pub cmd_dispatch: usize,
+    pub queue_submit: usize,
+    pub queue_wait_idle: usize,
+    pub create_fence: usize,
+    pub wait_for_fences: usize,
+    pub destroy_fence: usize,
+    pub device_wait_idle: usize,
+}
+
+impl VulkanDispatchBindings {
+    /// Address of one entry point, `0` when the name is unknown or unresolved.
+    pub fn slot(&self, name: &str) -> usize {
+        match name {
+            "vkGetInstanceProcAddr" => self.get_instance_proc_addr,
+            "vkCreateInstance" => self.create_instance,
+            "vkDestroyInstance" => self.destroy_instance,
+            "vkEnumeratePhysicalDevices" => self.enumerate_physical_devices,
+            "vkGetPhysicalDeviceProperties" => self.get_physical_device_properties,
+            "vkGetPhysicalDeviceProperties2" => self.get_physical_device_properties2,
+            "vkGetPhysicalDeviceQueueFamilyProperties" => {
+                self.enumerate_device_queue_family_properties
+            }
+            "vkCreateDevice" => self.create_device,
+            "vkDestroyDevice" => self.destroy_device,
+            "vkGetDeviceQueue" => self.get_device_queue,
+            "vkCreateShaderModule" => self.create_shader_module,
+            "vkCreateComputePipelines" => self.create_compute_pipelines,
+            "vkDestroyPipeline" => self.destroy_pipeline,
+            "vkAllocateCommandBuffers" => self.allocate_command_buffers,
+            "vkBeginCommandBuffer" => self.begin_command_buffer,
+            "vkEndCommandBuffer" => self.end_command_buffer,
+            "vkCmdBindPipeline" => self.cmd_bind_pipeline,
+            "vkCmdBindDescriptorSets" => self.cmd_bind_descriptor_sets,
+            "vkCmdPushConstants" => self.cmd_push_constants,
+            "vkCmdDispatch" => self.cmd_dispatch,
+            "vkQueueSubmit" => self.queue_submit,
+            "vkQueueWaitIdle" => self.queue_wait_idle,
+            "vkCreateFence" => self.create_fence,
+            "vkWaitForFences" => self.wait_for_fences,
+            "vkDestroyFence" => self.destroy_fence,
+            "vkDeviceWaitIdle" => self.device_wait_idle,
+            _ => 0,
+        }
+    }
+
+    /// Names from [`REQUIRED_VULKAN_DISPATCH_SYMBOLS`] that did not resolve.
+    pub fn missing_symbols(&self) -> Vec<&'static str> {
+        REQUIRED_VULKAN_DISPATCH_SYMBOLS
+            .iter()
+            .copied()
+            .filter(|name| self.slot(*name) == 0)
+            .collect()
+    }
+
+    /// `true` only when every dispatch-path symbol resolved.
+    pub fn is_dispatch_ready(&self) -> bool {
+        self.missing_symbols().is_empty()
+    }
+}
+
+/// How far the Vulkan executor has been proven to work on this device.
+///
+/// Ordering is meaningful: `Unavailable < Loaded < DeviceReady <
+/// DispatchVerified`. Only the last level may be reported as GPU execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VulkanExecutionState {
+    /// `libvulkan.so` or the dispatch symbols are missing.
+    Unavailable,
+    /// The symbol table resolved; no device/queue handle was attached.
+    Loaded,
+    /// Instance, physical device, device and queue are attached.
+    DeviceReady,
+    /// A real `vkCmdDispatch` / `vkQueueSubmit` / fence cycle was recorded.
+    DispatchVerified,
+}
+
+/// Evidence from one real dispatch cycle on the fused-pixel pipeline.
+///
+/// Every field is filled by the native executor after the corresponding Vulkan
+/// call returned. The receipt is refused unless the module was compiled, the
+/// pipeline was created, dispatch/submit/fence all happened, and the
+/// `AHardwareBuffer` acquire/release counts balance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VulkanDispatchReceipt {
+    /// `VkPhysicalDeviceProperties.deviceName` the dispatch ran on.
+    pub device_name: String,
+    pub shader_module_created: bool,
+    pub pipeline_created: bool,
+    pub dispatch_count: u64,
+    pub queue_submit_ok: u64,
+    pub fence_signaled: u64,
+    pub hw_buffer_acquires: u64,
+    pub hw_buffer_releases: u64,
+}
+
+impl VulkanDispatchReceipt {
+    pub fn verify(&self) -> Result<(), &'static str> {
+        if self.device_name.is_empty() {
+            return Err("Vulkan dispatch receipt has no device name");
+        }
+        if !self.shader_module_created {
+            return Err("Vulkan shader module was never created");
+        }
+        if !self.pipeline_created {
+            return Err("Vulkan compute pipeline was never created");
+        }
+        if self.dispatch_count == 0 {
+            return Err("vkCmdDispatch was never recorded");
+        }
+        if self.queue_submit_ok == 0 {
+            return Err("vkQueueSubmit never completed successfully");
+        }
+        if self.fence_signaled == 0 {
+            return Err("dispatch fence was never signaled");
+        }
+        if self.hw_buffer_acquires != self.hw_buffer_releases {
+            return Err("AHardwareBuffer acquire/release counts differ");
+        }
+        Ok(())
+    }
+
+    /// Balanced `AHardwareBuffer` lifetime on top of a verified dispatch.
+    pub fn is_buffer_lifetime_balanced(&self) -> bool {
+        self.hw_buffer_acquires == self.hw_buffer_releases
+    }
+}
+
+/// Loader + device + receipt bookkeeping for the Vulkan fused-pixel executor.
+///
+/// `load()` only resolves symbols; `attach_device` only stores handles;
+/// `record_dispatch` only accepts a receipt that verifies. None of these
+/// individually claims pixels ran.
+#[derive(Debug, Default)]
+pub struct VulkanExecutionSession {
+    /// Kept open while `bindings` holds resolved addresses; never read again.
+    #[cfg(target_os = "android")]
+    #[allow(dead_code)]
+    library: Option<crate::android_qnn_vulkan::sys::Library>,
+    bindings: VulkanDispatchBindings,
+    handles: VulkanHandles,
+    loaded: bool,
+    receipt: Option<VulkanDispatchReceipt>,
+    rejected_receipts: u64,
+}
+
+impl VulkanExecutionSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bindings(&self) -> &VulkanDispatchBindings {
+        &self.bindings
+    }
+
+    pub fn handles(&self) -> VulkanHandles {
+        self.handles
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn receipt(&self) -> Option<&VulkanDispatchReceipt> {
+        self.receipt.as_ref()
+    }
+
+    /// Receipts refused for an incomplete or unverifiable dispatch cycle.
+    pub fn rejected_receipts(&self) -> u64 {
+        self.rejected_receipts
+    }
+
+    /// Resolve the Vulkan loader table. `false` on any host without
+    /// `libvulkan.so` and on every non-Android host.
+    pub fn load(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            // Keep the loader open: the dispatch table holds its addresses.
+            self.library = crate::android_qnn_vulkan::sys::open_vulkan_library();
+            self.bindings = match self.library.as_ref() {
+                Some(library) => crate::android_qnn_vulkan::sys::resolve_vulkan_dispatch(library),
+                None => VulkanDispatchBindings::default(),
+            };
+            self.loaded = self.bindings.is_dispatch_ready();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.bindings = VulkanDispatchBindings::default();
+            self.loaded = false;
+        }
+        self.loaded
+    }
+
+    /// Attach the handles the platform created. Refused unless the symbol
+    /// table already resolved and every handle is non-null.
+    pub fn attach_device(&mut self, handles: VulkanHandles) -> Result<(), &'static str> {
+        if !self.loaded {
+            return Err("Vulkan loader is not available");
+        }
+        if !handles.is_complete() {
+            return Err("Vulkan instance/device/queue handles are incomplete");
+        }
+        self.handles = handles;
+        Ok(())
+    }
+
+    pub fn state(&self) -> VulkanExecutionState {
+        if !self.loaded {
+            return VulkanExecutionState::Unavailable;
+        }
+        match self.receipt.as_ref() {
+            Some(receipt) if receipt.verify().is_ok() => VulkanExecutionState::DispatchVerified,
+            _ if self.handles.is_complete() => VulkanExecutionState::DeviceReady,
+            _ => VulkanExecutionState::Loaded,
+        }
+    }
+
+    /// Accept a receipt from a real dispatch cycle. A malformed receipt is
+    /// counted and rejected, never stored.
+    pub fn record_dispatch(
+        &mut self,
+        receipt: VulkanDispatchReceipt,
+    ) -> Result<(), &'static str> {
+        if !self.loaded {
+            self.rejected_receipts = self.rejected_receipts.saturating_add(1);
+            return Err("Vulkan loader is not available");
+        }
+        if !self.handles.is_complete() {
+            self.rejected_receipts = self.rejected_receipts.saturating_add(1);
+            return Err("Vulkan device/queue handles are incomplete");
+        }
+        if let Err(reason) = receipt.verify() {
+            self.rejected_receipts = self.rejected_receipts.saturating_add(1);
+            return Err(reason);
+        }
+        self.receipt = Some(receipt);
+        Ok(())
+    }
+
+    pub fn dispatch_verified(&self) -> bool {
+        self.state() == VulkanExecutionState::DispatchVerified
+    }
+}
+
+/// Dispatch geometry actually handed to `vkCmdDispatch`.
+///
+/// `groups_x` covers a row in `local_size_x * pixels_per_invocation` pixels;
+/// `groups_y` walks the frame in `tile_rows`-high bands, which is the only
+/// place the candidate's `tile_rows` parameter reaches the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanLaunchGeometry {
+    /// Compiled shader `local_size_x`; must match the pipeline.
+    pub local_size_x: u32,
+    /// Candidate `workgroup_x` before the ADPF plan contracts it.
+    pub workgroup_x: u32,
+    /// Rows per dispatch band.
+    pub tile_rows: u32,
+    /// Pixels each invocation loads (1..=4, the shader's `vec_load`).
+    pub pixels_per_invocation: u32,
+    pub groups_x: u32,
+    pub groups_y: u32,
+    pub groups_z: u32,
+}
+
+fn ceil_div_u32(value: u32, divisor: u32) -> u32 {
+    if divisor == 0 {
+        return 0;
+    }
+    value / divisor + u32::from(value % divisor != 0)
+}
+
+impl VulkanLaunchGeometry {
+    /// Derive the three `vkCmdDispatch` group counts. Refuses an empty frame or
+    /// a non-Vulkan candidate instead of submitting a zero-sized grid.
+    pub fn new(
+        width: u32,
+        height: u32,
+        candidate: &VulkanCandidate,
+        program: &AndroidShaderProgram,
+        tile_rows: u32,
+        pixels_per_invocation: u32,
+    ) -> Result<Self, &'static str> {
+        if width == 0 || height == 0 {
+            return Err("Vulkan dispatch extent is empty");
+        }
+        if candidate.spec.backend != Backend::Vulkan {
+            return Err("candidate is not a Vulkan candidate");
+        }
+        let pixels_per_invocation = pixels_per_invocation.clamp(1, 4);
+        let local_size_x = program.local_size_x;
+        if local_size_x == 0 {
+            return Err("Vulkan shader local_size_x is zero");
+        }
+        let row_pixels = local_size_x.saturating_mul(pixels_per_invocation);
+        let rows = tile_rows.max(1).min(height);
+        Ok(Self {
+            local_size_x,
+            workgroup_x: candidate.workgroup_x,
+            tile_rows: rows,
+            pixels_per_invocation,
+            groups_x: ceil_div_u32(width, row_pixels),
+            groups_y: ceil_div_u32(height, rows),
+            groups_z: 1,
+        })
+    }
+
+    pub fn total_groups(&self) -> u64 {
+        u64::from(self.groups_x) * u64::from(self.groups_y) * u64::from(self.groups_z)
+    }
+
+    /// The candidate width is only dispatchable when it equals the compiled
+    /// shader width; otherwise the ADPF plan must contract it first.
+    pub fn workgroup_matches_shader(&self) -> bool {
+        self.workgroup_x == self.local_size_x
+    }
+}
+
+/// Conservative, family-specific scheduling refinement.
+///
+/// The base selector ([`select_vulkan_candidate`]) still ignores SoC labels
+/// completely. This policy is opt-in and may only *shrink* a candidate: it
+/// clamps the width to the reported workgroup limit and to a family cap, and
+/// lowers the tile height. It never enables an architecture, never raises a
+/// precision, and never exceeds [`VulkanDeviceFeatures`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanSchedulingPolicy {
+    pub soc_family: AndroidSocFamily,
+    /// Family cap on `workgroup_x` for the 32-wide wave.
+    pub max_workgroup_x: u32,
+    /// Granularity `tile_rows` is rounded down to.
+    pub tile_rows_quantum: u32,
+    /// Preferred tile height for this family; only used to shrink.
+    pub preferred_tile_rows: u32,
+}
+
+impl VulkanSchedulingPolicy {
+    /// Conservative caps per SoC family. Mali/Immortalis parts prefer shallow
+    /// tiles because their shared-memory tile buffer is smaller; Xclipse
+    /// (RDNA) and Adreno can hold a deeper band.
+    pub const fn for_family(family: AndroidSocFamily) -> Self {
+        match family {
+            AndroidSocFamily::Snapdragon => Self {
+                soc_family: family,
+                max_workgroup_x: 256,
+                tile_rows_quantum: 4,
+                preferred_tile_rows: 64,
+            },
+            AndroidSocFamily::MediaTek => Self {
+                soc_family: family,
+                max_workgroup_x: 128,
+                tile_rows_quantum: 4,
+                preferred_tile_rows: 32,
+            },
+            AndroidSocFamily::Exynos => Self {
+                soc_family: family,
+                max_workgroup_x: 128,
+                tile_rows_quantum: 4,
+                preferred_tile_rows: 32,
+            },
+            AndroidSocFamily::Tensor => Self {
+                soc_family: family,
+                max_workgroup_x: 128,
+                tile_rows_quantum: 4,
+                preferred_tile_rows: 32,
+            },
+            AndroidSocFamily::Unknown => Self {
+                soc_family: family,
+                max_workgroup_x: 128,
+                tile_rows_quantum: 4,
+                preferred_tile_rows: 32,
+            },
+        }
+    }
+
+    /// Apply the family caps to a candidate that already passed every feature
+    /// check. Monotone: the returned width and tile are never larger.
+    pub fn apply(&self, mut candidate: VulkanCandidate, features: &VulkanDeviceFeatures) -> VulkanCandidate {
+        let reported = features.max_workgroup_invocations;
+        let limit = self
+            .max_workgroup_x
+            .min(reported.max(FUSION_WORKGROUPS[0]))
+            .min(candidate.workgroup_x);
+        let workgroup_x = snap_workgroup(limit);
+
+        let capacity = max_tile_rows(features);
+        let preferred = self.preferred_tile_rows.min(capacity).max(4);
+        let quantum = self.tile_rows_quantum.max(1);
+        let rows = candidate.tile_rows.min(preferred);
+        let rows = ((rows / quantum) * quantum).clamp(4, 64);
+
+        let shared_needed = rows.saturating_mul(64 * 8);
+        let spec = CandidateSpec {
+            max_shared_mem_bytes: shared_needed,
+            max_threads_per_group: workgroup_x,
+            ..candidate.spec.clone()
+        };
+        let reason = format!(
+            "{}+soc:{}:{}x{}",
+            candidate.reason,
+            self.soc_family.as_str(),
+            workgroup_x,
+            rows
+        );
+        candidate.spec = spec;
+        candidate.workgroup_x = workgroup_x;
+        candidate.tile_rows = rows;
+        candidate.reason = reason;
+        candidate
+    }
+}
+
+/// Round a width down to a declared [`FUSION_WORKGROUPS`] value (never up, so
+/// a family cap cannot be exceeded).
+fn snap_workgroup(value: u32) -> u32 {
+    FUSION_WORKGROUPS
+        .iter()
+        .rev()
+        .copied()
+        .find(|width| *width <= value)
+        .unwrap_or(FUSION_WORKGROUPS[0])
+}
+
+/// Shared-memory bound on the tile rows, using the same 8-bytes/pixel staging
+/// estimate as [`choose_tile_rows`].
+fn max_tile_rows(features: &VulkanDeviceFeatures) -> u32 {
+    let per_row = 64u32 * 8;
+    let rows = (features.max_shared_mem_bytes / 2 / per_row).clamp(4, 64);
+    rows / 4 * 4
+}
+
+impl VulkanCandidate {
+    /// Whether a declared parameter accepts `value`.
+    pub fn param_accepted(&self, name: &str, value: u32) -> bool {
+        self.spec
+            .params
+            .iter()
+            .find(|bound| bound.name() == name)
+            .is_some_and(|bound| bound.accepts_u32(value))
+    }
+
+    /// Every tunable the candidate carries must lie inside the bounds AutoTune
+    /// searches; otherwise the registry row and the dispatch would disagree.
+    pub fn params_valid(&self) -> bool {
+        self.param_accepted("workgroup_x", self.workgroup_x)
+            && self.param_accepted("tile_rows", self.tile_rows)
+    }
+}
+
+/// Select a candidate and then apply the SoC family's conservative caps.
+///
+/// The family never bypasses a feature gate: [`select_vulkan_candidate`] runs
+/// first and the policy can only shrink its result.
+pub fn select_vulkan_candidate_for_soc(
+    features: &VulkanDeviceFeatures,
+    family: AndroidSocFamily,
+) -> Result<VulkanCandidate, &'static str> {
+    let candidate = select_vulkan_candidate(features)?;
+    Ok(VulkanSchedulingPolicy::for_family(family).apply(candidate, features))
+}
+
+/// Refuse a Vulkan execution claim without a verified dispatch receipt.
+///
+/// `Strict` needs a real device execution receipt; `AutoFallback` still refuses
+/// the Vulkan claim (and names the CPU reference) instead of silently letting
+/// the caller report a GPU backend that never dispatched.
+pub fn require_vulkan_execution_evidence(
+    receipt: Option<&VulkanDispatchReceipt>,
+    mode: ExecutionMode,
+) -> Result<(), &'static str> {
+    let verified = receipt.is_some_and(|receipt| receipt.verify().is_ok());
+    if verified {
+        return Ok(());
+    }
+    match mode {
+        ExecutionMode::Strict => {
+            Err("strict mode rejects Vulkan dispatch: no real device execution evidence")
+        }
+        ExecutionMode::AutoFallback => {
+            Err("Vulkan dispatch is not verified; fall back to the CPU reference")
+        }
+    }
+}
+
+/// Session-level form of [`require_vulkan_execution_evidence`]. `DeviceReady`
+/// (symbols + handles) is deliberately insufficient in both modes.
+pub fn require_dispatch_evidence(
+    session: &VulkanExecutionSession,
+    mode: ExecutionMode,
+) -> Result<(), &'static str> {
+    if session.dispatch_verified() {
+        return Ok(());
+    }
+    match mode {
+        ExecutionMode::Strict => {
+            Err("strict mode rejects Vulkan dispatch: no real device execution evidence")
+        }
+        ExecutionMode::AutoFallback => {
+            Err("Vulkan dispatch is not verified; fall back to the CPU reference")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AHardwareBuffer lifetime synchronization
+// ---------------------------------------------------------------------------
+
+/// Pixel formats the fused pipeline imports through
+/// `VK_ANDROID_external_memory_android_hardware_buffer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HardwareBufferFormat {
+    Rgba8Unorm,
+    Rgba8Srgb,
+    Rgba16Float,
+}
+
+impl HardwareBufferFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rgba8Unorm => "rgba8_unorm",
+            Self::Rgba8Srgb => "rgba8_srgb",
+            Self::Rgba16Float => "rgba16_float",
+        }
+    }
+
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::Rgba8Unorm | Self::Rgba8Srgb => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
+}
+
+/// Importable buffer description. `stride_bytes` must come from
+/// `AHardwareBuffer_describe`, not from `width * bpp`, because vendor
+/// allocators pad rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HardwareBufferDescriptor {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub format: HardwareBufferFormat,
+    pub stride_bytes: u32,
+    pub sampled_image_usage: bool,
+    pub color_attachment_usage: bool,
+}
+
+impl Default for HardwareBufferDescriptor {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            layers: 1,
+            format: HardwareBufferFormat::Rgba8Unorm,
+            stride_bytes: 0,
+            sampled_image_usage: false,
+            color_attachment_usage: false,
+        }
+    }
+}
+
+impl HardwareBufferDescriptor {
+    /// Whether the descriptor can be imported as a Vulkan image on this device.
+    pub fn validate(&self, features: &VulkanDeviceFeatures) -> Result<(), &'static str> {
+        if self.width == 0 || self.height == 0 {
+            return Err("AHardwareBuffer extent is empty");
+        }
+        if self.layers == 0 {
+            return Err("AHardwareBuffer layer count is zero");
+        }
+        if self.width > features.max_image_dimension || self.height > features.max_image_dimension {
+            return Err("AHardwareBuffer exceeds the device max image dimension");
+        }
+        if !self.sampled_image_usage && !self.color_attachment_usage {
+            return Err("AHardwareBuffer declares no GPU usage");
+        }
+        let minimum_stride = self.width.saturating_mul(self.format.bytes_per_pixel());
+        if self.stride_bytes < minimum_stride {
+            return Err("AHardwareBuffer stride is smaller than the row extent");
+        }
+        Ok(())
+    }
+
+    /// Bytes one layer occupies, `stride * height` in 64-bit arithmetic.
+    pub fn layer_bytes(&self) -> u64 {
+        u64::from(self.stride_bytes) * u64::from(self.height)
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.layer_bytes() * u64::from(self.layers)
+    }
+}
+
+/// Current position of one buffer in the acquire/use/release cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HardwareBufferPhase {
+    /// Attached, owns no GPU reference.
+    Idle,
+    /// `AHardwareBuffer_acquire` succeeded; the producer fence is pending.
+    Acquired,
+    /// `vkWaitForFences` returned; the image may be imported and used.
+    FenceReady,
+    /// A command buffer is reading/writing the imported image.
+    InUse,
+    /// `AHardwareBuffer_release` returned; the buffer returns to the pool.
+    Released,
+}
+
+/// Strict state machine for one `AHardwareBuffer` shared between the camera /
+/// decoder producer and the Vulkan consumer.
+///
+/// Every transition is checked: a buffer cannot be released while the GPU is
+/// still using it, the image cannot be imported twice in one generation, and
+/// a fence wait cannot be skipped. The counters are exactly what
+/// [`VulkanDispatchReceipt`] compares for a balanced lifetime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AndroidHardwareBufferSync {
+    descriptor: HardwareBufferDescriptor,
+    buffer: usize,
+    imported_image: usize,
+    phase: HardwareBufferPhase,
+    generation: u32,
+    acquires: u64,
+    releases: u64,
+    fence_waits: u64,
+    frame_uses: u64,
+}
+
+impl Default for AndroidHardwareBufferSync {
+    fn default() -> Self {
+        Self {
+            descriptor: HardwareBufferDescriptor::default(),
+            buffer: 0,
+            imported_image: 0,
+            phase: HardwareBufferPhase::Idle,
+            generation: 0,
+            acquires: 0,
+            releases: 0,
+            fence_waits: 0,
+            frame_uses: 0,
+        }
+    }
+}
+
+impl AndroidHardwareBufferSync {
+    pub fn new(descriptor: HardwareBufferDescriptor) -> Self {
+        Self {
+            descriptor,
+            ..Self::default()
+        }
+    }
+
+    pub fn descriptor(&self) -> HardwareBufferDescriptor {
+        self.descriptor
+    }
+
+    pub fn phase(&self) -> HardwareBufferPhase {
+        self.phase
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    pub fn buffer(&self) -> usize {
+        self.buffer
+    }
+
+    pub fn imported_image(&self) -> usize {
+        self.imported_image
+    }
+
+    pub fn acquires(&self) -> u64 {
+        self.acquires
+    }
+
+    pub fn releases(&self) -> u64 {
+        self.releases
+    }
+
+    pub fn fence_waits(&self) -> u64 {
+        self.fence_waits
+    }
+
+    pub fn frame_uses(&self) -> u64 {
+        self.frame_uses
+    }
+
+    /// Attach (or re-attach) the native `AHardwareBuffer*` for a new
+    /// generation. The previous pointer must be released.
+    pub fn attach(
+        &mut self,
+        buffer: usize,
+        features: &VulkanDeviceFeatures,
+    ) -> Result<(), &'static str> {
+        if buffer == 0 {
+            return Err("AHardwareBuffer handle is null");
+        }
+        if !matches!(
+            self.phase,
+            HardwareBufferPhase::Idle | HardwareBufferPhase::Released
+        ) {
+            return Err("AHardwareBuffer is still bound to an in-use frame");
+        }
+        self.descriptor.validate(features)?;
+        self.buffer = buffer;
+        self.imported_image = 0;
+        self.phase = HardwareBufferPhase::Idle;
+        self.generation = self.generation.saturating_add(1);
+        Ok(())
+    }
+
+    /// `AHardwareBuffer_acquire`: take one reference from the pool.
+    pub fn acquire(&mut self) -> Result<(), &'static str> {
+        if self.buffer == 0 {
+            return Err("AHardwareBuffer must be attached before acquire");
+        }
+        if !matches!(
+            self.phase,
+            HardwareBufferPhase::Idle | HardwareBufferPhase::Released
+        ) {
+            return Err("AHardwareBuffer is already acquired");
+        }
+        self.phase = HardwareBufferPhase::Acquired;
+        self.acquires = self.acquires.saturating_add(1);
+        Ok(())
+    }
+
+    /// `vkWaitForFences`: block until the producer's submission completed.
+    pub fn wait_fence(&mut self) -> Result<(), &'static str> {
+        if self.phase != HardwareBufferPhase::Acquired {
+            return Err("AHardwareBuffer fence wait requires an acquired buffer");
+        }
+        self.phase = HardwareBufferPhase::FenceReady;
+        self.fence_waits = self.fence_waits.saturating_add(1);
+        Ok(())
+    }
+
+    /// Record `vkAllocateMemory` + `vkCreateImage`-style import for this
+    /// generation. Import is per generation, not per frame.
+    pub fn bind_imported_image(&mut self, image: usize) -> Result<(), &'static str> {
+        if image == 0 {
+            return Err("imported VkImage handle is null");
+        }
+        if self.phase != HardwareBufferPhase::FenceReady {
+            return Err("AHardwareBuffer fence has not been waited");
+        }
+        if self.imported_image != 0 {
+            return Err("AHardwareBuffer image is already imported for this generation");
+        }
+        self.imported_image = image;
+        Ok(())
+    }
+
+    /// Begin a command buffer that reads or writes the imported image.
+    pub fn begin_use(&mut self) -> Result<(), &'static str> {
+        if self.phase != HardwareBufferPhase::FenceReady {
+            return Err("AHardwareBuffer is not ready for GPU use");
+        }
+        if self.imported_image == 0 {
+            return Err("AHardwareBuffer image is not imported");
+        }
+        self.phase = HardwareBufferPhase::InUse;
+        self.frame_uses = self.frame_uses.saturating_add(1);
+        Ok(())
+    }
+
+    /// The submission that used the image was recorded and its fence signaled.
+    pub fn end_use(&mut self) -> Result<(), &'static str> {
+        if self.phase != HardwareBufferPhase::InUse {
+            return Err("AHardwareBuffer is not in use");
+        }
+        self.phase = HardwareBufferPhase::FenceReady;
+        Ok(())
+    }
+
+    /// `AHardwareBuffer_release`: return the reference to the pool.
+    pub fn release(&mut self) -> Result<(), &'static str> {
+        if self.phase == HardwareBufferPhase::InUse {
+            return Err("AHardwareBuffer is still in use");
+        }
+        if self.phase != HardwareBufferPhase::FenceReady {
+            return Err("AHardwareBuffer release requires a completed GPU use");
+        }
+        self.phase = HardwareBufferPhase::Released;
+        self.releases = self.releases.saturating_add(1);
+        Ok(())
+    }
+
+    /// Acquire and release counts agree; only then is the lifetime balanced.
+    pub fn is_balanced(&self) -> bool {
+        self.acquires == self.releases
+    }
+
+    /// The buffer may back the next frame: released, attached and balanced.
+    pub fn ready_for_next_frame(&self) -> bool {
+        self.phase == HardwareBufferPhase::Released && self.buffer != 0 && self.is_balanced()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QAIRT / QNN HTP dynamic symbol table and tensor binding contract
+// ---------------------------------------------------------------------------
+
+/// Entry points the HTP execute path resolves. Context creation, graph
+/// execution, tensor declaration and memory registration must all be present;
+/// a library that opens but lacks these cannot execute a graph.
+pub const QNN_EXECUTION_SYMBOLS: &[&str] = &[
+    "QnnBackend_create",
+    "QnnBackend_initialize",
+    "QnnBackend_finalize",
+    "QnnDevice_create",
+    "QnnDevice_free",
+    "QnnContext_create",
+    "QnnContext_createFromBinary",
+    "QnnContext_free",
+    "QnnGraph_create",
+    "QnnGraph_execute",
+    "QnnGraph_executeAsync",
+    "QnnGraph_finalize",
+    "QnnTensor_createContextTensor",
+    "QnnTensor_createGraphTensor",
+    "QnnMem_register",
+    "QnnMem_deregister",
+    "QnnSystemContext_create",
+];
+
+/// Resolved QAIRT symbols with their `dlsym` addresses.
+///
+/// Addresses are opaque: the Rust side never calls them directly. The table
+/// decides whether [`QnnDynamicLoader::prepare_execute`] may build a plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QnnSymbolTable {
+    entries: Vec<(&'static str, usize)>,
+}
+
+impl QnnSymbolTable {
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Build from `(name, address)` pairs; zero addresses are dropped.
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (&'static str, usize)>) -> Self {
+        let mut entries: Vec<(&'static str, usize)> = pairs
+            .into_iter()
+            .filter(|(_, address)| *address != 0)
+            .collect();
+        entries.sort_unstable_by_key(|(name, _)| *name);
+        entries.dedup_by_key(|(name, _)| *name);
+        Self { entries }
+    }
+
+    pub fn address(&self, name: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| *entry == name)
+            .map(|(_, address)| *address)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.address(name).is_some()
+    }
+
+    pub fn resolved_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Required execute-path symbols that are absent.
+    pub fn missing(&self) -> Vec<&'static str> {
+        QNN_EXECUTION_SYMBOLS
+            .iter()
+            .copied()
+            .filter(|name| !self.contains(*name))
+            .collect()
+    }
+
+    pub fn is_execution_ready(&self) -> bool {
+        self.missing().is_empty()
+    }
+}
+
+/// Tensor element types QNN accepts for the fused graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QnnDataType {
+    Fp32,
+    Fp16,
+    UInt8,
+    Int8,
+}
+
+impl QnnDataType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "float32",
+            Self::Fp16 => "float16",
+            Self::UInt8 => "uint8",
+            Self::Int8 => "int8",
+        }
+    }
+
+    pub const fn element_bytes(self) -> u32 {
+        match self {
+            Self::Fp32 => 4,
+            Self::Fp16 => 2,
+            Self::UInt8 | Self::Int8 => 1,
+        }
+    }
+}
+
+/// One input or output tensor bound to a QNN graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QnnTensorSpec {
+    pub name: String,
+    pub dimensions: Vec<u32>,
+    pub data_type: QnnDataType,
+    pub is_output: bool,
+}
+
+impl QnnTensorSpec {
+    pub fn element_count(&self) -> u64 {
+        self.dimensions
+            .iter()
+            .fold(1u64, |total, dim| total.saturating_mul(u64::from(*dim)))
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        self.element_count()
+            .saturating_mul(u64::from(self.data_type.element_bytes()))
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.is_empty() {
+            return Err("QNN tensor name is empty");
+        }
+        if self.dimensions.is_empty() {
+            return Err("QNN tensor has no dimensions");
+        }
+        if self.dimensions.iter().any(|dim| *dim == 0) {
+            return Err("QNN tensor dimension is zero");
+        }
+        // The HTP buffer descriptor is 32-bit; refuse a tensor that cannot be
+        // addressed instead of truncating it at the native boundary.
+        if self.element_count() > (1u64 << 31) {
+            return Err("QNN tensor is larger than the addressable HTP buffer");
+        }
+        Ok(())
+    }
+}
+
+/// Everything `QnnGraph_execute` needs for one call, validated up front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QnnExecutePlan {
+    pub graph_name: String,
+    pub native_context: usize,
+    pub inputs: Vec<QnnTensorSpec>,
+    pub outputs: Vec<QnnTensorSpec>,
+}
+
+impl QnnExecutePlan {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.graph_name.is_empty() {
+            return Err("QNN execute plan has no graph name");
+        }
+        if self.native_context == 0 {
+            return Err("QNN execute plan has no native context");
+        }
+        if self.inputs.is_empty() {
+            return Err("QNN execute plan has no input tensors");
+        }
+        if self.outputs.is_empty() {
+            return Err("QNN execute plan has no output tensors");
+        }
+        for tensor in &self.inputs {
+            tensor.validate()?;
+            if tensor.is_output {
+                return Err("QNN execute plan marks an input tensor as output");
+            }
+        }
+        for tensor in &self.outputs {
+            tensor.validate()?;
+            if !tensor.is_output {
+                return Err("QNN execute plan marks an output tensor as input");
+            }
+        }
+        let mut names: Vec<&str> = Vec::with_capacity(self.inputs.len() + self.outputs.len());
+        for tensor in self.inputs.iter().chain(self.outputs.iter()) {
+            if names.contains(&tensor.name.as_str()) {
+                return Err("QNN execute plan binds a duplicate tensor name");
+            }
+            names.push(&tensor.name);
+        }
+        Ok(())
+    }
+
+    pub fn total_input_bytes(&self) -> u64 {
+        self.inputs.iter().map(QnnTensorSpec::byte_len).sum()
+    }
+
+    pub fn total_output_bytes(&self) -> u64 {
+        self.outputs.iter().map(QnnTensorSpec::byte_len).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ADPF native availability: AThermalStatus + APerformanceHintSession
+// ---------------------------------------------------------------------------
+
+/// Which ADPF facilities the platform actually exports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdpfNativeAvailability {
+    /// `AThermal_getThermalStatus` and friends resolved.
+    pub thermal_status: bool,
+    /// The full `APerformanceHint*` session surface resolved.
+    pub performance_hint: bool,
+    /// Caller-reported `Build.VERSION.SDK_INT`, 0 when unknown.
+    pub sdk_int: u32,
+}
+
+impl AdpfNativeAvailability {
+    pub const fn thermal_available(&self) -> bool {
+        self.thermal_status
+    }
+
+    pub const fn hint_available(&self) -> bool {
+        self.performance_hint
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.thermal_status && self.performance_hint
+    }
+
+    /// ADPF hint sessions exist from API 31 even if a vendor image hides a
+    /// symbol; this only checks the SDK level the caller reported.
+    pub const fn sdk_supports_hints(&self) -> bool {
+        self.sdk_int >= 31
+    }
+}
+
+/// Probe the ADPF surfaces. Always unavailable off-device.
+pub fn probe_adpf_native(sdk_int: u32) -> AdpfNativeAvailability {
+    #[cfg(target_os = "android")]
+    let (thermal_status, performance_hint) = (
+        crate::android_qnn_vulkan::sys::probe_thermal(),
+        crate::android_qnn_vulkan::sys::load_performance_hint(),
+    );
+    #[cfg(not(target_os = "android"))]
+    let (thermal_status, performance_hint) = (false, false);
+    AdpfNativeAvailability {
+        thermal_status,
+        performance_hint,
+        sdk_int,
+    }
+}
+
+/// `AThermal_getThermalStatus()` mapped onto the ADPF enum.
+pub fn thermal_status_from_native() -> Option<AdpfThermalStatus> {
+    #[cfg(target_os = "android")]
+    let status = crate::android_qnn_vulkan::sys::thermal_status()
+        .and_then(AdpfThermalStatus::from_i32);
+    #[cfg(not(target_os = "android"))]
+    let status: Option<AdpfThermalStatus> = None;
+    status
+}
+
+/// `AThermal_getThermalHeadroom(forecastSeconds)` in 0.0..=1.0.
+pub fn thermal_headroom_from_native(forecast_seconds: i32) -> Option<f32> {
+    #[cfg(target_os = "android")]
+    let headroom = crate::android_qnn_vulkan::sys::thermal_headroom(forecast_seconds);
+    #[cfg(not(target_os = "android"))]
+    let headroom: Option<f32> = {
+        let _ = forecast_seconds;
+        None
+    };
+    headroom
+}
+
+impl AdpfThermalStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Yellow => "yellow",
+            Self::Red => "red",
+            Self::Grey => "grey",
+            Self::Emergency => "emergency",
+            Self::Shutdown => "shutdown",
+            Self::Critical => "critical",
+            Self::Error => "error",
+        }
+    }
+
+    /// States that must stop new fused dispatches.
+    pub const fn is_emergency(self) -> bool {
+        matches!(self, Self::Emergency | Self::Shutdown | Self::Critical)
+    }
+
+    /// Ordering by severity, matching the `AThermalStatus` integer values.
+    pub const fn at_least(self, other: Self) -> bool {
+        (self as i32) >= (other as i32)
+    }
+}
+
+impl AdpfThermalBudget {
+    /// Pull the live `AThermalStatus` and headroom into the budget. Only the
+    /// signals the platform actually reported are applied; returns whether
+    /// both were available.
+    pub fn refresh_from_native(&mut self) -> bool {
+        let status = thermal_status_from_native();
+        let headroom = thermal_headroom_from_native(0);
+        if let Some(status) = status {
+            self.set_thermal_status(status);
+        }
+        if let Some(headroom) = headroom {
+            self.set_headroom(headroom);
+        }
+        status.is_some() && headroom.is_some()
+    }
+}
+
+impl PerformanceHintManager {
+    /// `APerformanceHintManager_getPreferredUpdateRateNanos()`. Read-only; no
+    /// session is created and nothing is claimed.
+    pub fn preferred_update_rate_ns(&self) -> Option<i64> {
+        #[cfg(target_os = "android")]
+        let rate = crate::android_qnn_vulkan::sys::preferred_update_rate_ns();
+        #[cfg(not(target_os = "android"))]
+        let rate: Option<i64> = None;
+        rate
+    }
+}
+
+/// A real `APerformanceHintSession` handle, only constructible on Android.
+///
+/// The declarative [`PerformanceHintManager`] above is the host-testable state
+/// machine; this adapter is the native session that carries the same target
+/// and actual work durations to the platform.
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+pub struct NativePerformanceHintSession {
+    api: sys::PerformanceHintApi,
+    session: usize,
+    target_work_ns: i64,
+}
+
+#[cfg(target_os = "android")]
+impl NativePerformanceHintSession {
+    /// Create a session for the given preview threads. `None` when the symbols
+    /// are absent, the target is out of range, or the platform returns null.
+    pub fn open(thread_ids: &[i32], target_work_ns: i64) -> Option<Self> {
+        if !(PerformanceHintManager::MIN_TARGET_NS..=PerformanceHintManager::MAX_TARGET_NS)
+            .contains(&target_work_ns)
+        {
+            return None;
+        }
+        let api = sys::PerformanceHintApi::load()?;
+        let session = api.create_session(thread_ids, target_work_ns);
+        (session != 0).then_some(Self {
+            api,
+            session,
+            target_work_ns,
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.session != 0
+    }
+
+    pub fn target_work_ns(&self) -> i64 {
+        self.target_work_ns
+    }
+
+    pub fn update_target(&mut self, target_work_ns: i64) -> bool {
+        if !(PerformanceHintManager::MIN_TARGET_NS..=PerformanceHintManager::MAX_TARGET_NS)
+            .contains(&target_work_ns)
+        {
+            return false;
+        }
+        if !self.api.update_target(self.session, target_work_ns) {
+            return false;
+        }
+        self.target_work_ns = target_work_ns;
+        true
+    }
+
+    pub fn report_actual(&mut self, work_ns: u64) -> bool {
+        if work_ns == 0 || work_ns > i64::MAX as u64 {
+            return false;
+        }
+        self.api.report_actual(self.session, work_ns as i64)
+    }
+
+    pub fn preferred_update_rate_ns(&self) -> Option<i64> {
+        self.api.preferred_update_rate_ns()
+    }
+
+    pub fn close(&mut self) {
+        if self.session != 0 {
+            self.api.close(self.session);
+            self.session = 0;
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl AdpfThermalBudget {
+    /// Fold one measured frame into the budget and report the same duration to
+    /// the live session. A rejected report is an error, not a silent no-op.
+    pub fn report_frame_native(
+        &mut self,
+        session: &mut NativePerformanceHintSession,
+        work_ns: u64,
+    ) -> Result<(), &'static str> {
+        self.on_frame(work_ns);
+        if work_ns == 0 {
+            return Err("ADPF hint report needs a positive work duration");
+        }
+        if !session.report_actual(work_ns) {
+            return Err("APerformanceHintSession_reportActualWorkDuration failed");
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Candidate registry enumerated by AutoTune
+// ---------------------------------------------------------------------------
+
+/// Parameters exposed for the QNN HTP fused-pixel graph.
+const QNN_PARAMS: &[ParamBound] = &[
+    ParamBound::EnumChoice {
+        name: "precision",
+        choices: &["fp16", "int8"],
+    },
+    ParamBound::DiscreteU32 {
+        name: "num_hvx_threads",
+        values: &[1, 2, 4, 8],
+    },
+    ParamBound::DiscreteU32 {
+        name: "vtcm_mb",
+        values: &[4, 8, 16],
+    },
+];
+
+/// Every Android candidate the AutoTune subsystem may enumerate.
+///
+/// Rows are limited to `Implemented`: selection and plan construction exist in
+/// this module, but no row claims device execution. The dynamic selector
+/// ([`select_vulkan_candidate`]) narrows these families to one candidate from
+/// reported features; the IDs here are the registry identity.
+pub fn candidates() -> &'static [CandidateSpec] {
+    const CANDIDATES: &[CandidateSpec] = &[
+        CandidateSpec {
+            id: "android-vulkan-adreno-subgroup64-fusion",
+            algorithm_id: "pixel_stage_fusion",
+            backend: Backend::Vulkan,
+            kernel_entry: "aurora_fused_rgba8",
+            precision: Precision::Fp16,
+            params: FUSION_PARAMS,
+            max_shared_mem_bytes: 32 * 1024,
+            max_threads_per_group: 64,
+            status: VerificationStatus::Implemented,
+        },
+        CandidateSpec {
+            id: "android-vulkan-mali-tile-fusion",
+            algorithm_id: "pixel_stage_fusion",
+            backend: Backend::Vulkan,
+            kernel_entry: "aurora_fused_rgba8",
+            precision: Precision::Fp32,
+            params: FUSION_PARAMS,
+            max_shared_mem_bytes: 16 * 1024,
+            max_threads_per_group: 128,
+            status: VerificationStatus::Implemented,
+        },
+        CandidateSpec {
+            id: "android-vulkan-immortalis-subgroup-fusion",
+            algorithm_id: "pixel_stage_fusion",
+            backend: Backend::Vulkan,
+            kernel_entry: "aurora_fused_rgba8",
+            precision: Precision::Fp16,
+            params: FUSION_PARAMS,
+            max_shared_mem_bytes: 32 * 1024,
+            max_threads_per_group: 128,
+            status: VerificationStatus::Implemented,
+        },
+        CandidateSpec {
+            id: "android-vulkan-xclipse-wave64-fusion",
+            algorithm_id: "pixel_stage_fusion",
+            backend: Backend::Vulkan,
+            kernel_entry: "aurora_fused_rgba8",
+            precision: Precision::Fp32,
+            params: FUSION_PARAMS,
+            max_shared_mem_bytes: 32 * 1024,
+            max_threads_per_group: 64,
+            status: VerificationStatus::Implemented,
+        },
+        CandidateSpec {
+            id: "android-vulkan-generic-fusion",
+            algorithm_id: "pixel_stage_fusion",
+            backend: Backend::Vulkan,
+            kernel_entry: "aurora_fused_rgba8",
+            precision: Precision::Fp32,
+            params: FUSION_PARAMS,
+            max_shared_mem_bytes: 16 * 1024,
+            max_threads_per_group: 32,
+            status: VerificationStatus::Implemented,
+        },
+        CandidateSpec {
+            id: "android-qnn-htp-fused-pixel",
+            algorithm_id: "pixel_stage_fusion",
+            backend: Backend::Npu,
+            kernel_entry: "pixel_stage_fusion_qnn",
+            precision: Precision::Fp16,
+            params: QNN_PARAMS,
+            max_shared_mem_bytes: 0,
+            max_threads_per_group: 1,
+            status: VerificationStatus::Implemented,
+        },
+    ];
+    CANDIDATES
+}
+
+/// Look a registry row up by ID.
+pub fn candidate_by_id(id: &str) -> Option<&'static CandidateSpec> {
+    candidates().iter().find(|spec| spec.id == id)
+}
+
+/// Registry rows for one backend.
+pub fn candidates_for_backend(
+    backend: Backend,
+) -> impl Iterator<Item = &'static CandidateSpec> {
+    candidates().iter().filter(move |spec| spec.backend == backend)
+}
+
+/// Clone the registry for consumers that store candidates by value.
+pub fn enumerate_autotune_candidates() -> Vec<CandidateSpec> {
+    candidates().to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -2953,5 +4766,617 @@ mod tests {
         );
         // One zero-duration report while active, one report after close.
         assert_eq!(manager.rejected_reports(), 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host tests for the execution contracts added on top of the selector
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod platform_contract_tests {
+    use super::*;
+
+    fn stronger_features(arch: AndroidGpuArchitecture) -> VulkanDeviceFeatures {
+        let mut features = VulkanDeviceFeatures::synthetic(arch);
+        features.supports_subgroup = true;
+        features.subgroup_size = arch.preferred_subgroup_hint();
+        features.max_workgroup_invocations = 256;
+        features
+    }
+
+    fn verified_receipt() -> VulkanDispatchReceipt {
+        VulkanDispatchReceipt {
+            device_name: "Adreno (TM) 740".to_string(),
+            shader_module_created: true,
+            pipeline_created: true,
+            dispatch_count: 1,
+            queue_submit_ok: 1,
+            fence_signaled: 1,
+            hw_buffer_acquires: 1,
+            hw_buffer_releases: 1,
+        }
+    }
+
+    fn buffer_descriptor() -> HardwareBufferDescriptor {
+        HardwareBufferDescriptor {
+            width: 1920,
+            height: 1080,
+            layers: 1,
+            format: HardwareBufferFormat::Rgba8Unorm,
+            stride_bytes: 1920 * 4,
+            sampled_image_usage: true,
+            color_attachment_usage: false,
+        }
+    }
+
+    fn strict_qnn_evidence() -> QnnPartitionEvidence {
+        QnnPartitionEvidence {
+            backend_name: "HTP".to_string(),
+            device_id: 1,
+            is_dsp_device: true,
+            ops_on_htp: 12,
+            ops_on_fallback: 0,
+            calibration: QnnCalibration::Int8Ready,
+        }
+    }
+
+    fn qnn_receipt() -> QnnInferenceReceipt {
+        QnnInferenceReceipt {
+            backend_name: "HTP".to_string(),
+            is_dsp_device: true,
+            successful_executes: 2,
+            shape_verified_executes: 2,
+            parity_verified_executes: 0,
+            ops_on_fallback: 0,
+        }
+    }
+
+    fn full_symbol_table() -> QnnSymbolTable {
+        let pairs: Vec<(&'static str, usize)> = QNN_EXECUTION_SYMBOLS
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (*name, index + 1))
+            .collect();
+        QnnSymbolTable::from_pairs(pairs)
+    }
+
+    #[test]
+    fn vulkan_symbols_and_receipts_gate_the_execution_state() {
+        let mut session = VulkanExecutionSession::new();
+        assert_eq!(session.state(), VulkanExecutionState::Unavailable);
+        assert!(!session.load());
+        assert_eq!(session.state(), VulkanExecutionState::Unavailable);
+        assert_eq!(
+            require_dispatch_evidence(&session, ExecutionMode::Strict),
+            Err("strict mode rejects Vulkan dispatch: no real device execution evidence")
+        );
+
+        // Synthetic loader state: symbols resolved, no device yet.
+        session.loaded = true;
+        session.bindings = VulkanDispatchBindings {
+            get_instance_proc_addr: 1,
+            ..VulkanDispatchBindings::default()
+        };
+        assert!(!session.bindings().is_dispatch_ready());
+        assert!(session
+            .bindings()
+            .missing_symbols()
+            .contains(&"vkCmdDispatch"));
+        assert_eq!(session.state(), VulkanExecutionState::Loaded);
+
+        // An incomplete handle set is refused, and a complete one is still not
+        // a dispatch.
+        assert_eq!(
+            session.attach_device(VulkanHandles::default()),
+            Err("Vulkan instance/device/queue handles are incomplete")
+        );
+        let handles = VulkanHandles {
+            instance: 1,
+            physical_device: 2,
+            device: 3,
+            queue: 4,
+            queue_family_index: 0,
+        };
+        session.attach_device(handles).unwrap();
+        assert!(handles.is_complete());
+        assert_eq!(session.state(), VulkanExecutionState::DeviceReady);
+        assert_eq!(
+            require_dispatch_evidence(&session, ExecutionMode::AutoFallback),
+            Err("Vulkan dispatch is not verified; fall back to the CPU reference")
+        );
+
+        // A receipt with no device identity is rejected and counted.
+        assert_eq!(
+            session.record_dispatch(VulkanDispatchReceipt::default()),
+            Err("Vulkan dispatch receipt has no device name")
+        );
+        assert_eq!(session.rejected_receipts(), 1);
+        assert_eq!(session.state(), VulkanExecutionState::DeviceReady);
+
+        session.record_dispatch(verified_receipt()).unwrap();
+        assert_eq!(session.state(), VulkanExecutionState::DispatchVerified);
+        assert!(session.dispatch_verified());
+        assert_eq!(
+            require_dispatch_evidence(&session, ExecutionMode::Strict),
+            Ok(())
+        );
+        assert_eq!(
+            require_vulkan_execution_evidence(session.receipt(), ExecutionMode::Strict),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn dispatch_receipt_requires_a_complete_cycle() {
+        assert_eq!(verified_receipt().verify(), Ok(()));
+
+        let cases: [(fn(&mut VulkanDispatchReceipt), &'static str); 6] = [
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.shader_module_created = false,
+                "Vulkan shader module was never created",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.pipeline_created = false,
+                "Vulkan compute pipeline was never created",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.dispatch_count = 0,
+                "vkCmdDispatch was never recorded",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.queue_submit_ok = 0,
+                "vkQueueSubmit never completed successfully",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.fence_signaled = 0,
+                "dispatch fence was never signaled",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.hw_buffer_releases = 0,
+                "AHardwareBuffer acquire/release counts differ",
+            ),
+        ];
+        for (mutate, expected) in cases {
+            let mut receipt = verified_receipt();
+            mutate(&mut receipt);
+            assert_eq!(receipt.verify(), Err(expected));
+            assert_eq!(
+                require_vulkan_execution_evidence(Some(&receipt), ExecutionMode::Strict),
+                Err("strict mode rejects Vulkan dispatch: no real device execution evidence")
+            );
+        }
+        assert_eq!(
+            require_vulkan_execution_evidence(None, ExecutionMode::AutoFallback),
+            Err("Vulkan dispatch is not verified; fall back to the CPU reference")
+        );
+        assert!(verified_receipt().is_buffer_lifetime_balanced());
+    }
+
+    #[test]
+    fn launch_geometry_applies_candidate_and_tile_parameters() {
+        let features = stronger_features(AndroidGpuArchitecture::Adreno);
+        let candidate = select_vulkan_candidate(&features).unwrap();
+        let program = select_vulkan_shader(&features, false).unwrap();
+        assert_eq!(program.local_size_x, 64);
+
+        let geometry =
+            VulkanLaunchGeometry::new(1920, 1080, &candidate, &program, 16, 1).unwrap();
+        assert_eq!(geometry.groups_x, 30); // ceil(1920 / 64)
+        assert_eq!(geometry.groups_y, 68); // ceil(1080 / 16)
+        assert_eq!(geometry.groups_z, 1);
+        assert_eq!(geometry.total_groups(), 30 * 68);
+        assert_eq!(geometry.tile_rows, 16);
+        assert!(geometry.workgroup_matches_shader());
+
+        // Four pixels per invocation halves the x grid.
+        let vectorized =
+            VulkanLaunchGeometry::new(1920, 1080, &candidate, &program, 16, 4).unwrap();
+        assert_eq!(vectorized.groups_x, 8); // ceil(1920 / 256)
+        assert_eq!(vectorized.pixels_per_invocation, 4);
+
+        // A 32-wide shader on a candidate that says 64 is reported, not hidden.
+        let mali = stronger_features(AndroidGpuArchitecture::Mali);
+        let mali_candidate = select_vulkan_candidate(&mali).unwrap();
+        let mali_program = select_vulkan_shader(&mali, false).unwrap();
+        let mali_geometry =
+            VulkanLaunchGeometry::new(1920, 1080, &mali_candidate, &mali_program, 32, 1).unwrap();
+        assert_eq!(mali_geometry.groups_x, 60); // ceil(1920 / 32)
+        assert!(mali_geometry.workgroup_matches_shader());
+
+        // A Mali part reporting a 64-wide subgroup makes the static table pick
+        // 64 while the compiled shader stays 32-wide: the geometry says so.
+        let mut wide = VulkanDeviceFeatures::synthetic(AndroidGpuArchitecture::Mali);
+        wide.subgroup_size = 64;
+        wide.max_workgroup_invocations = 128;
+        let wide_candidate = select_vulkan_candidate(&wide).unwrap();
+        let wide_program = select_vulkan_shader(&wide, false).unwrap();
+        assert_eq!(wide_candidate.workgroup_x, 64);
+        assert_eq!(wide_program.local_size_x, 32);
+        let mismatch =
+            VulkanLaunchGeometry::new(1920, 1080, &wide_candidate, &wide_program, 16, 1).unwrap();
+        assert_eq!(mismatch.groups_x, 60);
+        assert!(!mismatch.workgroup_matches_shader());
+
+        // Empty extents and zero tile rows never reach vkCmdDispatch.
+        assert_eq!(
+            VulkanLaunchGeometry::new(0, 1080, &candidate, &program, 16, 1),
+            Err("Vulkan dispatch extent is empty")
+        );
+        let tiny = VulkanLaunchGeometry::new(1, 1, &candidate, &program, 0, 0).unwrap();
+        assert_eq!(tiny.tile_rows, 1);
+        assert_eq!(tiny.pixels_per_invocation, 1);
+        assert_eq!(tiny.groups_x, 1);
+        assert_eq!(tiny.total_groups(), 1);
+    }
+
+    #[test]
+    fn soc_policies_only_shrink_the_feature_driven_candidate() {
+        let families = [
+            AndroidSocFamily::Snapdragon,
+            AndroidSocFamily::MediaTek,
+            AndroidSocFamily::Exynos,
+            AndroidSocFamily::Tensor,
+            AndroidSocFamily::Unknown,
+        ];
+        for family in families {
+            for arch in [
+                AndroidGpuArchitecture::Adreno,
+                AndroidGpuArchitecture::Mali,
+                AndroidGpuArchitecture::Immortalis,
+                AndroidGpuArchitecture::Xclipse,
+            ] {
+                let features = stronger_features(arch);
+                let base = select_vulkan_candidate(&features).unwrap();
+                let refined = select_vulkan_candidate_for_soc(&features, family).unwrap();
+                assert!(refined.workgroup_x <= base.workgroup_x);
+                assert!(refined.tile_rows <= base.tile_rows);
+                assert!(refined.tile_rows >= 4);
+                assert!(refined.params_valid());
+                assert_eq!(refined.spec.backend, Backend::Vulkan);
+                assert_eq!(refined.spec.max_threads_per_group, refined.workgroup_x);
+                assert_eq!(
+                    refined.spec.max_shared_mem_bytes,
+                    refined.tile_rows * 64 * 8
+                );
+                assert!(refined.reason.contains("soc:"));
+                assert!(refined.reason.contains(family.as_str()));
+
+                // The policy can never lift a weak report.
+                let mut weak = features.clone();
+                weak.max_workgroup_invocations = 32;
+                weak.max_shared_mem_bytes = 4 * 1024;
+                let weak_base = select_vulkan_candidate(&weak).unwrap();
+                let weak_refined = select_vulkan_candidate_for_soc(&weak, family).unwrap();
+                assert!(weak_refined.workgroup_x <= weak_base.workgroup_x);
+                assert!(weak_refined.tile_rows <= weak_base.tile_rows);
+                assert!(weak_refined.params_valid());
+            }
+        }
+
+        // Family labels still cannot bypass a feature gate.
+        let mut not_ready = stronger_features(AndroidGpuArchitecture::Mali);
+        not_ready.driver_ready = false;
+        assert_eq!(
+            select_vulkan_candidate_for_soc(&not_ready, AndroidSocFamily::MediaTek),
+            Err("vulkan driver not ready")
+        );
+    }
+
+    #[test]
+    fn hardware_buffer_lifetime_is_strictly_ordered() {
+        let features = stronger_features(AndroidGpuArchitecture::Mali);
+        let descriptor = buffer_descriptor();
+        assert_eq!(descriptor.validate(&features), Ok(()));
+        assert_eq!(descriptor.layer_bytes(), 1920 * 4 * 1080);
+        assert_eq!(descriptor.total_bytes(), descriptor.layer_bytes());
+
+        let mut sync = AndroidHardwareBufferSync::new(descriptor);
+        assert_eq!(sync.phase(), HardwareBufferPhase::Idle);
+        assert!(sync.acquire().is_err(), "acquire before attach");
+        sync.attach(0x1000, &features).unwrap();
+        assert_eq!(sync.generation(), 1);
+
+        sync.acquire().unwrap();
+        assert_eq!(sync.acquire(), Err("AHardwareBuffer is already acquired"));
+        assert_eq!(
+            sync.release(),
+            Err("AHardwareBuffer release requires a completed GPU use")
+        );
+        assert_eq!(
+            sync.begin_use(),
+            Err("AHardwareBuffer is not ready for GPU use")
+        );
+        sync.wait_fence().unwrap();
+        assert_eq!(sync.fence_waits(), 1);
+        sync.bind_imported_image(0x2000).unwrap();
+        assert_eq!(
+            sync.bind_imported_image(0x3000),
+            Err("AHardwareBuffer image is already imported for this generation")
+        );
+        sync.begin_use().unwrap();
+        assert_eq!(sync.end_use(), Ok(()));
+        assert_eq!(sync.end_use(), Err("AHardwareBuffer is not in use"));
+        sync.release().unwrap();
+        assert_eq!(sync.phase(), HardwareBufferPhase::Released);
+        assert!(sync.is_balanced());
+        assert!(sync.ready_for_next_frame());
+        assert_eq!(sync.acquires(), 1);
+        assert_eq!(sync.releases(), 1);
+        assert_eq!(sync.frame_uses(), 1);
+
+        // A descriptor the device cannot import is refused before attach.
+        let mut bad = descriptor;
+        bad.stride_bytes = 16;
+        let mut rejected = AndroidHardwareBufferSync::new(bad);
+        assert_eq!(
+            rejected.attach(0x4000, &features),
+            Err("AHardwareBuffer stride is smaller than the row extent")
+        );
+        let mut no_usage = descriptor;
+        no_usage.sampled_image_usage = false;
+        let mut rejected = AndroidHardwareBufferSync::new(no_usage);
+        assert_eq!(
+            rejected.attach(0x5000, &features),
+            Err("AHardwareBuffer declares no GPU usage")
+        );
+        // Re-attach while the GPU still holds the image is refused too.
+        let mut busy = AndroidHardwareBufferSync::new(descriptor);
+        busy.attach(0x6000, &features).unwrap();
+        busy.acquire().unwrap();
+        busy.wait_fence().unwrap();
+        busy.bind_imported_image(0x7000).unwrap();
+        busy.begin_use().unwrap();
+        assert_eq!(
+            busy.attach(0x8000, &features),
+            Err("AHardwareBuffer is still bound to an in-use frame")
+        );
+    }
+
+    #[test]
+    fn qnn_symbol_table_and_tensor_plan_are_validated_before_execute() {
+        let empty = QnnSymbolTable::empty();
+        assert_eq!(empty.missing().len(), QNN_EXECUTION_SYMBOLS.len());
+        assert!(!empty.is_execution_ready());
+        assert_eq!(empty.address("QnnGraph_execute"), None);
+
+        let table = full_symbol_table();
+        assert!(table.is_execution_ready());
+        assert_eq!(table.resolved_count(), QNN_EXECUTION_SYMBOLS.len());
+        assert_eq!(table.address("QnnBackend_create"), Some(1));
+        assert!(table.contains("QnnContext_createFromBinary"));
+        assert!(table.missing().is_empty());
+
+        // Zero addresses are dropped instead of shadowing a real symbol.
+        let partial = QnnSymbolTable::from_pairs([("QnnGraph_execute", 0usize)]);
+        assert_eq!(partial.resolved_count(), 0);
+
+        let input = QnnTensorSpec {
+            name: "input_rgba8".to_string(),
+            dimensions: vec![1, 1080, 1920, 4],
+            data_type: QnnDataType::UInt8,
+            is_output: false,
+        };
+        let output = QnnTensorSpec {
+            name: "output_rgba8".to_string(),
+            dimensions: vec![1, 1080, 1920, 4],
+            data_type: QnnDataType::UInt8,
+            is_output: true,
+        };
+        assert_eq!(input.validate(), Ok(()));
+        assert_eq!(input.element_count(), 1080 * 1920 * 4);
+        assert_eq!(input.byte_len(), 1080 * 1920 * 4);
+        assert_eq!(QnnDataType::Fp16.element_bytes(), 2);
+        assert_eq!(QnnDataType::Int8.as_str(), "int8");
+
+        let mut nameless = input.clone();
+        nameless.name.clear();
+        assert_eq!(nameless.validate(), Err("QNN tensor name is empty"));
+        let mut dimensionless = input.clone();
+        dimensionless.dimensions.clear();
+        assert_eq!(dimensionless.validate(), Err("QNN tensor has no dimensions"));
+        let mut zero_dim = input.clone();
+        zero_dim.dimensions = vec![1, 0, 4];
+        assert_eq!(zero_dim.validate(), Err("QNN tensor dimension is zero"));
+        let mut huge = input.clone();
+        huge.dimensions = vec![1 << 20, 1 << 20];
+        assert_eq!(
+            huge.validate(),
+            Err("QNN tensor is larger than the addressable HTP buffer")
+        );
+
+        let plan = QnnExecutePlan {
+            graph_name: "pixel_stage_fusion".to_string(),
+            native_context: 7,
+            inputs: vec![input.clone()],
+            outputs: vec![output.clone()],
+        };
+        assert_eq!(plan.validate(), Ok(()));
+        assert_eq!(plan.total_input_bytes(), input.byte_len());
+        assert_eq!(
+            QnnExecutePlan {
+                graph_name: String::new(),
+                ..plan.clone()
+            }
+            .validate(),
+            Err("QNN execute plan has no graph name")
+        );
+        assert_eq!(
+            QnnExecutePlan {
+                native_context: 0,
+                ..plan.clone()
+            }
+            .validate(),
+            Err("QNN execute plan has no native context")
+        );
+        assert_eq!(
+            QnnExecutePlan {
+                inputs: Vec::new(),
+                ..plan.clone()
+            }
+            .validate(),
+            Err("QNN execute plan has no input tensors")
+        );
+        assert_eq!(
+            QnnExecutePlan {
+                outputs: Vec::new(),
+                ..plan.clone()
+            }
+            .validate(),
+            Err("QNN execute plan has no output tensors")
+        );
+        let mut mislabelled = input.clone();
+        mislabelled.is_output = true;
+        assert_eq!(
+            QnnExecutePlan {
+                inputs: vec![mislabelled],
+                ..plan.clone()
+            }
+            .validate(),
+            Err("QNN execute plan marks an input tensor as output")
+        );
+        assert_eq!(
+            QnnExecutePlan {
+                outputs: vec![input.clone()],
+                ..plan.clone()
+            }
+            .validate(),
+            Err("QNN execute plan marks an output tensor as input")
+        );
+        assert_eq!(
+            QnnExecutePlan {
+                outputs: vec![QnnTensorSpec {
+                    name: input.name.clone(),
+                    ..output.clone()
+                }],
+                ..plan.clone()
+            }
+            .validate(),
+            Err("QNN execute plan binds a duplicate tensor name")
+        );
+
+        // Loader integration: symbols + cached context + plan, still no claim.
+        let key = QnnContextCacheKey::new([3u8; 32], 1024, Precision::Fp16, 1);
+        let mut loader = QnnDynamicLoader::new();
+        assert_eq!(
+            loader.prepare_execute(&key, "pixel_stage_fusion", &[input.clone()], &[output.clone()]),
+            Err("QAIRT HTP backend is not loaded")
+        );
+        loader.state.htp_loaded = true;
+        loader.state.symbols = table.clone();
+        assert!(loader.execution_ready());
+        assert_eq!(
+            loader.prepare_execute(&key, "pixel_stage_fusion", &[input.clone()], &[output.clone()]),
+            Err("no verified HTP context for this cache key")
+        );
+        loader
+            .insert_context(key.clone(), 55, strict_qnn_evidence(), ExecutionMode::Strict)
+            .unwrap();
+        let built = loader
+            .prepare_execute(&key, "pixel_stage_fusion", &[input], &[output])
+            .unwrap();
+        assert_eq!(built.native_context, 55);
+        assert!(loader.symbols().is_execution_ready());
+        assert!(!loader.npu_ready(&key));
+        assert_eq!(
+            loader.require_npu_ready(&key, ExecutionMode::Strict),
+            Err("strict mode rejects QNN HTP: no verified NPU inference receipt")
+        );
+        assert_eq!(
+            loader.require_npu_ready(&key, ExecutionMode::AutoFallback),
+            Err("QNN HTP context is not inference-verified; fall back to the CPU reference")
+        );
+        loader
+            .record_inference(&key, qnn_receipt(), ExecutionMode::Strict)
+            .unwrap();
+        assert!(loader.npu_ready(&key));
+        assert_eq!(loader.require_npu_ready(&key, ExecutionMode::Strict), Ok(()));
+
+        // An incomplete symbol table refuses execution even with a context.
+        loader.state.symbols = QnnSymbolTable::from_pairs([("QnnGraph_execute", 1usize)]);
+        assert!(!loader.execution_ready());
+        assert_eq!(
+            loader.prepare_execute(&key, "pixel_stage_fusion", &[], &[]),
+            Err("QAIRT HTP symbol table is incomplete")
+        );
+    }
+
+    #[test]
+    fn adpf_native_surface_reports_unavailable_off_device() {
+        let availability = probe_adpf_native(34);
+        assert!(!availability.thermal_available());
+        assert!(!availability.hint_available());
+        assert!(!availability.is_complete());
+        assert!(availability.sdk_supports_hints());
+        assert!(!probe_adpf_native(29).sdk_supports_hints());
+
+        assert_eq!(thermal_status_from_native(), None);
+        assert_eq!(thermal_headroom_from_native(0), None);
+
+        let manager = PerformanceHintManager::new();
+        assert_eq!(manager.preferred_update_rate_ns(), None);
+
+        let mut budget = AdpfThermalBudget::new(ResourceBudget::conservative_mobile(), 16_000_000);
+        let before = budget.budget().thermal_status;
+        assert!(!budget.refresh_from_native());
+        assert_eq!(budget.budget().thermal_status, before);
+
+        assert_eq!(AdpfThermalStatus::from_i32(0), Some(AdpfThermalStatus::Green));
+        assert_eq!(AdpfThermalStatus::Red.as_str(), "red");
+        assert!(AdpfThermalStatus::Emergency.is_emergency());
+        assert!(!AdpfThermalStatus::Yellow.is_emergency());
+        assert!(AdpfThermalStatus::Red.at_least(AdpfThermalStatus::Yellow));
+        assert!(!AdpfThermalStatus::Green.at_least(AdpfThermalStatus::Red));
+    }
+
+    #[test]
+    fn candidate_registry_is_uniformly_enumerable() {
+        let registry = candidates();
+        assert!(!registry.is_empty());
+        assert_eq!(enumerate_autotune_candidates().len(), registry.len());
+
+        // IDs are unique across the registry.
+        for (index, spec) in registry.iter().enumerate() {
+            for other in registry.iter().skip(index + 1) {
+                assert_ne!(spec.id, other.id);
+            }
+            assert!(matches!(spec.backend, Backend::Vulkan | Backend::Npu));
+            assert!(spec.status <= VerificationStatus::Implemented);
+            assert!(!spec.algorithm_id.is_empty());
+            assert!(!spec.kernel_entry.is_empty());
+            assert!(candidate_by_id(spec.id).is_some());
+        }
+
+        assert_eq!(
+            candidates_for_backend(Backend::Vulkan).count(),
+            5,
+            "one Vulkan row per (Adreno, Mali, Immortalis, Xclipse, generic)"
+        );
+        assert_eq!(candidates_for_backend(Backend::Npu).count(), 1);
+        assert!(candidate_by_id("android-vulkan-generic-fusion").is_some());
+        assert!(candidate_by_id("does-not-exist").is_none());
+
+        // Every Vulkan row exposes the two parameters the dispatch consumes,
+        // and the bounds accept the values the selector emits.
+        for spec in candidates_for_backend(Backend::Vulkan) {
+            let workgroup = spec
+                .params
+                .iter()
+                .find(|bound| bound.name() == "workgroup_x")
+                .expect("workgroup_x must be declared");
+            let tile = spec
+                .params
+                .iter()
+                .find(|bound| bound.name() == "tile_rows")
+                .expect("tile_rows must be declared");
+            assert!(FUSION_WORKGROUPS.iter().any(|value| workgroup.accepts_u32(*value)));
+            assert!(tile.accepts_u32(4) && tile.accepts_u32(64) && !tile.accepts_u32(6));
+        }
+        let qnn = candidate_by_id("android-qnn-htp-fused-pixel").unwrap();
+        assert_eq!(qnn.backend, Backend::Npu);
+        assert!(qnn
+            .params
+            .iter()
+            .any(|bound| bound.name() == "num_hvx_threads"));
     }
 }

@@ -46,7 +46,15 @@ pub const HLSL_SOURCE: &str = include_str!("../../native/hlsl/infer_core.hlsl");
 pub fn prewarm_common_pipelines() -> Result<(usize, usize), String> {
     let (device, _) = Dx12Device::open(&AdapterRequest::from_env()).map_err(|e| e.to_string())?;
     let (mut loaded, mut cached) = (0, 0);
-    for entry in ["cs_binary", "cs_unary", "cs_matmul", "cs_conv2d"] {
+    for entry in [
+        "cs_binary",
+        "cs_unary",
+        "cs_matmul",
+        "cs_conv2d",
+        "cs_resize_nchw",
+        "cs_conv_transpose2d",
+        "cs_layer_norm_group",
+    ] {
         let (_, created) = device.compile_cached(HLSL_SOURCE, entry).map_err(|e| e.to_string())?;
         if created { loaded += 1; } else { cached += 1; }
     }
@@ -64,16 +72,30 @@ const GEMM_TILE: u32 = 16;
 
 /// Operators this backend has an HLSL kernel (or a view-only mapping) for.
 ///
-/// `Shape`/`Size`/`Gather`/`ScatterND`/`Split`/`Resize`/`ConvInteger`/
-/// `MatMulInteger`/`DynamicQuantizeLinear`/`ConvTranspose`/`If`/
-/// `ConstantOfShape` are deliberately absent: they need exact 64-bit integer
-/// arithmetic or data-dependent control flow, and approximating them on a
-/// different device would be a silent correctness regression.
+/// `Shape`/`Size`/`Gather`/`ScatterND`/`Split`/`ConvInteger`/
+/// `MatMulInteger`/`DynamicQuantizeLinear`/`If`/`ConstantOfShape` are
+/// deliberately absent: they need exact 64-bit integer arithmetic or
+/// data-dependent control flow, and approximating them on a different device
+/// would be a silent correctness regression.
+///
+/// `Resize` and `ConvTranspose` are listed because their deterministic HLSL
+/// kernels exist, but they are only *planned* with static scales/sizes and
+/// static attributes: [`op_supported`] accepts them and [`plan_node`] refuses a
+/// graph whose parameters would have to be computed on the device. Cubic
+/// Resize and any Resize coordinate mode without a closed-form static mapping
+/// are refused instead of approximated.
 ///
 /// `Pad` and `Slice` are listed because their HLSL kernels exist, but they are
 /// only *planned* when the pads/starts/ends/steps tensors are static integers:
 /// [`op_supported`] accepts them and [`plan_node`] refuses a graph whose
 /// parameters would have to be computed on the device.
+///
+/// `GroupNormalization` is not listed because it is not a distinct IR op: the
+/// loader decomposes it into `Reshape` + `LayerNormalization` + `Reshape`. The
+/// affine tensors still have `C` channels while the last-axis kernel is invoked
+/// on `C/G` channels, so the planner emits `cs_layer_norm_group` with the
+/// original channel count and group count rather than reusing plain
+/// `cs_layer_norm` (see [`group_norm_geometry`]).
 pub const SUPPORTED_OPS: &[&str] = &[
     "Add",
     "Sub",
@@ -113,6 +135,8 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Pad",
     "Slice",
     "Conv",
+    "ConvTranspose",
+    "Resize",
     "MaxPool",
     "AveragePool",
     "GlobalAveragePool",
@@ -152,8 +176,10 @@ fn op_supported(op: &Op) -> bool {
         Op::Cast { to } => cast_mode(to).is_some(),
         Op::Conv(attrs) => attrs.kernel_shape.as_ref().is_none_or(|k| k.len() == 2)
             && attrs.strides.len()==2 && attrs.dilations.len()==2 && !attrs.strides.contains(&0) && !attrs.dilations.contains(&0),
+        Op::ConvTranspose(attrs) => conv_transpose_supported(attrs),
+        Op::Resize(attrs) => op_supported_resize(attrs),
         Op::MaxPool(attrs) | Op::AveragePool(attrs) => attrs.kernel_shape.len() == 2,
-        Op::ReduceMean(attrs) => reduce_mean_supported(attrs),
+        Op::ReduceMean(_) => true,
         Op::Softmax { .. }
         | Op::Add
         | Op::Sub
@@ -194,11 +220,32 @@ fn op_supported(op: &Op) -> bool {
     }
 }
 
-/// `ReduceMean` is planned for the whole tensor or for the last axis only; any
-/// other axis set (or a runtime-computed `axes` input) is refused in `plan_node`.
-fn reduce_mean_supported(attrs: &ReduceAttrs) -> bool {
-    let _ = attrs;
-    true
+/// Only Resize modes with a closed-form, static source-coordinate mapping are
+/// dispatched. Cubic interpolation and nearest modes whose rounding is not the
+/// ONNX `floor` are refused before any device is opened.
+fn op_supported_resize(attrs: &super::graph::ResizeAttrs) -> bool {
+    use super::graph::{CoordTransformMode as C, NearestMode as N, ResizeMode as R};
+    matches!(
+        (attrs.mode, attrs.coord_mode, attrs.nearest_mode),
+        (R::Linear, C::HalfPixel, _)
+            | (R::Linear, C::AlignCorners, _)
+            | (R::Nearest, C::Asymmetric, N::Floor)
+            | (R::Nearest, C::TfHalfPixelForNn, N::Floor)
+    )
+}
+
+/// `ConvTranspose` is a gather-based NCHW kernel: all parameters must be
+/// statically known, positive where a zero would be invalid, and the output
+/// padding must decompose exactly into whole strides/dilations.
+fn conv_transpose_supported(attrs: &super::graph::ConvTransposeAttrs) -> bool {
+    attrs.kernel_shape.as_ref().is_none_or(|k| k.len() == 2)
+        && attrs.strides.len() == 2
+        && attrs.pads.len() == 4
+        && attrs.dilations.len() == 2
+        && attrs.output_padding.len() == 2
+        && attrs.strides.iter().all(|&s| s > 0)
+        && attrs.dilations.iter().all(|&d| d > 0)
+        && attrs.group > 0
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,6 +1301,7 @@ fn plan_node(
                 p[20 + axis] = begins[axis] as u32;
             }
             p[26] = f32_bits(fill);
+            debug_assert_eq!(p.len(), PARAM_SLOTS);
             steps.push(Step {
                 entry: "cs_pad",
                 params: params_from(&p),
@@ -1373,6 +1421,7 @@ fn plan_node(
                 p[14 + axis] = start_full[axis] as u32;
                 p[20 + axis] = step_full[axis] as u32;
             }
+            debug_assert_eq!(p.len(), PARAM_SLOTS);
             steps.push(Step {
                 entry: "cs_slice",
                 params: params_from(&p),
@@ -1384,6 +1433,54 @@ fn plan_node(
             return Ok(steps);
         }
         _ => {}
+    }
+
+    // ---- spatial resize ----------------------------------------------------
+    if let Op::Resize(attrs) = &node.op {
+        let src = ctx.input(node, 0)?;
+        let in_shape = ctx.shape(src)?.to_vec();
+        if in_shape.len() != 4 || out_shape.len() != 4 {
+            return Err(format!("{label}: Resize is implemented for NCHW rank 4 only"));
+        }
+        if node.inputs.get(1).copied().flatten().is_some() {
+            return Err(format!("{label}: Resize `roi` input is not supported (no crop window)"));
+        }
+        if in_shape[..2] != out_shape[..2] {
+            return Err(format!(
+                "{label}: Resize may only change the spatial axes H and W ({in_shape:?} -> {out_shape:?})"
+            ));
+        }
+        if in_shape[0] == 0 || in_shape[1] == 0 || in_shape[2] == 0 || in_shape[3] == 0
+            || out_shape[0] == 0 || out_shape[1] == 0 || out_shape[2] == 0 || out_shape[3] == 0
+        {
+            return Err(format!("{label}: Resize has an empty axis"));
+        }
+        let mode = resize_mode(attrs, &label)?;
+        let (scale_h, scale_w) = resize_scales(ctx.graph, node, &in_shape, &out_shape, &label)?;
+        let out_buffer = ctx.place_output(
+            device, buffers, activation_bytes, out_id, out_shape.clone(), out_numel,
+        )?;
+        let p = params_from(&[
+            out_numel as u32,
+            out_shape[0] as u32,
+            out_shape[1] as u32,
+            out_shape[2] as u32,
+            out_shape[3] as u32,
+            in_shape[2] as u32,
+            in_shape[3] as u32,
+            mode,
+            f32_bits(scale_h),
+            f32_bits(scale_w),
+        ]);
+        steps.push(Step {
+            entry: "cs_resize_nchw",
+            params: p,
+            srvs: vec![(0, ctx.placement(src)?.buffer)],
+            uavs: vec![(0, out_buffer)],
+            groups: (ceil_div(out_numel, GROUP as usize), 1, 1),
+            label: label.clone(),
+        });
+        return Ok(steps);
     }
 
     // ---- convolution -------------------------------------------------------
@@ -1442,6 +1539,57 @@ fn plan_node(
         steps.push(Step {
             entry: "cs_conv2d",
             params: params_from(&p),
+            srvs,
+            uavs: vec![(0, out_buffer)],
+            groups: (ceil_div(out_numel, GROUP as usize), 1, 1),
+            label: label.clone(),
+        });
+        return Ok(steps);
+    }
+
+    // ---- convolution transpose ---------------------------------------------
+    if let Op::ConvTranspose(attrs) = &node.op {
+        let x = ctx.input(node, 0)?;
+        let w = ctx.input(node, 1)?;
+        let x_shape = ctx.shape(x)?.to_vec();
+        let w_shape = ctx.shape(w)?.to_vec();
+        if x_shape.len() != 4 || w_shape.len() != 4 || out_shape.len() != 4 {
+            return Err(format!("{label}: ConvTranspose is implemented for NCHW rank 4 only"));
+        }
+        let groups = conv_transpose_plan(attrs, &x_shape, &w_shape, &out_shape, &label)?;
+        let bias = node.inputs.get(2).copied().flatten();
+        let out_buffer = ctx.place_output(
+            device, buffers, activation_bytes, out_id, out_shape.clone(), out_numel,
+        )?;
+        let kh = attrs.kernel_shape.as_ref().map(|k| k[0]).unwrap_or(w_shape[2]);
+        let kw = attrs.kernel_shape.as_ref().map(|k| k[1]).unwrap_or(w_shape[3]);
+        let cout = w_shape[1] * groups;
+        let p = params_from(&[
+            out_numel as u32,
+            x_shape[1] as u32,
+            x_shape[2] as u32,
+            x_shape[3] as u32,
+            cout as u32,
+            out_shape[2] as u32,
+            out_shape[3] as u32,
+            kh as u32,
+            kw as u32,
+            attrs.strides[0] as u32,
+            attrs.strides[1] as u32,
+            attrs.dilations[0] as u32,
+            attrs.dilations[1] as u32,
+            attrs.pads[0] as u32,
+            attrs.pads[1] as u32,
+            groups as u32,
+            u32::from(bias.is_some()),
+        ]);
+        let mut srvs = vec![(0u32, ctx.placement(x)?.buffer), (1u32, ctx.placement(w)?.buffer)];
+        if let Some(bias_id) = bias {
+            srvs.push((2, ctx.placement(bias_id)?.buffer));
+        }
+        steps.push(Step {
+            entry: "cs_conv_transpose2d",
+            params: p,
             srvs,
             uavs: vec![(0, out_buffer)],
             groups: (ceil_div(out_numel, GROUP as usize), 1, 1),
@@ -1538,7 +1686,7 @@ fn plan_node(
 
     if let Op::LayerNormalization(attrs) = &node.op {
         let x = ctx.input(node, 0)?;
-        let in_shape = ctx.shape(x)?;
+        let in_shape = ctx.shape(x)?.to_vec();
         let rank = in_shape.len();
         let axis = normalize_axis(attrs.axis, rank)?;
         if axis + 1 != rank {
@@ -1552,20 +1700,57 @@ fn plan_node(
         let bias = node.inputs.get(2).copied().flatten();
         let out_buffer = ctx.place_output(device, buffers, activation_bytes, out_id, out_shape.clone(), out_numel)?;
         let affine = scale.is_some() && bias.is_some();
-        let p = params_from(&[
-            rows as u32,
-            len as u32,
-            f32_bits(attrs.epsilon),
-            u32::from(affine),
-            len as u32,
-        ]);
         let mut srvs = vec![(0u32, ctx.placement(x)?.buffer)];
         if affine {
             srvs.push((1, ctx.placement(scale.unwrap())?.buffer));
             srvs.push((2, ctx.placement(bias.unwrap())?.buffer));
         }
+        // GroupNormalization is lowered by the loader to Reshape [N,G,C/G,H,W]
+        // -> [N*G, C/G*H*W] -> LayerNormalization. Detect that lowering by the
+        // affine tensor rank: a plain LayerNorm carries C/G values in a 1-D
+        // tensor, while GroupNorm keeps the original C-channel scale/bias.
+        let group_norm = if affine {
+            let scale_shape = ctx.shape(scale.unwrap())?.to_vec();
+            group_norm_geometry(ctx.graph, x, &in_shape, &scale_shape)
+        } else {
+            None
+        };
+        let (entry, p) = if let Some((channels, groups, spatial)) = group_norm {
+            if len != (channels / groups) * spatial {
+                return Err(format!(
+                    "{label}: GroupNormalization lowering has row length {len}, {channels} channels and {groups} groups"
+                ));
+            }
+            (
+                "cs_layer_norm_group",
+                params_from(&[
+                    rows as u32,
+                    len as u32,
+                    f32_bits(attrs.epsilon),
+                    u32::from(affine),
+                    channels as u32,
+                    spatial as u32,
+                    groups as u32,
+                    (channels / groups) as u32,
+                    0,
+                ]),
+            )
+        } else {
+            (
+                "cs_layer_norm",
+                params_from(&[
+                    rows as u32,
+                    len as u32,
+                    f32_bits(attrs.epsilon),
+                    u32::from(affine),
+                    len as u32,
+                    0,
+                    0,
+                ]),
+            )
+        };
         steps.push(Step {
-            entry: "cs_layer_norm",
+            entry,
             params: p,
             srvs,
             uavs: vec![(0, out_buffer)],
@@ -1766,6 +1951,215 @@ fn clamp_slice_index(index: i64, dim: i64, positive_step: bool) -> i64 {
     } else {
         value.clamp(-1, dim - 1)
     }
+}
+
+/// Recovers the original `(channels, groups, spatial)` geometry of a
+/// GroupNormalization that was lowered to `Reshape [N,C,H,W] ->
+/// [N*G, C/G*H*W] -> LayerNormalization(axis=-1)`.
+///
+/// The affine tensor stays `[C]` in that lowering, whereas a plain
+/// LayerNormalization carries `[len]`. The producer `Reshape` gives the exact
+/// 4-D source shape, so no name heuristic is used: a graph is only treated as
+/// GroupNorm when all five static dimensions reconcile.
+fn group_norm_geometry(
+    graph: &IrGraph,
+    x: TensorId,
+    in_shape: &[usize],
+    scale_shape: &[usize],
+) -> Option<(usize, usize, usize)> {
+    if in_shape.len() != 2 || scale_shape.len() != 1 {
+        return None;
+    }
+    let channels = scale_shape[0];
+    let len = in_shape[1];
+    let rows = in_shape[0];
+    if channels == 0 || rows == 0 || len == 0 {
+        return None;
+    }
+    let producer = graph
+        .nodes
+        .iter()
+        .find(|n| n.outputs.iter().flatten().any(|&o| o == x))?;
+    if !matches!(producer.op, Op::Reshape { .. }) {
+        return None;
+    }
+    let source = producer.inputs.first().copied().flatten()?;
+    let src = graph.tensors[source.0].static_shape()?;
+    if src.len() != 4 {
+        return None;
+    }
+    let (batch, source_channels, height, width) = (src[0], src[1], src[2], src[3]);
+    if batch == 0 || source_channels != channels || height == 0 || width == 0 {
+        return None;
+    }
+    if rows % batch != 0 {
+        return None;
+    }
+    let groups = rows / batch;
+    if groups == 0 || channels % groups != 0 {
+        return None;
+    }
+    let spatial = height * width;
+    if len != (channels / groups) * spatial {
+        return None;
+    }
+    Some((channels, groups, spatial))
+}
+
+/// Maps the audited Resize attribute combinations to the HLSL kernel mode.
+fn resize_mode(attrs: &super::graph::ResizeAttrs, label: &str) -> Result<u32, String> {
+    use super::graph::{CoordTransformMode as C, NearestMode as N, ResizeMode as R};
+    match (attrs.mode, attrs.coord_mode, attrs.nearest_mode) {
+        (R::Linear, C::HalfPixel, _) => Ok(0),
+        (R::Nearest, C::Asymmetric, N::Floor) => Ok(1),
+        (R::Nearest, C::TfHalfPixelForNn, N::Floor) => Ok(2),
+        (R::Linear, C::AlignCorners, _) => Ok(3),
+        _ => Err(format!(
+            "{label}: Resize attributes {attrs:?} have no static DX12 path"
+        )),
+    }
+}
+
+/// Resolves Resize scales from static `sizes` (Int64) or `scales` (f32) inputs.
+/// Dynamic parameters are refused; the exact f32 values are put in the CBV so
+/// the host and HLSL calculate the same source coordinates.
+fn resize_scales(
+    graph: &IrGraph,
+    node: &super::graph::IrNode,
+    in_shape: &[usize],
+    out_shape: &[usize],
+    label: &str,
+) -> Result<(f32, f32), String> {
+    let sizes_id = node.inputs.get(3).copied().flatten();
+    let scales_id = node.inputs.get(2).copied().flatten();
+    let validate_sizes = |id: TensorId| -> Result<Vec<i64>, String> {
+        let sizes = graph_static_i64_values(graph, id)
+            .map_err(|e| format!("{label}: Resize sizes must be static ({e})"))?;
+        if sizes.len() != 4 || sizes[2] <= 0 || sizes[3] <= 0 {
+            return Err(format!("{label}: Resize sizes must have 4 positive entries"));
+        }
+        if sizes[0] as usize != in_shape[0] || sizes[1] as usize != in_shape[1] {
+            return Err(format!("{label}: Resize may only change the spatial axes H and W"));
+        }
+        if sizes[2] as usize != out_shape[2] || sizes[3] as usize != out_shape[3] {
+            return Err(format!("{label}: Resize sizes disagree with the planned output shape"));
+        }
+        Ok(sizes)
+    };
+    // ONNX says `sizes` takes precedence; both must still be static.
+    if let (Some(id), Some(scales)) = (sizes_id, scales_id) {
+        let sizes = validate_sizes(id)?;
+        let declared = static_values_of(graph, scales, label)
+            .map_err(|e| format!("{label}: Resize scales must be static ({e})"))?;
+        if declared.len() == 4
+            && ((in_shape[2] as f32 * declared[2]).floor() as i64 != sizes[2]
+                || (in_shape[3] as f32 * declared[3]).floor() as i64 != sizes[3])
+        {
+            return Err(format!("{label}: Resize scales and sizes disagree"));
+        }
+    }
+    if let Some(id) = sizes_id {
+        let sizes = validate_sizes(id)?;
+        // The kernel divides by the scale, so this is output/input (ONNX's
+        // `scales` convention), not input/output.
+        let sh = sizes[2] as f32 / in_shape[2] as f32;
+        let sw = sizes[3] as f32 / in_shape[3] as f32;
+        if !sh.is_finite() || !sw.is_finite() || sh <= 0.0 || sw <= 0.0 {
+            return Err(format!("{label}: Resize sizes give invalid spatial scales"));
+        }
+        return Ok((sh, sw));
+    }
+    if let Some(id) = scales_id {
+        let values = static_values_of(graph, id, label)
+            .map_err(|e| format!("{label}: Resize scales must be static ({e})"))?;
+        if values.len() != 4 {
+            return Err(format!("{label}: Resize scales has {} entries, expected 4", values.len()));
+        }
+        let sh = values[2];
+        let sw = values[3];
+        if !(sh > 0.0 && sh.is_finite() && sw > 0.0 && sw.is_finite())
+            || values[0] != 1.0 || values[1] != 1.0
+        {
+            return Err(format!("{label}: Resize scales must be 1,1 and finite positive H,W"));
+        }
+        if (in_shape[2] as f32 * sh).floor() as usize != out_shape[2]
+            || (in_shape[3] as f32 * sw).floor() as usize != out_shape[3]
+        {
+            return Err(format!("{label}: Resize scales disagree with the planned output shape"));
+        }
+        return Ok((sh, sw));
+    }
+    Err(format!("{label}: Resize needs static `sizes` or `scales`; no dynamic parameters"))
+}
+
+/// Reads a static f32 parameter tensor (initializer or Constant node) used by
+/// Resize scales; unlike integer parameters these live in 32-bit slots anyway.
+fn static_values_of(graph: &IrGraph, tid: TensorId, label: &str) -> Result<Vec<f32>, String> {
+    if let Some(proto) = graph.weights.get(&tid) {
+        return proto.to_f32_vec().map_err(|e| format!("{label}: static value decode error {e}"));
+    }
+    for node in &graph.nodes {
+        if let Op::Constant { value } = &node.op {
+            if node.outputs.first().copied().flatten() == Some(tid) {
+                return value.to_f32_vec().map_err(|e| format!("{label}: static value decode error {e}"));
+            }
+        }
+    }
+    Err(format!("{label}: `{}` is computed at run time", graph.tensors[tid.0].name))
+}
+
+/// Validates static ConvTranspose geometry and returns the group count. The
+/// host and HLSL share exactly these integer parameters, so no 64-bit index
+/// ever has to squeeze through a 32-bit tensor slot.
+fn conv_transpose_plan(
+    attrs: &super::graph::ConvTransposeAttrs,
+    x_shape: &[usize],
+    w_shape: &[usize],
+    out_shape: &[usize],
+    label: &str,
+) -> Result<usize, String> {
+    let groups = attrs.group;
+    let cin = x_shape[1];
+    let cout = w_shape[1] * groups;
+    if x_shape[0] == 0 || x_shape[2] == 0 || x_shape[3] == 0 {
+        return Err(format!("{label}: ConvTranspose has an empty input axis"));
+    }
+    if cin == 0 || cout == 0 || cin % groups != 0 || cout % groups != 0 {
+        return Err(format!("{label}: group {groups} does not divide Cin={cin} / Cout={cout}"));
+    }
+    if w_shape[0] != cin || w_shape[1] != cout / groups {
+        return Err(format!(
+            "{label}: ConvTranspose weight shape {w_shape:?} disagrees with Cin={cin} Cout={cout} groups={groups}"
+        ));
+    }
+    let kh = attrs.kernel_shape.as_ref().map(|k| k[0]).unwrap_or(w_shape[2]);
+    let kw = attrs.kernel_shape.as_ref().map(|k| k[1]).unwrap_or(w_shape[3]);
+    if kh == 0 || kw == 0 || kh != w_shape[2] || kw != w_shape[3] {
+        return Err(format!("{label}: ConvTranspose kernel shape disagrees with the weight tensor"));
+    }
+    let (sh, sw) = (attrs.strides[0], attrs.strides[1]);
+    let (dh, dw) = (attrs.dilations[0], attrs.dilations[1]);
+    let (oph, opw) = (attrs.output_padding[0], attrs.output_padding[1]);
+    // ONNX requires output_padding < max(stride, dilation); a larger value
+    // would create output cells that could wrap back onto a real input tap.
+    if oph >= sh.max(dh) || opw >= sw.max(dw) {
+        return Err(format!(
+            "{label}: ConvTranspose output_padding {oph},{opw} must be smaller than max(stride, dilation) ({sh}/{dh}, {sw}/{dw})"
+        ));
+    }
+    let raw_h = sh * (x_shape[2] - 1) + oph + dh * (kh - 1) + 1;
+    let raw_w = sw * (x_shape[3] - 1) + opw + dw * (kw - 1) + 1;
+    let oh = raw_h.saturating_sub(attrs.pads[0] + attrs.pads[2]);
+    let ow = raw_w.saturating_sub(attrs.pads[1] + attrs.pads[3]);
+    if oh == 0 || ow == 0 || out_shape[0] != x_shape[0] || out_shape[1] != cout
+        || oh != out_shape[2] || ow != out_shape[3]
+    {
+        return Err(format!(
+            "{label}: ConvTranspose geometry predicts [{} {} {} {}] but output is {:?}",
+            x_shape[0], cout, oh, ow, out_shape
+        ));
+    }
+    Ok(groups)
 }
 
 /// Folds `y = (x - mean) / sqrt(var + eps) * scale + bias` into a per-channel
@@ -1987,6 +2381,7 @@ mod tests {
         a
     }
 
+    /// `AttributeProto` carrying an ONNX FLOAT value (wire type 5, field 2).
     /// `AttributeProto` carrying a tensor, as `Constant` uses for its `value`.
     fn attr_tensor(name: &str, tensor: &[u8]) -> Vec<u8> {
         let mut a = Vec::new();
@@ -2972,8 +3367,9 @@ mod tests {
     /// The published support table must not list operators that have no kernel.
     #[test]
     fn supported_operator_table_is_honest() {
-        assert!(SUPPORTED_OPS.len() >= 45, "table lists {}", SUPPORTED_OPS.len());
+        assert!(SUPPORTED_OPS.len() >= 47, "table lists {}", SUPPORTED_OPS.len());
         assert!(SUPPORTED_OPS.contains(&"Pad") && SUPPORTED_OPS.contains(&"Slice"));
+        assert!(SUPPORTED_OPS.contains(&"Resize") && SUPPORTED_OPS.contains(&"ConvTranspose"));
         assert!(op_supported(&Op::Pad { mode: "constant".into() }));
         assert!(!op_supported(&Op::Pad { mode: "reflect".into() }));
         assert!(op_supported(&Op::Slice));
@@ -2984,10 +3380,9 @@ mod tests {
             assert!(!op_supported(&Op::Cast { to }));
         }
         for missing in [
-            "ConvTranspose",
+            "GroupNormalization",
             "ConvInteger",
             "MatMulInteger",
-            "Resize",
             "Gather",
             "ScatterND",
             "Split",
@@ -3003,6 +3398,317 @@ mod tests {
                 "{missing} has no DX12 kernel and must not be listed as supported"
             );
         }
+    }
+
+    /// `Resize` and `ConvTranspose` plan nodes reach the GPU; no CPU fallback.
+    #[test]
+    #[ignore = "needs a Windows host with an AMD or Intel D3D12 adapter"]
+    fn resize_and_conv_transpose_dispatch_on_gpu() {
+        // NCHW, sizes input, half-pixel bilinear. Any CPU reference lives in
+        // `resize_bilinear_and_nearest_match_cpu_reference`; this only asserts
+        // the graph was planned as real GPU dispatches.
+        let resize = Model::new()
+            .input("x", &[1, 1, 2, 2])
+            .init_i64("sizes", &[4], &[1, 1, 4, 4])
+            .node("Resize", "r", &["", "", "", "sizes"], &["y"], &[attr_string("mode", "linear")])
+            .output("y", &[1, 1, 4, 4])
+            .encode();
+        let s = NativeDx12Session::open(&resize, &ShapeOverrides::default(), &amd_request()).expect("open Resize");
+        assert!(s.kernel_entries().contains(&"cs_resize_nchw"));
+        assert_eq!(s.kind(), BackendKind::Dx12);
+
+        let ct = Model::new()
+            .input("x", &[1, 1, 2, 2])
+            .init("w", &[1, 1, 2, 2], &[1.0, 2.0, 3.0, 4.0])
+            .node(
+                "ConvTranspose",
+                "ct",
+                &["x", "w"],
+                &["y"],
+                &[attr_ints("strides", &[2, 2])],
+            )
+            .output("y", &[1, 1, 4, 4])
+            .encode();
+        let s = NativeDx12Session::open(&ct, &ShapeOverrides::default(), &amd_request()).expect("open ConvTranspose");
+        assert!(s.kernel_entries().contains(&"cs_conv_transpose2d"));
+        assert_eq!(s.kind(), BackendKind::Dx12);
+    }
+
+    /// Static CPU-side plan check: Resize rejects cubic and unsupported nearest
+    /// modes, and ConvTranspose validates geometry/group/output padding.
+    #[test]
+    fn static_plans_reject_unsupported_variants() {
+        use crate::native_infer::graph::{ConvTransposeAttrs, CoordTransformMode, NearestMode, ResizeMode};
+        let cubic = crate::native_infer::graph::ResizeAttrs {
+            mode: ResizeMode::Cubic,
+            coord_mode: CoordTransformMode::HalfPixel,
+            nearest_mode: NearestMode::Floor,
+            cubic_coeff_a: -0.75,
+        };
+        assert!(!op_supported_resize(&cubic));
+        let bad_nearest = crate::native_infer::graph::ResizeAttrs {
+            mode: ResizeMode::Nearest,
+            coord_mode: CoordTransformMode::Asymmetric,
+            nearest_mode: NearestMode::Ceil,
+            ..cubic
+        };
+        assert!(!op_supported_resize(&bad_nearest));
+
+        let mut bad = ConvTransposeAttrs {
+            kernel_shape: Some(vec![2, 2]),
+            strides: vec![2, 2],
+            pads: vec![0, 0, 0, 0],
+            dilations: vec![1, 1],
+            group: 1,
+            output_padding: vec![2, 0],
+        };
+        assert!(conv_transpose_plan(&bad, &[1, 1, 2, 2], &[1, 2, 2, 2], &[1, 2, 5, 4], "test").is_err());
+        let mut zero_stride = bad.clone();
+        zero_stride.strides = vec![0, 2];
+        assert!(!conv_transpose_supported(&zero_stride));
+        bad.output_padding = vec![0, 0];
+        bad.group = 2;
+        assert!(conv_transpose_plan(&bad, &[1, 2, 2, 2], &[2, 2, 2, 2], &[1, 4, 4, 4], "test").is_ok());
+    }
+
+    /// HLSL source contract: every new kernel is present and stays within the
+    /// root-signature's 32 parameter DWORDs; ConvTranspose is gather-based, so
+    /// no atomic accumulation is hidden in the shader.
+    #[test]
+    fn hlsl_new_kernel_contract() {
+        for entry in [
+            "void cs_resize_nchw(",
+            "void cs_layer_norm_group(",
+            "void cs_conv_transpose2d(",
+        ] {
+            assert!(HLSL_SOURCE.contains(entry), "missing HLSL entry: {entry}");
+        }
+        assert!(!HLSL_SOURCE.contains("InterlockedAdd"), "ConvTranspose must not use atomics");
+        for entry in ["cs_resize_nchw", "cs_layer_norm_group", "cs_conv_transpose2d"] {
+            let start = HLSL_SOURCE.find(&format!("void {entry}(")).expect("entry");
+            let body = &HLSL_SOURCE[start..];
+            let end = body.find("\n}").expect("function end");
+            let body = &body[..end];
+            assert!(
+                !body.contains("P(31") && !body.contains("P(32") && !body.contains("P(33"),
+                "{entry} must not consume the split-dispatch cursor slot"
+            );
+            #[allow(clippy::needless_range_loop)]
+            for slot in 32..64 {
+                assert!(
+                    !body.contains(&format!("P({slot}")),
+                    "kernel {entry} uses a parameter slot outside the 32-slot CBV"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resize_and_conv_transpose_plans_are_static_and_deterministic() {
+        use crate::native_infer::graph::{ConvTransposeAttrs, CoordTransformMode, NearestMode, ResizeMode};
+        let half_pixel = crate::native_infer::graph::ResizeAttrs {
+            mode: ResizeMode::Linear,
+            coord_mode: CoordTransformMode::HalfPixel,
+            nearest_mode: NearestMode::RoundPreferFloor,
+            cubic_coeff_a: -0.75,
+        };
+        assert_eq!(resize_mode(&half_pixel, "test"), Ok(0));
+        let align = crate::native_infer::graph::ResizeAttrs {
+            coord_mode: CoordTransformMode::AlignCorners,
+            ..half_pixel.clone()
+        };
+        assert_eq!(resize_mode(&align, "test"), Ok(3));
+        let pytorch = crate::native_infer::graph::ResizeAttrs {
+            coord_mode: CoordTransformMode::PytorchHalfPixel,
+            ..half_pixel.clone()
+        };
+        assert!(!op_supported_resize(&pytorch));
+        let nearest = crate::native_infer::graph::ResizeAttrs {
+            mode: ResizeMode::Nearest,
+            coord_mode: CoordTransformMode::Asymmetric,
+            nearest_mode: NearestMode::Floor,
+            ..half_pixel.clone()
+        };
+        assert_eq!(resize_mode(&nearest, "test"), Ok(1));
+        let cubic = crate::native_infer::graph::ResizeAttrs { mode: ResizeMode::Cubic, ..half_pixel.clone() };
+        assert!(resize_mode(&cubic, "test").is_err());
+        let tf = crate::native_infer::graph::ResizeAttrs {
+            coord_mode: CoordTransformMode::TfHalfPixelForNn,
+            ..nearest.clone()
+        };
+        assert_eq!(resize_mode(&tf, "test"), Ok(2));
+        let bad_nearest = crate::native_infer::graph::ResizeAttrs { nearest_mode: NearestMode::Ceil, ..nearest };
+        assert!(!op_supported_resize(&bad_nearest));
+        assert!(op_supported_resize(&half_pixel));
+
+        let attrs = ConvTransposeAttrs {
+            kernel_shape: Some(vec![2, 2]),
+            strides: vec![2, 2],
+            pads: vec![0, 0, 0, 0],
+            dilations: vec![1, 1],
+            group: 1,
+            output_padding: vec![0, 0],
+        };
+        assert_eq!(
+            conv_transpose_plan(&attrs, &[1, 1, 2, 2], &[1, 2, 2, 2], &[1, 2, 4, 4], "test"),
+            Ok(1)
+        );
+        let mut ok_pad = attrs.clone();
+        ok_pad.output_padding = vec![1, 0]; // < stride 2: valid, gather leaves the cell zero
+        assert_eq!(
+            conv_transpose_plan(&ok_pad, &[1, 1, 2, 2], &[1, 2, 2, 2], &[1, 2, 5, 4], "test"),
+            Ok(1)
+        );
+        let mut bad = attrs.clone();
+        bad.output_padding = vec![2, 0]; // >= stride 2: must be refused
+        assert!(conv_transpose_plan(&bad, &[1, 1, 2, 2], &[1, 2, 2, 2], &[1, 2, 5, 4], "test").is_err());
+        let mut zero_stride = attrs.clone();
+        zero_stride.strides = vec![0, 2];
+        assert!(!conv_transpose_supported(&zero_stride));
+        let mut grouped = attrs;
+        grouped.group = 2;
+        assert_eq!(
+            conv_transpose_plan(&grouped, &[1, 2, 2, 2], &[2, 2, 2, 2], &[1, 4, 4, 4], "test"),
+            Ok(2)
+        );
+    }
+
+    /// Static Resize scales/sizes and the HLSL kernel dispatch, compared to a
+    /// CPU bilinear reference. Skipped when no AMD/Intel adapter is present.
+    #[test]
+    #[ignore = "needs a Windows host with an AMD or Intel D3D12 adapter"]
+    fn resize_bilinear_and_nearest_match_cpu_reference() {
+        let request = amd_request();
+        let (in_h, in_w, out_h, out_w) = (3usize, 3usize, 5usize, 4usize);
+        let src = seeded(in_h * in_w, 0x71, 2.0);
+        let scales = [1.0, 1.0, out_h as f32 / in_h as f32, out_w as f32 / in_w as f32];
+        let model = Model::new()
+            .input("x", &[1, 1, in_h as i64, in_w as i64])
+            .init("scales", &[4], &scales)
+            .node(
+                "Resize",
+                "resize0",
+                &["", "", "scales"],
+                &["y"],
+                &[attr_string("mode", "linear")],
+            )
+            .output("y", &[1, 1, out_h as i64, out_w as i64])
+            .encode();
+        let session = NativeDx12Session::open(&model, &ShapeOverrides::default(), &request).expect("open Resize");
+        assert_eq!(session.kernel_entries(), vec!["cs_resize_nchw"]);
+        assert_eq!(session.dispatch_count(), 1);
+        let outs = session
+            .run_f32(&NamedInputs::from([("x".into(), (src.as_slice(), vec![1, 1, in_h, in_w]))]))
+            .expect("run Resize");
+        let sh = scales[2];
+        let sw = scales[3];
+        let mut reference = vec![0f32; out_h * out_w];
+        for oh in 0..out_h {
+            for ow in 0..out_w {
+                let fy = (((oh as f32 + 0.5) / sh) - 0.5).clamp(0.0, (in_h - 1) as f32);
+                let fx = (((ow as f32 + 0.5) / sw) - 0.5).clamp(0.0, (in_w - 1) as f32);
+                let (y0, x0) = (fy as usize, fx as usize);
+                let (y1, x1) = ((y0 + 1).min(in_h - 1), (x0 + 1).min(in_w - 1));
+                let (wy, wx) = (fy - y0 as f32, fx - x0 as f32);
+                let top = src[y0 * in_w + x0] + wx * (src[y0 * in_w + x1] - src[y0 * in_w + x0]);
+                let bot = src[y1 * in_w + x0] + wx * (src[y1 * in_w + x1] - src[y1 * in_w + x0]);
+                reference[oh * out_w + ow] = top + wy * (bot - top);
+            }
+        }
+        let diff = max_abs_diff(&outs["y"].0, &reference);
+        eprintln!("[resize] diff={diff:.3e}");
+        assert!(diff < 1e-5, "Resize bilinear diff {diff:.3e}");
+
+        let nearest_model = Model::new()
+            .input("x", &[1, 1, in_h as i64, in_w as i64])
+            .init_i64("sizes", &[4], &[1, 1, out_h as i64, out_w as i64])
+            .node(
+                "Resize",
+                "nearest",
+                &["", "", "", "sizes"],
+                &["y"],
+                &[
+                    attr_string("mode", "nearest"),
+                    attr_string("coordinate_transformation_mode", "asymmetric"),
+                    attr_string("nearest_mode", "floor"),
+                ],
+            )
+            .output("y", &[1, 1, out_h as i64, out_w as i64])
+            .encode();
+        let sess = NativeDx12Session::open(&nearest_model, &ShapeOverrides::default(), &request).expect("open nearest Resize");
+        let outs = sess
+            .run_f32(&NamedInputs::from([("x".into(), (src.as_slice(), vec![1, 1, in_h, in_w]))]))
+            .expect("run nearest Resize");
+        for oh in 0..out_h {
+            for ow in 0..out_w {
+                let iy = (oh as f32 / sh).floor() as usize;
+                let ix = (ow as f32 / sw).floor() as usize;
+                let want = src[iy * in_w + ix];
+            let got = outs["y"].0[oh * out_w + ow];
+            assert!((got - want).abs() < 1e-5, "nearest [{oh},{ow}]: {got} != {want}");
+            }
+        }
+    }
+
+    /// Static ConvTranspose gather kernel, compared to a CPU reference.
+    #[test]
+    #[ignore = "needs a Windows host with an AMD or Intel D3D12 adapter"]
+    fn conv_transpose_matches_cpu_reference() {
+        let (cin, cout, h, w, kh, kw, sh, sw) = (2usize, 3usize, 2usize, 2usize, 2usize, 2usize, 2usize, 2usize);
+        let weights = seeded(cin * cout * kh * kw, 0x72, 0.5);
+        let bias = seeded(cout, 0x73, 0.2);
+        let model = Model::new()
+            .input("x", &[1, cin as i64, h as i64, w as i64])
+            .init("w", &[cin as i64, cout as i64, kh as i64, kw as i64], &weights)
+            .init("bias", &[cout as i64], &bias)
+            .node(
+                "ConvTranspose",
+                "ct0",
+                &["x", "w", "bias"],
+                &["y"],
+                &[
+                    attr_ints("kernel_shape", &[kh as i64, kw as i64]),
+                    attr_ints("strides", &[sh as i64, sw as i64]),
+                    attr_ints("pads", &[0, 0, 0, 0]),
+                ],
+            )
+            .output("y", &[1, cout as i64, 4, 4])
+            .encode();
+        let session = NativeDx12Session::open(&model, &ShapeOverrides::default(), &amd_request()).expect("open ConvTranspose");
+        assert_eq!(session.kernel_entries(), vec!["cs_conv_transpose2d"]);
+        assert_eq!(session.dispatch_count(), 1);
+        let x = seeded(cin * h * w, 0x74, 1.0);
+        let outs = session
+            .run_f32(&NamedInputs::from([("x".into(), (x.as_slice(), vec![1, cin, h, w]))]))
+            .expect("run ConvTranspose");
+        let mut reference = vec![0f32; cout * 4 * 4];
+        for oc in 0..cout {
+            for oh in 0..4 {
+                for ow in 0..4 {
+                    let mut acc = bias[oc];
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            let ih = (oh + ky) / sh;
+                            let iw = (ow + kx) / sw;
+                            if (oh + ky) % sh != 0 || (ow + kx) % sw != 0 || ih >= h || iw >= w {
+                                continue;
+                            }
+                            for ic in 0..cin {
+                                acc += x[ic * h * w + ih * w + iw]
+                                    * weights[((ic * cout + oc) * kh + ky) * kw + kx];
+                            }
+                        }
+                    }
+                    reference[(oc * 4 + oh) * 4 + ow] = acc;
+                }
+            }
+        }
+        let diff = max_abs_diff(&outs["y"].0, &reference);
+        eprintln!(
+            "[conv_transpose] gpu={:?} cpu={:?} diff={diff:.3e}",
+            &outs["y"].0[..8], &reference[..8]
+        );
+        assert!(diff < 1e-4, "ConvTranspose diff {diff:.3e}");
     }
 
     #[test]

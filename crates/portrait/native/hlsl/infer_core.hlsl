@@ -1005,3 +1005,223 @@ void cs_repeat_axis(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint src = outer * axis_in + (within % axis_in);
     u0.Store(idx * 4, s0.Load(src * 4));
 }
+
+// -------------------------------------------------------------------- Resize
+
+// Static, deterministic NCHW Resize. Only coordinate modes that have a closed
+// form and never need a runtime parameter tensor are dispatched here:
+//   mode 0 : linear,  coordinate_transformation_mode=half_pixel
+//   mode 1 : nearest, coordinate_transformation_mode=asymmetric, nearest_mode=floor
+//   mode 2 : nearest, coordinate_transformation_mode=tf_half_pixel_for_nn,
+//            nearest_mode=floor
+//   mode 3 : linear,  coordinate_transformation_mode=align_corners
+// All source coordinates use f32 arithmetic (the same precision as the 32-bit
+// tensor slots); indices are clamped to the source extent instead of reading a
+// different slot. No integer field is coerced through a float tensor.
+// The scales are derived at plan time from static `sizes` or `scales` tensors;
+// the host and this kernel therefore use the same source-coordinate formula.
+// P(0)=output element count P(1)=N P(2)=C P(3)=OH P(4)=OW
+// P(5)=IH P(6)=IW P(7)=mode P(8)=scale_h bits P(9)=scale_w bits
+[numthreads(NT, 1, 1)]
+void cs_resize_nchw(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    uint idx = linear_id(gid, tid);
+    if (idx >= P(0))
+    {
+        return;
+    }
+    uint oh_dim = P(3);
+    uint ow_dim = P(4);
+    uint ow = idx % ow_dim;
+    uint rem = idx / ow_dim;
+    uint oh = rem % oh_dim;
+    rem /= oh_dim;
+    uint c = rem % P(2);
+    uint n = rem / P(2);
+    uint ih_dim = P(5);
+    uint iw_dim = P(6);
+    uint base = (n * P(2) + c) * ih_dim * iw_dim;
+    float scale_h = asfloat(P(8));
+    float scale_w = asfloat(P(9));
+    uint mode = P(7);
+    float value = 0.0;
+
+    if (mode == 0u || mode == 3u)
+    {
+        float fy;
+        float fx;
+        if (mode == 3u)
+        {
+            fy = oh_dim > 1u ? (float)oh / (float)(oh_dim - 1u) * (float)(ih_dim - 1u) : 0.0;
+            fx = ow_dim > 1u ? (float)ow / (float)(ow_dim - 1u) * (float)(iw_dim - 1u) : 0.0;
+        }
+        else
+        {
+            fy = ((float)oh + 0.5f) / scale_h - 0.5f;
+            fx = ((float)ow + 0.5f) / scale_w - 0.5f;
+        }
+        fy = clamp(fy, 0.0, (float)(ih_dim - 1u));
+        fx = clamp(fx, 0.0, (float)(iw_dim - 1u));
+        uint y0 = (uint)floor(fy);
+        uint x0 = (uint)floor(fx);
+        uint y1 = min(y0 + 1u, ih_dim - 1u);
+        uint x1 = min(x0 + 1u, iw_dim - 1u);
+        float wy = fy - (float)y0;
+        float wx = fx - (float)x0;
+        float v00 = f32_at(s0, base + y0 * iw_dim + x0);
+        float v01 = f32_at(s0, base + y0 * iw_dim + x1);
+        float v10 = f32_at(s0, base + y1 * iw_dim + x0);
+        float v11 = f32_at(s0, base + y1 * iw_dim + x1);
+        float top = v00 + wx * (v01 - v00);
+        float bot = v10 + wx * (v11 - v10);
+        value = top + wy * (bot - top);
+    }
+    else
+    {
+        float sy = mode == 1u ? (float)oh / scale_h : ((float)oh + 0.5f) / scale_h;
+        float sx = mode == 1u ? (float)ow / scale_w : ((float)ow + 0.5f) / scale_w;
+        uint iy = min((uint)floor(sy), ih_dim - 1u);
+        uint ix = min((uint)floor(sx), iw_dim - 1u);
+        value = f32_at(s0, base + iy * iw_dim + ix);
+    }
+    u0.Store(idx * 4, asuint(value));
+}
+
+// ------------------------------------------------------------- group norm
+// GroupNormalization is represented in the source IR as
+// `Reshape [N,C,H,W] -> [N*G, C/G*H*W] -> LayerNormalization(axis=-1) ->
+// Reshape [N,C,H,W]`. When the affine tensors carry C (per-channel) values the
+// plain last-axis kernel would index past them, so this kernel normalises the
+// same last axis but maps each element back to its original channel.
+// P(0)=rows (N*G) P(1)=row length P(2)=epsilon bits P(3)=has affine
+// P(4)=channels C P(5)=spatial H*W P(6)=groups G P(7)=channels per group
+[numthreads(NT, 1, 1)]
+void cs_layer_norm_group(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex)
+{
+    uint rows = P(0);
+    uint len = P(1);
+    float eps = asfloat(P(2));
+    uint affine = P(3);
+    uint channels = P(4);
+    uint spatial = P(5);
+    uint groups = P(6);
+    uint channels_per_group = P(7);
+    uint row = group_x(gid);
+    if (row >= rows || groups == 0u || spatial == 0u)
+    {
+        return;
+    }
+    uint base = row * len;
+    float local_sum = 0.0;
+    for (uint i = lane; i < len; i += NT)
+    {
+        local_sum += f32_at(s0, base + i);
+    }
+    float mean = group_sum(local_sum, lane) / (float)len;
+    float local_var = 0.0;
+    for (uint j = lane; j < len; j += NT)
+    {
+        float d = f32_at(s0, base + j) - mean;
+        local_var += d * d;
+    }
+    float var = group_sum(local_var, lane) / (float)len;
+    float inv = rsqrt(var + eps);
+    uint group = row % groups;
+    for (uint q = lane; q < len; q += NT)
+    {
+        uint channel = group * channels_per_group + q / spatial;
+        float y = (f32_at(s0, base + q) - mean) * inv;
+        if (affine != 0u)
+        {
+            y = y * f32_at(s1, channel) + f32_at(s2, channel);
+        }
+        u0.Store((base + q) * 4, asuint(y));
+    }
+}
+
+// --------------------------------------------------------- conv transpose
+// Deterministic gather-form NCHW ConvTranspose: every output element walks the
+// input taps that contribute to it. No atomics, so the result does not depend
+// on dispatch or wave order. Weights use the ONNX layout
+// [C_in, C_out / groups, kh, kw] (transposed relative to forward Conv).
+// P(0)=total P(1)=Cin P(2)=Hin P(3)=Win P(4)=Cout P(5)=OH P(6)=OW
+// P(7)=kh P(8)=kw P(9)=sh P(10)=sw P(11)=dh P(12)=dw
+// P(13)=pad_t P(14)=pad_l P(15)=groups P(16)=has bias
+[numthreads(NT, 1, 1)]
+void cs_conv_transpose2d(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    uint idx = linear_id(gid, tid);
+    if (idx >= P(0))
+    {
+        return;
+    }
+    uint out_hw = P(5) * P(6);
+    uint spatial = idx % out_hw;
+    uint nc = idx / out_hw;
+    uint ow = spatial % P(6);
+    uint oh = spatial / P(6);
+    uint co = nc % P(4);
+    uint ni = nc / P(4);
+
+    uint cin = P(1);
+    uint hin = P(2);
+    uint win = P(3);
+    uint kh = P(7);
+    uint kw = P(8);
+    int sh = (int)P(9);
+    int sw = (int)P(10);
+    int dh = (int)P(11);
+    int dw = (int)P(12);
+    int pt = (int)P(13);
+    int pl = (int)P(14);
+    uint groups = P(15);
+    uint cout_per_group = P(4) / groups;
+    uint cin_per_group = cin / groups;
+    uint group = co / cout_per_group;
+    uint co_group = co - group * cout_per_group;
+    uint ci_start = group * cin_per_group;
+
+    uint in_hw = hin * win;
+    uint x_batch = ni * cin * in_hw;
+    uint weight_ci_stride = cout_per_group * kh * kw;
+    float acc = P(16) != 0u ? f32_at(s2, co) : 0.0;
+    [loop]
+    for (uint ky = 0; ky < kh; ++ky)
+    {
+        int h_num = (int)oh + pt - (int)(ky * (uint)dh);
+        if (h_num < 0 || h_num % sh != 0)
+        {
+            continue;
+        }
+        int ih = h_num / sh;
+        if (ih < 0 || ih >= (int)hin)
+        {
+            continue;
+        }
+        [loop]
+        for (uint kx = 0; kx < kw; ++kx)
+        {
+            int w_num = (int)ow + pl - (int)(kx * (uint)dw);
+            if (w_num < 0 || w_num % sw != 0)
+            {
+                continue;
+            }
+            int iw = w_num / sw;
+            if (iw < 0 || iw >= (int)win)
+            {
+                continue;
+            }
+            uint x_spatial = (uint)ih * win + (uint)iw;
+            uint weight_offset = co_group * kh * kw + ky * kw + kx;
+            [loop]
+            for (uint ci_i = 0; ci_i < cin_per_group; ++ci_i)
+            {
+                uint ci = ci_start + ci_i;
+                float xv = f32_at(s0, x_batch + ci * in_hw + x_spatial);
+                float wv = f32_at(s1, ci * weight_ci_stride + weight_offset);
+                acc += xv * wv;
+            }
+        }
+    }
+    u0.Store(idx * 4, asuint(acc));
+}
