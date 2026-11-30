@@ -5074,12 +5074,24 @@ const FACE_RESHAPE_PARTS: Option<&[u8]> = aurora_portrait::private_asset!("portr
 /// each immutable embedded asset once; unrelated controls do not need it.
 pub(crate) fn face_part_table_ready(pf: u32) -> Option<bool> {
     static SHAPE: OnceLock<bool> = OnceLock::new();
+    static CHIN_LENGTH: OnceLock<bool> = OnceLock::new();
     static FOREHEAD: OnceLock<bool> = OnceLock::new();
     static WIDTH: OnceLock<bool> = OnceLock::new();
     Some(match face_mesh_group(pf)?.left {
-        205 | 242 | 8023 | 8027 | 8029 => {
-            *SHAPE.get_or_init(|| builtin_face_reshape_parts().is_ok())
-        }
+        // PF205 needs parts 21/22 specifically; the committed table may load
+        // while lacking them, so a loadable table is not enough to report ready.
+        205 => *CHIN_LENGTH.get_or_init(|| {
+            builtin_face_reshape_parts().is_ok_and(|parts| {
+                [21u8, 22].iter().all(|part| {
+                    parts.iter().any(|item| {
+                        item.part == *part
+                            && item.parameters.len() == 33
+                            && item.factors.len() == 33
+                    })
+                })
+            })
+        }),
+        242 | 8023 | 8027 | 8029 => *SHAPE.get_or_init(|| builtin_face_reshape_parts().is_ok()),
         30080 | 30082 => *FOREHEAD.get_or_init(|| builtin_forehead_parts().is_ok()),
         30092 => *WIDTH.get_or_init(|| builtin_face_width_parts().is_ok()),
         8050 => true,
@@ -7056,7 +7068,9 @@ fn apply_portrait_effects_impl(
         inputs.receipt.is_some() && inputs.repairs.is_some_and(|rows| rows.is_stage_layer(pf))
     };
     let needs_stage_digest = effects.iter().any(|&(pf, degree)| {
-        degree != 0.0
+        // PF205's chin slider is neutral at 0.5, so a stored 0 is an active
+        // endpoint that still needs the same-frame mesh digest.
+        (degree != 0.0 || pf == 205)
             && ((inputs.slim.is_some()
                 && (matches!(pf, 8025 | 8026) || face_mesh_group(pf).is_some()))
                 || (inputs.face_geometry.is_some() && portrait_face_stage::pair(pf).is_some())
@@ -7451,7 +7465,7 @@ fn apply_portrait_effects_impl(
                             run.dispatches = result.dispatches.clone();
                             radial_batch.attributed = true;
                         }
-                        if result.image.is_some() && degree != 0.0 {
+                        if result.image.is_some() && (degree != 0.0 || pf == 205) {
                             run.skipped = false;
                             run.executed = true;
                         }
@@ -7478,7 +7492,7 @@ fn apply_portrait_effects_impl(
                 run.backend = PortraitBackend::Skipped;
                 run.skip_reason = Some(PortraitSkipReason::InputRefused(refusal.clone()));
                 run.refusal = Some(refusal);
-            } else if result.image.is_some() && degree != 0.0 {
+            } else if result.image.is_some() && (degree != 0.0 || pf == 205) {
                 run.skipped = false;
                 run.executed = true;
             }
@@ -13957,6 +13971,17 @@ mod tests {
     }
 
     #[test]
+    fn pf205_readiness_tracks_parts_21_22_not_just_a_loadable_table() {
+        let expected = match builtin_face_reshape_parts() {
+            Ok(parts) => [21u8, 22]
+                .iter()
+                .all(|part| parts.iter().any(|item| item.part == *part)),
+            Err(_) => false,
+        };
+        assert_eq!(face_part_table_ready(205), Some(expected));
+    }
+
+    #[test]
     fn pf205_store_unit_maps_to_the_kernel_slider_and_dual_curves() {
         // Vendor `RenderParamRanges` are 0..1 with neutral 0.5; the recovered
         // Type1015 kernel indexes the same 0..100 slider the vendor UI writes.
@@ -14008,6 +14033,30 @@ mod tests {
             refusal(Some(digest), Some(slim.job_id), None),
             Some(Refusal::MissingInput("same-job face mesh"))
         );
+    }
+
+    #[test]
+    #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
+    fn pf205_zero_endpoint_executes_without_a_precomputed_digest() {
+        let (source, mut slim) = portrait_slim_stage::tests::fixture();
+        let masks = PortraitMasks::default();
+        let extra = BTreeMap::from([("pc:205".to_owned(), 0.0)]);
+        let receipt = PortraitJobReceipt::from_renderer_receipt(
+            &source.pixels, source.width, source.height, NormRect::FULL, &extra, &masks,
+        );
+        slim.job_id = receipt.job_id();
+        let producer = ProducerInputs { slim: Some(slim), ..Default::default() };
+        let mut inputs = PortraitJobInputs::from_renderer_receipt(receipt, &masks);
+        inputs.fill_from_producer_inputs(&producer);
+        inputs.stage_sha256 = None;
+        let mut frame = source.pixels;
+        let report = apply_portrait_effects_with_report_and_inputs_policy(
+            &mut frame, source.width, source.height, NormRect::FULL, &extra, &inputs, true,
+        );
+        let [run] = report.effects.as_slice() else { panic!("expected exactly one PF205 row") };
+        assert_eq!(run.pf, 205);
+        assert_eq!(run.refusal, None);
+        assert!(run.executed && !run.skipped);
     }
 
     #[test]

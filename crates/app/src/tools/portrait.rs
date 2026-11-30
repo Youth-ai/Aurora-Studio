@@ -35,7 +35,7 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px,
 };
 
-use aurora_engine::portrait_registry::{descriptor_by_pf, EffectCategory};
+use aurora_engine::portrait_registry::{descriptor_by_key, descriptor_by_pf, EffectCategory};
 
 use crate::contract::{self, BANDS, Band, PortraitParam, Status};
 use crate::evidence;
@@ -304,13 +304,23 @@ fn is_registered_pf(pf: i64) -> bool {
     evidence::for_pf(pf).is_some()
 }
 
+fn face_reshape_value_active(key: &str, amount: f32) -> bool {
+    match descriptor_by_key(key) {
+        Some(descriptor) => !descriptor.range.is_neutral(amount),
+        None => amount.abs() > 1.0e-6,
+    }
+}
+
 pub(crate) fn has_face_reshape(adjustments: &aurora_engine::AdjustmentSet) -> bool {
     WIRED_FACE_GEOMETRY_EFFECTS
         .iter()
         .chain(WIRED_FACE_SINGLE_EFFECTS)
         .chain(WIRED_PLUMP_EFFECTS)
         .any(|(key, ..)| {
-            adjustments.extra.get(*key).is_some_and(|amount| amount.abs() > 1.0e-6)
+            adjustments
+                .extra
+                .get(*key)
+                .is_some_and(|amount| face_reshape_value_active(*key, *amount))
         })
 }
 
@@ -371,6 +381,25 @@ fn live_portrait_backing_excludes_neutral_values() {
     adjustments.extra.remove("pc:30210");
     adjustments.extra.insert("pc:90023".into(), 0.3);
     assert!(has_live_portrait_effect(&adjustments));
+}
+
+#[cfg(test)]
+#[test]
+fn pf205_face_reshape_uses_registered_neutral_point() {
+    let mut adjustments = aurora_engine::AdjustmentSet::default();
+    for (value, expected) in [(0.0, true), (0.5, false), (1.0, true)] {
+        adjustments.extra.insert("pc:205".into(), value);
+        assert_eq!(
+            has_face_reshape(&adjustments),
+            expected,
+            "PF205={value} face reshape activity"
+        );
+        assert_eq!(
+            has_live_portrait_effect(&adjustments),
+            expected,
+            "PF205={value} live portrait activity"
+        );
+    }
 }
 
 /// Catalogue bands must not duplicate a control that already has a dedicated

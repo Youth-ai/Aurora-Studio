@@ -1336,12 +1336,21 @@ fn portrait_job_id(
 
 fn needs_stage_face_input(extra: &std::collections::BTreeMap<String, f32>) -> bool {
     extra.iter().any(|(key, value)| {
-        if value.abs() <= 1.0e-6 {
-            return false;
-        }
         let Some(pf) = key.strip_prefix("pc:").and_then(|s| s.parse::<u32>().ok()) else {
             return false;
         };
+        // Every face-mesh row runs from the same-frame producer. Read the
+        // registered neutral point: PF205's chin slider is neutral at 0.5, so
+        // its 0 endpoint still needs the producer, and PF8050/8051 were never
+        // in the hardcoded list below.
+        if crate::portrait_stage::face_mesh_group(pf).is_some() {
+            return value.is_finite()
+                && crate::portrait_registry::descriptor_by_pf(pf)
+                    .is_some_and(|descriptor| !descriptor.range.is_neutral(*value));
+        }
+        if value.abs() <= 1.0e-6 {
+            return false;
+        }
         matches!(
             pf,
             202 | 232
@@ -5839,6 +5848,31 @@ mod tests {
         extra.insert("pc:109".to_string(), 0.0f32);
         extra.insert("pc:110".to_string(), 0.0f32);
         assert!(!needs_stage_face_parsing(&extra));
+    }
+
+    #[test]
+    fn every_face_mesh_row_requests_the_stage_face_producer() {
+        for pf in [
+            205u32, 242, 243, 8023, 8024, 8027, 8028, 8029, 8030, 8050, 8051, 30080, 30081,
+            30082, 30083, 30092, 30093,
+        ] {
+            let descriptor =
+                crate::portrait_registry::descriptor_by_pf(pf).expect("mesh row is registered");
+            // PF205 is neutral at 0.5; every other mesh row is neutral at 0.
+            let active = if descriptor.range.is_neutral(0.0) { 0.5 } else { 0.0 };
+            assert!(
+                !descriptor.range.is_neutral(active),
+                "PF{pf}: {active} must be a non-neutral probe"
+            );
+            assert!(
+                needs_stage_face_input(&[(format!("pc:{pf}"), active)].into()),
+                "PF{pf}={active} must request the same-frame face producer"
+            );
+            assert!(
+                !needs_stage_face_input(&[(format!("pc:{pf}"), descriptor.range.default)].into()),
+                "PF{pf} at its neutral default must not request the face producer"
+            );
+        }
     }
 
     #[test]
