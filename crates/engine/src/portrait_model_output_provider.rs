@@ -22,7 +22,8 @@ use crate::hairfly_selector::{
 use crate::portrait_stage::{
     BeardInputs, HairGlossInputs, HairSmoothInputs, MoistureBodyInputs, MoistureFaceInputs,
     Pf30025LiveModelOutputs, Pf30025ProducerInputs, Pf30025SourceSurface, Pf30026EdgeOutput,
-    Pf30026GateBinding, Pf90130GlareProducer, SmileProducerInputs, SmileRgbReconstructionField,
+    Pf30026GateBinding, Pf30026GateSource, Pf90130GlareProducer, SmileProducerInputs,
+    SmileRgbReconstructionField,
     SmileSigmoidEdgeResponse, StrayHairProducerInputs, TeethAlignmentProducerInputs,
     TeethMaskFormat, TeethMaskSource, TeethProducerInputs, PF108_BRIGHT_LUT_IDENTITY,
     PF108_WHITEN_LUT_IDENTITY, PF90130_EFFECT_TENSOR_ID, PF90130_INPUT_TENSOR_ID,
@@ -1099,6 +1100,12 @@ impl<'a> BoundModelOutputs<'a> {
         if gate_binding.job_id != self.job_id {
             return Err(Refusal::ValueOutOfRange("PF30026 gate job"));
         }
+        let (plane_a, plane_b) = match gate_binding.source {
+            Pf30026GateSource::External { plane_a, plane_b } => (plane_a, plane_b),
+            Pf30026GateSource::LocalProxy { .. } => {
+                return Err(Refusal::ValueOutOfRange("PF30026 gate source"));
+            }
+        };
         let effect = self.required(PF30026_EFFECT_RGB, "PF30026_EFFECT_RGB")?;
         let effect_pixels = (effect.shape[2] as usize)
             .checked_mul(effect.shape[3] as usize)
@@ -1123,11 +1130,11 @@ impl<'a> BoundModelOutputs<'a> {
         Ok(TeethAlignmentProducerInputs {
             effect_rgb: Some(effect_rgb),
             teeth_mask: Some(teeth_mask),
-            edge_plane_a: Some(match gate_binding.plane_a {
+            edge_plane_a: Some(match plane_a {
                 Pf30026EdgeOutput::Output0 => edge_0.clone(),
                 Pf30026EdgeOutput::Output1 => edge_1.clone(),
             }),
-            edge_plane_b: Some(match gate_binding.plane_b {
+            edge_plane_b: Some(match plane_b {
                 Pf30026EdgeOutput::Output0 => edge_0,
                 Pf30026EdgeOutput::Output1 => edge_1,
             }),

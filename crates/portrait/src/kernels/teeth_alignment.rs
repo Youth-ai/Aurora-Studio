@@ -18,6 +18,37 @@ pub const TARGET_QUAD: [[f32; 2]; 4] = [
 pub const EDGE_GATE_PERCENT: f32 = 0.14;
 pub const EDGE_SUM_THRESHOLD: u16 = 100;
 
+/// Pixel ROI used only by the local Aurora producer's edge-plane proxies.
+///
+/// The worker's external A/B planes are not captured yet, so the local
+/// producer supplies mask-bounds proxies. Those proxies must be gated inside
+/// their real mouth support, not by the full render frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeGateRoi {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl EdgeGateRoi {
+    fn pixels(self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    fn validate(self, frame_width: u32, frame_height: u32) -> Result<(), Refusal> {
+        if self.width == 0 || self.height == 0 {
+            return Err(Refusal::ShapeMismatch("edge gate ROI"));
+        }
+        let x1 = self.x.checked_add(self.width);
+        let y1 = self.y.checked_add(self.height);
+        match (x1, y1) {
+            (Some(x1), Some(y1)) if x1 <= frame_width && y1 <= frame_height => Ok(()),
+            _ => Err(Refusal::ShapeMismatch("edge gate ROI")),
+        }
+    }
+}
+
 pub const META: &[EffectMeta] = &[EffectMeta {
     pf: 30026,
     key: "teethAlignment",
@@ -147,9 +178,13 @@ fn to_byte(value: f32) -> u16 {
     (value * 255.0).round_ties_even().clamp(0.0, 255.0) as u16
 }
 
-/// `0.5`-free vendor gate: each plane to a byte, `A+B > 100`, percentage of the
-/// fixed ROI. The edge planes are the worker's two `CV_32FC1` masks.
-pub fn edge_ratio(a: &[f32], b: &[f32], width: u32, height: u32) -> Result<f32, Refusal> {
+/// Shared plane shape/finite validation.
+fn validate_edge_planes(
+    a: &[f32],
+    b: &[f32],
+    width: u32,
+    height: u32,
+) -> Result<usize, Refusal> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or(Refusal::ShapeMismatch("edge planes"))?;
@@ -159,6 +194,13 @@ pub fn edge_ratio(a: &[f32], b: &[f32], width: u32, height: u32) -> Result<f32, 
     if a.iter().chain(b).any(|value| !value.is_finite()) {
         return Err(Refusal::ValueOutOfRange("edge planes"));
     }
+    Ok(pixels)
+}
+
+/// `0.5`-free vendor gate: each plane to a byte, `A+B > 100`, percentage of the
+/// fixed ROI. The edge planes are the worker's two `CV_32FC1` masks.
+pub fn edge_ratio(a: &[f32], b: &[f32], width: u32, height: u32) -> Result<f32, Refusal> {
+    let pixels = validate_edge_planes(a, b, width, height)?;
     let valid = a
         .iter()
         .zip(b)
@@ -169,6 +211,46 @@ pub fn edge_ratio(a: &[f32], b: &[f32], width: u32, height: u32) -> Result<f32, 
 
 pub fn edge_gate(a: &[f32], b: &[f32], width: u32, height: u32) -> Result<bool, Refusal> {
     Ok(edge_ratio(a, b, width, height)? > EDGE_GATE_PERCENT)
+}
+
+/// Local-proxy gate: count valid pixels inside `roi` and divide by the ROI
+/// area. The external vendor path keeps using [`edge_ratio`]/[`edge_gate`].
+pub fn edge_ratio_in_roi(
+    a: &[f32],
+    b: &[f32],
+    width: u32,
+    height: u32,
+    roi: EdgeGateRoi,
+) -> Result<f32, Refusal> {
+    validate_edge_planes(a, b, width, height)?;
+    roi.validate(width, height)?;
+    let x0 = roi.x as usize;
+    let y0 = roi.y as usize;
+    let x1 = x0 + roi.width as usize;
+    let y1 = y0 + roi.height as usize;
+    let mut valid = 0usize;
+    for y in y0..y1 {
+        let row = y * width as usize;
+        for x in x0..x1 {
+            let pixel = row + x;
+            if to_byte(a[pixel]) + to_byte(b[pixel]) > EDGE_SUM_THRESHOLD {
+                valid += 1;
+            }
+        }
+    }
+    let roi_pixels = roi.pixels();
+    debug_assert!(valid <= roi_pixels);
+    Ok(valid as f32 / roi_pixels as f32 * 100.0)
+}
+
+pub fn edge_gate_in_roi(
+    a: &[f32],
+    b: &[f32],
+    width: u32,
+    height: u32,
+    roi: EdgeGateRoi,
+) -> Result<bool, Refusal> {
+    Ok(edge_ratio_in_roi(a, b, width, height, roi)? > EDGE_GATE_PERCENT)
 }
 
 #[cfg(test)]
@@ -242,5 +324,49 @@ mod tests {
             edge_ratio(&a, &b, 3, 3),
             Err(Refusal::ShapeMismatch("edge planes"))
         );
+    }
+
+    #[test]
+    fn roi_gate_counts_the_mouth_support_not_the_full_frame() {
+        let (width, height) = (100u32, 100u32);
+        let mut a = vec![0.0f32; (width * height) as usize];
+        let mut b = vec![0.0f32; (width * height) as usize];
+        a[0] = 1.0;
+        b[0] = 1.0;
+        assert_eq!(edge_ratio(&a, &b, width, height).unwrap(), 0.01);
+        assert!(!edge_gate(&a, &b, width, height).unwrap());
+
+        let roi = EdgeGateRoi {
+            x: 0,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        assert_eq!(edge_ratio_in_roi(&a, &b, width, height, roi).unwrap(), 1.0);
+        assert!(edge_gate_in_roi(&a, &b, width, height, roi).unwrap());
+
+        let outside = EdgeGateRoi {
+            x: 95,
+            y: 95,
+            width: 10,
+            height: 10,
+        };
+        assert_eq!(
+            edge_ratio_in_roi(&a, &b, width, height, outside),
+            Err(Refusal::ShapeMismatch("edge gate ROI"))
+        );
+    }
+
+    #[test]
+    fn roi_gate_is_capped_at_one_hundred_percent() {
+        let a = [1.0f32; 4];
+        let b = [1.0f32; 4];
+        let roi = EdgeGateRoi {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(edge_ratio_in_roi(&a, &b, 2, 2, roi).unwrap(), 100.0);
     }
 }

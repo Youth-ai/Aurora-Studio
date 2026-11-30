@@ -39,6 +39,7 @@ use aurora_portrait::kernels::skin_adjust::{
 };
 use aurora_portrait::kernels::smile_warp::{self, Rect};
 use aurora_portrait::kernels::suit_makeup::{SuitPass, SuitPassKind};
+use aurora_portrait::kernels::teeth_alignment::EdgeGateRoi;
 use aurora_portrait::kernels::teeth_blend::AlignmentFinalBlendOutcome;
 use aurora_portrait::kernels::teeth_blend::AlignmentFinalBlendJob;
 use aurora_portrait::{Access, Image, Refusal};
@@ -1963,17 +1964,26 @@ pub enum Pf30026EdgeOutput {
     Output1,
 }
 
-/// Same-job receipt that declares which ordered model output fed gate A and
-/// which fed gate B.
+/// Provenance of the two PF30026 gate planes.
 ///
-/// The provider selector and gate call join were not captured, so callers must
-/// supply this mapping from one renderer job. The stage never infers it from
-/// `record+0xA8/+0x130` or from the model output number.
+/// External rows keep the unrecovered worker output roles. The local Aurora
+/// producer is not a worker `TeethEdgeSegment` output and must not reuse those
+/// role names; its marker is the explicit mask-bounds ROI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pf30026GateSource {
+    External {
+        plane_a: Pf30026EdgeOutput,
+        plane_b: Pf30026EdgeOutput,
+    },
+    LocalProxy { roi: EdgeGateRoi },
+}
+
+/// Same-job receipt that declares where the gate planes came from and which
+/// ordered model output fed external gate A/B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pf30026GateBinding {
     pub job_id: u64,
-    pub plane_a: Pf30026EdgeOutput,
-    pub plane_b: Pf30026EdgeOutput,
+    pub source: Pf30026GateSource,
 }
 
 impl Pf30026GateBinding {
@@ -1984,11 +1994,28 @@ impl Pf30026GateBinding {
     ) -> Result<Self, Refusal> {
         let binding = Self {
             job_id,
-            plane_a,
-            plane_b,
+            source: Pf30026GateSource::External { plane_a, plane_b },
         };
         binding.validate()?;
         Ok(binding)
+    }
+
+    /// Local Aurora proxy binding: gate only inside the producer's mouth
+    /// support. This does not claim worker A/B identity.
+    pub fn from_local_proxy(job_id: u64, gate_roi: EdgeGateRoi) -> Result<Self, Refusal> {
+        let binding = Self {
+            job_id,
+            source: Pf30026GateSource::LocalProxy { roi: gate_roi },
+        };
+        binding.validate()?;
+        Ok(binding)
+    }
+
+    pub fn gate_roi(self) -> Option<EdgeGateRoi> {
+        match self.source {
+            Pf30026GateSource::LocalProxy { roi } => Some(roi),
+            Pf30026GateSource::External { .. } => None,
+        }
     }
 
     fn validate(self) -> Result<(), Refusal> {
@@ -1997,12 +2024,15 @@ impl Pf30026GateBinding {
                 "PF30026 edge gate same-job ticket",
             ));
         }
-        if self.plane_a == self.plane_b {
-            return Err(Refusal::ValueOutOfRange(
-                "PF30026 edge gate binding",
-            ));
+        match self.source {
+            Pf30026GateSource::External { plane_a, plane_b } if plane_a == plane_b => {
+                Err(Refusal::ValueOutOfRange("PF30026 edge gate binding"))
+            }
+            Pf30026GateSource::LocalProxy { roi } if roi.width == 0 || roi.height == 0 => {
+                Err(Refusal::ValueOutOfRange("PF30026 edge gate binding"))
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -3069,20 +3099,32 @@ impl ProducerInputs {
                     Some(binding) => {
                         hash = fnv_u64(hash, 1);
                         hash = fnv_u64(hash, binding.job_id);
-                        hash = fnv_u64(
-                            hash,
-                            match binding.plane_a {
-                                Pf30026EdgeOutput::Output0 => 0,
-                                Pf30026EdgeOutput::Output1 => 1,
-                            },
-                        );
-                        fnv_u64(
-                            hash,
-                            match binding.plane_b {
-                                Pf30026EdgeOutput::Output0 => 0,
-                                Pf30026EdgeOutput::Output1 => 1,
-                            },
-                        )
+                        match binding.source {
+                            Pf30026GateSource::External { plane_a, plane_b } => {
+                                hash = fnv_u64(hash, 0);
+                                hash = fnv_u64(
+                                    hash,
+                                    match plane_a {
+                                        Pf30026EdgeOutput::Output0 => 0,
+                                        Pf30026EdgeOutput::Output1 => 1,
+                                    },
+                                );
+                                fnv_u64(
+                                    hash,
+                                    match plane_b {
+                                        Pf30026EdgeOutput::Output0 => 0,
+                                        Pf30026EdgeOutput::Output1 => 1,
+                                    },
+                                )
+                            }
+                            Pf30026GateSource::LocalProxy { roi } => {
+                                hash = fnv_u64(hash, 1);
+                                hash = fnv_u64(hash, roi.x as u64);
+                                hash = fnv_u64(hash, roi.y as u64);
+                                hash = fnv_u64(hash, roi.width as u64);
+                                fnv_u64(hash, roi.height as u64)
+                            }
+                        }
                     }
                 };
                 match alignment.roi {
@@ -8967,9 +9009,12 @@ fn pf30026_skipped(
 
 fn pf30026_cpu_fallback(
     job: AlignmentFinalBlendJob<'_>,
+    gate_roi: Option<EdgeGateRoi>,
     cuda_reason: String,
 ) -> (Option<Image>, PortraitEffectRun) {
-    match aurora_portrait::kernels::teeth_blend::apply_alignment_final_blend(job) {
+    match aurora_portrait::kernels::teeth_blend::apply_alignment_final_blend_with_roi(
+        job, gate_roi,
+    ) {
         Ok(AlignmentFinalBlendOutcome::Applied(image)) => (
             Some(image),
             PortraitEffectRun {
@@ -9019,6 +9064,22 @@ fn apply_pf30026_stage<'a>(
     if let Err(error) = check_degree01(degree, "PF30026 degree") {
         return (None, refused(error));
     }
+    if degree == 0.0 {
+        return (
+            None,
+            PortraitEffectRun {
+                pf: 30026,
+                backend: PortraitBackend::Skipped,
+                dispatches: Vec::new(),
+                metal_dispatches: Vec::new(),
+                fallback_reason: None,
+                skipped: true,
+                executed: false,
+                refusal: None,
+                skip_reason: None,
+            },
+        );
+    }
     let Some(input) = inputs.teeth_alignment else {
         return (
             None,
@@ -9033,6 +9094,17 @@ fn apply_pf30026_stage<'a>(
         Ok(value) => value,
         Err(error) => return (None, refused(error)),
     };
+    // `teethAlignment` is a normalized 0..1 amount. The recovered final blend
+    // consumes only the mask, so the control has to scale the mask; otherwise
+    // 0 and every intermediate value run at full strength. `degree == 1.0`
+    // keeps the existing bytes unchanged.
+    let scaled_mask = (degree < 1.0).then(|| {
+        teeth_mask
+            .iter()
+            .map(|&value| (f32::from(value) * degree).round().clamp(0.0, 255.0) as u8)
+            .collect::<Vec<_>>()
+    });
+    let teeth_mask = scaled_mask.as_deref().unwrap_or(teeth_mask);
     let gate_binding = match required(input.gate_binding, "PF30026 edge gate binding") {
         Ok(value) => value,
         Err(error) => return (None, refused(error)),
@@ -9048,6 +9120,7 @@ fn apply_pf30026_stage<'a>(
             )),
         );
     }
+    let gate_roi = gate_binding.gate_roi();
     let edge_plane_a = match required(input.edge_plane_a, "PF30026 edge plane A") {
         Ok(value) => value,
         Err(error) => return (None, refused(error)),
@@ -9073,7 +9146,9 @@ fn apply_pf30026_stage<'a>(
         edge_plane_a: Some(edge_plane_a),
         edge_plane_b: Some(edge_plane_b),
     };
-    match aurora_portrait::kernels::teeth_blend::alignment_final_blend_gate(job) {
+    match aurora_portrait::kernels::teeth_blend::alignment_final_blend_gate_with_roi(
+        job, gate_roi,
+    ) {
         Ok(true) => {}
         Ok(false) => {
             return (
@@ -9091,13 +9166,23 @@ fn apply_pf30026_stage<'a>(
     #[cfg(windows)]
     {
         if let Some(error) = forced_cuda_failure() {
-            return pf30026_cpu_fallback(job, format!("CUDA unavailable: {error:?}"));
+            return pf30026_cpu_fallback(
+                job,
+                gate_roi,
+                format!("CUDA unavailable: {error:?}"),
+            );
         }
         let gpu = match aurora_portrait::cuda_teeth_blend::TeethBlend::open() {
             Ok(gpu) => gpu,
-            Err(error) => return pf30026_cpu_fallback(job, format!("CUDA unavailable: {error:?}")),
+            Err(error) => {
+                return pf30026_cpu_fallback(
+                    job,
+                    gate_roi,
+                    format!("CUDA unavailable: {error:?}"),
+                )
+            }
         };
-        match gpu.apply_alignment_final_blend(job) {
+        match gpu.apply_alignment_final_blend_with_roi(job, gate_roi) {
             Ok(aurora_portrait::cuda_teeth_blend::AlignmentFinalBlendGpu::Applied {
                 image,
                 dispatches,
@@ -9118,6 +9203,7 @@ fn apply_pf30026_stage<'a>(
             Ok(aurora_portrait::cuda_teeth_blend::AlignmentFinalBlendGpu::Applied { .. }) => {
                 pf30026_cpu_fallback(
                     job,
+                    gate_roi,
                     "CUDA returned no dispatch; CPU kernel selected for parity".to_string(),
                 )
             }
@@ -9129,14 +9215,16 @@ fn apply_pf30026_stage<'a>(
                     None,
                 ),
             ),
-            Err(error) => pf30026_cpu_fallback(job, format!("CUDA failed: {error:?}")),
+            Err(error) => {
+                pf30026_cpu_fallback(job, gate_roi, format!("CUDA failed: {error:?}"))
+            }
         }
     }
 
     #[cfg(not(windows))]
     {
         let error = CudaError::Unavailable("PF30026 requires NVIDIA CUDA");
-        pf30026_cpu_fallback(job, format!("CUDA unavailable: {error:?}"))
+        pf30026_cpu_fallback(job, gate_roi, format!("CUDA unavailable: {error:?}"))
     }
 }
 
@@ -14905,11 +14993,12 @@ mod tests {
     fn pf30026_binding(job_id: u64) -> Pf30026GateBinding {
         // Synthetic role receipt for consumer tests. It does not infer vendor
         // A/B from the model output number; the provider selector remains open.
-        Pf30026GateBinding {
+        Pf30026GateBinding::from_same_job(
             job_id,
-            plane_a: Pf30026EdgeOutput::Output0,
-            plane_b: Pf30026EdgeOutput::Output1,
-        }
+            Pf30026EdgeOutput::Output0,
+            Pf30026EdgeOutput::Output1,
+        )
+        .unwrap()
     }
 
     fn frame(w: u32, h: u32) -> Vec<u8> {
@@ -18036,7 +18125,7 @@ mod tests {
             width,
             height,
             NormRect::FULL,
-            &BTreeMap::from([("pc:30026".to_string(), 0.8)]),
+            &BTreeMap::from([("pc:30026".to_string(), 1.0)]),
             &inputs,
         );
         let run = &report.effects[0];
@@ -18105,6 +18194,118 @@ mod tests {
     }
 
     #[test]
+    fn pf30026_degree_scales_alignment_mask() {
+        let (width, height) = (4u32, 3u32);
+        let pixels = (width * height) as usize;
+        let masks = PortraitMasks::solid(1.0);
+        let source_pixels = frame(width, height);
+        let source = Image::new(width, height, source_pixels.clone()).unwrap();
+        let effect = Image::solid(width, height, [250, 10, 20, 40]);
+        let teeth_mask = vec![255u8; pixels];
+        let edge = vec![0.5f32; pixels];
+        let alignment = TeethAlignmentInputs {
+            effect_rgb: Some(&effect),
+            teeth_mask: Some(&teeth_mask),
+            edge_plane_a: Some(&edge),
+            edge_plane_b: Some(&edge),
+            gate_binding: Some(pf30026_binding(1)),
+            roi: Some(NormRect::FULL),
+        };
+        let inputs = PortraitJobInputs {
+            teeth_alignment: Some(alignment),
+            ..PortraitJobInputs::from_renderer_job(1, &masks)
+        };
+
+        let mut actual = source_pixels.clone();
+        let report = apply_portrait_effects_with_job(
+            &mut actual,
+            width,
+            height,
+            NormRect::FULL,
+            &BTreeMap::from([("pc:30026".to_string(), 0.0)]),
+            &inputs,
+        );
+        assert_eq!(actual, source_pixels, "PF30026 at 0 must be identity");
+        assert_eq!(report.effects[0].backend, PortraitBackend::Skipped);
+        assert!(!report.effects[0].executed);
+
+        let half_mask = vec![128u8; pixels];
+        let job = AlignmentFinalBlendJob {
+            original: Some(&source),
+            effect_rgb: Some(&effect),
+            teeth_mask: Some(&half_mask),
+            edge_plane_a: Some(&edge),
+            edge_plane_b: Some(&edge),
+        };
+        let expected =
+            aurora_portrait::kernels::teeth_blend::apply_alignment_final_blend(job).unwrap();
+        let AlignmentFinalBlendOutcome::Applied(expected) = expected else {
+            panic!("open edge gate produced a CPU-gated oracle");
+        };
+        let mut actual = source_pixels.clone();
+        let report = apply_portrait_effects_with_job(
+            &mut actual,
+            width,
+            height,
+            NormRect::FULL,
+            &BTreeMap::from([("pc:30026".to_string(), 0.5)]),
+            &inputs,
+        );
+        assert_eq!(
+            actual, expected.pixels,
+            "PF30026 at 0.5 must use the halved mask"
+        );
+        assert!(report.effects[0].executed);
+    }
+
+    #[test]
+    fn pf30026_local_proxy_gate_uses_mask_bounds() {
+        let (width, height) = (100u32, 100u32);
+        let pixels = (width * height) as usize;
+        let masks = PortraitMasks::solid(1.0);
+        let source_pixels = frame(width, height);
+        let effect = Image::solid(width, height, [250, 10, 20, 40]);
+        let mut teeth_mask = vec![0u8; pixels];
+        teeth_mask[0] = 255;
+        let mut edge = vec![0.0f32; pixels];
+        edge[0] = 1.0;
+        let binding = Pf30026GateBinding::from_local_proxy(
+            1,
+            EdgeGateRoi {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        )
+        .unwrap();
+        let alignment = TeethAlignmentInputs {
+            effect_rgb: Some(&effect),
+            teeth_mask: Some(&teeth_mask),
+            edge_plane_a: Some(&edge),
+            edge_plane_b: Some(&edge),
+            gate_binding: Some(binding),
+            roi: Some(NormRect::FULL),
+        };
+        let inputs = PortraitJobInputs {
+            teeth_alignment: Some(alignment),
+            ..PortraitJobInputs::from_renderer_job(1, &masks)
+        };
+        let mut actual = source_pixels.clone();
+        let report = apply_portrait_effects_with_job(
+            &mut actual,
+            width,
+            height,
+            NormRect::FULL,
+            &BTreeMap::from([("pc:30026".to_string(), 1.0)]),
+            &inputs,
+        );
+        assert!(report.effects[0].executed);
+        assert_eq!(&actual[..3], &[250, 10, 20]);
+        assert_eq!(&actual[4..7], &source_pixels[4..7]);
+    }
+
+    #[test]
     fn pf30026_closed_gate_is_typed_and_non_destructive() {
         let (width, height) = (5u32, 4u32);
         let pixels = (width * height) as usize;
@@ -18131,7 +18332,7 @@ mod tests {
             width,
             height,
             NormRect::FULL,
-            &BTreeMap::from([("pc:30026".to_string(), 0.8)]),
+            &BTreeMap::from([("pc:30026".to_string(), 1.0)]),
             &inputs,
         );
         let run = &report.effects[0];
@@ -18306,7 +18507,7 @@ mod tests {
             width,
             height,
             NormRect::FULL,
-            &BTreeMap::from([("pc:30026".to_string(), 0.8)]),
+            &BTreeMap::from([("pc:30026".to_string(), 1.0)]),
             &inputs,
         );
         let run = &report.effects[0];

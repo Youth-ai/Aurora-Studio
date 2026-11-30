@@ -15,6 +15,7 @@
 //! `[0,256)`; `cvtt` cannot be negative or overflow. A violated domain is a
 //! typed refusal, not a silent clamp.
 
+use crate::kernels::teeth_alignment::{edge_gate, edge_gate_in_roi, EdgeGateRoi};
 use crate::{Image, Refusal};
 
 /// Exact vendor constant: `0x8CEEF00` f32 bits `0x3B807BBB`.
@@ -97,6 +98,13 @@ pub(crate) struct ValidatedAlignmentFinalBlend<'a> {
 pub(crate) fn validate_alignment_final_blend(
     job: AlignmentFinalBlendJob<'_>,
 ) -> Result<ValidatedAlignmentFinalBlend<'_>, Refusal> {
+    validate_alignment_final_blend_with_roi(job, None)
+}
+
+pub(crate) fn validate_alignment_final_blend_with_roi(
+    job: AlignmentFinalBlendJob<'_>,
+    gate_roi: Option<EdgeGateRoi>,
+) -> Result<ValidatedAlignmentFinalBlend<'_>, Refusal> {
     let original = job
         .original
         .ok_or(Refusal::MissingInput("PF30026 original"))?;
@@ -125,12 +133,21 @@ pub(crate) fn validate_alignment_final_blend(
     if teeth_mask.len() != original.pixel_count() {
         return Err(Refusal::ShapeMismatch("PF30026 teeth mask"));
     }
-    let gate_open = crate::kernels::teeth_alignment::edge_gate(
-        edge_plane_a,
-        edge_plane_b,
-        original.width,
-        original.height,
-    )?;
+    let gate_open = match gate_roi {
+        Some(roi) => edge_gate_in_roi(
+            edge_plane_a,
+            edge_plane_b,
+            original.width,
+            original.height,
+            roi,
+        )?,
+        None => edge_gate(
+            edge_plane_a,
+            edge_plane_b,
+            original.width,
+            original.height,
+        )?,
+    };
     Ok(ValidatedAlignmentFinalBlend {
         original,
         effect_rgb,
@@ -145,11 +162,27 @@ pub fn alignment_final_blend_gate(job: AlignmentFinalBlendJob<'_>) -> Result<boo
     validate_alignment_final_blend(job).map(|job| job.gate_open)
 }
 
+/// Gate with an explicit local-proxy ROI. `None` keeps the external/vendor
+/// full-frame behavior.
+pub fn alignment_final_blend_gate_with_roi(
+    job: AlignmentFinalBlendJob<'_>,
+    gate_roi: Option<EdgeGateRoi>,
+) -> Result<bool, Refusal> {
+    validate_alignment_final_blend_with_roi(job, gate_roi).map(|job| job.gate_open)
+}
+
 /// CPU oracle for the PF30026 alignment final blend stage.
 pub fn apply_alignment_final_blend(
     job: AlignmentFinalBlendJob<'_>,
 ) -> Result<AlignmentFinalBlendOutcome, Refusal> {
-    let job = validate_alignment_final_blend(job)?;
+    apply_alignment_final_blend_with_roi(job, None)
+}
+
+pub fn apply_alignment_final_blend_with_roi(
+    job: AlignmentFinalBlendJob<'_>,
+    gate_roi: Option<EdgeGateRoi>,
+) -> Result<AlignmentFinalBlendOutcome, Refusal> {
+    let job = validate_alignment_final_blend_with_roi(job, gate_roi)?;
     if !job.gate_open {
         return Ok(AlignmentFinalBlendOutcome::Gated);
     }

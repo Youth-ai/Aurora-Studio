@@ -490,11 +490,13 @@ pub(crate) fn build_pf30026_teeth_alignment_inputs(
         .iter()
         .map(|&value| (value * 0.9).clamp(0.0, 1.0))
         .collect::<Vec<f32>>();
-    let gate_binding = super::Pf30026GateBinding::from_same_job(
-        job_id,
-        super::Pf30026EdgeOutput::Output0,
-        super::Pf30026EdgeOutput::Output1,
-    )?;
+    let gate_roi = aurora_portrait::kernels::teeth_alignment::EdgeGateRoi {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    };
+    let gate_binding = super::Pf30026GateBinding::from_local_proxy(job_id, gate_roi)?;
 
     Ok(super::TeethAlignmentProducerInputs {
         effect_rgb: Some(effect_rgb),
@@ -839,13 +841,16 @@ mod tests {
         assert_eq!(inputs.roi, Some(NormRect::FULL));
         let binding = inputs.gate_binding.unwrap();
         assert_eq!(binding.job_id, 9);
-        assert_ne!(binding.plane_a, binding.plane_b);
+        assert!(matches!(
+            binding.source,
+            crate::portrait_stage::Pf30026GateSource::LocalProxy { .. }
+        ));
         let effect = inputs.effect_rgb.as_ref().unwrap();
         assert!(changed_in(&frame, effect, 40, 53, 56, 57));
         assert_eq!(effect.pixel(2, 2), frame.pixel(2, 2));
         assert_eq!(inputs.teeth_mask.as_ref().unwrap().len(), (SIDE * SIDE) as usize);
 
-        let outcome = teeth_blend::apply_alignment_final_blend(
+        let outcome = teeth_blend::apply_alignment_final_blend_with_roi(
             teeth_blend::AlignmentFinalBlendJob {
                 original: Some(&frame),
                 effect_rgb: Some(effect),
@@ -853,6 +858,7 @@ mod tests {
                 edge_plane_a: inputs.edge_plane_a.as_deref(),
                 edge_plane_b: inputs.edge_plane_b.as_deref(),
             },
+            binding.gate_roi(),
         )
         .unwrap();
         match outcome {

@@ -5,8 +5,9 @@
 //! alpha always copied from the original. The uniform block is passed by value.
 
 use crate::cuda::{CudaError, Dispatch};
+use crate::kernels::teeth_alignment::EdgeGateRoi;
 use crate::kernels::teeth_blend::{
-    validate_alignment_final_blend, AlignmentFinalBlendJob,
+    validate_alignment_final_blend_with_roi, AlignmentFinalBlendJob,
 };
 use crate::{Image, Refusal};
 
@@ -108,7 +109,16 @@ impl TeethBlend {
         &self,
         job: AlignmentFinalBlendJob<'_>,
     ) -> Result<AlignmentFinalBlendGpu, CudaError> {
-        let job = validate_alignment_final_blend(job).map_err(CudaError::Refused)?;
+        self.apply_alignment_final_blend_with_roi(job, None)
+    }
+
+    pub fn apply_alignment_final_blend_with_roi(
+        &self,
+        job: AlignmentFinalBlendJob<'_>,
+        gate_roi: Option<EdgeGateRoi>,
+    ) -> Result<AlignmentFinalBlendGpu, CudaError> {
+        let job =
+            validate_alignment_final_blend_with_roi(job, gate_roi).map_err(CudaError::Refused)?;
         if !job.gate_open {
             return Ok(AlignmentFinalBlendGpu::Gated);
         }
