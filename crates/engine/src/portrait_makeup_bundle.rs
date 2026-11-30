@@ -15,6 +15,7 @@ use aurora_portrait::kernels::makeup_material::{
 };
 use aurora_portrait::{Image, Refusal};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -1517,6 +1518,10 @@ pub struct SuitLiveWeights {
 pub struct OwnedSuitPreset {
     pub id: String,
     pub passes: Vec<OwnedSuitPass>,
+    /// Passes whose vendor `effect.json` declares `IsLeftEyeBrow: false`.
+    /// Empty when the runtime config root was not read, which keeps the
+    /// historical single (left) brow row.
+    pub brow_right_orders: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1540,6 +1545,216 @@ impl OwnedSuitBundle {
     }
 }
 
+/// The theme families this build can render, in draw order. A preset may
+/// declare other families; those stay visible as skipped rows instead of
+/// blocking the rows that do have a proven consumer and profile.
+pub const SUIT_THEME_EFFECTS: [&str; 5] = [
+    "BlusherImageMakeup",
+    "NormalEyeBrowImageMakeup",
+    "SymEyeImageMakeup",
+    "SymEyeLashImageMakeup",
+    "LipStickImageMakeup",
+];
+
+/// Preset groups that make up one whole look. Groups outside this list
+/// (`Eyepupil`, …) are separate effects, not a missing theme row.
+pub const SUIT_THEME_GROUPS: [&str; 7] = [
+    "Bronzer",
+    "Blusher",
+    "Eyebrow",
+    "Eyemakeup",
+    "Eyeliner",
+    "Eyelash",
+    "Lipstick",
+];
+
+/// 1-based ordinal into the packaged preset document, e.g. `1` = `MU00000001`.
+/// Stored as a float because every editor adjustment is a `pc:` key.
+pub const SUIT_PRESET_KEY: &str = "pc:90033:preset";
+
+/// A declared theme pass this build does not execute. `reason` is a stable key
+/// (`no-material`, `no-consumer`, `incomplete`, `no-profile`, `one-per-family`),
+/// not UI text. `order` keeps every declaration distinguishable, including
+/// several passes of the same family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuitSkippedRow {
+    pub order: u32,
+    pub group: String,
+    pub effect: String,
+    pub reason: &'static str,
+}
+
+impl SuitSkippedRow {
+    /// Stable per-declaration label for the PF90033 row report.
+    pub fn label(&self) -> String {
+        format!("{}#{} {} ({})", self.group, self.order, self.effect, self.reason)
+    }
+}
+
+/// One row of the packaged preset catalogue as the editor sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuitPresetChoice {
+    pub ordinal: usize,
+    pub id: String,
+    pub passes: usize,
+    /// Supported theme rows this preset would execute (0..=6).
+    pub rows: usize,
+    /// Declared theme passes this build does not execute, one per declaration.
+    pub skipped: Vec<SuitSkippedRow>,
+}
+
+impl SuitPresetChoice {
+    pub fn is_executable(&self) -> bool {
+        self.rows > 0
+    }
+}
+
+/// The first executable pass of each supported theme family, in draw order.
+/// A family the preset does not declare contributes no row. The brow family
+/// contributes one row per vendor-declared side (`IsLeftEyeBrow`); when the
+/// side is undeclared the historical single row is kept.
+pub fn suit_supported_rows(preset: &OwnedSuitPreset) -> Vec<&OwnedSuitPass> {
+    let mut rows = Vec::with_capacity(SUIT_THEME_EFFECTS.len() + 1);
+    for family in SUIT_THEME_EFFECTS {
+        let executable = preset
+            .passes
+            .iter()
+            .filter(|pass| pass.pf == 90033 && pass.effect == family && pass.is_executable());
+        if family == "NormalEyeBrowImageMakeup" {
+            let mut left: Option<&OwnedSuitPass> = None;
+            let mut right: Option<&OwnedSuitPass> = None;
+            for pass in executable {
+                if preset.brow_right_orders.contains(&pass.order) {
+                    right.get_or_insert(pass);
+                } else {
+                    left.get_or_insert(pass);
+                }
+            }
+            // A preset that declares only right rows keeps the old single row.
+            if left.is_none() {
+                left = right.take();
+            }
+            rows.extend(left);
+            rows.extend(right);
+            continue;
+        }
+        if let Some(pass) = executable.into_iter().next() {
+            rows.push(pass);
+        }
+    }
+    rows
+}
+
+/// Whether a preset supplies every supported theme family. Counted by distinct
+/// family, so a second brow side does not make a complete look look incomplete.
+fn preset_covers_all_families(preset: &OwnedSuitPreset) -> bool {
+    let rows = suit_supported_rows(preset);
+    SUIT_THEME_EFFECTS
+        .iter()
+        .all(|family| rows.iter().any(|pass| pass.effect == *family))
+}
+
+/// Why one declared theme pass is not executed.
+fn skipped_reason(pass: &OwnedSuitPass) -> &'static str {
+    if pass.material_paths.is_empty() {
+        "no-material"
+    } else if suit_pass_kind_for_effect(&pass.effect).is_err() {
+        "no-consumer"
+    } else if !pass.is_executable() {
+        "incomplete"
+    } else if SUIT_THEME_EFFECTS.contains(&pass.effect.as_str()) {
+        // Executable on its own; `suit_supported_rows` already took this family.
+        "one-per-family"
+    } else {
+        "no-profile"
+    }
+}
+
+/// Declared theme passes this build does not execute, one row per declaration
+/// in preset `order`. Rows the renderer does select are identified by `order`.
+pub fn suit_skipped_rows(preset: &OwnedSuitPreset) -> Vec<SuitSkippedRow> {
+    let selected: Vec<u32> = suit_supported_rows(preset)
+        .into_iter()
+        .map(|pass| pass.order)
+        .collect();
+    let mut skipped: Vec<SuitSkippedRow> = Vec::new();
+    for pass in preset
+        .passes
+        .iter()
+        .filter(|pass| SUIT_THEME_GROUPS.contains(&pass.group.as_str()))
+    {
+        if selected.contains(&pass.order) {
+            continue;
+        }
+        skipped.push(SuitSkippedRow {
+            order: pass.order,
+            group: pass.group.clone(),
+            effect: pass.effect.clone(),
+            reason: skipped_reason(pass),
+        });
+    }
+    skipped.sort_by_key(|row| row.order);
+    skipped
+}
+
+/// The packaged catalogue, one entry per `presets.json` preset. Empty when the
+/// bundle is absent or fails its shape check; the disk `MU*` directories are
+/// never reinterpreted as recipes.
+pub fn suit_preset_catalogue() -> Vec<SuitPresetChoice> {
+    let Ok(bundle) = load_owned_suit_bundle() else {
+        return Vec::new();
+    };
+    bundle
+        .presets
+        .iter()
+        .enumerate()
+        .map(|(index, preset)| {
+            SuitPresetChoice {
+                ordinal: index + 1,
+                id: preset.id.clone(),
+                passes: preset.passes.len(),
+                rows: suit_supported_rows(preset).len(),
+                skipped: suit_skipped_rows(preset),
+            }
+        })
+        .collect()
+}
+
+/// Rows a PF90033 look renders. `pc:90033:preset` is a 1-based ordinal; an
+/// explicit preset executes the supported rows it actually declares, so a
+/// family the vendor omitted or this build cannot consume does not sink the
+/// look. Absent keeps the historical "first preset covering all five".
+pub fn selected_suit_preset<'a>(
+    bundle: &'a OwnedSuitBundle,
+    extra: &BTreeMap<String, f32>,
+) -> Result<&'a OwnedSuitPreset, Refusal> {
+    let Some(&raw) = extra.get(SUIT_PRESET_KEY) else {
+        return bundle
+            .presets
+            .iter()
+            .find(|preset| preset_covers_all_families(preset))
+            .ok_or(Refusal::MissingInput("PF90033 suit presets"));
+    };
+    if !raw.is_finite() || raw < 1.0 || raw.fract() != 0.0 {
+        return Err(Refusal::ValueOutOfRange("PF90033 suit preset"));
+    }
+    bundle
+        .presets
+        .get(raw as usize - 1)
+        .ok_or(Refusal::ValueOutOfRange("PF90033 suit preset"))
+}
+
+pub fn selected_suit_rows<'a>(
+    bundle: &'a OwnedSuitBundle,
+    extra: &BTreeMap<String, f32>,
+) -> Result<Vec<&'a OwnedSuitPass>, Refusal> {
+    let rows = suit_supported_rows(selected_suit_preset(bundle, extra)?);
+    if rows.is_empty() {
+        return Err(Refusal::MissingInput("PF90033 suit rows"));
+    }
+    Ok(rows)
+}
+
 #[derive(Deserialize)]
 struct SuitPresetDocument {
     presets: Vec<SuitPresetSource>,
@@ -1557,6 +1772,10 @@ struct SuitPassSource {
     pf: u32,
     group: String,
     effect: String,
+    /// Vendor `IsLeftEyeBrow`. `None` when only the tracked preset export was
+    /// read, which keeps the historical single brow row.
+    #[serde(default)]
+    is_left_eye_brow: Option<bool>,
     degree: f32,
     #[serde(default)]
     opacity: Option<f32>,
@@ -1584,6 +1803,11 @@ struct SuitMaskSource {
 
 /// Decoded third-party presets, embedded from `private-assets/` when present.
 const SUIT_PRESETS_JSON: Option<&str> = aurora_portrait::private_asset_str!("portrait/suit/presets.json");
+/// The checked-in export is the same 24-preset / 355-pass source document
+/// without the private build's absolute `source` path. It keeps the producer
+/// runnable in an ordinary workspace build; the material PNGs stay runtime
+/// assets and are never synthesized.
+const SUIT_PRESETS_TRACKED: &str = include_str!("../../../assets/portrait/suit/presets.json");
 static SUIT_BUNDLE: OnceLock<Result<OwnedSuitBundle, Refusal>> = OnceLock::new();
 
 fn vendor_suit_field<T: serde::de::DeserializeOwned>(
@@ -1627,6 +1851,7 @@ fn apply_vendor_suit_group(
         pass.region_rect = vendor_suit_field(effect, "ROIRect")?;
         pass.shelter_type = vendor_suit_field(effect, "ShelterType")?;
         pass.force_use_shelter = vendor_suit_field(effect, "ForceUseShelter")?;
+        pass.is_left_eye_brow = vendor_suit_field(effect, "IsLeftEyeBrow")?;
         if let Some(mask) = &mut pass.mask {
             mask.value = vendor_suit_field(effect, &mask.field)?
                 .with_context(|| format!("{config_path}: missing {} at pass {}", mask.field, pass.order))?;
@@ -1648,8 +1873,81 @@ fn read_vendor_suit_parameters(root: &Path, document: &mut SuitPresetDocument) -
     Ok(())
 }
 
+/// Reads only `IsLeftEyeBrow` from the same root the material PNGs resolve from
+/// (`AURORA_MAKEUP_ASSET_ROOT` or the shipped `assets/portrait/makeup`), so the
+/// shipped root does not need a second vendor-effect env var. Degree, opacity,
+/// ROI and material paths stay exactly as tracked. A missing group or a
+/// mismatched entry is ignored instead of failing the bundle: the pass keeps
+/// `None` and the historical single brow row.
+fn read_makeup_root_brow_sides(root: &Path, document: &mut SuitPresetDocument) {
+    for preset in &mut document.presets {
+        for passes in preset.passes.chunk_by_mut(|left, right| left.group == right.group) {
+            let Some(first) = passes.first() else { continue };
+            if first.group != "Eyebrow" && first.effect != "NormalEyeBrowImageMakeup" {
+                continue;
+            }
+            let config_path = format!("Makeups/Suit/{}/{}/effect.json", preset.id, first.group);
+            let Ok(json) = std::fs::read_to_string(root.join(&config_path)) else {
+                continue;
+            };
+            let Ok(effects) = crate::portrait_vendor_config::parse_config(&config_path, &json)
+            else {
+                log::warn!("{config_path}: unreadable; keeping tracked brow side");
+                continue;
+            };
+            if effects.len() != passes.len() {
+                log::warn!("{config_path}: pass count mismatch; keeping tracked brow side");
+                continue;
+            }
+            for (pass, effect) in passes.iter_mut().zip(&effects) {
+                if !suit_entry_names_same_material(effect, pass) {
+                    log::warn!(
+                        "{config_path}: material identity mismatch at pass {}",
+                        pass.order
+                    );
+                    continue;
+                }
+                if let Ok(Some(is_left)) = vendor_suit_field::<bool>(effect, "IsLeftEyeBrow") {
+                    pass.is_left_eye_brow = Some(is_left);
+                }
+            }
+        }
+    }
+}
+
+fn suit_material_basename(path: &str) -> &str {
+    path.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(path)
+}
+
+/// The same effect name repeats per side, so a positional pairing can invert
+/// the flags. Only a vendor entry naming the same material basename (and the
+/// declared PF, when present) may supply a side.
+fn suit_entry_names_same_material(
+    effect: &crate::portrait_vendor_config::VendorEffect,
+    pass: &SuitPassSource,
+) -> bool {
+    if effect.effect_name != pass.effect
+        || effect
+            .param_flag
+            .is_some_and(|pf| pf != i64::from(pass.pf))
+    {
+        return false;
+    }
+    let declared: Vec<String> = vendor_suit_field::<Vec<String>>(effect, "Paths")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    declared.len() == pass.material_paths.len()
+        && declared
+            .iter()
+            .zip(&pass.material_paths)
+            .all(|(declared, tracked)| {
+                suit_material_basename(declared) == suit_material_basename(tracked)
+            })
+}
+
 fn parse_owned_suit_bundle() -> Result<OwnedSuitBundle, Refusal> {
-    let presets = SUIT_PRESETS_JSON.ok_or(Refusal::MissingInput("private-assets/portrait/suit/presets.json"))?;
+    let presets = SUIT_PRESETS_JSON.unwrap_or(SUIT_PRESETS_TRACKED);
     let mut document: SuitPresetDocument =
         serde_json::from_str(presets).map_err(|_| Refusal::ShapeMismatch(SUIT_PRESETS_INVALID))?;
     if let Some(root) = crate::portrait_vendor_config::root_from_env() {
@@ -1657,6 +1955,8 @@ fn parse_owned_suit_bundle() -> Result<OwnedSuitBundle, Refusal> {
             log::warn!("suit vendor preset root {}: {error:#}", root.display());
             Refusal::ShapeMismatch("suit vendor presets")
         })?;
+    } else if let Some(root) = crate::portrait_makeup_wiring::makeup_asset_root() {
+        read_makeup_root_brow_sides(&root, &mut document);
     }
     let mut presets = Vec::with_capacity(document.presets.len());
     let mut separate_passes = Vec::new();
@@ -1666,7 +1966,13 @@ fn parse_owned_suit_bundle() -> Result<OwnedSuitBundle, Refusal> {
 
     for preset in document.presets {
         let mut passes = Vec::with_capacity(preset.passes.len());
+        let mut brow_right_orders = Vec::new();
         for source in preset.passes {
+            if source.effect == "NormalEyeBrowImageMakeup"
+                && source.is_left_eye_brow == Some(false)
+            {
+                brow_right_orders.push(source.order);
+            }
             let pass = OwnedSuitPass {
                 preset_id: preset.id.clone(),
                 order: source.order,
@@ -1706,6 +2012,7 @@ fn parse_owned_suit_bundle() -> Result<OwnedSuitBundle, Refusal> {
         presets.push(OwnedSuitPreset {
             id: preset.id,
             passes,
+            brow_right_orders,
         });
     }
 
@@ -1835,9 +2142,10 @@ impl OwnedSuitLiveBundle {
     /// All-or-nothing adapter for the existing stage/CUDA path. Per-pass
     /// refusals remain inspectable on the live bundle instead of being skipped.
     pub fn pass_inputs(&self) -> Result<Vec<SuitPassInput<'_>>, Refusal> {
-        if !self.refusals.is_empty()
-            || self.live_executable_passes != self.static_executable_passes
-        {
+        if let Some(refusal) = self.refusals.first() {
+            return Err(refusal.cause.clone());
+        }
+        if self.live_executable_passes != self.static_executable_passes {
             return Err(Refusal::MissingInput(SUIT_LIVE_JOB_INPUTS_MISSING));
         }
         Ok(self
@@ -2352,7 +2660,8 @@ mod tests {
     #[test]
     #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
     fn vendor_suit_group_applies_distinct_values_to_the_exact_passes() {
-        let mut document: SuitPresetDocument = serde_json::from_str(SUIT_PRESETS_JSON.unwrap()).unwrap();
+        let mut document: SuitPresetDocument =
+            serde_json::from_str(SUIT_PRESETS_JSON.unwrap_or(SUIT_PRESETS_TRACKED)).unwrap();
         let passes = &mut document.presets[0].passes[..2];
         let path = "Makeups/Suit/MU00000001/Bronzer/effect.json";
         let json = r#"{"Effects":[
@@ -2990,6 +3299,407 @@ mod facestereo_preset_tests {
             assert!(profile.mask_semantic.contains("BlusherMaskType=15"));
             assert_eq!(profile.declared_mask_channel, Some(MaskChannel::Rgba));
             assert_eq!(allowed_source_effects(pf).unwrap(), &["BlusherImageMakeup"]);
+        }
+    }
+
+    #[test]
+    fn tracked_suit_presets_load_without_private_assets() {
+        let suit = load_owned_suit_bundle().unwrap();
+        assert_eq!(suit.presets.len(), 24);
+        assert_eq!(suit.total_passes, 355);
+        assert_eq!(
+            suit.presets
+                .iter()
+                .flat_map(|preset| &preset.passes)
+                .filter(|pass| pass.pf == 90033)
+                .count(),
+            353
+        );
+    }
+
+    #[test]
+    fn unsupported_rows_stay_visible_without_blocking_the_look() {
+        let catalogue = suit_preset_catalogue();
+        assert_eq!(catalogue.len(), 24);
+        assert!(catalogue.iter().all(|choice| choice.rows >= 3));
+        // Every theme-group declaration is either selected or disclosed by its
+        // own `order`; nothing may hide behind a family-level dedup.
+        let bundle = load_owned_suit_bundle().unwrap();
+        for (choice, preset) in catalogue.iter().zip(&bundle.presets) {
+            let declared = preset
+                .passes
+                .iter()
+                .filter(|pass| SUIT_THEME_GROUPS.contains(&pass.group.as_str()))
+                .count();
+            assert_eq!(
+                choice.rows + choice.skipped.len(),
+                declared,
+                "{}",
+                choice.id
+            );
+            let orders: Vec<u32> = choice.skipped.iter().map(|row| row.order).collect();
+            assert!(
+                orders.windows(2).all(|pair| pair[0] < pair[1]),
+                "{}",
+                choice.id
+            );
+        }
+        let one = catalogue
+            .iter()
+            .find(|choice| choice.id == "MU00000001")
+            .unwrap();
+        // The runtime config root decides whether `IsLeftEyeBrow` is known; the
+        // tracked export alone keeps the historical single brow row.
+        let side_known = !bundle.presets[0].brow_right_orders.is_empty();
+        assert_eq!(one.rows, 5 + usize::from(side_known));
+        let mut expected_skipped = vec![
+            (2, "one-per-family"),
+            (3, "one-per-family"),
+            (7, "one-per-family"),
+            (8, "one-per-family"),
+            (9, "one-per-family"),
+            (11, "one-per-family"),
+        ];
+        if !side_known {
+            expected_skipped.insert(2, (5, "one-per-family"));
+        }
+        assert_eq!(
+            one.skipped
+                .iter()
+                .map(|row| (row.order, row.reason))
+                .collect::<Vec<_>>(),
+            expected_skipped
+        );
+        let two = catalogue
+            .iter()
+            .find(|choice| choice.id == "MU00000002")
+            .unwrap();
+        assert!(two.rows > 0);
+        assert!(two
+            .skipped
+            .iter()
+            .any(|row| row.order == 4 && row.reason == "no-consumer"));
+        assert!(two
+            .skipped
+            .iter()
+            .any(|row| row.effect == "SilkWorm" && row.reason == "no-material"));
+        let eight = catalogue
+            .iter()
+            .find(|choice| choice.id == "MU00000008")
+            .unwrap();
+        assert_eq!(eight.rows, 3 + usize::from(side_known));
+        assert!(eight.skipped.iter().any(|row| row.reason == "no-profile"));
+        // The vendor ships no Eyelash group here: that row simply does not exist.
+        let fifteen = catalogue
+            .iter()
+            .find(|choice| choice.id == "MU00000015")
+            .unwrap();
+        assert_eq!(
+            (fifteen.rows, fifteen.skipped.len()),
+            (4 + usize::from(side_known), 5 - usize::from(side_known))
+        );
+    }
+
+    #[test]
+    fn an_explicit_preset_runs_its_supported_rows_and_the_default_covers_five_families() {
+        let bundle = load_owned_suit_bundle().unwrap();
+        let side_known = !bundle.presets[0].brow_right_orders.is_empty();
+        let mut extra = BTreeMap::new();
+        let default = selected_suit_rows(&bundle, &extra).unwrap();
+        assert_eq!(default.len(), 5 + usize::from(side_known));
+        assert_eq!(default[0].effect, "BlusherImageMakeup");
+        extra.insert(SUIT_PRESET_KEY.to_owned(), 2.0);
+        let two = selected_suit_rows(&bundle, &extra).unwrap();
+        assert_eq!(
+            two.iter().map(|pass| pass.effect.as_str()).collect::<Vec<_>>(),
+            [
+                "BlusherImageMakeup",
+                "SymEyeImageMakeup",
+                "SymEyeLashImageMakeup",
+                "LipStickImageMakeup"
+            ]
+        );
+        extra.insert(SUIT_PRESET_KEY.to_owned(), 4.0);
+        assert_eq!(
+            selected_suit_rows(&bundle, &extra).unwrap().len(),
+            5 + usize::from(side_known)
+        );
+        for bad in [0.0, 25.0, 1.5, f32::NAN] {
+            extra.insert(SUIT_PRESET_KEY.to_owned(), bad);
+            assert!(matches!(
+                selected_suit_rows(&bundle, &extra),
+                Err(Refusal::ValueOutOfRange(_))
+            ));
+        }
+    }
+
+    fn theme_pass(order: u32, group: &str, effect: &str) -> OwnedSuitPass {
+        OwnedSuitPass {
+            preset_id: "MU00000001".into(),
+            order,
+            pf: 90033,
+            group: group.into(),
+            effect: effect.into(),
+            degree: 70.0,
+            opacity: Some(60.0),
+            filter_type: Some(41),
+            mask_field: Some("BlusherMaskType".into()),
+            mask_value: Some(15),
+            mix_color: [0, 0, 0, 255],
+            shelter_type: Some(3),
+            force_use_shelter: true,
+            region_rect: Some([0, 0, 16, 12]),
+            material_paths: vec![format!("{effect}.png")],
+        }
+    }
+
+    fn five_family_preset(id: &str, brow_right_orders: Vec<u32>) -> OwnedSuitPreset {
+        OwnedSuitPreset {
+            id: id.into(),
+            passes: vec![
+                theme_pass(1, "Bronzer", "BlusherImageMakeup"),
+                theme_pass(2, "Eyebrow", "NormalEyeBrowImageMakeup"),
+                theme_pass(3, "Eyebrow", "NormalEyeBrowImageMakeup"),
+                theme_pass(4, "Eyemakeup", "SymEyeImageMakeup"),
+                theme_pass(5, "Eyelash", "SymEyeLashImageMakeup"),
+                theme_pass(6, "Lipstick", "LipStickImageMakeup"),
+            ],
+            brow_right_orders,
+        }
+    }
+
+    #[test]
+    fn brow_rows_follow_the_vendor_side_flag() {
+        let two_sided = five_family_preset("MU00000001", vec![3]);
+        assert_eq!(
+            suit_supported_rows(&two_sided)
+                .iter()
+                .map(|pass| pass.order)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5, 6]
+        );
+        assert!(preset_covers_all_families(&two_sided));
+
+        let undeclared = five_family_preset("MU00000002", Vec::new());
+        assert_eq!(
+            suit_supported_rows(&undeclared)
+                .iter()
+                .map(|pass| pass.order)
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 5, 6]
+        );
+        assert!(preset_covers_all_families(&undeclared));
+    }
+
+    #[test]
+    fn the_default_gate_counts_families_not_rows() {
+        let partial = OwnedSuitPreset {
+            id: "MU00000009".into(),
+            passes: vec![theme_pass(1, "Bronzer", "BlusherImageMakeup")],
+            brow_right_orders: Vec::new(),
+        };
+        let complete = five_family_preset("MU00000001", vec![3]);
+        let bundle = OwnedSuitBundle {
+            presets: vec![partial, complete],
+            separate_passes: Vec::new(),
+            total_passes: 0,
+            executable_passes: 0,
+        };
+        let picked = selected_suit_preset(&bundle, &BTreeMap::new()).unwrap();
+        assert_eq!(picked.id, "MU00000001");
+        assert_eq!(suit_supported_rows(picked).len(), 6);
+        let mut extra = BTreeMap::new();
+        extra.insert(SUIT_PRESET_KEY.to_owned(), 2.0f32);
+        assert_eq!(
+            selected_suit_preset(&bundle, &extra).unwrap().id,
+            "MU00000001"
+        );
+        extra.insert(SUIT_PRESET_KEY.to_owned(), 3.0f32);
+        assert!(matches!(
+            selected_suit_preset(&bundle, &extra),
+            Err(Refusal::ValueOutOfRange(_))
+        ));
+    }
+
+    #[test]
+    fn vendor_brow_side_flag_survives_the_suit_loader() {
+        let json = r#"{"Effects":[
+            {"EffectName":"NormalEyeBrowImageMakeup","ParamFlag":90033,"Paths":["mmz.png"],"DefaultDegree":70,"IsLeftEyeBrow":true},
+            {"EffectName":"NormalEyeBrowImageMakeup","ParamFlag":90033,"Paths":["mmy.png"],"DefaultDegree":70,"IsLeftEyeBrow":false}
+        ]}"#;
+        let config = "Makeups/Suit/MU00000001/Eyebrow/effect.json";
+        let source = |order: u32, path: &str| SuitPassSource {
+            order,
+            pf: 90033,
+            group: "Eyebrow".into(),
+            effect: "NormalEyeBrowImageMakeup".into(),
+            is_left_eye_brow: None,
+            degree: 0.0,
+            opacity: None,
+            filter_type: None,
+            mask: None,
+            mix_color: None,
+            shelter_type: None,
+            force_use_shelter: None,
+            region_rect: None,
+            material_paths: vec![format!("Resources/effect/config/Makeups/Suit/MU00000001/Eyebrow/{path}")],
+        };
+        let mut passes = vec![source(1, "mmz.png"), source(2, "mmy.png")];
+        apply_vendor_suit_group(config, json, &mut passes).unwrap();
+        assert_eq!(passes[0].is_left_eye_brow, Some(true));
+        assert_eq!(passes[1].is_left_eye_brow, Some(false));
+    }
+
+    #[test]
+    fn the_makeup_root_supplies_the_brow_side_without_a_vendor_effect_root() {
+        let root = std::env::temp_dir().join(format!(
+            "aurora-brow-sides-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let group_dir = root.join("Makeups/Suit/MU00000001/Eyebrow");
+        std::fs::create_dir_all(&group_dir).unwrap();
+        let effect = |is_left: bool, path: &str| {
+            format!(
+                r#"{{"EffectName":"NormalEyeBrowImageMakeup","ParamFlag":90033,"Paths":["{path}"],"IsLeftEyeBrow":{is_left}}}"#
+            )
+        };
+        // Vendor order matches the tracked pass order.
+        std::fs::write(
+            group_dir.join("effect.json"),
+            format!(
+                r#"{{"Effects":[{},{}]}}"#,
+                effect(true, "mmz.png"),
+                effect(false, "mmy.png")
+            ),
+        )
+        .unwrap();
+        let source = |order: u32, group: &str, effect: &str, path: &str| SuitPassSource {
+            order,
+            pf: 90033,
+            group: group.into(),
+            effect: effect.into(),
+            is_left_eye_brow: None,
+            degree: 70.0,
+            opacity: Some(60.0),
+            filter_type: Some(41),
+            mask: None,
+            mix_color: None,
+            shelter_type: Some(3),
+            force_use_shelter: Some(true),
+            region_rect: Some([210, 410, 260, 110]),
+            material_paths: vec![format!(
+                "Resources/effect/config/Makeups/Suit/MU00000001/Eyebrow/{path}"
+            )],
+        };
+        let mut document = SuitPresetDocument {
+            presets: vec![SuitPresetSource {
+                id: "MU00000001".into(),
+                passes: vec![
+                    source(1, "Eyebrow", "NormalEyeBrowImageMakeup", "mmz.png"),
+                    source(2, "Eyebrow", "NormalEyeBrowImageMakeup", "mmy.png"),
+                    source(3, "Lipstick", "LipStickImageMakeup", "zc.png"),
+                ],
+            }],
+        };
+        read_makeup_root_brow_sides(&root, &mut document);
+        assert_eq!(document.presets[0].passes[0].is_left_eye_brow, Some(true));
+        assert_eq!(document.presets[0].passes[1].is_left_eye_brow, Some(false));
+        assert_eq!(document.presets[0].passes[2].is_left_eye_brow, None);
+
+        // Reversed vendor order: positional pairing must not flip the tracked
+        // side, so neither pass receives a side.
+        std::fs::write(
+            group_dir.join("effect.json"),
+            format!(
+                r#"{{"Effects":[{},{}]}}"#,
+                effect(false, "mmy.png"),
+                effect(true, "mmz.png")
+            ),
+        )
+        .unwrap();
+        let mut reversed = SuitPresetDocument {
+            presets: vec![SuitPresetSource {
+                id: "MU00000001".into(),
+                passes: vec![
+                    source(1, "Eyebrow", "NormalEyeBrowImageMakeup", "mmz.png"),
+                    source(2, "Eyebrow", "NormalEyeBrowImageMakeup", "mmy.png"),
+                ],
+            }],
+        };
+        read_makeup_root_brow_sides(&root, &mut reversed);
+        assert!(reversed.presets[0]
+            .passes
+            .iter()
+            .all(|pass| pass.is_left_eye_brow.is_none()));
+
+        // A partial material root keeps the tracked side instead of failing.
+        std::fs::write(
+            group_dir.join("effect.json"),
+            format!(
+                r#"{{"Effects":[{}]}}"#,
+                effect(true, "mmz.png")
+            ),
+        )
+        .unwrap();
+        let mut mismatched = SuitPresetDocument {
+            presets: vec![SuitPresetSource {
+                id: "MU00000001".into(),
+                passes: vec![
+                    source(1, "Eyebrow", "NormalEyeBrowImageMakeup", "mmz.png"),
+                    source(2, "Eyebrow", "NormalEyeBrowImageMakeup", "mmy.png"),
+                ],
+            }],
+        };
+        read_makeup_root_brow_sides(&root, &mut mismatched);
+        assert!(mismatched.presets[0]
+            .passes
+            .iter()
+            .all(|pass| pass.is_left_eye_brow.is_none()));
+
+        std::fs::remove_file(group_dir.join("effect.json")).unwrap();
+        let mut missing = SuitPresetDocument {
+            presets: vec![SuitPresetSource {
+                id: "MU00000001".into(),
+                passes: vec![
+                    source(1, "Eyebrow", "NormalEyeBrowImageMakeup", "mmz.png"),
+                    source(2, "Eyebrow", "NormalEyeBrowImageMakeup", "mmy.png"),
+                ],
+            }],
+        };
+        read_makeup_root_brow_sides(&root, &mut missing);
+        assert!(missing.presets[0]
+            .passes
+            .iter()
+            .all(|pass| pass.is_left_eye_brow.is_none()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn live_suit_pass_inputs_return_the_first_named_refusal() {
+        let bundle = OwnedSuitLiveBundle {
+            job_id: 7,
+            ticket: 7,
+            frame_size: [8, 6],
+            source_sha256: [1; 32],
+            static_executable_passes: 1,
+            live_executable_passes: 0,
+            passes: Vec::new(),
+            refusals: vec![OwnedSuitPassRefusal {
+                preset_id: "MU00000001".into(),
+                order: 12,
+                effect: "LipStickImageMakeup".into(),
+                cause: Refusal::MissingInput(SUIT_MATERIAL_MISSING),
+            }],
+        };
+        match bundle.pass_inputs() {
+            Err(refusal) => {
+                assert_eq!(refusal, Refusal::MissingInput(SUIT_MATERIAL_MISSING))
+            }
+            Ok(_) => panic!("a refused live pass must not become a runnable input"),
         }
     }
 }

@@ -1167,7 +1167,7 @@ pub struct ProducerInputs {
     pub pf90130: Option<Pf90130ProducerInputs>,
     pub(crate) beard: Option<portrait_pixcake_hair_glare::BeardProducerInputs>,
     pub(crate) pf90130_glare: Option<portrait_pixcake_hair_glare::Pf90130GlareRow>,
-    pub(crate) owned_suit_passes: Option<Vec<portrait_pixcake_unify_suit::OwnedSuitPassEntry>>,
+    pub(crate) owned_suit_passes: Option<portrait_pixcake_unify_suit::OwnedSuitBuild>,
     pub moisture_face: Option<crate::portrait_moisture_inputs::OwnedMoistureFaceInputs>,
     pub moisture_body: Option<crate::portrait_moisture_inputs::OwnedMoistureBodyInputs>,
     /// Why the same-frame face-input producer refused, when it did. Carried so
@@ -4285,7 +4285,7 @@ pub struct PortraitJobInputs<'a> {
     pub stray_hair: StrayHairInputs<'a>,
     pub smile: SmileInputs<'a>,
     pub suit_passes: Option<&'a [SuitPassInput<'a>]>,
-    pub(crate) owned_suit_passes: Option<&'a [portrait_pixcake_unify_suit::OwnedSuitPassEntry]>,
+    pub(crate) owned_suit_passes: Option<&'a portrait_pixcake_unify_suit::OwnedSuitBuild>,
     pub(crate) pf90130_glare: Option<&'a portrait_pixcake_hair_glare::Pf90130GlareRow>,
     pub makeup: Option<&'a [MakeupInput<'a>]>,
     pub makeup_bundle: Option<&'a OwnedMakeupBundle>,
@@ -4568,7 +4568,7 @@ impl<'a> PortraitJobInputs<'a> {
         if let Some(glare) = producer.pf90130_glare.as_ref() {
             self.pf90130_glare = Some(glare);
         }
-        if let Some(suit) = producer.owned_suit_passes.as_deref() {
+        if let Some(suit) = producer.owned_suit_passes.as_ref() {
             self.owned_suit_passes = Some(suit);
         }
         if let Some(pf90021) = producer.pf90021.as_ref() {
@@ -7947,12 +7947,18 @@ fn apply_portrait_effects_impl(
             continue;
         }
         if pf == 90033 {
-            let borrowed_suit: Option<Vec<SuitPassInput<'_>>> = inputs.owned_suit_passes.map(|s| {
-                s.iter().map(|entry| entry.as_borrowed()).collect()
+            let borrowed_suit: Option<Vec<SuitPassInput<'_>>> = inputs.owned_suit_passes.map(|build| {
+                build.passes.iter().map(|entry| entry.as_borrowed()).collect()
             });
+            let suit_refusals: &[crate::portrait_makeup_bundle::OwnedSuitPassRefusal] =
+                inputs.owned_suit_passes.map_or(&[], |build| build.refusals.as_slice());
+            let suit_skipped: &[crate::portrait_makeup_bundle::SuitSkippedRow] =
+                inputs.owned_suit_passes.map_or(&[], |build| build.skipped.as_slice());
             let (next, suit_run) = apply_suit_effect(
                 &current,
                 inputs.suit_passes.or(borrowed_suit.as_deref()),
+                suit_refusals,
+                suit_skipped,
             );
             if let Some(next) = next {
                 current = next;
@@ -11727,6 +11733,8 @@ fn apply_gpu_suit_pass(
 fn apply_suit_effect(
     current: &Image,
     passes: Option<&[SuitPassInput<'_>]>,
+    refusals: &[crate::portrait_makeup_bundle::OwnedSuitPassRefusal],
+    skipped: &[crate::portrait_makeup_bundle::SuitSkippedRow],
 ) -> (Option<Image>, PortraitEffectRun) {
     let mut run = PortraitEffectRun {
         pf: 90033,
@@ -11739,18 +11747,22 @@ fn apply_suit_effect(
         refusal: None,
         skip_reason: None,
     };
+    // Per-pass build refusals and declared-but-not-executed rows belong in this
+    // row's named report; the passes that did resolve still run.
+    let mut reasons: Vec<String> = refusals.iter().map(|row| row.label()).collect();
+    reasons.extend(skipped.iter().map(|row| format!("skipped {}", row.label())));
     let resolved = match resolve_suit_passes(passes) {
         Ok(passes) => passes,
         Err(refusal) => {
             run.backend = PortraitBackend::Skipped;
-            run.fallback_reason = Some(format!("input refused: {refusal:?}"));
+            reasons.push(format!("input refused: {refusal:?}"));
+            run.fallback_reason = Some(reasons.join("; "));
             run.skip_reason = Some(PortraitSkipReason::InputRefused(refusal.clone()));
             run.refusal = Some(refusal);
             return (None, run);
         }
     };
     let mut next = current.clone();
-    let mut reasons = Vec::new();
     let mut all_cuda = true;
 
     #[cfg(windows)]
@@ -17368,6 +17380,72 @@ mod tests {
         let actual = apply_cpu_suit_pass(&source, &resolved[0]).unwrap();
         let expected = image_makeup_unmasked(&source, &material, &uv, layer).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn suit_row_reports_each_refused_pass_and_still_runs_the_rest() {
+        let source = Image::solid(1, 1, [10, 20, 30, 255]);
+        let material = Image::solid(1, 1, [100, 150, 200, 128]);
+        let uv = [[0.5, 0.5]];
+        let layer = MakeupLayer {
+            mix_color: [100, 150, 200, 180],
+            opacity_percent: 80.0,
+            degree01: 0.5,
+            filter_type: 41,
+            mask_channel: MakeupMaskChannel::A,
+        };
+        let passes = [SuitPassInput {
+            kind: SuitPassKindInput::ImageUnmasked {
+                material: Some(&material),
+                material_uv: Some(&uv),
+            },
+            mask: None,
+            mask_uv: None,
+            layer: Some(layer),
+            shelter: 1.0,
+            region: 1.0,
+        }];
+        let refusal = crate::portrait_makeup_bundle::OwnedSuitPassRefusal {
+            preset_id: "MU00000001".into(),
+            order: 10,
+            effect: "SymEyeLashImageMakeup".into(),
+            cause: Refusal::MissingInput("PF90033 suit material PNG"),
+        };
+        let skipped = crate::portrait_makeup_bundle::SuitSkippedRow {
+            order: 2,
+            group: "Bronzer".into(),
+            effect: "BlusherImageMakeup".into(),
+            reason: "one-per-family",
+        };
+        // One refused build row does not sink the rows that resolved.
+        let (next, run) = apply_suit_effect(
+            &source,
+            Some(&passes),
+            std::slice::from_ref(&refusal),
+            std::slice::from_ref(&skipped),
+        );
+        assert!(next.is_some());
+        assert!(run.executed && run.refusal.is_none());
+        let reason = run.fallback_reason.unwrap_or_default();
+        assert!(
+            reason.contains("MU00000001#10 SymEyeLashImageMakeup"),
+            "{reason}"
+        );
+        assert!(reason.contains("skipped Bronzer#2 BlusherImageMakeup"), "{reason}");
+        // When every row was refused the row itself refuses, and still names each one.
+        let (next, run) = apply_suit_effect(
+            &source,
+            None,
+            std::slice::from_ref(&refusal),
+            std::slice::from_ref(&skipped),
+        );
+        assert!(next.is_none());
+        assert_eq!(run.refusal, Some(Refusal::MissingInput("suit passes")));
+        let reason = run.fallback_reason.unwrap_or_default();
+        assert!(
+            reason.contains("MU00000001#10 SymEyeLashImageMakeup"),
+            "{reason}"
+        );
     }
 
     #[test]

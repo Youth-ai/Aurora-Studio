@@ -1356,12 +1356,15 @@ impl FaceInputBundle {
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
     ) -> Result<(), Refusal> {
+        let mut row_refusals = std::collections::BTreeMap::new();
         self.attach_pixcake_remaining_19_from_extra_with_view(
             source,
             masks.map(super::PortraitMaskView::legacy),
             extra,
             producer,
-        )
+            &mut row_refusals,
+        )?;
+        row_refusals.into_values().next().map_or(Ok(()), Err)
     }
 
     /// `masks` variant of [`Self::attach_pixcake_remaining_19_from_extra`].
@@ -1371,6 +1374,7 @@ impl FaceInputBundle {
         masks: Option<super::PortraitMaskView<'_>>,
         extra: &std::collections::BTreeMap<String, f32>,
         producer: &mut ProducerInputs,
+        row_refusals: &mut std::collections::BTreeMap<u32, Refusal>,
     ) -> Result<(), Refusal> {
         self.validate_ticket(source, Some(self.job_id))?;
         let val = |pf: u32| extra.get(&format!("pc:{pf}")).copied().unwrap_or(0.0);
@@ -1772,15 +1776,18 @@ impl FaceInputBundle {
 
         // 5. Suit Makeup: 90033
         if active(90033) {
-            if let Ok(passes) =
-                super::portrait_pixcake_unify_suit::build_pf90033_owned_suit_passes(
-                    source,
-                    &self.points194,
-                    face_ref,
-                    extra,
-                )
-            {
-                producer.owned_suit_passes = Some(passes);
+            match super::portrait_pixcake_unify_suit::build_pf90033_owned_suit_passes(
+                self.job_id,
+                source,
+                &self.points194,
+                face_ref,
+                extra,
+            ) {
+                Ok(passes) => producer.owned_suit_passes = Some(passes),
+                Err(refusal) => {
+                    log::warn!("PF90033 suit producer refused: {refusal:?}");
+                    row_refusals.insert(90033, refusal);
+                }
             }
         }
 

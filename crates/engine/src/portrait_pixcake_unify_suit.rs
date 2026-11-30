@@ -12,25 +12,33 @@
 //! component toward the shared target before the kernel's explicit-target
 //! blend. No 3D LUT is claimed: `lut` stays `None`.
 //!
-//! PF90033 builds an ordered natural-theme pass list from the checked-in
-//! `private-assets/portrait/suit/presets.json`, restricted to the first
-//! executable pass of each supported effect family (base/blush, brow, eye
-//! shadow, lashes, lipstick). Geometry, owner mask and both UV streams are
-//! generated from the supplied 194 landmarks and face mask using the same
-//! region meshes as the 2D makeup bundle. `pc:90033` is the only strength
-//! input; a missing mask or zero/non-finite degree is refused by name.
+//! PF90033 builds an ordered natural-theme pass list from the checked-in suit
+//! preset export, restricted to the first executable pass of each supported
+//! effect family (base/blush, brow, eye shadow, lashes, lipstick). Each pass
+//! loads the exact decrypted PNG named by that preset; geometry, owner mask
+//! and both UV streams are generated from the supplied 194 landmarks and face
+//! mask using the same region meshes as the 2D makeup bundle. `pc:90033` is
+//! the strength input and `pc:90033:preset` selects the preset by its 1-based
+//! catalogue ordinal (absent keeps the first preset covering all five
+//! families); a missing mask, material, preset or zero/non-finite degree is
+//! refused by name.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use aurora_portrait::kernels::makeup_material::{MakeupLayer, MaskChannel};
-use aurora_portrait::kernels::makeup_mask_uv::{produce_mesh_mask_uv, MeshMaskUvInputs};
+use aurora_portrait::kernels::makeup_mask_uv::{
+    produce_face2d_mask_uv, produce_mesh_mask_uv, Face2dMaskUvInputs, MeshMaskUvInputs,
+};
 use aurora_portrait::{Image, Refusal};
 
 use crate::portrait_historical_tone_provider::{
     HistoricalToneMultiTonePayload, HistoricalToneRowData,
 };
 use crate::portrait_makeup_bundle::{
-    load_owned_suit_bundle, row_profile, suit_pass_kind_for_effect, OwnedSuitPass,
+    load_owned_suit_bundle, row_profile, selected_suit_preset, suit_pass_kind_for_effect,
+    suit_skipped_rows, suit_supported_rows, OwnedSuitBundle, OwnedSuitPass, OwnedSuitPassRefusal,
+    OwnedSuitPreset, SuitSkippedRow, SUIT_PRESET_KEY,
 };
 use crate::portrait_makeup_mesh2d::region_mesh;
 use crate::portrait_stage::{HistoricalToneFace, SuitPassInput, SuitPassKindInput};
@@ -45,6 +53,9 @@ const PF90033_FRAME: &str = "PF90033 frame";
 const PF90033_MASK: &str = "PF90033 face mask";
 const PF90033_DEGREE: &str = "PF90033 degree";
 const PF90033_PRESETS: &str = "PF90033 suit presets";
+const PF90033_MATERIAL_ROOT: &str = "PF90033 material root (AURORA_MAKEUP_ASSET_ROOT)";
+const PF90033_MATERIAL_MISSING: &str = "PF90033 suit material PNG";
+const PF90033_MATERIAL_PATH: &str = "PF90033 suit material path";
 const LUMA: [f32; 3] = [0.299, 0.587, 0.114];
 
 fn quantise(value: f32) -> u8 {
@@ -321,29 +332,6 @@ fn mask_channel(pass: &OwnedSuitPass) -> Result<MaskChannel, Refusal> {
     })
 }
 
-fn theme_effect(pass: &OwnedSuitPass) -> bool {
-    pass.pf == 90033
-        && matches!(
-            pass.effect.as_str(),
-            "BlusherImageMakeup"
-                | "NormalEyeBrowImageMakeup"
-                | "SymEyeImageMakeup"
-                | "SymEyeLashImageMakeup"
-                | "LipStickImageMakeup"
-        )
-}
-
-fn rank(effect: &str) -> u8 {
-    match effect {
-        "BlusherImageMakeup" => 0,
-        "NormalEyeBrowImageMakeup" => 1,
-        "SymEyeImageMakeup" => 2,
-        "SymEyeLashImageMakeup" => 3,
-        "LipStickImageMakeup" => 4,
-        _ => 5,
-    }
-}
-
 fn profile_pf(effect: &str) -> u32 {
     match effect {
         "BlusherImageMakeup" => 116,
@@ -352,6 +340,23 @@ fn profile_pf(effect: &str) -> u32 {
         "SymEyeLashImageMakeup" => 118,
         "LipStickImageMakeup" => 107,
         _ => 0,
+    }
+}
+
+/// Right brow rows reuse the existing PF117 consumer (`BROW_RIGHT` mesh +
+/// `EyeBrowMaskType=5`). The side comes only from the vendor `IsLeftEyeBrow`
+/// flag; undeclared or left keeps PF100.
+fn pass_profile_pf(bundle: &OwnedSuitBundle, pass: &OwnedSuitPass) -> u32 {
+    let right_brow = pass.effect == "NormalEyeBrowImageMakeup"
+        && bundle
+            .presets
+            .iter()
+            .find(|preset| preset.id == pass.preset_id)
+            .is_some_and(|preset| preset.brow_right_orders.contains(&pass.order));
+    if right_brow {
+        117
+    } else {
+        profile_pf(&pass.effect)
     }
 }
 
@@ -422,29 +427,64 @@ fn owner_mask(
     Image::new(frame.width, frame.height, pixels).expect("owner mask shape")
 }
 
-/// Small radial material derived from the preset's mix colour. Alpha carries
-/// the soft falloff; the existing image-makeup shader samples it through the
-/// material UV stream. No vendor PNG is installed or read.
-fn material_image(mix_color: [u8; 4]) -> Image {
-    let mut pixels = Vec::with_capacity(16 * 16 * 4);
-    for y in 0..16usize {
-        for x in 0..16usize {
-            let dx = (x as f32 + 0.5) / 16.0 - 0.5;
-            let dy = (y as f32 + 0.5) / 16.0 - 0.5;
-            let alpha = quantise(falloff(dx * dx + dy * dy) * mix_color[3] as f32 / 255.0);
-            pixels.extend_from_slice(&[mix_color[0], mix_color[1], mix_color[2], alpha]);
-        }
+fn suit_material_root() -> Result<PathBuf, Refusal> {
+    crate::portrait_makeup_wiring::makeup_asset_root()
+        .ok_or(Refusal::MissingInput(PF90033_MATERIAL_ROOT))
+}
+
+/// Resolves one preset-declared material path under the decrypted config root.
+/// The preset path is install-root relative (`Resources/effect/config/...`);
+/// the makeup asset root points at the `.../effect/config` directory itself.
+fn suit_material_path(root: &Path, declared: &str) -> Result<PathBuf, Refusal> {
+    let relative = declared
+        .strip_prefix("Resources/effect/config/")
+        .unwrap_or(declared);
+    let relative = Path::new(relative);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(Refusal::ValueOutOfRange(PF90033_MATERIAL_PATH));
     }
-    Image::new(16, 16, pixels).expect("material shape")
+    let path = root.join(relative);
+    path.is_file()
+        .then_some(path)
+        .ok_or(Refusal::MissingInput(PF90033_MATERIAL_MISSING))
+}
+
+/// Loads the exact PNG named by the selected preset pass. There is no
+/// generated fallback: a missing or malformed material remains a named
+/// refusal instead of silently changing the authored texture.
+fn load_suit_material(root: &Path, pass: &OwnedSuitPass, job_id: u64) -> Result<Image, Refusal> {
+    let declared = pass
+        .material_paths
+        .first()
+        .ok_or(Refusal::MissingInput(PF90033_MATERIAL_MISSING))?;
+    let path = suit_material_path(root, declared)?;
+    let material = crate::portrait_makeup_provider::load_decrypted_material_png(
+        &path, job_id, 90033,
+    )
+    .map_err(|error| {
+        error
+            .cause
+            .unwrap_or(Refusal::MissingInput(PF90033_MATERIAL_MISSING))
+    })?;
+    Ok(material.image().clone())
 }
 
 /// Builds the PF90033 `SuitPassInput` list for a natural theme.
 ///
 /// The pass list comes from the checked-in suit preset JSON: the first
 /// executable pass of each supported family, ordered base → blush → brow →
-/// eye shadow → lashes → lipstick. All masks, materials and UV planes are
-/// freshly allocated for this frame and borrowed by the returned inputs.
-pub(crate) fn build_pf90033_suit_passes(
+/// eye shadow → lashes → lipstick. Materials are the exact PNGs named by the
+/// selected preset; masks and UVs are freshly allocated from this frame.
+fn build_pf90033_suit_passes_at(
+    root: &Path,
+    job_id: u64,
     frame: &Image,
     face_points194: &[[f32; 2]],
     face_mask: Option<&[u8]>,
@@ -476,33 +516,12 @@ pub(crate) fn build_pf90033_suit_passes(
     }
 
     let bundle = load_owned_suit_bundle().map_err(|_| Refusal::MissingInput(PF90033_PRESETS))?;
-    let mut selected: Vec<OwnedSuitPass> = Vec::new();
-    // Take the canonical first preset that can supply every theme family. A
-    // later preset may have a gap in one family, so selecting per-family across
-    // presets would silently mix themes.
-    for preset in &bundle.presets {
-        let mut candidate: Vec<OwnedSuitPass> = Vec::new();
-        for pass in &preset.passes {
-            if !theme_effect(pass) || !pass.is_executable() {
-                continue;
-            }
-            if candidate.iter().any(|chosen| chosen.effect == pass.effect) {
-                continue;
-            }
-            candidate.push(pass.clone());
-        }
-        let mut present: Vec<&str> = candidate.iter().map(|pass| pass.effect.as_str()).collect();
-        present.sort_unstable();
-        present.dedup();
-        if present.len() == 5 {
-            selected = candidate;
-            break;
-        }
-    }
-    selected.sort_by_key(|pass| (rank(&pass.effect), pass.order));
-    if selected.is_empty() {
-        return Err(Refusal::MissingInput(PF90033_PRESETS));
-    }
+    // An explicit ordinal runs the supported rows that preset declares; without
+    // one the first preset supplying all five families is the look.
+    let selected: Vec<OwnedSuitPass> = suit_supported_rows(selected_suit_preset(&bundle, extra)?)
+        .into_iter()
+        .cloned()
+        .collect();
 
     let mut passes = Vec::with_capacity(selected.len());
     for pass in &selected {
@@ -511,7 +530,7 @@ pub(crate) fn build_pf90033_suit_passes(
         if !matches!(kind, SuitPassKindInput::Image { .. }) {
             return Err(Refusal::ValueOutOfRange("suit pass effect"));
         }
-        let pf = profile_pf(&pass.effect);
+        let pf = pass_profile_pf(&bundle, pass);
         let profile = row_profile(pf)?;
         let mesh = region_mesh(face_points194, [frame.width, frame.height], &profile)?;
         if mesh.positions.len() != mesh.uvs.len() || mesh.indices.len() < 3 {
@@ -554,9 +573,24 @@ pub(crate) fn build_pf90033_suit_passes(
         // each pass owns one small mask/UV/material allocation. Leaking them
         // gives the returned slice a stable address for that job. One call per
         // frame keeps the total bounded by the 5-pass theme list.
+        // `owner_mask` is a full-frame image, so its sampling UV must be the
+        // pixel's own position. `mesh.uvs` is the material texture space and
+        // belongs to `material_uv` only.
+        let mask_dense = produce_face2d_mask_uv(Some(Face2dMaskUvInputs {
+            ticket: Some(1),
+            face_id: Some(1),
+            mask_source_points: &mesh.positions,
+            indices: &mesh.indices,
+            origin: [0, 0],
+            size: [frame.width as i32, frame.height as i32],
+            width: frame.width,
+            height: frame.height,
+        }))?;
         let mask: &'static Image = Box::leak(Box::new(mask));
-        let mask_uv: &'static [[f32; 2]] = Box::leak(dense.uv().to_vec().into_boxed_slice());
-        let material: &'static Image = Box::leak(Box::new(material_image(mix_color)));
+        let mask_uv: &'static [[f32; 2]] =
+            Box::leak(mask_dense.uv().to_vec().into_boxed_slice());
+        let material: &'static Image =
+            Box::leak(Box::new(load_suit_material(root, pass, job_id)?));
         let material_uv: &'static [[f32; 2]] = Box::leak(dense.uv().to_vec().into_boxed_slice());
         passes.push(SuitPassInput {
             kind: SuitPassKindInput::Image {
@@ -584,6 +618,18 @@ pub(crate) struct OwnedSuitPassEntry {
     pub region: f32,
 }
 
+/// One PF90033 build: passes that resolved, plus the per-pass refusals that did
+/// not. `refusals` is only filled for an explicit `pc:90033:preset`; the default
+/// look still fails as a whole.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct OwnedSuitBuild {
+    pub passes: Vec<OwnedSuitPassEntry>,
+    pub refusals: Vec<OwnedSuitPassRefusal>,
+    /// Declared rows this build does not execute. Only filled for an explicit
+    /// preset; the default look keeps its historical report.
+    pub skipped: Vec<SuitSkippedRow>,
+}
+
 impl OwnedSuitPassEntry {
     pub(crate) fn as_borrowed(&self) -> SuitPassInput<'_> {
         SuitPassInput {
@@ -601,11 +647,24 @@ impl OwnedSuitPassEntry {
 }
 
 pub(crate) fn build_pf90033_owned_suit_passes(
+    job_id: u64,
     frame: &Image,
     face_points194: &[[f32; 2]],
     face_mask: Option<&[u8]>,
     extra: &BTreeMap<String, f32>,
-) -> Result<Vec<OwnedSuitPassEntry>, Refusal> {
+) -> Result<OwnedSuitBuild, Refusal> {
+    let root = suit_material_root()?;
+    build_pf90033_owned_suit_passes_at(&root, job_id, frame, face_points194, face_mask, extra)
+}
+
+fn build_pf90033_owned_suit_passes_at(
+    root: &Path,
+    job_id: u64,
+    frame: &Image,
+    face_points194: &[[f32; 2]],
+    face_mask: Option<&[u8]>,
+    extra: &BTreeMap<String, f32>,
+) -> Result<OwnedSuitBuild, Refusal> {
     frame.validate()?;
     if frame.width == 0 || frame.height == 0 {
         return Err(Refusal::ShapeMismatch(PF90033_FRAME));
@@ -630,38 +689,31 @@ pub(crate) fn build_pf90033_owned_suit_passes(
         return Err(Refusal::MissingInput(PF90033_MASK));
     }
     let bundle = load_owned_suit_bundle().map_err(|_| Refusal::MissingInput(PF90033_PRESETS))?;
-    let mut selected: Vec<OwnedSuitPass> = Vec::new();
-    for preset in &bundle.presets {
-        let mut candidate: Vec<OwnedSuitPass> = Vec::new();
-        for pass in &preset.passes {
-            if !theme_effect(pass) || !pass.is_executable() {
-                continue;
-            }
-            if candidate.iter().any(|chosen| chosen.effect == pass.effect) {
-                continue;
-            }
-            candidate.push(pass.clone());
-        }
-        let mut present: Vec<&str> = candidate.iter().map(|pass| pass.effect.as_str()).collect();
-        present.sort_unstable();
-        present.dedup();
-        if present.len() == 5 {
-            selected = candidate;
-            break;
-        }
-    }
-    selected.sort_by_key(|pass| (rank(&pass.effect), pass.order));
+    let preset = selected_suit_preset(&bundle, extra)?;
+    let selected: Vec<OwnedSuitPass> = suit_supported_rows(preset)
+        .into_iter()
+        .cloned()
+        .collect();
     if selected.is_empty() {
-        return Err(Refusal::MissingInput(PF90033_PRESETS));
+        return Err(Refusal::MissingInput("PF90033 suit rows"));
     }
+    // Explicit preset selection opts into per-pass material tolerance. Without
+    // it the default look keeps the historical all-or-nothing behaviour.
+    let per_pass = extra.contains_key(SUIT_PRESET_KEY);
+    let skipped: Vec<SuitSkippedRow> = if per_pass {
+        suit_skipped_rows(preset)
+    } else {
+        Vec::new()
+    };
     let mut passes = Vec::with_capacity(selected.len());
+    let mut refusals = Vec::new();
     for pass in &selected {
         let kind = suit_pass_kind_for_effect(&pass.effect)
             .map_err(|_| Refusal::ValueOutOfRange("suit pass effect"))?;
         if !matches!(kind, SuitPassKindInput::Image { .. }) {
             return Err(Refusal::ValueOutOfRange("suit pass effect"));
         }
-        let pf = profile_pf(&pass.effect);
+        let pf = pass_profile_pf(&bundle, pass);
         let profile = row_profile(pf)?;
         let mesh = region_mesh(face_points194, [frame.width, frame.height], &profile)?;
         if mesh.positions.len() != mesh.uvs.len() || mesh.indices.len() < 3 {
@@ -700,23 +752,109 @@ pub(crate) fn build_pf90033_owned_suit_passes(
             filter_type: filter,
             mask_channel: mask_channel(pass)?,
         };
+        let material = match load_suit_material(root, pass, job_id) {
+            Ok(material) => material,
+            Err(cause) if per_pass => {
+                refusals.push(OwnedSuitPassRefusal {
+                    preset_id: pass.preset_id.clone(),
+                    order: pass.order,
+                    effect: pass.effect.clone(),
+                    cause,
+                });
+                continue;
+            }
+            Err(cause) => return Err(cause),
+        };
+        // Same split as the borrowed producer: the full-frame `owner_mask` is
+        // sampled at pixel positions, never at the material texture UV.
+        let mask_dense = produce_face2d_mask_uv(Some(Face2dMaskUvInputs {
+            ticket: Some(1),
+            face_id: Some(1),
+            mask_source_points: &mesh.positions,
+            indices: &mesh.indices,
+            origin: [0, 0],
+            size: [frame.width as i32, frame.height as i32],
+            width: frame.width,
+            height: frame.height,
+        }))?;
         let uv = dense.uv().to_vec();
+        let mask_uv = mask_dense.uv().to_vec();
         passes.push(OwnedSuitPassEntry {
-            material: material_image(mix_color),
+            material,
             material_uv: uv.clone(),
             mask,
-            mask_uv: uv,
+            mask_uv,
             layer,
             shelter: 1.0,
             region: 1.0,
         });
     }
-    Ok(passes)
+    Ok(OwnedSuitBuild {
+        passes,
+        refusals,
+        skipped,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempRoot(PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_material(root: &Path, relative: &str, rgba: [u8; 4]) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba(rgba))
+            .save(&path)
+            .unwrap();
+    }
+
+    fn temp_material_root() -> TempRoot {
+        let root = TempRoot(std::env::temp_dir().join(format!(
+            "aurora-suit-material-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        for (relative, rgba) in [
+            (
+                "Makeups/Suit/MU00000001/Bronzer/xr.png",
+                [201, 31, 47, 255],
+            ),
+            (
+                "Makeups/Suit/MU00000001/Eyebrow/mmz.png",
+                [32, 101, 151, 255],
+            ),
+            (
+                "Makeups/Suit/MU00000001/Eyebrow/mmy.png",
+                [32, 101, 151, 255],
+            ),
+            (
+                "Makeups/Suit/MU00000001/Eyemakeup/yyz.png",
+                [61, 171, 90, 255],
+            ),
+            (
+                "Makeups/Suit/MU00000001/Eyelash/jmz.png",
+                [151, 81, 201, 255],
+            ),
+            (
+                "Makeups/Suit/MU00000001/Lipstick/zc.png",
+                [211, 111, 41, 255],
+            ),
+        ] {
+            write_material(&root.0, relative, rgba);
+        }
+        root
+    }
 
     fn frame() -> Image {
         let (width, height) = (16usize, 12usize);
@@ -901,13 +1039,21 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
     fn pf90033_builds_a_valid_natural_theme() {
+        let root = temp_material_root();
         let frame = frame();
         let points = points();
         let face_mask = vec![255u8; frame.pixel_count()];
         let extra = BTreeMap::from([("pc:90033".to_string(), 0.8f32)]);
-        let passes = build_pf90033_suit_passes(&frame, &points, Some(&face_mask), &extra).unwrap();
+        let passes = build_pf90033_suit_passes_at(
+            &root.0,
+            7,
+            &frame,
+            &points,
+            Some(&face_mask),
+            &extra,
+        )
+        .unwrap();
         assert!(!passes.is_empty());
         for pass in &passes {
             assert!(matches!(pass.kind, SuitPassKindInput::Image { .. }));
@@ -924,43 +1070,354 @@ mod tests {
             && pass.mask.is_some()
             && pass.mask_uv.is_some()
             && matches!(pass.kind, SuitPassKindInput::Image { .. })));
+        let SuitPassKindInput::Image {
+            material: Some(material),
+            ..
+        } = &passes[0].kind
+        else {
+            panic!("first suit pass has no material");
+        };
+        assert_eq!(
+            &material.pixels[..4],
+            &[201, 31, 47, 255],
+            "PF90033 used a generated material instead of the preset PNG"
+        );
+    }
+
+    fn assert_frame_mask_uv(
+        frame: &Image,
+        mask: &Image,
+        mask_uv: &[[f32; 2]],
+        material_uv: &[[f32; 2]],
+    ) -> (usize, usize) {
+        let width = frame.width as usize;
+        let (fw, fh) = (frame.width as f32, frame.height as f32);
+        let (mut covered, mut separated) = (0usize, 0usize);
+        for pixel in 0..frame.pixel_count() {
+            if mask.pixels[pixel * 4 + 3] == 0 {
+                continue;
+            }
+            covered += 1;
+            let expected = [
+                ((pixel % width) as f32 + 0.5) / fw,
+                ((pixel / width) as f32 + 0.5) / fh,
+            ];
+            assert!(
+                (mask_uv[pixel][0] - expected[0]).abs() < 1e-4
+                    && (mask_uv[pixel][1] - expected[1]).abs() < 1e-4,
+                "mask UV must follow the frame: pixel {pixel} got {:?}, want {expected:?}",
+                mask_uv[pixel]
+            );
+            if (mask_uv[pixel][0] - material_uv[pixel][0]).abs() > 1e-3
+                || (mask_uv[pixel][1] - material_uv[pixel][1]).abs() > 1e-3
+            {
+                separated += 1;
+            }
+        }
+        (covered, separated)
     }
 
     #[test]
-    #[cfg_attr(not(aurora_private_assets), ignore = "needs private-assets/")]
+    fn pf90033_mask_uv_is_frame_space_and_stays_separate_from_material_uv() {
+        let root = temp_material_root();
+        let frame = frame();
+        let points = points();
+        let face_mask = vec![255u8; frame.pixel_count()];
+        let extra = BTreeMap::from([("pc:90033".to_string(), 0.8f32)]);
+
+        let borrowed = build_pf90033_suit_passes_at(
+            &root.0,
+            7,
+            &frame,
+            &points,
+            Some(&face_mask),
+            &extra,
+        )
+        .unwrap();
+        let mut covered = 0usize;
+        let mut separated = 0usize;
+        for pass in &borrowed {
+            let mask = pass.mask.unwrap();
+            let mask_uv = pass.mask_uv.unwrap();
+            let SuitPassKindInput::Image {
+                material_uv: Some(material_uv),
+                ..
+            } = &pass.kind
+            else {
+                panic!("borrowed suit pass without material UV");
+            };
+            let (c, s) = assert_frame_mask_uv(&frame, mask, mask_uv, material_uv);
+            covered += c;
+            separated += s;
+        }
+        assert!(covered > 0, "no covered pixels in the borrowed producer");
+        assert!(
+            separated > 0,
+            "mask UV was never distinct from the material texture UV"
+        );
+
+        let owned = build_pf90033_owned_suit_passes_at(
+            &root.0,
+            7,
+            &frame,
+            &points,
+            Some(&face_mask),
+            &extra,
+        )
+        .unwrap();
+        let mut covered = 0usize;
+        let mut separated = 0usize;
+        for pass in &owned.passes {
+            let (c, s) = assert_frame_mask_uv(&frame, &pass.mask, &pass.mask_uv, &pass.material_uv);
+            covered += c;
+            separated += s;
+        }
+        assert!(covered > 0, "no covered pixels in the owned producer");
+        assert!(
+            separated > 0,
+            "mask UV was never distinct from the material texture UV"
+        );
+    }
+
+    #[test]
     fn pf90033_refuses_missing_and_malformed_inputs() {
+        let root = temp_material_root();
         let frame = frame();
         let points = points();
         let face_mask = vec![255u8; frame.pixel_count()];
         assert_eq!(
-            build_pf90033_suit_passes(&frame, &points, Some(&face_mask), &BTreeMap::new()).err(),
+            build_pf90033_suit_passes_at(
+                &root.0,
+                7,
+                &frame,
+                &points,
+                Some(&face_mask),
+                &BTreeMap::new(),
+            )
+            .err(),
             Some(Refusal::MissingInput(PF90033_DEGREE))
         );
         for degree in [f32::NAN, -0.1, 0.0] {
             let extra = BTreeMap::from([("pc:90033".to_string(), degree)]);
             assert_eq!(
-                build_pf90033_suit_passes(&frame, &points, Some(&face_mask), &extra).err(),
+                build_pf90033_suit_passes_at(
+                    &root.0,
+                    7,
+                    &frame,
+                    &points,
+                    Some(&face_mask),
+                    &extra,
+                )
+                .err(),
                 Some(Refusal::ValueOutOfRange(PF90033_DEGREE))
             );
         }
         let extra = BTreeMap::from([("pc:90033".to_string(), 0.6f32)]);
         assert_eq!(
-            build_pf90033_suit_passes(&frame, &[], Some(&face_mask), &extra).err(),
+            build_pf90033_suit_passes_at(&root.0, 7, &frame, &[], Some(&face_mask), &extra).err(),
             Some(Refusal::ShapeMismatch(PF90033_POINTS))
         );
         assert_eq!(
-            build_pf90033_suit_passes(&frame, &points, None, &extra).err(),
+            build_pf90033_suit_passes_at(&root.0, 7, &frame, &points, None, &extra).err(),
             Some(Refusal::MissingInput(PF90033_MASK))
         );
         assert_eq!(
-            build_pf90033_suit_passes(&frame, &points, Some(&vec![0u8; frame.pixel_count()]), &extra).err(),
+            build_pf90033_suit_passes_at(
+                &root.0,
+                7,
+                &frame,
+                &points,
+                Some(&vec![0u8; frame.pixel_count()]),
+                &extra,
+            )
+            .err(),
             Some(Refusal::MissingInput(PF90033_MASK))
         );
         let mut bad = points;
         bad[26] = [f32::NAN, 5.0];
         assert_eq!(
-            build_pf90033_suit_passes(&frame, &bad, Some(&face_mask), &extra).err(),
+            build_pf90033_suit_passes_at(&root.0, 7, &frame, &bad, Some(&face_mask), &extra).err(),
             Some(Refusal::ValueOutOfRange(PF90033_POINTS))
+        );
+    }
+
+    #[test]
+    fn pf90033_missing_material_is_named_and_never_synthesized() {
+        let root = temp_material_root();
+        std::fs::remove_file(root.0.join("Makeups/Suit/MU00000001/Eyelash/jmz.png")).unwrap();
+        let frame = frame();
+        let points = points();
+        let face_mask = vec![255u8; frame.pixel_count()];
+        let extra = BTreeMap::from([("pc:90033".to_string(), 0.8f32)]);
+        assert_eq!(
+            build_pf90033_suit_passes_at(
+                &root.0,
+                7,
+                &frame,
+                &points,
+                Some(&face_mask),
+                &extra,
+            )
+            .err(),
+            Some(Refusal::MissingInput(PF90033_MATERIAL_MISSING))
+        );
+    }
+
+    fn brow_pass(order: u32) -> OwnedSuitPass {
+        OwnedSuitPass {
+            preset_id: "MU00000001".into(),
+            order,
+            pf: 90033,
+            group: "Eyebrow".into(),
+            effect: "NormalEyeBrowImageMakeup".into(),
+            degree: 70.0,
+            opacity: Some(60.0),
+            filter_type: Some(41),
+            mask_field: Some("EyeBrowMaskType".into()),
+            mask_value: Some(5),
+            mix_color: [0, 0, 0, 255],
+            shelter_type: Some(3),
+            force_use_shelter: true,
+            region_rect: Some([210, 410, 260, 110]),
+            material_paths: vec!["mmz.png".into()],
+        }
+    }
+
+    #[test]
+    fn the_right_brow_row_uses_the_existing_pf117_consumer() {
+        assert_eq!(profile_pf("NormalEyeBrowImageMakeup"), 100);
+        let preset = OwnedSuitPreset {
+            id: "MU00000001".into(),
+            passes: vec![brow_pass(4), brow_pass(5)],
+            brow_right_orders: vec![5],
+        };
+        let bundle = OwnedSuitBundle {
+            presets: vec![preset],
+            separate_passes: Vec::new(),
+            total_passes: 0,
+            executable_passes: 0,
+        };
+        assert_eq!(pass_profile_pf(&bundle, &brow_pass(4)), 100);
+        assert_eq!(pass_profile_pf(&bundle, &brow_pass(5)), 117);
+        let undeclared = OwnedSuitBundle {
+            presets: vec![OwnedSuitPreset {
+                id: "MU00000001".into(),
+                passes: vec![brow_pass(4), brow_pass(5)],
+                brow_right_orders: Vec::new(),
+            }],
+            ..bundle
+        };
+        assert_eq!(pass_profile_pf(&undeclared, &brow_pass(5)), 100);
+        assert_eq!(row_profile(117).unwrap().mask_semantic, "EyeBrowMaskType=5");
+    }
+
+    #[test]
+    fn an_explicit_preset_keeps_other_rows_when_one_material_is_missing() {
+        let root = temp_material_root();
+        // The runtime config root decides whether `IsLeftEyeBrow` is known.
+        let side_rows = usize::from(
+            !load_owned_suit_bundle()
+                .unwrap()
+                .presets[0]
+                .brow_right_orders
+                .is_empty(),
+        );
+        // The default look is unchanged when every material resolves.
+        let ok_frame = frame();
+        let ok_points = points();
+        let ok_mask = vec![255u8; ok_frame.pixel_count()];
+        let default_ok = build_pf90033_owned_suit_passes_at(
+            &root.0,
+            7,
+            &ok_frame,
+            &ok_points,
+            Some(&ok_mask),
+            &BTreeMap::from([("pc:90033".to_string(), 0.8f32)]),
+        )
+        .unwrap();
+        assert_eq!(default_ok.passes.len(), 5 + side_rows);
+        assert!(default_ok.refusals.is_empty() && default_ok.skipped.is_empty());
+        std::fs::remove_file(root.0.join("Makeups/Suit/MU00000001/Eyelash/jmz.png")).unwrap();
+        let frame = frame();
+        let points = points();
+        let face_mask = vec![255u8; frame.pixel_count()];
+        // The default look still fails as a whole: no partial output by surprise.
+        let default = BTreeMap::from([("pc:90033".to_string(), 0.8f32)]);
+        assert_eq!(
+            build_pf90033_owned_suit_passes_at(
+                &root.0,
+                7,
+                &frame,
+                &points,
+                Some(&face_mask),
+                &default,
+            )
+            .err(),
+            Some(Refusal::MissingInput(PF90033_MATERIAL_MISSING))
+        );
+        // An explicit preset keeps the four resolved rows and names the refused one.
+        let extra = BTreeMap::from([
+            ("pc:90033".to_string(), 0.8f32),
+            (SUIT_PRESET_KEY.to_string(), 1.0f32),
+        ]);
+        let build = build_pf90033_owned_suit_passes_at(
+            &root.0,
+            7,
+            &frame,
+            &points,
+            Some(&face_mask),
+            &extra,
+        )
+        .unwrap();
+        assert_eq!(build.passes.len(), 4 + side_rows);
+        assert_eq!(build.refusals.len(), 1);
+        assert_eq!(build.refusals[0].preset_id, "MU00000001");
+        assert_eq!(build.refusals[0].order, 10);
+        assert_eq!(build.refusals[0].effect, "SymEyeLashImageMakeup");
+        assert_eq!(
+            build.refusals[0].cause,
+            Refusal::MissingInput(PF90033_MATERIAL_MISSING)
+        );
+        assert!(build.refusals[0].label().contains("MU00000001#10"));
+        // Every MU1 declaration that is not selected is disclosed.
+        let mut expected_skipped = vec![2, 3, 7, 8, 9, 11];
+        if side_rows == 0 {
+            expected_skipped.insert(2, 5);
+        }
+        assert_eq!(
+            build.skipped.iter().map(|row| row.order).collect::<Vec<_>>(),
+            expected_skipped
+        );
+        assert!(build.skipped.iter().all(|row| row.reason == "one-per-family"));
+        assert!(build.skipped[0].label().contains("Bronzer#2"));
+    }
+
+    #[test]
+    fn suit_material_path_stays_inside_the_asset_root() {
+        let root = temp_material_root();
+        assert_eq!(
+            suit_material_path(&root.0, "../outside.png").unwrap_err(),
+            Refusal::ValueOutOfRange(PF90033_MATERIAL_PATH)
+        );
+        assert_eq!(
+            suit_material_path(&root.0, "C:/outside.png").unwrap_err(),
+            Refusal::ValueOutOfRange(PF90033_MATERIAL_PATH)
+        );
+        assert_eq!(
+            suit_material_path(&root.0, "Makeups/Suit/MU00000001/Bronzer/missing.png")
+                .unwrap_err(),
+            Refusal::MissingInput(PF90033_MATERIAL_MISSING)
+        );
+        assert!(
+            suit_material_path(&root.0, "Makeups/Suit/MU00000001/Bronzer/xr.png").is_ok()
+        );
+        assert!(
+            suit_material_path(
+                &root.0,
+                "Resources/effect/config/Makeups/Suit/MU00000001/Bronzer/xr.png"
+            )
+            .is_ok(),
+            "preset-relative prefix must resolve under the config root"
         );
     }
 }

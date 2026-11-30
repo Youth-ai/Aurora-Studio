@@ -43,7 +43,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rgb,
 };
 
-use aurora_engine::{AdjustmentSet, ImageId, MakeupPresetInfo, MakeupSuit};
+use aurora_engine::{
+    AdjustmentSet, ImageId, MakeupPresetInfo, MakeupSuit, SUIT_PRESET_KEY, SuitPresetChoice,
+};
 
 use crate::i18n::t;
 use crate::state::AppState;
@@ -344,6 +346,219 @@ fn suits_cached() -> Arc<Vec<MakeupSuit>> {
     fresh
 }
 
+struct PresetListCache {
+    list: Arc<Vec<SuitPresetChoice>>,
+    at: Instant,
+}
+
+fn preset_list_cell() -> &'static Mutex<Option<PresetListCache>> {
+    static CELL: OnceLock<Mutex<Option<PresetListCache>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+/// The packaged 24-preset catalogue the PF90033 producer reads. A disk `MU*`
+/// directory never becomes a recipe here; an unreadable bundle yields no tiles.
+fn packaged_presets() -> Arc<Vec<SuitPresetChoice>> {
+    if let Ok(cell) = preset_list_cell().lock() {
+        if let Some(hit) = cell.as_ref() {
+            if !cache_stale(hit.list.is_empty(), hit.at.elapsed()) {
+                return Arc::clone(&hit.list);
+            }
+        }
+    }
+    let fresh = Arc::new(aurora_engine::suit_preset_catalogue());
+    if let Ok(mut cell) = preset_list_cell().lock() {
+        *cell = Some(PresetListCache {
+            list: Arc::clone(&fresh),
+            at: Instant::now(),
+        });
+    }
+    fresh
+}
+
+/// The preset the renderer will use: the stored ordinal, or the first complete
+/// preset when none is stored and the suit stage is on.
+fn preset_ordinal(extra: &BTreeMap<String, f32>, presets: &[SuitPresetChoice]) -> Option<usize> {
+    if let Some(&raw) = extra.get(SUIT_PRESET_KEY) {
+        return (raw.is_finite() && raw >= 1.0).then_some(raw.round() as usize);
+    }
+    extra
+        .get("pc:90033")
+        .is_some_and(|value| value.is_finite() && *value > 1.0e-6)
+        .then(|| {
+            presets
+                .iter()
+                .find(|preset| preset.is_executable())
+                .map(|preset| preset.ordinal)
+        })
+        .flatten()
+}
+
+/// One click keeps the user's 主题妆容 strength when it is already set, otherwise
+/// uses the descriptor default 0.7, and selects the preset.
+fn preset_edit(extra: &BTreeMap<String, f32>, ordinal: usize) -> BTreeMap<String, f32> {
+    let mut next = extra.clone();
+    if !next
+        .get("pc:90033")
+        .is_some_and(|value| value.is_finite() && *value > 1.0e-6)
+    {
+        next.insert("pc:90033".to_owned(), 0.7);
+    }
+    next.insert(SUIT_PRESET_KEY.to_owned(), ordinal as f32);
+    next
+}
+
+fn skip_reason_label(reason: &str) -> &'static str {
+    match reason {
+        "no-material" => t("no material", "缺材质"),
+        "no-consumer" => t("no consumer", "未接消费端"),
+        "incomplete" => t("incomplete pass", "字段不全"),
+        "one-per-family" => t("one row per family", "每族只渲染第一行"),
+        _ => t("no profile", "未接 profile"),
+    }
+}
+
+/// PF90033's own preset choice. The approved material patch reads the packaged
+/// pass table; this bar only selects which preset that table comes from.
+#[derive(IntoElement)]
+struct SuitPresetBar {
+    state: Entity<AppState>,
+    presets: Arc<Vec<SuitPresetChoice>>,
+}
+
+impl RenderOnce for SuitPresetBar {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = pal(cx).clone();
+        let (drawn, probe, line, current) = {
+            let s = self.state.read(cx);
+            let status = s.capability_status(90033);
+            (
+                s.library.current,
+                status.can_probe_selection(),
+                status.line(),
+                preset_ordinal(&s.adj().extra, &self.presets),
+            )
+        };
+        let total = self.presets.len();
+        let mut cells = Vec::with_capacity(total);
+        for preset in self.presets.iter() {
+            let complete = preset.is_executable();
+            let enabled = probe && complete;
+            let reason = if complete {
+                (!probe).then(|| line.clone())
+            } else {
+                Some(t("No supported row in this preset", "该预设没有已支持行").to_string())
+            };
+            let st = self.state.clone();
+            let ordinal = preset.ordinal;
+            let detail = if preset.skipped.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · {} {}",
+                    t("skip", "跳过"),
+                    preset
+                        .skipped
+                        .iter()
+                        .map(|row| format!(
+                            "{}#{}:{} ({})",
+                            row.group,
+                            row.order,
+                            row.effect,
+                            skip_reason_label(row.reason)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                )
+            };
+            let tip = match &reason {
+                Some(reason) => SharedString::from(format!("{} · {reason}{detail}", preset.id)),
+                None => SharedString::from(format!(
+                    "{} · {} {}{detail}",
+                    preset.id,
+                    preset.rows,
+                    t("rows", "行")
+                )),
+            };
+            let sub = match &reason {
+                Some(reason) => reason.clone(),
+                None if preset.skipped.is_empty() => {
+                    format!("{} {}", preset.rows, t("rows", "行"))
+                }
+                None => format!(
+                    "{} {} · {} {}",
+                    preset.rows,
+                    t("rows", "行"),
+                    t("skip", "跳过"),
+                    preset.skipped.len()
+                ),
+            };
+            cells.push(tile(
+                TileSpec {
+                    id: SharedString::from(format!("suit-preset-{ordinal}")),
+                    caption: SharedString::from(format!("{ordinal:02}")),
+                    sub: Some(SharedString::from(sub)),
+                    thumb: None,
+                    icon: IconName::Palette,
+                    selected: current == Some(ordinal),
+                    enabled,
+                    tip,
+                },
+                act(move |_, cx| {
+                    st.update(cx, |s, cx| {
+                        if s.library.current.is_none()
+                            || s.library.current != drawn
+                            || !s.capability_status(90033).can_probe_selection()
+                        {
+                            return;
+                        }
+                        let extra = preset_edit(&s.adj().extra, ordinal);
+                        s.precheck_then_edit_extra(
+                            t("Apply suit preset", "应用套装预设"),
+                            extra,
+                            vec![90033],
+                            cx,
+                        );
+                    });
+                }),
+                &p,
+            ));
+        }
+        let help = SharedString::from(t(
+            "Packaged suit presets. The renderer runs the supported rows the chosen preset declares; declared rows this build cannot render are listed but not executed.",
+            "打包的套装预设。渲染器执行所选预设里已支持的声明行；本版未接的声明行只列出、不执行。",
+        ));
+        v_flex()
+            .w_full()
+            .gap(px(4.0))
+            .px_3()
+            .pb_1p5()
+            .child(
+                h_flex()
+                    .id("suit-preset-head")
+                    .w_full()
+                    .gap_1p5()
+                    .items_center()
+                    .text_size(px(10.0))
+                    .text_color(p.text_subtle)
+                    .child(Icon::new(IconName::Palette).xsmall())
+                    .child(div().flex_1().min_w_0().child(SharedString::from(format!(
+                        "{} · {total}",
+                        t("Suit presets", "套装预设")
+                    ))))
+                    .tooltip(move |window, cx| Tooltip::new(help.clone()).build(window, cx)),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(6)
+                    .gap(px(4.0))
+                    .children(cells),
+            )
+    }
+}
+
 /// Whether a whole look can be applied here and now. The reason stays visible on
 /// the chip when it cannot, instead of the look quietly disappearing.
 fn suit_blocker(state: &AppState, suit: &MakeupSuit) -> Option<String> {
@@ -398,6 +613,19 @@ pub(super) fn style_bar(
     let pf = pf_of(key)?;
     if state.read(cx).library.current.is_none() {
         return None;
+    }
+    // PF90033 is the ordered-pass suit stage, not a 2D style row: its material
+    // paths live under the preset's own MU* folder, so they cannot be expressed
+    // as a style ordinal. Its real choice is the packaged preset itself.
+    if pf == 90033 {
+        let presets = packaged_presets();
+        return (!presets.is_empty()).then(|| {
+            SuitPresetBar {
+                state: state.clone(),
+                presets,
+            }
+            .into_any_element()
+        });
     }
     let palette = aurora_engine::makeup_palette_for_pf(pf);
     let presets = presets_for(pf);
@@ -1328,5 +1556,52 @@ mod tests {
         assert!(cache_stale(true, EMPTY_TTL));
         assert!(!cache_stale(false, Duration::from_secs(3)));
         assert!(cache_stale(false, FULL_TTL));
+    }
+
+    #[test]
+    fn a_suit_preset_click_keeps_the_strength_and_writes_the_ordinal() {
+        let mut extra = extra(&[("pc:108", 0.4)]);
+        let next = preset_edit(&extra, 4);
+        assert_eq!(next.get("pc:90033"), Some(&0.7));
+        assert_eq!(next.get(SUIT_PRESET_KEY), Some(&4.0));
+        assert_eq!(next.get("pc:108"), Some(&0.4));
+        extra.insert("pc:90033".to_owned(), 0.35);
+        assert_eq!(preset_edit(&extra, 2).get("pc:90033"), Some(&0.35));
+    }
+
+    #[test]
+    fn a_missing_preset_key_reads_as_the_first_complete_preset() {
+        let presets = vec![
+            SuitPresetChoice {
+                ordinal: 1,
+                id: "MU00000001".into(),
+                passes: 12,
+                rows: 5,
+                skipped: vec![],
+            },
+            SuitPresetChoice {
+                ordinal: 2,
+                id: "MU00000002".into(),
+                passes: 12,
+                rows: 4,
+                skipped: vec![aurora_engine::SuitSkippedRow {
+                    order: 5,
+                    group: "Eyebrow".into(),
+                    effect: "SymEyeBrowImageMakeup".into(),
+                    reason: "no-consumer",
+                }],
+            },
+        ];
+        assert!(
+            presets[1].is_executable(),
+            "a declared row this build cannot render must not disable the preset"
+        );
+        let mut extra = extra(&[("pc:90033", 0.7)]);
+        assert_eq!(preset_ordinal(&extra, &presets), Some(1));
+        extra.insert(SUIT_PRESET_KEY.to_owned(), 2.0);
+        assert_eq!(preset_ordinal(&extra, &presets), Some(2));
+        extra.remove(SUIT_PRESET_KEY);
+        extra.remove("pc:90033");
+        assert_eq!(preset_ordinal(&extra, &presets), None);
     }
 }

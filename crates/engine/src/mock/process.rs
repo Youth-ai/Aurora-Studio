@@ -4264,6 +4264,7 @@ fn render_sized(
                                 Some(stage_masks),
                                 &adj.extra,
                                 &mut inputs,
+                                &mut makeup_row_refusals,
                             )
                             .is_ok()
                         {
@@ -4324,7 +4325,7 @@ fn render_sized(
         for effect in &mut report.effects {
             if matches!(&effect.refusal, Some(aurora_portrait::Refusal::MissingInput(
                 "makeup bundle row" | "makeup bundle" | "makeup mask" | "makeup material"
-                | "same-job human catchlight"
+                | "same-job human catchlight" | "suit passes"
             ))) && let Some(refusal) = makeup_row_refusals.remove(&effect.pf) {
                 if effect.fallback_reason.is_some() {
                     effect.fallback_reason = Some(format!("input refused: {refusal:?}"));

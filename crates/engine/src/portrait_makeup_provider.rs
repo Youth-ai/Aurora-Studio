@@ -246,6 +246,10 @@ pub struct ExternalMakeupMaterial {
 }
 
 impl ExternalMakeupMaterial {
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
     pub fn sha256(&self) -> [u8; 32] {
         self.sha256
     }
