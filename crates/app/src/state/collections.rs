@@ -281,6 +281,7 @@ impl AppState {
                 self.library.trash.insert(*id);
             }
         }
+        self.library.trash_rev = self.library.trash_rev.wrapping_add(1);
         let msg = if restoring { t("restored from trash", "已从废纸篓恢复") } else { t("moved to trash", "已移到废纸篓") };
         self.notify(format!("{} {msg}", ids.len()), cx);
         if !restoring {
@@ -300,8 +301,10 @@ impl AppState {
             if let Some(img) = self.preview_state.thumbs.remove(id) {
                 cx.drop_image(img, None);
             }
+            self.preview_state.thumbs_version = self.preview_state.thumbs_version.wrapping_add(1);
         }
         self.library.trash.clear();
+        self.library.trash_rev = self.library.trash_rev.wrapping_add(1);
         if self.library.current.is_some_and(|c| ids.contains(&c)) {
             self.library.current = None;
             if let Some(next) = self.visible_images().first().map(|i| i.id) {
@@ -320,7 +323,7 @@ impl AppState {
         }
         match self.engine.move_to_session_role(&ids, role) {
             Ok(updated) => {
-                self.library.images = updated;
+                self.replace_library_images(updated);
                 let user_nodes: Vec<CollNode> = self.nodes.iter().filter(|n| n.user).cloned().collect();
                 let mut nodes = flatten(self.engine.as_ref(), &self.engine.collections());
                 nodes.extend(user_nodes);

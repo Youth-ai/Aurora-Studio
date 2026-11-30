@@ -204,7 +204,7 @@ impl AppState {
                 Ok(info) => {
                     let id = info.id;
                     this.editor.edits.insert(id, Edit::default());
-                    this.library.images.push(info);
+                    this.insert_library_image(info, None);
                     this.queue_thumbs(vec![id], cx);
                     this.select(id, false, false, cx);
                     this.notify(format!("{} · {}", kind.label(), t("done", "完成")), cx);

@@ -27,6 +27,10 @@ pub struct PreviewState {
     pub(super) thumb_queue: ThumbQueue,
     /// Bumped when cached thumbnails are invalidated; older results are dropped.
     pub(super) thumb_rev: u64,
+    /// Bumped on every thumbnail insert/replace/remove, including same-count
+    /// replacements (crop or preview change). Drives browser grid-layout
+    /// invalidation and repaint so a replaced same-count cell is never stale.
+    pub(crate) thumbs_version: u64,
     pub(super) thumb_task: Option<Task<()>>,
     /// The current image with a hovered style applied, shown instead of its own
     /// adjustments until the pointer leaves the style.
@@ -51,6 +55,7 @@ impl Default for PreviewState {
             thumbs: HashMap::new(),
             thumb_queue: ThumbQueue::default(),
             thumb_rev: 0,
+            thumbs_version: 0,
             thumb_task: None,
             hover_look: None,
             zoom: ViewZoom::default(),

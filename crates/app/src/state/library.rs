@@ -47,6 +47,10 @@ pub struct LibraryState {
     /// Bumped whenever a file action rewrote the image list, so views that
     /// only compare counts still redraw (a rename keeps the count).
     pub files_rev: u64,
+    /// Bumped on every trash membership change (move in/out, restore, empty,
+    /// or pruning on file removal). A real revision for the trash set, so the
+    /// visible-list cache never relies on the container length alone.
+    pub trash_rev: u64,
 }
 
 impl Default for LibraryState {
@@ -66,6 +70,7 @@ impl Default for LibraryState {
             stacks: Vec::new(),
             open_stacks: HashSet::new(),
             files_rev: 0,
+            trash_rev: 0,
         }
     }
 }

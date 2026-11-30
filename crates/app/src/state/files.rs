@@ -194,6 +194,7 @@ impl AppState {
             if let Some(img) = self.preview_state.thumbs.remove(id) {
                 cx.drop_image(img, None);
             }
+            self.preview_state.thumbs_version = self.preview_state.thumbs_version.wrapping_add(1);
         }
         let lib = &mut self.library;
         lib.images = images;
@@ -201,6 +202,7 @@ impl AppState {
         lib.recent_imports = prune_ids(&lib.recent_imports, &alive);
         lib.recent_captures = prune_ids(&lib.recent_captures, &alive);
         lib.trash = prune_ids(&lib.trash, &alive);
+        lib.trash_rev = lib.trash_rev.wrapping_add(1);
         lib.custom_order.retain(|id| alive.contains(id));
         for stack in &mut lib.stacks {
             stack.ids.retain(|id| alive.contains(id));

@@ -39,6 +39,7 @@ struct BrowserSnapshot {
     thumb_size_bits: u32,
     filmstrip_h_bits: u32,
     thumbs_len: usize,
+    thumbs_version: u64,
     stacks_len: usize,
     folded_len: usize,
     files_rev: u64,
@@ -58,6 +59,7 @@ impl BrowserSnapshot {
             thumb_size_bits: s.prefs.view.thumb_size.to_bits(),
             filmstrip_h_bits: s.prefs.view.filmstrip_height.to_bits(),
             thumbs_len: s.preview_state.thumbs.len(),
+            thumbs_version: s.preview_state.thumbs_version,
             stacks_len: s.library.stacks.len(),
             folded_len: s.library.open_stacks.len(),
             files_rev: s.library.files_rev,
@@ -93,6 +95,10 @@ pub struct Browser {
     zoom_anchor: bool,
     /// Cells sliding along their rows after the column count changed.
     reflow: super::grid_reflow::Reflow,
+    /// Per-row aspect factors reused across grid-size and transition frames.
+    grid_layout: GridLayoutCache,
+    /// Visible id list reused across frames whose inputs are unchanged.
+    visible_ids: VisibleIdsCache,
     /// The grid as last laid out, for drag-to-select.
     grid: GridGeom,
     /// Top-left of the browser body in the window.
@@ -122,6 +128,146 @@ fn grid_row_heights(ids: &[ImageId], per_row: usize, thumb: f32, photo_h: impl F
     ids.chunks(per_row.max(1))
         .map(|row| row.iter().map(|id| photo_h(*id).unwrap_or(slot)).fold(0.0, f32::max) + 8.0 + CELL_PAD_H + CELL_BOTTOM)
         .collect()
+}
+
+/// Cached per-row max aspect factor, so a grid-size glide (thumb-size drag) or a
+/// Grid<->Filmstrip transition re-scales row heights from cached factors instead
+/// of hashing every thumbnail and refitting each cell every frame. The factor
+/// map is rebuilt when the list order, column count, thumbnails or files change
+/// — `thumbs_version` bumps on every thumbnail insert/replace/remove, so even a
+/// same-count replacement (crop) invalidates it. A pure size glide reuses it.
+#[derive(Default)]
+struct GridLayoutCache {
+    ids: Vec<ImageId>,
+    per_row: usize,
+    thumbs_version: u64,
+    files_rev: u64,
+    row_max: Vec<f32>,
+    hits: u64,
+    misses: u64,
+}
+
+impl GridLayoutCache {
+    /// One height per grid row. `slot` is the square cell size (`thumb - 8`);
+    /// `factor_of` yields each photo's fitted height at a unit slot
+    /// (`min(h/w, 1)`, or `1.0` while its thumbnail still loads), so a row is
+    /// `slot * max(factor) + pad`.
+    fn heights<F: Fn(ImageId) -> f32>(
+        &mut self,
+        ids: &[ImageId],
+        per_row: usize,
+        slot: f32,
+        thumbs_version: u64,
+        files_rev: u64,
+        factor_of: F,
+    ) -> Vec<f32> {
+        let per_row = per_row.max(1);
+        let rebuild = self.ids != ids
+            || self.per_row != per_row
+            || self.thumbs_version != thumbs_version
+            || self.files_rev != files_rev;
+        if rebuild {
+            self.ids = ids.to_vec();
+            self.per_row = per_row;
+            self.thumbs_version = thumbs_version;
+            self.files_rev = files_rev;
+            self.row_max.clear();
+            self.row_max.extend(
+                ids.chunks(per_row)
+                    .map(|row| row.iter().map(|id| factor_of(*id)).fold(0.0_f32, f32::max)),
+            );
+            self.misses += 1;
+        } else {
+            self.hits += 1;
+        }
+        let pad = 8.0 + CELL_PAD_H + CELL_BOTTOM;
+        self.row_max.iter().map(|m| slot * *m + pad).collect()
+    }
+}
+
+/// Cached visible id list, keyed by [`visible_signature`]. Rebuilds and resorts
+/// the whole list only when an input that determines it changes; a grid-size
+/// glide, a Grid<->Filmstrip transition or a scroll repaint otherwise pays the
+/// full `visible_images()` filter+sort cost every frame (twice per transition).
+#[derive(Default)]
+pub(crate) struct VisibleIdsCache {
+    sig: Option<u64>,
+    ids: Rc<Vec<ImageId>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl VisibleIdsCache {
+    fn get<F: FnOnce() -> Vec<ImageId>>(&mut self, sig: u64, build: F) -> Rc<Vec<ImageId>> {
+        if self.sig == Some(sig) {
+            self.hits += 1;
+            return self.ids.clone();
+        }
+        let ids = Rc::new(build());
+        self.ids = ids.clone();
+        self.sig = Some(sig);
+        self.misses += 1;
+        ids
+    }
+}
+
+/// The only collection whose visible list we cache: the built-in All Images
+/// collection (`members == None`, derived purely from `library.images` minus
+/// trashed plus the filter/sort we fingerprint). Any explicit-members album,
+/// smart album, folder, project/group or recent/trash collection has membership
+/// that can change under a stable `active_collection` id (add/remove, rule edit,
+/// rating/edit affecting a smart query), so it must rebuild every frame.
+fn cacheable_collection(s: &AppState) -> bool {
+    use aurora_engine::CollectionKind;
+    s.node(s.library.active_collection)
+        .is_some_and(|n| n.kind == CollectionKind::AllImages && n.members.is_none())
+}
+
+/// A fingerprint of every input `AppState::visible_images` reads for the cached
+/// All Images case: filter, sort, the active collection, the file-list revision
+/// and the trash membership revision, plus stack counts. It deliberately does
+/// NOT loop per image; the only per-image metadata that can reorder this list
+/// (rating / color tag / edited) is excluded by [`vis_cache_bypass`].
+pub(crate) fn visible_signature(s: &AppState) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    s.filter.min_rating.hash(&mut h);
+    s.filter.color_tag.map(|c| c as u8).hash(&mut h);
+    (s.sort as u8).hash(&mut h);
+    s.sort_desc.hash(&mut h);
+    s.library.active_collection.hash(&mut h);
+    s.library.files_rev.hash(&mut h);
+    s.library.trash_rev.hash(&mut h);
+    s.library.stacks.len().hash(&mut h);
+    s.library.open_stacks.len().hash(&mut h);
+    h.finish()
+}
+
+/// Skip the visible-list cache whenever its result is not fully covered by the
+/// O(1) signature: non-All-Images collections (membership/rules can change under
+/// the same id), live text search, edited-only, rating/color sort or filter, and
+/// stacks whose fold membership isn't in the signature. Rebuilding every frame
+/// in those cases is the safe conservative default.
+pub(crate) fn vis_cache_bypass(s: &AppState) -> bool {
+    !cacheable_collection(s)
+        || s.filter.edited_only
+        || !s.filter.search.is_empty()
+        || matches!(s.sort, SortKey::Custom | SortKey::Rating | SortKey::ColorTag)
+        || s.filter.min_rating > -1
+        || s.filter.color_tag.is_some()
+        || !s.library.stacks.is_empty()
+}
+
+/// The visible id list for one `Browser` frame: reuse the cache when the O(1)
+/// signature is unchanged, otherwise rebuild from `visible_images`. Shared by
+/// the renderer and the regression tests so both exercise the same decision.
+pub(crate) fn cached_visible_ids(s: &AppState, cache: &mut VisibleIdsCache) -> Rc<Vec<ImageId>> {
+    if vis_cache_bypass(s) {
+        return Rc::new(s.visible_images().iter().map(|i| i.id).collect::<Vec<_>>());
+    }
+    let sig = visible_signature(s);
+    cache.get(sig, || s.visible_images().iter().map(|i| i.id).collect())
 }
 
 /// The cell size at which one photo fills a grid of this size.
@@ -308,6 +454,8 @@ impl Browser {
             shown_current: None,
             zoom_anchor: false,
             reflow: Default::default(),
+            grid_layout: Default::default(),
+            visible_ids: Default::default(),
             grid: GridGeom::default(),
             body_origin: (0.0, 0.0),
             marquee: None,
@@ -919,6 +1067,59 @@ mod tests {
         assert!(none.contains('0'), "{none}");
     }
 
+    use super::{grid_row_heights, GridLayoutCache, VisibleIdsCache};
+
+    #[test]
+    fn grid_layout_cache_matches_direct_rows() {
+        use aurora_engine::ImageId;
+        let ids: Vec<ImageId> = (0..7u64).map(ImageId).collect();
+        let factors = [0.5f32, 1.0, 0.75, 0.5, 1.0, 0.5, 0.75];
+        let slot = 192.0f32;
+        let per_row = 3usize;
+        let mut cache = GridLayoutCache::default();
+        let fa = |id: ImageId| factors[id.0 as usize];
+        let h1 = cache.heights(&ids, per_row, slot, 0, 0, fa);
+        let direct = grid_row_heights(&ids, per_row, slot + 8.0, |id| Some(slot * factors[id.0 as usize]));
+        assert_eq!(h1.len(), direct.len());
+        for (a, b) in h1.iter().zip(direct.iter()) {
+            assert!((a - b).abs() < 1e-3, "cached {a} vs direct {b}");
+        }
+        assert_eq!((cache.hits, cache.misses), (0, 1), "first call must rebuild");
+        let h2 = cache.heights(&ids, per_row, slot, 0, 0, fa);
+        assert_eq!(h1, h2, "unchanged inputs must return the same rows");
+        assert_eq!((cache.hits, cache.misses), (1, 1), "second call must hit");
+        let h3 = cache.heights(&ids, 2, slot, 0, 0, fa);
+        assert_eq!(cache.misses, 2, "column change must rebuild");
+        assert_ne!(h3.len(), h1.len(), "a different column count changes row count");
+    }
+
+    #[test]
+    fn grid_cache_invalidates_on_same_count_replacement() {
+        use aurora_engine::ImageId;
+        let ids: Vec<ImageId> = (0..6u64).map(ImageId).collect();
+        let slot = 100.0f32;
+        let mut cache = GridLayoutCache::default();
+        let h_old = cache.heights(&ids, 3, slot, 0, 0, |_id: ImageId| 0.5f32);
+        let h_new = cache.heights(&ids, 3, slot, 1, 0, |id: ImageId| if id.0 == 2 { 1.0 } else { 0.5 });
+        assert_eq!(cache.misses, 2, "same-count replacement must rebuild");
+        assert!((h_new[0] - h_old[0]).abs() > 1.0, "stale row height after replacement");
+    }
+
+    #[test]
+    fn visible_ids_cache_hits_and_rebuilds() {
+        use aurora_engine::ImageId;
+        use std::rc::Rc;
+        let mut cache = VisibleIdsCache::default();
+        let a = cache.get(7, || (0..4u64).map(ImageId).collect());
+        assert_eq!((cache.hits, cache.misses), (0, 1));
+        let b = cache.get(7, || -> Vec<ImageId> { panic!("must not rebuild on hit") });
+        assert!(Rc::ptr_eq(&a, &b), "hit must reuse the same Rc");
+        assert_eq!((cache.hits, cache.misses), (1, 1));
+        let c = cache.get(8, || (0..6u64).map(ImageId).collect());
+        assert_eq!(c.len(), 6, "signature change rebuilds");
+        assert_eq!((cache.hits, cache.misses), (1, 2));
+    }
+
     #[test]
     fn grid_rows_take_the_height_of_their_tallest_photo() {
         use aurora_engine::ImageId;
@@ -1006,10 +1207,13 @@ impl Render for Browser {
         let mode = s.prefs.view.browser;
         let height = s.prefs.view.filmstrip_height;
         let thumb = s.prefs.view.thumb_size;
-        let ids: Vec<ImageId> = s.visible_images().iter().map(|i| i.id).collect();
+        // Reuse the visible id list across frames whose inputs are unchanged; a
+        // grid-size glide, a Grid<->Filmstrip transition or a scroll repaint would
+        // otherwise rebuild and resort every visible entry each frame. Non-All-
+        // Images collections bypass the cache (see `cached_visible_ids`).
+        let ids = cached_visible_ids(&s, &mut self.visible_ids);
         let count = ids.len();
         let filtered = s.filter_active();
-        let ids = Rc::new(ids);
         let header = self.header(mode, count, cx);
         let this = cx.entity();
         let width_probe = {
@@ -1072,7 +1276,15 @@ impl Render for Browser {
                     let s = self.state.read(cx);
                     let photo_h = |id: ImageId| s.preview_state.thumbs.get(&id).map(|t| fit(t, thumb - 8.0).1);
                     let cells = ids.iter().map(|id| photo_h(*id).unwrap_or(thumb - 8.0) + 8.0 + CELL_PAD_H).collect::<Vec<_>>();
-                    (grid_row_heights(&ids, per_row, thumb, photo_h), cells)
+                    let rows = self.grid_layout.heights(
+                        &ids,
+                        per_row,
+                        thumb - 8.0,
+                        s.preview_state.thumbs_version,
+                        s.library.files_rev,
+                        |id| s.preview_state.thumbs.get(&id).map(|t| fit(t, 1.0).1).unwrap_or(1.0),
+                    );
+                    (rows, cells)
                 };
                 // Center the block of columns; the space left over sits on both
                 // sides, and glides when a column comes or goes.

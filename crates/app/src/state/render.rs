@@ -1993,6 +1993,7 @@ impl AppState {
                             if let Some(old) = this.preview_state.thumbs.insert(id, img) {
                                 cx.drop_image(old, None);
                             }
+                            this.preview_state.thumbs_version = this.preview_state.thumbs_version.wrapping_add(1);
                         }
                         Err(err) => {
                             log::error!("thumbnail {id:?}: {err}");
@@ -2021,6 +2022,7 @@ impl AppState {
         self.thumb_failed.clear();
         self.preview_state.thumb_queue.clear();
         self.preview_state.thumb_rev += 1;
+        self.preview_state.thumbs_version = self.preview_state.thumbs_version.wrapping_add(1);
         self.preview_state.thumb_task = None;
         let ids = self.visible_images().iter().map(|i| i.id).collect();
         self.queue_thumbs(ids, cx);

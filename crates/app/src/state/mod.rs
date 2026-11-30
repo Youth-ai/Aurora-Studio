@@ -1121,6 +1121,9 @@ impl AppState {
                     let n = added.len();
                     this.library.recent_imports.extend(ids.iter().copied());
                     this.library.images.extend(added);
+                    // Adding images changes the visible list; bump the file-list
+                    // revision so a warm All-Images cache cannot serve stale ids.
+                    this.library.files_rev = this.library.files_rev.wrapping_add(1);
                     for id in &ids {
                         if let Some(info) = this.library.images.iter_mut().find(|i| i.id == *id) {
                             if !after.copyright.is_empty() {
@@ -1170,14 +1173,35 @@ impl AppState {
         .detach();
     }
 
+    /// Insert an image into the library's visible list and bump `files_rev` so
+    /// every cache keyed on the visible list (e.g. the gallery All-Images cache)
+    /// invalidates. All production paths that add an image (new variant, capture,
+    /// HDR/pano merge) must go through here instead of mutating `library.images`
+    /// directly, otherwise a warm cache keeps serving the stale id list.
+    pub fn insert_library_image(&mut self, info: ImageInfo, after: Option<ImageId>) {
+        let pos = after
+            .and_then(|id| self.library.images.iter().position(|i| i.id == id).map(|p| p + 1))
+            .unwrap_or(self.library.images.len());
+        self.library.images.insert(pos, info);
+        self.library.files_rev = self.library.files_rev.wrapping_add(1);
+    }
+
+    /// Replace the whole library image list (e.g. a Session role move rewrites
+    /// paths/names for the same count, which can reorder the Name-sorted list)
+    /// and bump the real revisions so any warm visible-list cache invalidates.
+    pub fn replace_library_images(&mut self, images: Vec<ImageInfo>) {
+        self.library.images = images;
+        self.library.files_rev = self.library.files_rev.wrapping_add(1);
+        self.library.trash_rev = self.library.trash_rev.wrapping_add(1);
+    }
+
     pub fn new_variant(&mut self, clean: bool, cx: &mut Context<Self>) {
         let Some(id) = self.library.current else { return };
         let adj = if clean { AdjustmentSet::default() } else { self.adj().clone() };
         match self.engine.new_variant(id, &adj) {
             Ok(info) => {
                 let new_id = info.id;
-                let pos = self.library.images.iter().position(|i| i.id == id).map_or(self.library.images.len(), |p| p + 1);
-                self.library.images.insert(pos, info);
+                self.insert_library_image(info, Some(id));
                 self.editor.edits.insert(new_id, Edit { adj, ..Default::default() });
                 self.queue_thumbs(vec![new_id], cx);
                 self.select(new_id, false, false, cx);
@@ -1900,7 +1924,7 @@ impl AppState {
                         let id = info.id;
                         this.editor.edits.insert(id, Edit::default());
                         this.library.recent_captures.insert(id);
-                        this.library.images.push(info);
+                        this.insert_library_image(info, None);
                         this.queue_thumbs(vec![id], cx);
                         this.select(id, false, false, cx);
                         this.notify(t("Captured", "已拍摄"), cx);
