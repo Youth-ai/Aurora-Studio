@@ -7077,6 +7077,7 @@ fn apply_portrait_effects_impl(
                 || (inputs.historical_tone.is_some() && portrait_historical_tone::supports(pf))
                 || (inputs.historical_skin.is_some() && portrait_historical_skin::PFS.contains(&pf))
                 || repair_uses_stage_frame(pf)
+                || pf == 30025
                 || portrait_plump_stage::supports(pf))
     });
     let stage_sha256 = needs_stage_digest.then(|| {
@@ -8072,6 +8073,7 @@ fn apply_portrait_effects_impl(
                 skin_mask.as_deref(),
                 inputs,
                 hlf_auto.as_ref(),
+                stage_sha256,
             )
         {
             let reason = format!("input refused: {refusal:?}");
@@ -9421,6 +9423,7 @@ fn validate_effect_inputs(
     skin_mask: Option<&[u8]>,
     inputs: &PortraitJobInputs<'_>,
     hlf_auto: Option<&HlfAutoInputs>,
+    stage_sha256: Option<[u8; 32]>,
 ) -> Result<(), Refusal> {
     let pixels = current.pixel_count();
     if pf == 8069 {
@@ -9534,7 +9537,9 @@ fn validate_effect_inputs(
             {
                 return Err(Refusal::ShapeMismatch("PF30025 source surface"));
             }
-            if pf30025.receipt.source_sha256 != sha256_32(&current.pixels) {
+            let stage_sha256 =
+                stage_sha256.ok_or(Refusal::MissingInput("PF30025 stage-entry digest"))?;
+            if pf30025.receipt.source_sha256 != stage_sha256 {
                 return Err(Refusal::MissingInput("PF30025 source surface"));
             }
             if pf30025.repair_780929437_bgra.is_empty() {
@@ -15277,6 +15282,7 @@ mod tests {
                 None,
                 &inputs,
                 None,
+                None,
             ),
             Err(Refusal::MissingInput("PF90116_GEOMETRY_RECEIPT"))
         );
@@ -15340,6 +15346,95 @@ mod tests {
             Some(Refusal::MissingInput("PF30025_SAME_JOB_RECEIPT"))
         );
         assert!(!run.executed);
+    }
+
+    #[test]
+    fn pf30025_stage_digest_survives_prior_pixel_change_and_rejects_wrong_digest() {
+        let source = Image::new(2, 1, frame(2, 1)).expect("source");
+        let masks = PortraitMasks::solid(1.0);
+        let params = BTreeMap::from([
+            ("pc:5".to_owned(), 1.0f32),
+            ("pc:30025".to_owned(), 0.8f32),
+        ]);
+        let repair = vec![30, 20, 200, 255, 30, 20, 200, 255];
+        let gate = vec![1.0f32, 0.0];
+        let teeth_mask = vec![1.0f32, 0.0];
+        let render = |wrong_digest: bool| {
+            let receipt = PortraitJobReceipt::from_renderer_receipt(
+                &source.pixels,
+                source.width,
+                source.height,
+                NormRect::FULL,
+                &params,
+                &masks,
+            );
+            let mut inputs = PortraitJobInputs::from_renderer_receipt(receipt, &masks);
+            let mut repairs = RepairProducerInputs::default();
+            repairs
+                .insert(
+                    receipt.job_id(),
+                    &source,
+                    RepairOutput::DarkCircle {
+                        residual_rgb: vec![15.0, 20.0, -10.0, 0.0, 0.0, 0.0],
+                    },
+                )
+                .unwrap();
+            inputs.repairs = Some(&repairs);
+            inputs.pf30025 = Some(Pf30025Inputs {
+                receipt: Pf30025SameJobReceipt {
+                    job_id: receipt.job_id(),
+                    model_id: PF30025_MODEL_IDS[0],
+                    width: source.width,
+                    height: source.height,
+                    source_stride: source.width * 4,
+                    source_sha256: if wrong_digest {
+                        [0xAA; 32]
+                    } else {
+                        sha256_32(&source.pixels)
+                    },
+                    repair_sha256: sha256_32(&repair),
+                    gate_sha256: sha256_32(f32_bytes(&gate)),
+                },
+                repair_780929437_bgra: &repair,
+                gate_3204548346: &gate,
+                teeth_mask: &teeth_mask,
+                roi: ToothRect {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                },
+            });
+            let mut pixels = source.pixels.clone();
+            let report = apply_portrait_effects_with_report_and_inputs(
+                &mut pixels,
+                source.width,
+                source.height,
+                NormRect::FULL,
+                &params,
+                &inputs,
+            );
+            (pixels, report)
+        };
+
+        let (after_prior_change, report) = render(false);
+        assert_eq!(
+            report.effects.iter().map(|effect| effect.pf).collect::<Vec<_>>(),
+            vec![5, 30025]
+        );
+        assert!(report.effects.iter().all(|effect| effect.executed));
+        assert_ne!(after_prior_change, source.pixels);
+
+        let (after_wrong_digest, wrong) = render(true);
+        assert_eq!(wrong.effects[0].pf, 5);
+        assert!(wrong.effects[0].executed);
+        assert_eq!(wrong.effects[1].pf, 30025);
+        assert_eq!(
+            wrong.effects[1].refusal,
+            Some(Refusal::MissingInput("PF30025 source surface"))
+        );
+        assert!(!wrong.effects[1].executed);
+        assert_ne!(after_wrong_digest, after_prior_change);
     }
 
     #[cfg(windows)]
