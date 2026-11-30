@@ -405,7 +405,11 @@ pub(crate) fn build_pf5_dark_circle_output(
     face_points194: &[[f32; 2]],
     skin_mask: Option<&[u8]>,
     eye_mask: Option<&[u8]>,
+    degree: f32,
 ) -> Result<RepairOutput, Refusal> {
+    if !degree.is_finite() || !(0.0..=1.0).contains(&degree) {
+        return Err(Refusal::ValueOutOfRange("PF5 degree"));
+    }
     let base_context = prepare(frame, face_points194, skin_mask, eye_mask, 2)?;
     let avg_eye_h = (base_context.left.height + base_context.right.height) * 0.5;
     let radius = ((avg_eye_h * 0.35).round() as usize).clamp(2, 14);
@@ -482,7 +486,8 @@ pub(crate) fn build_pf5_dark_circle_output(
             for channel in 0..3 {
                 let delta = ((reference[channel] - low[channel]) * 0.65)
                     .clamp(-12.0, 26.0)
-                    * weight;
+                    * weight
+                    * degree;
                 residual[index * 3 + channel] = PF5_RESIDUAL_BIAS + delta;
             }
         }
@@ -698,7 +703,7 @@ mod tests {
         let frame = synthetic_face();
         let points = points194();
         let RepairOutput::DarkCircle { residual_rgb } =
-            build_pf5_dark_circle_output(&frame, &points, None, None).unwrap()
+            build_pf5_dark_circle_output(&frame, &points, None, None, 1.0).unwrap()
         else {
             panic!("expected DarkCircle output");
         };
@@ -720,6 +725,32 @@ mod tests {
     }
 
     #[test]
+    fn pf5_degree_scales_the_crescent_delta() {
+        let frame = synthetic_face();
+        let points = points194();
+        let band = 26 * 64 * 3 + 20 * 3;
+        let delta = |degree: f32| {
+            let RepairOutput::DarkCircle { residual_rgb } =
+                build_pf5_dark_circle_output(&frame, &points, None, None, degree).unwrap()
+            else {
+                panic!("expected DarkCircle output");
+            };
+            residual_rgb[band] - PF5_RESIDUAL_BIAS
+        };
+        assert_eq!(delta(0.0), 0.0);
+        assert!(delta(0.5) > 0.0);
+        // The residual sits on the +80 bias (ULP ≈ 7.63e-6), so half/full
+        // cannot be compared bit-exactly after the bias round trip.
+        let (half, full) = (delta(0.5) * 2.0, delta(1.0));
+        assert!((half - full).abs() <= 1.0e-4, "half={half} full={full}");
+        assert!(delta(1.0) > 0.0);
+        assert_eq!(
+            build_pf5_dark_circle_output(&frame, &points, None, None, 1.5),
+            Err(Refusal::ValueOutOfRange("PF5 degree"))
+        );
+    }
+
+    #[test]
     fn pf5_respects_eye_and_skin_masks() {
         let frame = synthetic_face();
         let points = points194();
@@ -727,7 +758,7 @@ mod tests {
         let eye_mask = vec![0u8; pixels];
         let skin_mask = vec![0u8; pixels];
         let RepairOutput::DarkCircle { residual_rgb } =
-            build_pf5_dark_circle_output(&frame, &points, Some(&skin_mask), Some(&eye_mask))
+            build_pf5_dark_circle_output(&frame, &points, Some(&skin_mask), Some(&eye_mask), 1.0)
                 .unwrap()
         else {
             panic!("expected DarkCircle output");
@@ -766,7 +797,7 @@ mod tests {
     fn malformed_landmarks_and_masks_are_refused() {
         let frame = synthetic_face();
         assert_eq!(
-            build_pf5_dark_circle_output(&frame, &[], None, None),
+            build_pf5_dark_circle_output(&frame, &[], None, None, 1.0),
             Err(Refusal::ShapeMismatch("points194"))
         );
         assert_eq!(
@@ -776,7 +807,7 @@ mod tests {
         let mut points = points194();
         points[18] = [f32::NAN, 20.0];
         assert_eq!(
-            build_pf5_dark_circle_output(&frame, &points, None, None),
+            build_pf5_dark_circle_output(&frame, &points, None, None, 1.0),
             Err(Refusal::ValueOutOfRange("points194"))
         );
         assert_eq!(
@@ -785,7 +816,7 @@ mod tests {
         );
         let points = points194();
         assert_eq!(
-            build_pf5_dark_circle_output(&frame, &points, Some(&[0u8; 7]), None),
+            build_pf5_dark_circle_output(&frame, &points, Some(&[0u8; 7]), None, 1.0),
             Err(Refusal::ShapeMismatch("skin_mask"))
         );
         assert_eq!(

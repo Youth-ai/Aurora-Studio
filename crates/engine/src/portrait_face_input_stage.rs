@@ -1287,11 +1287,13 @@ impl FaceInputBundle {
         let skin_mask_ref = parsing_skin.as_deref().or(fallback_skin.as_deref());
 
         if want_5 {
+            let degree_5 = extra.get("pc:5").copied().unwrap_or_default();
             if let Ok(output) = super::portrait_pixcake_eyebag::build_pf5_dark_circle_output(
                 source,
                 &self.points194,
                 skin_mask_ref,
                 parsing_eye.as_deref(),
+                degree_5,
             ) {
                 let _ = producer
                     .repairs
