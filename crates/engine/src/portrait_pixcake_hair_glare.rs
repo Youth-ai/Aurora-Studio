@@ -698,14 +698,16 @@ pub(crate) fn build_pf90088_stray_hair_inputs(
 // ---------------------------------------------------------------------------
 
 const WHITE_HAIR_MASK: &str = "PF90131_HAIR_MASK";
+// The input is a rounded U8 probability, so 128 is the first majority value.
+const WHITE_HAIR_MIN_SUPPORT: u8 = 128;
 
 /// Dominant dark-hair luminance threshold: the 25th percentile of the hair
 /// pixels, so a few grey strands cannot move the reference colour.
-fn dark_hair_threshold(hair_mask: &[u8], luma_plane: &[f32]) -> f32 {
+fn dark_hair_threshold(hair_weight: &[f32], luma_plane: &[f32]) -> f32 {
     let mut histogram = [0u32; 256];
     let mut total = 0u32;
-    for (p, &mask) in hair_mask.iter().enumerate() {
-        if mask > 0 {
+    for (p, &weight) in hair_weight.iter().enumerate() {
+        if weight > 0.0 {
             let bin = luma_plane[p].clamp(0.0, 255.0).round() as usize;
             histogram[bin.min(255)] += 1;
             total += 1;
@@ -740,7 +742,7 @@ pub(crate) fn build_pf90131_white_hair_output(
     if hair_mask.len() != pixels {
         return Err(Refusal::ShapeMismatch(WHITE_HAIR_MASK));
     }
-    if !hair_mask.iter().any(|&value| value > 0) {
+    if !hair_mask.iter().any(|&value| value >= WHITE_HAIR_MIN_SUPPORT) {
         return Err(Refusal::MissingInput(WHITE_HAIR_MASK));
     }
 
@@ -754,11 +756,21 @@ pub(crate) fn build_pf90131_white_hair_output(
         );
     }
 
-    let threshold = dark_hair_threshold(hair_mask, &source_luma);
+    let hair_weight: Vec<f32> = hair_mask
+        .iter()
+        .map(|&value| {
+            if value >= WHITE_HAIR_MIN_SUPPORT {
+                f32::from(value) / 255.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let threshold = dark_hair_threshold(&hair_weight, &source_luma);
     let mut dominant_sum = [0.0f64; 3];
     let mut dominant_count = 0u64;
     for p in 0..pixels {
-        if hair_mask[p] == 0 || source_luma[p] > threshold + 1.0 {
+        if hair_weight[p] == 0.0 || source_luma[p] > threshold + 1.0 {
             continue;
         }
         dominant_sum[0] += frame.pixels[p * 4] as f64;
@@ -784,14 +796,13 @@ pub(crate) fn build_pf90131_white_hair_output(
     let dominant_luma = luma(dominant[0], dominant[1], dominant[2]);
     let white_threshold = (dominant_luma + 60.0).max(150.0);
 
-    let hair_weight: Vec<f32> =
-        hair_mask.iter().map(|&value| value as f32 / 255.0).collect();
     let smooth_luma = weighted_blur(&source_luma, &hair_weight, width, height, 2);
 
     let mut raw_mask = vec![255u8; pixels];
     let mut repair_pixels = frame.pixels.clone();
     for p in 0..pixels {
-        if hair_mask[p] == 0 {
+        let weight = hair_weight[p];
+        if weight == 0.0 {
             continue;
         }
         let r = frame.pixels[p * 4] as f32;
@@ -803,8 +814,7 @@ pub(crate) fn build_pf90131_white_hair_output(
             source_luma[p],
         );
         let low_saturation = 1.0 - smoothstep(0.10, 0.30, saturation(r, g, b));
-        let confidence = (bright * low_saturation * (hair_mask[p] as f32 / 255.0))
-            .clamp(0.0, 1.0);
+        let confidence = (bright * low_saturation * weight).clamp(0.0, 1.0);
         if confidence <= 0.0 {
             continue;
         }
@@ -1334,6 +1344,28 @@ mod tests {
             result.pixel(2, 2),
             frame.pixel(2, 2),
             "outside the hair mask is untouched"
+        );
+    }
+
+    #[test]
+    fn pf90131_ignores_background_probability_without_hardening_supported_hair() {
+        let frame = Image::new(
+            4,
+            1,
+            vec![245, 245, 245, 73, 0, 0, 0, 87, 56, 54, 48, 99, 225, 225, 225, 121],
+        )
+        .unwrap();
+        let output = build_pf90131_white_hair_output(&frame, &[127, 4, 255, 128]).unwrap();
+        let clean = build_pf90131_white_hair_output(&frame, &[0, 0, 255, 128]).unwrap();
+        assert_eq!(output, clean);
+        let super::super::RepairOutput::WhiteHair { repair, raw_mask } = output else {
+            panic!("expected WhiteHair output");
+        };
+        assert_eq!(raw_mask, [255, 255, 255, 127]);
+        assert_eq!(&repair.pixels[..12], &frame.pixels[..12]);
+        assert_eq!(
+            build_pf90131_white_hair_output(&frame, &[127; 4]),
+            Err(Refusal::MissingInput(WHITE_HAIR_MASK))
         );
     }
 
