@@ -239,6 +239,29 @@ pub(super) fn stage_color_nr_f32(
     if strength <= 0.0 || w == 0 || h == 0 {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature check above guarantees AVX2 support.
+            unsafe {
+                color_nr_avx2::run(rgb, w, h, strength, scale);
+            }
+            return;
+        }
+    }
+    stage_color_nr_f32_scalar(rgb, w, h, adj, scale);
+}
+pub(super) fn stage_color_nr_f32_scalar(
+    rgb: &mut [[f32; 3]],
+    w: usize,
+    h: usize,
+    adj: &NoiseReduction,
+    scale: f32,
+) {
+    let strength = (adj.color / 100.0).clamp(0.0, 1.0);
+    if strength <= 0.0 || w == 0 || h == 0 {
+        return;
+    }
     const K: [f32; 4] = [0.299, 0.587, 0.114, 35.759_254];
     const PX: f32 = 0.178_877_62;
     const PY: f32 = 0.377_672_3;
@@ -5290,5 +5313,438 @@ over1={over1} diff_px={diff_px}",
             run(&mut buf, w, h, &noise, 1.0);
             println!("{name}: {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod color_nr_avx2 {
+    use rayon::prelude::*;
+    use std::arch::x86_64::*;
+
+    const K: [f32; 4] = [0.299, 0.587, 0.114, 35.759_254];
+    const PX: f32 = 0.178_877_62;
+    const PY: f32 = 0.377_672_3;
+    const PZ_BASE: f32 = 0.401_832_58;
+    const PW_BASE: f32 = 2.968_700_4;
+
+    #[inline]
+    fn to_linear(v: f32) -> f32 {
+        super::srgb_to_linear_f32(v)
+    }
+
+    #[inline]
+    fn to_srgb(v: f32) -> f32 {
+        super::super::process::linear_to_srgb(v)
+    }
+
+    #[inline]
+    unsafe fn scalar_h_pixel(
+        l: &[f32],
+        u: &[f32],
+        v: &[f32],
+        x: usize,
+        w: usize,
+        radius: isize,
+        step: isize,
+        pz: f32,
+        pw: f32,
+        pzc: f32,
+        pwc: f32,
+    ) -> ([f32; 3], bool) {
+        let max_x = (w - 1) as isize;
+        let lc = *l.get_unchecked(x);
+        let uc = *u.get_unchecked(x);
+        let vc = *v.get_unchecked(x);
+        let t_root = (pz + pw * lc).max(1.0);
+        let t_l2 = t_root * t_root;
+        let t_c = (pzc + pwc * lc).max(1.0);
+        let u_lc = uc * lc;
+        let v_lc = vc * lc;
+        let mut sum_u = 0.0f32;
+        let mut sum_v = 0.0f32;
+        let mut sum_w = 0.0f32;
+        let mut off = -radius;
+        while off <= radius {
+            let nx = (x as isize + off).clamp(0, max_x) as usize;
+            let li = *l.get_unchecked(nx);
+            let ui = *u.get_unchecked(nx);
+            let vi = *v.get_unchecked(nx);
+            let dl = lc - li;
+            let du = u_lc - ui * li;
+            let dv = v_lc - vi * li;
+            let dl2 = dl * dl;
+            let dc = (PX * du * du).max(PY * dv * dv);
+            let w_l = t_l2 / (dl2 * dl2 + t_l2);
+            let w_c = t_c / (dc + t_c);
+            let wt = (w_l * w_c - 0.01).max(0.0);
+            sum_u += ui * wt;
+            sum_v += vi * wt;
+            sum_w += wt;
+            off += step;
+        }
+        if sum_w > 1e-6 {
+            let inv = 1.0 / sum_w;
+            ([lc, sum_u * inv, sum_v * inv], false)
+        } else {
+            ([lc, uc, vc], true)
+        }
+    }
+
+    #[inline]
+    unsafe fn scalar_v_pixel(
+        l: &[f32],
+        u: &[f32],
+        v: &[f32],
+        y: usize,
+        x: usize,
+        w: usize,
+        h: usize,
+        radius: isize,
+        step: isize,
+        pz: f32,
+        pw: f32,
+        pzc: f32,
+        pwc: f32,
+    ) -> ([f32; 3], bool) {
+        let max_y = (h - 1) as isize;
+        let lc = *l.get_unchecked(y * w + x);
+        let uc = *u.get_unchecked(y * w + x);
+        let vc = *v.get_unchecked(y * w + x);
+        let t_root = (pz + pw * lc).max(1.0);
+        let t_l2 = t_root * t_root;
+        let t_c = (pzc + pwc * lc).max(1.0);
+        let u_lc = uc * lc;
+        let v_lc = vc * lc;
+        let mut sum_u = 0.0f32;
+        let mut sum_v = 0.0f32;
+        let mut sum_w = 0.0f32;
+        let mut off = -radius;
+        while off <= radius {
+            let ny = (y as isize + off).clamp(0, max_y) as usize;
+            let li = *l.get_unchecked(ny * w + x);
+            let ui = *u.get_unchecked(ny * w + x);
+            let vi = *v.get_unchecked(ny * w + x);
+            let dl = lc - li;
+            let du = u_lc - ui * li;
+            let dv = v_lc - vi * li;
+            let dl2 = dl * dl;
+            let dc = (PX * du * du).max(PY * dv * dv);
+            let w_l = t_l2 / (dl2 * dl2 + t_l2);
+            let w_c = t_c / (dc + t_c);
+            let wt = (w_l * w_c - 0.01).max(0.0);
+            sum_u += ui * wt;
+            sum_v += vi * wt;
+            sum_w += wt;
+            off += step;
+        }
+        if sum_w > 1e-6 {
+            let inv = 1.0 / sum_w;
+            ([lc, sum_u * inv, sum_v * inv], false)
+        } else {
+            ([lc, uc, vc], true)
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn filter_h_row(
+        l: &[f32],
+        u: &[f32],
+        v: &[f32],
+        out_u: &mut [f32],
+        out_v: &mut [f32],
+        w: usize,
+        radius: isize,
+        step: isize,
+        pz: f32,
+        pw: f32,
+        pzc: f32,
+        pwc: f32,
+    ) {
+        let max_x = (w - 1) as isize;
+        let mut x = 0usize;
+        while x < w && (x as isize) < radius {
+            let (px, keep) = scalar_h_pixel(l, u, v, x, w, radius, step, pz, pw, pzc, pwc);
+            if keep {
+                out_u[x] = *u.get_unchecked(x);
+                out_v[x] = *v.get_unchecked(x);
+            } else {
+                out_u[x] = px[1];
+                out_v[x] = px[2];
+            }
+            x += 1;
+        }
+        let vector_limit = max_x - radius - 7;
+        while (x as isize) <= vector_limit {
+            let lc = _mm256_loadu_ps(l.as_ptr().add(x));
+            let uc = _mm256_loadu_ps(u.as_ptr().add(x));
+            let vc = _mm256_loadu_ps(v.as_ptr().add(x));
+            let t_root = _mm256_max_ps(
+                _mm256_add_ps(_mm256_set1_ps(pz), _mm256_mul_ps(_mm256_set1_ps(pw), lc)),
+                _mm256_set1_ps(1.0),
+            );
+            let t_l2 = _mm256_mul_ps(t_root, t_root);
+            let t_c = _mm256_max_ps(
+                _mm256_add_ps(_mm256_set1_ps(pzc), _mm256_mul_ps(_mm256_set1_ps(pwc), lc)),
+                _mm256_set1_ps(1.0),
+            );
+            let u_lc = _mm256_mul_ps(uc, lc);
+            let v_lc = _mm256_mul_ps(vc, lc);
+            let mut sum_u = _mm256_setzero_ps();
+            let mut sum_v = _mm256_setzero_ps();
+            let mut sum_w = _mm256_setzero_ps();
+            let mut off = -radius;
+            while off <= radius {
+                let nx = (x as isize + off) as usize;
+                let li = _mm256_loadu_ps(l.as_ptr().add(nx));
+                let ui = _mm256_loadu_ps(u.as_ptr().add(nx));
+                let vi = _mm256_loadu_ps(v.as_ptr().add(nx));
+                let dl = _mm256_sub_ps(lc, li);
+                let du = _mm256_sub_ps(u_lc, _mm256_mul_ps(ui, li));
+                let dv = _mm256_sub_ps(v_lc, _mm256_mul_ps(vi, li));
+                let dl2 = _mm256_mul_ps(dl, dl);
+                let dc = _mm256_max_ps(
+                    _mm256_mul_ps(_mm256_set1_ps(PX), _mm256_mul_ps(du, du)),
+                    _mm256_mul_ps(_mm256_set1_ps(PY), _mm256_mul_ps(dv, dv)),
+                );
+                let w_l = _mm256_div_ps(
+                    t_l2,
+                    _mm256_add_ps(_mm256_mul_ps(dl2, dl2), t_l2),
+                );
+                let w_c = _mm256_div_ps(t_c, _mm256_add_ps(dc, t_c));
+                let wt = _mm256_max_ps(
+                    _mm256_sub_ps(_mm256_mul_ps(w_l, w_c), _mm256_set1_ps(0.01)),
+                    _mm256_setzero_ps(),
+                );
+                sum_u = _mm256_add_ps(sum_u, _mm256_mul_ps(ui, wt));
+                sum_v = _mm256_add_ps(sum_v, _mm256_mul_ps(vi, wt));
+                sum_w = _mm256_add_ps(sum_w, wt);
+                off += step;
+            }
+            let mut su = [0.0f32; 8];
+            let mut sv = [0.0f32; 8];
+            let mut sw = [0.0f32; 8];
+            _mm256_storeu_ps(su.as_mut_ptr(), sum_u);
+            _mm256_storeu_ps(sv.as_mut_ptr(), sum_v);
+            _mm256_storeu_ps(sw.as_mut_ptr(), sum_w);
+            for lane in 0..8 {
+                let xx = x + lane;
+                if sw[lane] > 1e-6 {
+                    let inv = 1.0 / sw[lane];
+                    out_u[xx] = su[lane] * inv;
+                    out_v[xx] = sv[lane] * inv;
+                } else {
+                    out_u[xx] = *u.get_unchecked(xx);
+                    out_v[xx] = *v.get_unchecked(xx);
+                }
+            }
+            x += 8;
+        }
+        while x < w {
+            let (px, keep) = scalar_h_pixel(l, u, v, x, w, radius, step, pz, pw, pzc, pwc);
+            if keep {
+                out_u[x] = *u.get_unchecked(x);
+                out_v[x] = *v.get_unchecked(x);
+            } else {
+                out_u[x] = px[1];
+                out_v[x] = px[2];
+            }
+            x += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn filter_v_rows(
+        l: &[f32],
+        u: &[f32],
+        v: &[f32],
+        rgb: &mut [[f32; 3]],
+        y: usize,
+        w: usize,
+        h: usize,
+        radius: isize,
+        step: isize,
+        pz: f32,
+        pw: f32,
+        pzc: f32,
+        pwc: f32,
+    ) {
+        let max_y = (h - 1) as isize;
+        let mut x = 0usize;
+        while x < w && (x as isize) < radius {
+            let (px, keep) = scalar_v_pixel(l, u, v, y, x, w, h, radius, step, pz, pw, pzc, pwc);
+            write_final(rgb, x, px, keep, u, v, y * w + x, l);
+            x += 1;
+        }
+        let vector_limit = (w as isize) - radius - 8;
+        while (x as isize) <= vector_limit {
+            let lc = _mm256_loadu_ps(l.as_ptr().add(y * w + x));
+            let uc = _mm256_loadu_ps(u.as_ptr().add(y * w + x));
+            let vc = _mm256_loadu_ps(v.as_ptr().add(y * w + x));
+            let t_root = _mm256_max_ps(
+                _mm256_add_ps(_mm256_set1_ps(pz), _mm256_mul_ps(_mm256_set1_ps(pw), lc)),
+                _mm256_set1_ps(1.0),
+            );
+            let t_l2 = _mm256_mul_ps(t_root, t_root);
+            let t_c = _mm256_max_ps(
+                _mm256_add_ps(_mm256_set1_ps(pzc), _mm256_mul_ps(_mm256_set1_ps(pwc), lc)),
+                _mm256_set1_ps(1.0),
+            );
+            let u_lc = _mm256_mul_ps(uc, lc);
+            let v_lc = _mm256_mul_ps(vc, lc);
+            let mut sum_u = _mm256_setzero_ps();
+            let mut sum_v = _mm256_setzero_ps();
+            let mut sum_w = _mm256_setzero_ps();
+            let mut off = -radius;
+            while off <= radius {
+                let ny = (y as isize + off).clamp(0, max_y) as usize;
+                let base = ny * w + x;
+                let li = _mm256_loadu_ps(l.as_ptr().add(base));
+                let ui = _mm256_loadu_ps(u.as_ptr().add(base));
+                let vi = _mm256_loadu_ps(v.as_ptr().add(base));
+                let dl = _mm256_sub_ps(lc, li);
+                let du = _mm256_sub_ps(u_lc, _mm256_mul_ps(ui, li));
+                let dv = _mm256_sub_ps(v_lc, _mm256_mul_ps(vi, li));
+                let dl2 = _mm256_mul_ps(dl, dl);
+                let dc = _mm256_max_ps(
+                    _mm256_mul_ps(_mm256_set1_ps(PX), _mm256_mul_ps(du, du)),
+                    _mm256_mul_ps(_mm256_set1_ps(PY), _mm256_mul_ps(dv, dv)),
+                );
+                let w_l = _mm256_div_ps(t_l2, _mm256_add_ps(_mm256_mul_ps(dl2, dl2), t_l2));
+                let w_c = _mm256_div_ps(t_c, _mm256_add_ps(dc, t_c));
+                let wt = _mm256_max_ps(
+                    _mm256_sub_ps(_mm256_mul_ps(w_l, w_c), _mm256_set1_ps(0.01)),
+                    _mm256_setzero_ps(),
+                );
+                sum_u = _mm256_add_ps(sum_u, _mm256_mul_ps(ui, wt));
+                sum_v = _mm256_add_ps(sum_v, _mm256_mul_ps(vi, wt));
+                sum_w = _mm256_add_ps(sum_w, wt);
+                off += step;
+            }
+            let mut su = [0.0f32; 8];
+            let mut sv = [0.0f32; 8];
+            let mut sw = [0.0f32; 8];
+            _mm256_storeu_ps(su.as_mut_ptr(), sum_u);
+            _mm256_storeu_ps(sv.as_mut_ptr(), sum_v);
+            _mm256_storeu_ps(sw.as_mut_ptr(), sum_w);
+            for lane in 0..8 {
+                let xx = x + lane;
+                let lc_s = *l.get_unchecked(y * w + xx);
+                let (uu, vv) = if sw[lane] > 1e-6 {
+                    (su[lane] / sw[lane], sv[lane] / sw[lane])
+                } else {
+                    (*u.get_unchecked(y * w + xx), *v.get_unchecked(y * w + xx))
+                };
+                let px = final_pixel(lc_s, uu, vv);
+                rgb[xx] = px;
+            }
+            x += 8;
+        }
+        while x < w {
+            let (px, keep) = scalar_v_pixel(l, u, v, y, x, w, h, radius, step, pz, pw, pzc, pwc);
+            let (uu, vv) = if keep {
+                (*u.get_unchecked(y * w + x), *v.get_unchecked(y * w + x))
+            } else {
+                (px[1], px[2])
+            };
+            rgb[x] = final_pixel(*l.get_unchecked(y * w + x), uu, vv);
+            x += 1;
+        }
+    }
+
+    #[inline]
+    unsafe fn write_final(
+        rgb: &mut [[f32; 3]],
+        idx: usize,
+        px: [f32; 3],
+        keep: bool,
+        u: &[f32],
+        v: &[f32],
+        flat: usize,
+        l: &[f32],
+    ) {
+        let (uu, vv) = if keep {
+            (*u.get_unchecked(flat), *v.get_unchecked(flat))
+        } else {
+            (px[1], px[2])
+        };
+        rgb[idx] = final_pixel(*l.get_unchecked(flat), uu, vv);
+    }
+
+    #[inline]
+    fn final_pixel(lc: f32, u: f32, v: f32) -> [f32; 3] {
+        let ul = u * lc;
+        let vl = v * lc;
+        let g = lc - ul * K[0] - vl * K[2] - K[3];
+        let r0 = (ul + g).max(1.0);
+        let g0 = g.max(1.0);
+        let b0 = (vl + g).max(1.0);
+        let sc = ((lc - (K[3] - 1.0))
+            / ((K[0] * r0 + K[1] * g0 + K[2] * b0).max(0.0) + 1.0))
+            .min(1.5);
+        [
+            to_srgb((r0 * sc / 65535.0).clamp(0.0, 1.0)),
+            to_srgb((g0 * sc / 65535.0).clamp(0.0, 1.0)),
+            to_srgb((b0 * sc / 65535.0).clamp(0.0, 1.0)),
+        ]
+    }
+
+    pub(super) unsafe fn run(rgb: &mut [[f32; 3]], w: usize, h: usize, strength: f32, scale: f32) {
+        let n = w * h;
+        let mut lv = vec![0.0f32; n];
+        let mut uv = vec![0.0f32; n];
+        let mut vv = vec![0.0f32; n];
+        lv.par_chunks_mut(w)
+            .zip(uv.par_chunks_mut(w))
+            .zip(vv.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(y, ((lr, ur), vr))| {
+                let src = &rgb[y * w..(y + 1) * w];
+                for x in 0..w {
+                    let r = to_linear(src[x][0]) * 65535.0;
+                    let g = to_linear(src[x][1]) * 65535.0;
+                    let b = to_linear(src[x][2]) * 65535.0;
+                    let l = (K[0] * r + K[1] * g + K[2] * b).max(0.0) + K[3];
+                    let inv = 1.0 / l;
+                    lr[x] = l;
+                    ur[x] = (r - g) * inv;
+                    vr[x] = (b - g) * inv;
+                }
+            });
+        let (radius, step) = super::color_filter_support(
+            (strength * 100.0).clamp(0.0, 100.0),
+            scale,
+        );
+        let scale_p = 0.35 + 1.3 * strength;
+        let pz = PZ_BASE * scale_p;
+        let pw = PW_BASE * scale_p;
+        let pzc = 2_400.0 + 18_000.0 * strength * strength;
+        let pwc = 12.0 + 36.0 * strength;
+        let mut hu = vec![0.0f32; n];
+        let mut hv = vec![0.0f32; n];
+        hu.par_chunks_mut(w)
+            .zip(hv.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(y, (hur, hvr))| {
+                let base = y * w;
+                filter_h_row(
+                    &lv[base..base + w],
+                    &uv[base..base + w],
+                    &vv[base..base + w],
+                    hur,
+                    hvr,
+                    w,
+                    radius,
+                    step,
+                    pz,
+                    pw,
+                    pzc,
+                    pwc,
+                );
+            });
+        rgb.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            filter_v_rows(
+                &lv, &hu, &hv, row, y, w, h, radius, step, pz, pw, pzc, pwc,
+            );
+        });
     }
 }
