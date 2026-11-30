@@ -911,6 +911,25 @@ pub struct MemoryCapabilities {
     pub total_addressable_bytes: MeasuredValue<u64>,
 }
 
+impl MemoryCapabilities {
+    /// Check only relationships between values the producer actually reported.
+    /// Unknown components do not participate and are never filled in.
+    pub fn validate_relationships(&self) -> Result<(), ContractError> {
+        if let (Some(ram), Some(addressable)) = (
+            self.ram_bytes.value().copied(),
+            self.total_addressable_bytes.value().copied(),
+        ) {
+            if ram > addressable {
+                return Err(invalid(
+                    "total_addressable_bytes",
+                    format!("system RAM {ram} exceeds the addressable range {addressable}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl_current_version!(MemoryCapabilities);
 
 /// Driver, SDK and OS versions relevant to compute.
@@ -994,8 +1013,40 @@ impl HardwareCapabilities {
         self.validate_version()?;
         self.cpu.topology.validate()?;
         self.limits.validate()?;
+        self.memory.validate_relationships()?;
+        // A capability record with no confidence claim is not actionable: it
+        // cannot tell a consumer whether the values were measured or guessed.
+        if self.confidence == Confidence::Unknown {
+            return Err(invalid("confidence", "capability record has no confidence claim"));
+        }
+        // A precision advertised only in the union but by no device would let a
+        // policy admit a workload no device can execute. Check the union against
+        // the actual CPU/GPU/NPU declarations.
+        for precision in &self.supported_precisions {
+            if *precision == Precision::Unknown {
+                return Err(invalid("supported_precisions", "must not contain Unknown"));
+            }
+            if !self.cpu.supported_precisions.contains(precision)
+                && !self
+                    .gpus
+                    .iter()
+                    .any(|gpu| gpu.supported_precisions.contains(precision))
+                && !self
+                    .npus
+                    .iter()
+                    .any(|npu| npu.supported_precisions.contains(precision))
+            {
+                return Err(invalid(
+                    "supported_precisions",
+                    format!("{precision} is not reported by any device"),
+                ));
+            }
+        }
         for (index, gpu) in self.gpus.iter().enumerate() {
             gpu.limits.validate()?;
+            if gpu.device_index == u32::MAX {
+                return Err(invalid("gpus", "device index is reserved as unknown"));
+            }
             if self.gpus[..index]
                 .iter()
                 .any(|earlier| earlier.device_index == gpu.device_index)
@@ -1007,6 +1058,9 @@ impl HardwareCapabilities {
             }
         }
         for (index, npu) in self.npus.iter().enumerate() {
+            if npu.device_index == u32::MAX {
+                return Err(invalid("npus", "device index is reserved as unknown"));
+            }
             if self.npus[..index]
                 .iter()
                 .any(|earlier| earlier.device_index == npu.device_index)
@@ -1105,6 +1159,36 @@ pub struct PressureMemory {
     pub vram_total_bytes: MeasuredValue<u64>,
     /// Whether RAM and VRAM are the same physical pool in this snapshot.
     pub uma_shared_pool: bool,
+}
+
+impl PressureMemory {
+    /// Check only relationships between values the producer actually reported.
+    /// A used/Total pair that exceeds its total is not a snapshot of that pool.
+    pub fn validate_relationships(&self) -> Result<(), ContractError> {
+        if let (Some(used), Some(total)) = (
+            self.ram_used_bytes.value().copied(),
+            self.ram_total_bytes.value().copied(),
+        ) {
+            if used > total {
+                return Err(invalid(
+                    "ram_used_bytes",
+                    format!("used {used} exceeds total {total}"),
+                ));
+            }
+        }
+        if let (Some(used), Some(total)) = (
+            self.vram_used_bytes.value().copied(),
+            self.vram_total_bytes.value().copied(),
+        ) {
+            if used > total {
+                return Err(invalid(
+                    "vram_used_bytes",
+                    format!("used {used} exceeds total {total}"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl_current_version!(PressureMemory);
@@ -1237,10 +1321,35 @@ impl RuntimePressureSnapshot {
         check_contract_version(&self.contract_version)
     }
 
-    /// Validate version plus utilisation ranges.
+    /// Validate version, all fractions, thermal ranges and memory relationships.
     pub fn validate(&self) -> Result<(), ContractError> {
         self.validate_version()?;
-        self.utilization.validate()
+        self.utilization.validate()?;
+        check_fraction("caches.source_cache", &self.caches.source_cache)?;
+        check_fraction("caches.preview_cache", &self.caches.preview_cache)?;
+        check_fraction("caches.tile_cache", &self.caches.tile_cache)?;
+        check_fraction("caches.portrait_cache", &self.caches.portrait_cache)?;
+        check_fraction("caches.model_cache", &self.caches.model_cache)?;
+        check_fraction("thermal.battery_percent", &self.thermal.battery_percent)?;
+        // A negative temperature is not a Celsius reading. Unknown is accepted.
+        if let Some(temperature) = self.thermal.temperature_c.value().copied() {
+            if !temperature.is_finite() || temperature < 0.0 {
+                return Err(invalid(
+                    "thermal.temperature_c",
+                    "must be a finite non-negative Celsius value",
+                ));
+            }
+        }
+        check_finite_non_negative(
+            "interaction.last_input_to_present_ms",
+            &self.interaction.last_input_to_present_ms,
+        )?;
+        check_finite_non_negative(
+            "interaction.p95_input_to_present_ms",
+            &self.interaction.p95_input_to_present_ms,
+        )?;
+        check_finite_non_negative("queues.average_wait_ms", &self.queues.average_wait_ms)?;
+        self.memory.validate_relationships()
     }
 
     /// True when the snapshot reports pressure a governor should react to.
@@ -1533,7 +1642,7 @@ impl WorkloadDescriptor {
         check_contract_version(&self.contract_version)
     }
 
-    /// Validate version, input geometry and algorithm identity.
+    /// Validate version, input geometry, algorithm identity and demand counts.
     pub fn validate(&self) -> Result<(), ContractError> {
         self.validate_version()?;
         if self.algorithm_id.trim().is_empty() {
@@ -1547,6 +1656,19 @@ impl WorkloadDescriptor {
         // Unknown demand components count as zero here: this is a lower bound
         // on what the producer declared, not a guess about what it needs.
         self.declared_demand_total_bytes()?;
+        // A measured demand of zero workers/in-flight dispatches is a claim that
+        // no device is needed, which contradicts a non-CPU residency request.
+        // Unknown stays unknown and does not participate.
+        if self.estimated.cpu_workers.value().copied() == Some(0)
+            && self.estimated.gpu_in_flight.value().copied() == Some(0)
+            && (self.residency.working_set == DataResidency::GpuVram
+                || self.residency.output == DataResidency::GpuVram)
+        {
+            return Err(invalid(
+                "estimated",
+                "GPU residency declared with zero workers and zero in-flight dispatches",
+            ));
+        }
         Ok(())
     }
 
@@ -1737,6 +1859,24 @@ impl ExecutionPolicy {
                 field: "candidates",
                 detail: "a Strict policy must not carry fallback candidates".to_owned(),
             });
+        }
+        self.budget.validate()?;
+        // A zero-parallelism policy can never admit a job, and a queue ceiling
+        // below the parallel ceiling would let more tasks run than are queued.
+        check_positive("max_parallel_tasks", self.concurrency.max_parallel_tasks)?;
+        if self.concurrency.max_queued_tasks < self.concurrency.max_parallel_tasks {
+            return Err(invalid(
+                "max_queued_tasks",
+                "queue ceiling must be at least the parallel task ceiling",
+            ));
+        }
+        if self.backend.requested == BackendId::Unknown {
+            return Err(invalid("requested", "policy must name a requested backend"));
+        }
+        for candidate in &self.backend.candidates {
+            if *candidate == BackendId::Unknown {
+                return Err(invalid("candidates", "must not contain Unknown"));
+            }
         }
         Ok(())
     }
@@ -2044,7 +2184,66 @@ pub struct DispatchRequest {
     pub parameters: RequestedParameters,
 }
 
+impl DispatchRequest {
+    /// Check that the requested backend and geometry are legal before dispatch.
+    /// A request must name a real backend; `Unknown` is not a request.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.policy_version.trim().is_empty() {
+            return Err(invalid("policy_version", "must not be empty"));
+        }
+        if self.algorithm_id.trim().is_empty() {
+            return Err(invalid("algorithm_id", "must not be empty"));
+        }
+        if self.requested_backend == BackendId::Unknown {
+            return Err(invalid("requested_backend", "must name a real backend"));
+        }
+        self.parameters.validate()
+    }
+}
+
 impl_current_version!(DispatchRequest);
+
+impl RequestedParameters {
+    /// Validate requested geometry and counts. All values must be positive and
+    /// must not exceed the bridge's own safety ceiling.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        self.workgroup.validate()?;
+        self.block.validate()?;
+        self.tile.validate()?;
+        check_positive("vector_width", self.vector_width)?;
+        check_positive("thread_count", self.thread_count)?;
+        if self.vector_width > TuningParameters::MAX_WORKGROUP_DIM
+            || self.thread_count > TuningParameters::MAX_WORKGROUP_DIM
+        {
+            return Err(invalid(
+                "parameters",
+                "vector width or thread count exceeds the contract ceiling",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl EffectiveParameters {
+    /// Validate the parameters that actually took effect. Precision and backend
+    /// are mandatory; geometry must be real and positive.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.backend == BackendId::Unknown {
+            return Err(invalid("backend", "must name a real backend"));
+        }
+        if self.precision == Precision::Unknown {
+            return Err(invalid("precision", "must name a real precision"));
+        }
+        RequestedParameters {
+            workgroup: self.workgroup,
+            block: self.block,
+            tile: self.tile,
+            vector_width: self.vector_width,
+            thread_count: self.thread_count,
+        }
+        .validate()
+    }
+}
 
 /// Parameters that actually took effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2202,7 +2401,12 @@ impl DispatchReceipt {
     /// nothing ran to measure.
     pub fn validate(&self) -> Result<(), ContractError> {
         self.validate_version()?;
+        self.request.validate()?;
+        self.effective.validate()?;
         self.transfers.total_bytes()?;
+        if self.device.backend == BackendId::Unknown {
+            return Err(invalid("device.backend", "must name a real backend"));
+        }
         if self.request.requested_backend != self.requested_backend {
             return Err(invalid(
                 "requested_backend",
@@ -2589,6 +2793,42 @@ impl ResourceBudget {
         }
         Ok(())
     }
+
+    /// The tighter of two budgets, component by component. Applying a device
+    /// ceiling must not mutate the caller's preset.
+    pub const fn tightened(&self, other: &ResourceBudget) -> ResourceBudget {
+        ResourceBudget {
+            max_vram_bytes: min_u64(self.max_vram_bytes, other.max_vram_bytes),
+            max_staging_bytes: min_u64(self.max_staging_bytes, other.max_staging_bytes),
+            max_shared_memory_bytes: min_u32(
+                self.max_shared_memory_bytes,
+                other.max_shared_memory_bytes,
+            ),
+            max_threads_per_group: min_u32(
+                self.max_threads_per_group,
+                other.max_threads_per_group,
+            ),
+            max_concurrent_dispatches: min_u32(
+                self.max_concurrent_dispatches,
+                other.max_concurrent_dispatches,
+            ),
+        }
+    }
+
+    /// Whether a registered candidate's declared geometry fits this budget.
+    /// Both the shared-memory and thread ceilings participate.
+    pub fn admits_candidate(&self, candidate: &CandidateRegistration) -> bool {
+        candidate.max_shared_memory_bytes <= self.max_shared_memory_bytes
+            && candidate.max_threads_per_group <= self.max_threads_per_group
+    }
+}
+
+const fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+const fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
 }
 
 impl ContractVersioned for ResourceBudget {
@@ -3201,6 +3441,786 @@ impl ContractVersioned for StrictExecutionRequest {
     fn contract_version(&self) -> &str {
         &self.contract_version
     }
+}
+
+// ---------------------------------------------------------------------------
+// Strict candidate lifecycle (E02/E03)
+// ---------------------------------------------------------------------------
+//
+// The contract crate owns the vocabulary and the legality checks; the host owns
+// the actual device handles, allocations and work. No type here can execute,
+// allocate or claim that a run happened. A candidate is only executable when a
+// real entry point, a version hash and a correctness gate are all present and
+// mutually consistent.
+
+/// What kind of adapter actually services a backend request.
+///
+/// A software Vulkan/DX12/Metal/Metal-like adapter is still a CPU implementation.
+/// It must never be reported as hardware acceleration, even when the wire
+/// receipt's backend family says `cuda`/`vulkan`/`dx12`/`metal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterAcceleration {
+    /// Physical accelerator (discrete or integrated GPU, NPU).
+    Hardware,
+    /// CPU-backed compatibility adapter (WARP, SwiftShader, llvmpipe, ...).
+    Software,
+    /// The native CPU reference path.
+    Cpu,
+    /// The host did not supply adapter evidence.
+    Unknown,
+}
+
+impl AdapterAcceleration {
+    /// Whether this claim may be presented as hardware acceleration.
+    pub const fn is_hardware(self) -> bool {
+        matches!(self, Self::Hardware)
+    }
+
+    /// Whether this claim is a CPU execution path, including a software adapter
+    /// that merely speaks a GPU API.
+    pub const fn is_software_path(self) -> bool {
+        matches!(self, Self::Software | Self::Cpu)
+    }
+}
+
+/// Correctness gate a candidate must pass before it may be executed strictly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CorrectnessGate {
+    /// Minimum evidence level collected for this exact candidate/backend.
+    pub minimum_evidence: EvidenceStatus,
+    /// Whether a named reference implementation/fixture is mandatory.
+    pub require_reference: bool,
+    /// Maximum absolute error allowed against the reference, when measured.
+    pub max_abs_error: MeasuredValue<f32>,
+    /// Minimum PSNR allowed against the reference, when measured.
+    pub min_psnr_db: MeasuredValue<f32>,
+}
+
+impl CorrectnessGate {
+    /// Check the gate's own consistency. A gate that demands parity evidence
+    /// without a reference identity can never be satisfied.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        check_finite_non_negative("max_abs_error", &self.max_abs_error)?;
+        check_finite_non_negative("min_psnr_db", &self.min_psnr_db)?;
+        if self.require_reference
+            && self.minimum_evidence >= EvidenceStatus::ParityOk
+            && self.max_abs_error.is_unknown()
+            && self.min_psnr_db.is_unknown()
+        {
+            return Err(invalid(
+                "max_abs_error",
+                "a parity gate must name at least one measured error bound",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a receipt's correctness evidence clears this gate.
+    pub fn admits(&self, evidence: &CorrectnessEvidence) -> bool {
+        if evidence.status < self.minimum_evidence || evidence.status == EvidenceStatus::Unsupported {
+            return false;
+        }
+        if self.require_reference && evidence.reference.is_unknown() {
+            return false;
+        }
+        if let (Some(limit), Some(actual)) = (
+            self.max_abs_error.value().copied(),
+            evidence.max_abs_error.value().copied(),
+        ) {
+            if actual > limit {
+                return false;
+            }
+        }
+        if let (Some(limit), Some(actual)) = (
+            self.min_psnr_db.value().copied(),
+            evidence.psnr_db.value().copied(),
+        ) {
+            if actual < limit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl_current_version!(CorrectnessGate);
+
+/// A registered candidate plus the executable identity needed to run it strictly.
+///
+/// This extends [`CandidateRegistration`] without changing that public type, so
+/// existing Dot wire records keep decoding unchanged. Every field is a fact
+/// supplied by the host; none is inferred from a backend name or ordinal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrictCandidateDescriptor {
+    /// The ordinary registry row (identity, backend, precision, params).
+    pub registration: CandidateRegistration,
+    /// Hash of the exact implementation (kernel/module/model artifact).
+    /// 64 lowercase hex digits; not a device identity or a path.
+    pub implementation_hash: String,
+    /// Fully qualified real execution entry symbol, not a file path.
+    pub execution_entry: String,
+    /// Correctness gate required before this candidate is eligible.
+    pub correctness_gate: CorrectnessGate,
+    /// Resource ceiling for one launch of this candidate.
+    pub resource_constraints: ResourceBudget,
+    /// What actually services this candidate on a conforming host.
+    pub acceleration: AdapterAcceleration,
+}
+
+impl StrictCandidateDescriptor {
+    /// Validate the descriptor and every nested contract value.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        self.registration.validate()?;
+        self.correctness_gate.validate()?;
+        self.resource_constraints.validate()?;
+        if self.implementation_hash.len() != 64
+            || !self
+                .implementation_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(invalid(
+                "implementation_hash",
+                "must be exactly 64 lowercase hexadecimal digits",
+            ));
+        }
+        if self.execution_entry.trim().is_empty()
+            || self.execution_entry.contains('/')
+            || self.execution_entry.contains('\\')
+        {
+            return Err(invalid(
+                "execution_entry",
+                "must name a real symbol, not a filesystem path",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a strict request names exactly this candidate and its backend.
+    pub fn matches_request(&self, request: &StrictExecutionRequest) -> Result<(), ContractError> {
+        self.validate()?;
+        if self.registration.id != request.candidate_id {
+            return Err(invalid("candidate_id", "request names another candidate"));
+        }
+        if self.registration.backend != request.backend {
+            return Err(invalid("backend", "request names another backend"));
+        }
+        if self.registration.algorithm_id != request.algorithm_id {
+            return Err(invalid("algorithm_id", "request names another algorithm"));
+        }
+        if self.registration.precision != request.precision
+            && request.precision != Precision::Mixed
+            && self.registration.precision != Precision::Mixed
+        {
+            return Err(invalid("precision", "request names another precision"));
+        }
+        if !self.registration.meets_evidence(self.correctness_gate.minimum_evidence) {
+            return Err(invalid("evidence", "candidate has not met its correctness gate"));
+        }
+        self.registration.accepts_tuning(&request.tuning)
+    }
+
+    /// Refuse a descriptor that claims hardware acceleration while its own
+    /// declaration says the path is software or CPU.
+    pub fn require_hardware(&self) -> Result<(), ContractError> {
+        self.validate()?;
+        if self.registration.backend.is_cpu() || self.acceleration.is_software_path() {
+            return Err(invalid(
+                "acceleration",
+                "software adapter or CPU path cannot be presented as hardware acceleration",
+            ));
+        }
+        if self.acceleration != AdapterAcceleration::Hardware {
+            return Err(invalid(
+                "acceleration",
+                "hardware acceleration was not observed for this candidate",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Registered strict candidates with unique ids and executable identities.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StrictCandidateRegistry {
+    /// Candidates in registration order.
+    pub candidates: Vec<StrictCandidateDescriptor>,
+}
+
+impl StrictCandidateRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validate the registry: every candidate must be well formed, no id or
+    /// implementation identity may be reused.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            candidate.validate()?;
+            if self.candidates[..index]
+                .iter()
+                .any(|earlier| earlier.registration.id == candidate.registration.id)
+            {
+                return Err(invalid(
+                    "candidate_id",
+                    format!("{} is registered twice", candidate.registration.id),
+                ));
+            }
+            if self.candidates[..index].iter().any(|earlier| {
+                earlier.implementation_hash == candidate.implementation_hash
+                    && earlier.registration.backend == candidate.registration.backend
+            }) {
+                return Err(invalid(
+                    "implementation_hash",
+                    "the same implementation hash is registered twice on one backend",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up one descriptor by its unique candidate id.
+    pub fn get(&self, id: &str) -> Option<&StrictCandidateDescriptor> {
+        self.candidates
+            .iter()
+            .find(|candidate| candidate.registration.id == id)
+    }
+
+    /// Number of registered candidates.
+    pub fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Whether the registry is empty.
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    /// Candidates for one algorithm, in registration order.
+    pub fn for_algorithm(&self, algorithm_id: &str) -> Vec<&StrictCandidateDescriptor> {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.registration.algorithm_id == algorithm_id)
+            .collect()
+    }
+}
+
+impl_current_version!(StrictCandidateRegistry);
+
+/// A strict lifecycle phase. Transitions only move forward; refusal cancels a
+/// job, and cancellation/refusal are terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecyclePhase {
+    Enumerated,
+    ParametersValidated,
+    ResourcesEstimated,
+    ResourcesAcquired,
+    Executing,
+    AwaitingOutput,
+    OutputValidated,
+    ReceiptCollected,
+    ResourcesReleased,
+    Cancelled,
+    Refused,
+}
+
+impl LifecyclePhase {
+    /// Whether this phase is terminal.
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::ResourcesReleased | Self::Cancelled | Self::Refused
+        )
+    }
+
+    /// Whether `next` is a legal successor of this phase.
+    pub fn permits(self, next: Self) -> bool {
+        use LifecyclePhase as P;
+        match self {
+            P::Enumerated => matches!(next, P::ParametersValidated | P::Cancelled | P::Refused),
+            P::ParametersValidated => {
+                matches!(next, P::ResourcesEstimated | P::Cancelled | P::Refused)
+            }
+            P::ResourcesEstimated => {
+                matches!(next, P::ResourcesAcquired | P::Cancelled | P::Refused)
+            }
+            P::ResourcesAcquired => matches!(next, P::Executing | P::Cancelled | P::Refused),
+            P::Executing => matches!(next, P::AwaitingOutput | P::Cancelled | P::Refused),
+            P::AwaitingOutput => {
+                matches!(next, P::OutputValidated | P::Cancelled | P::Refused)
+            }
+            P::OutputValidated => matches!(next, P::ReceiptCollected | P::Cancelled | P::Refused),
+            P::ReceiptCollected => matches!(next, P::ResourcesReleased | P::Cancelled),
+            P::ResourcesReleased | P::Cancelled | P::Refused => false,
+        }
+    }
+}
+
+/// Why the strict lifecycle refused work or a transition was rejected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleError {
+    /// The named candidate is not registered or its descriptor is invalid.
+    UnknownCandidate(String),
+    /// The request does not name exactly the registered candidate.
+    RequestMismatch(String),
+    /// A parameter is outside the candidate's declared legal range.
+    InvalidParameters(String),
+    /// The declared demand exceeds the budget or device limits.
+    ResourceEstimate(String),
+    /// Resource acquisition failed; nothing was submitted.
+    ResourceAcquisition(String),
+    /// Strict execution cannot continue with the supplied adapter evidence.
+    InadmissibleAdapter(String),
+    /// A software adapter or CPU path was presented as hardware acceleration.
+    SoftwareAdapterAsHardware(String),
+    /// The lifecycle phase does not permit this call.
+    InvalidPhase { from: LifecyclePhase, to: LifecyclePhase },
+    /// Execution failed on the actual device.
+    Execution(String),
+    /// The output did not pass the candidate's correctness gate.
+    OutputRejected(String),
+    /// The receipt disagrees with the request or with observed execution.
+    ReceiptMismatch(String),
+    /// Cancellation was requested or the operation is no longer current.
+    Cancelled,
+}
+
+impl fmt::Display for LifecycleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownCandidate(value) => write!(f, "unknown candidate: {value}"),
+            Self::RequestMismatch(value) => write!(f, "request mismatch: {value}"),
+            Self::InvalidParameters(value) => write!(f, "invalid parameters: {value}"),
+            Self::ResourceEstimate(value) => write!(f, "resource estimate refused: {value}"),
+            Self::ResourceAcquisition(value) => write!(f, "resource acquisition failed: {value}"),
+            Self::InadmissibleAdapter(value) => write!(f, "inadmissible adapter: {value}"),
+            Self::SoftwareAdapterAsHardware(value) => {
+                write!(f, "software adapter presented as hardware: {value}")
+            }
+            Self::InvalidPhase { from, to } => write!(f, "illegal lifecycle transition {from:?} -> {to:?}"),
+            Self::Execution(value) => write!(f, "execution failed: {value}"),
+            Self::OutputRejected(value) => write!(f, "output rejected: {value}"),
+            Self::ReceiptMismatch(value) => write!(f, "receipt mismatch: {value}"),
+            Self::Cancelled => f.write_str("cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for LifecycleError {}
+
+/// Checked resource estimate for one strict launch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceEstimate {
+    /// Host RAM bytes the launch will charge.
+    pub host_bytes: u64,
+    /// Device-local bytes the launch will charge.
+    pub device_bytes: u64,
+    /// CPU workers the launch will occupy.
+    pub cpu_workers: u32,
+    /// GPU dispatches the launch will occupy.
+    pub gpu_in_flight: u32,
+    /// Upper bound on output-ready microseconds, when the caller supplied one.
+    pub ready_deadline_ms: MeasuredValue<u64>,
+}
+
+impl ResourceEstimate {
+    /// Validate that every component is bounded and the demand is non-empty.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.host_bytes == 0 && self.device_bytes == 0 {
+            return Err(invalid("resource_estimate", "a launch must charge at least one memory pool"));
+        }
+        if self.cpu_workers == 0 && self.gpu_in_flight == 0 {
+            return Err(invalid("resource_estimate", "a launch must use at least one worker slot"));
+        }
+        if let Some(deadline) = self.ready_deadline_ms.value().copied() {
+            if deadline == 0 {
+                return Err(invalid("ready_deadline_ms", "must be greater than zero"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the estimate fits inside a candidate's resource ceiling and the
+    /// live snapshot's pool accounts.
+    pub fn fits(&self, budget: &ResourceBudget, snapshot: &ResourceBudgetSnapshot) -> bool {
+        self.device_bytes <= budget.max_vram_bytes.min(snapshot.gpu_pool_total_bytes().unwrap_or(0))
+            && self.host_bytes <= budget.max_staging_bytes.min(snapshot.tensor_arena_bytes)
+            && self.cpu_workers <= snapshot.cpu_workers
+            && self.gpu_in_flight <= budget.max_concurrent_dispatches.min(snapshot.gpu_in_flight)
+    }
+}
+
+/// An acquired, non-transferable resource charge. The host must keep the
+/// reservation live until [`LifecyclePhase::ResourcesReleased`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceGrant {
+    /// Opaque, host-minted local token; never a device serial or path.
+    pub token: String,
+    /// The exact estimate this grant funds.
+    pub estimate: ResourceEstimate,
+    /// Candidate id the grant is bound to.
+    pub candidate_id: String,
+}
+
+impl ResourceGrant {
+    /// Validate the grant's shape.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.token.trim().is_empty() {
+            return Err(invalid("token", "must not be empty"));
+        }
+        if self.candidate_id.trim().is_empty() {
+            return Err(invalid("candidate_id", "must not be empty"));
+        }
+        self.estimate.validate()
+    }
+}
+
+/// Host-observed output evidence for one strict run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrictOutputEvidence {
+    /// Correctness evidence gathered from the actual output.
+    pub correctness: CorrectnessEvidence,
+    /// Adapter that actually serviced the run.
+    pub acceleration: AdapterAcceleration,
+    /// Terminal status reported by the device/host.
+    pub status: ExecutionStatus,
+}
+
+impl StrictOutputEvidence {
+    /// Validate the evidence shape.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        check_finite_non_negative("correctness.psnr_db", &self.correctness.psnr_db)?;
+        check_finite_non_negative("correctness.max_abs_error", &self.correctness.max_abs_error)?;
+        Ok(())
+    }
+}
+
+/// A full strict lifecycle record: the phases the job actually passed through.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrictLifecycle {
+    /// Candidate that was selected; nothing else may be substituted.
+    pub candidate_id: String,
+    /// Current phase.
+    pub phase: LifecyclePhase,
+    /// Phases already completed, in order.
+    pub history: Vec<LifecyclePhase>,
+}
+
+impl StrictLifecycle {
+    /// Begin a lifecycle at `Enumerated`.
+    pub fn begin(candidate_id: impl Into<String>) -> Self {
+        Self {
+            candidate_id: candidate_id.into(),
+            phase: LifecyclePhase::Enumerated,
+            history: vec![LifecyclePhase::Enumerated],
+        }
+    }
+
+    /// Advance to `next`, refusing an out-of-order or repeated transition.
+    pub fn advance(&mut self, next: LifecyclePhase) -> Result<(), LifecycleError> {
+        if !self.phase.permits(next) {
+            return Err(LifecycleError::InvalidPhase {
+                from: self.phase,
+                to: next,
+            });
+        }
+        self.phase = next;
+        self.history.push(next);
+        Ok(())
+    }
+
+    /// Refuse the job, terminal from any non-terminal phase.
+    pub fn refuse(&mut self) -> Result<(), LifecycleError> {
+        if self.phase.is_terminal() {
+            return Err(LifecycleError::InvalidPhase {
+                from: self.phase,
+                to: LifecyclePhase::Refused,
+            });
+        }
+        self.advance(LifecyclePhase::Refused)
+    }
+
+    /// Cancel the job; a receipt already collected cannot be cancelled away.
+    pub fn cancel(&mut self) -> Result<(), LifecycleError> {
+        if self.phase == LifecyclePhase::ReceiptCollected {
+            return Err(LifecycleError::InvalidPhase {
+                from: self.phase,
+                to: LifecyclePhase::Cancelled,
+            });
+        }
+        if self.phase.is_terminal() {
+            return Err(LifecycleError::InvalidPhase {
+                from: self.phase,
+                to: LifecyclePhase::Cancelled,
+            });
+        }
+        self.advance(LifecyclePhase::Cancelled)
+    }
+}
+
+/// Validate a strict receipt against the descriptor and observed output.
+///
+/// A strict run that fell back, used a software adapter while claiming hardware,
+/// or produced output the gate rejects is a refusal, never a success.
+pub fn validate_strict_lifecycle_receipt(
+    receipt: &DispatchReceipt,
+    request: &StrictExecutionRequest,
+    descriptor: &StrictCandidateDescriptor,
+    output: &StrictOutputEvidence,
+) -> Result<(), LifecycleError> {
+    descriptor
+        .matches_request(request)
+        .map_err(|error| LifecycleError::RequestMismatch(error.to_string()))?;
+    receipt
+        .validate_against_request(request)
+        .map_err(|error| LifecycleError::ReceiptMismatch(error.to_string()))?;
+    output
+        .validate()
+        .map_err(|error| LifecycleError::ReceiptMismatch(error.to_string()))?;
+    if receipt.actual_backend != receipt.requested_backend
+        || receipt.fallback_reason.is_some()
+        || receipt.device.backend != receipt.requested_backend
+    {
+        return Err(LifecycleError::ReceiptMismatch(
+            "a strict run cannot change backend or fall back".to_owned(),
+        ));
+    }
+    if output.status != ExecutionStatus::Completed || !receipt.status.is_success() {
+        return Err(LifecycleError::Execution(
+            "strict lifecycle requires completed execution".to_owned(),
+        ));
+    }
+    if !descriptor.correctness_gate.admits(&output.correctness)
+        || !descriptor.correctness_gate.admits(&receipt.correctness)
+    {
+        return Err(LifecycleError::OutputRejected(
+            "correctness gate did not pass".to_owned(),
+        ));
+    }
+    // A C++ software adapter can still report a GPU-family backend on the wire.
+    // The host's independent acceleration observation is authoritative here;
+    // the backend family in the receipt is not.
+    if output.acceleration == AdapterAcceleration::Unknown {
+        return Err(LifecycleError::InadmissibleAdapter(
+            "no adapter acceleration observation was supplied".to_owned(),
+        ));
+    }
+    if descriptor.acceleration == AdapterAcceleration::Hardware
+        && !output.acceleration.is_hardware()
+    {
+        return Err(LifecycleError::SoftwareAdapterAsHardware(
+            descriptor.registration.id.clone(),
+        ));
+    }
+    if descriptor.acceleration == AdapterAcceleration::Cpu
+        && !matches!(output.acceleration, AdapterAcceleration::Cpu | AdapterAcceleration::Software)
+    {
+        return Err(LifecycleError::InadmissibleAdapter(
+            "candidate is a CPU path but the adapter claimed a physical accelerator".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Strict candidate execution lifecycle interface.
+///
+/// This is the contract half of E03: every stage is named and typed, but the
+/// implementation owns the device handles, allocations and real dispatch. A
+/// conforming host must implement every stage without substitution: the
+/// candidate enumerated for a job is the candidate executed, and an adapter
+/// observed as software or CPU can never satisfy a hardware candidate.
+///
+/// `aurora_portrait::platform_runtime::StrictCandidateRuntime` mirrors this
+/// interface stage for stage. It is deliberately **not** a Rust `impl` of this
+/// trait: `aurora-portrait` does not depend on this crate, so the two sides
+/// stay in step through the same stable string vocabulary rather than through
+/// the type system. The contract therefore cannot prove the two `permits`
+/// tables agree; each side must keep its own compile-time vocabulary test.
+pub trait StrictCandidateLifecycle {
+    /// Host-observed output evidence type (correctness + acceleration).
+    type OutputEvidence;
+
+    /// 1. `enumerate_candidates`: list candidates at or above `minimum`.
+    fn enumerate_candidates(
+        &self,
+        registry: &StrictCandidateRegistry,
+        minimum: EvidenceStatus,
+    ) -> Result<Vec<CandidateRegistration>, LifecycleError>;
+
+    /// 2. `validate_parameters`: check a request against a candidate's ranges.
+    fn validate_parameters(
+        &self,
+        descriptor: &StrictCandidateDescriptor,
+        request: &StrictExecutionRequest,
+    ) -> Result<(), LifecycleError>;
+
+    /// 3. `estimate_resources`: compute the launch demand without allocating.
+    fn estimate_resources(
+        &self,
+        descriptor: &StrictCandidateDescriptor,
+        workload: &WorkloadDescriptor,
+        budget: &ResourceBudgetSnapshot,
+    ) -> Result<ResourceEstimate, LifecycleError>;
+
+    /// 4. `acquire_resources`: reserve the checked demand.
+    fn acquire_resources(
+        &mut self,
+        descriptor: &StrictCandidateDescriptor,
+        estimate: ResourceEstimate,
+    ) -> Result<ResourceGrant, LifecycleError>;
+
+    /// 5. `execute_strict`: submit exactly the selected candidate.
+    fn execute_strict(
+        &mut self,
+        descriptor: &StrictCandidateDescriptor,
+        request: &StrictExecutionRequest,
+        grant: &ResourceGrant,
+    ) -> Result<(), LifecycleError>;
+
+    /// 6. `await_output`: observe the presentable output boundary.
+    fn await_output(
+        &mut self,
+        lifecycle: &StrictLifecycle,
+    ) -> Result<Self::OutputEvidence, LifecycleError>;
+
+    /// 7. `validate_output`: apply the correctness gate to the observation.
+    fn validate_output(
+        &self,
+        descriptor: &StrictCandidateDescriptor,
+        lifecycle: &StrictLifecycle,
+        output: &Self::OutputEvidence,
+    ) -> Result<(), LifecycleError>;
+
+    /// 8. `collect_receipt`: publish the strict receipt.
+    fn collect_receipt(
+        &mut self,
+        lifecycle: &mut StrictLifecycle,
+        receipt: DispatchReceipt,
+    ) -> Result<DispatchReceipt, LifecycleError>;
+
+    /// 9. `cancel`: abort a non-terminal job.
+    fn cancel(&mut self, lifecycle: &mut StrictLifecycle) -> Result<(), LifecycleError>;
+
+    /// 10. `release_resources`: free a live grant.
+    fn release_resources(
+        &mut self,
+        lifecycle: &mut StrictLifecycle,
+        grant: ResourceGrant,
+    ) -> Result<(), LifecycleError>;
+}
+
+/// Pure helper for stage 1: candidates at or above `minimum`, in registry order.
+/// `Unsupported` is excluded by [`CandidateRegistration::meets_evidence`].
+pub fn enumerate_candidates(
+    registry: &StrictCandidateRegistry,
+    minimum: EvidenceStatus,
+) -> Result<Vec<CandidateRegistration>, LifecycleError> {
+    registry
+        .validate()
+        .map_err(|error| LifecycleError::InvalidParameters(format!("invalid registry: {error}")))?;
+    Ok(registry
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.registration.meets_evidence(minimum))
+        .map(|candidate| candidate.registration.clone())
+        .collect())
+}
+
+/// Pure helper for stage 2. Delegates to the descriptor's strict request check.
+pub fn validate_parameters(
+    descriptor: &StrictCandidateDescriptor,
+    request: &StrictExecutionRequest,
+) -> Result<(), LifecycleError> {
+    descriptor
+        .matches_request(request)
+        .map_err(|error| LifecycleError::InvalidParameters(error.to_string()))
+}
+
+/// Pure helper for stage 3: derive a bounded estimate from the workload's
+/// declared demand and refuse it when it does not fit.
+///
+/// Unknown components are charged as zero, so the derived estimate is a lower
+/// bound rather than a guess. That lower bound is still checked against both
+/// the candidate's declared resource ceiling and the live budget snapshot via
+/// [`ResourceEstimate::fits`]; a helper that only produced a number would let a
+/// conforming implementation skip the budget check entirely. Callers that need
+/// extra headroom must pass a budget snapshot with headroom — this helper never
+/// invents it.
+pub fn estimate_resources(
+    descriptor: &StrictCandidateDescriptor,
+    workload: &WorkloadDescriptor,
+    budget: &ResourceBudgetSnapshot,
+) -> Result<ResourceEstimate, LifecycleError> {
+    descriptor
+        .validate()
+        .map_err(|error| LifecycleError::ResourceEstimate(error.to_string()))?;
+    workload
+        .validate()
+        .map_err(|error| LifecycleError::ResourceEstimate(error.to_string()))?;
+    let estimate = ResourceEstimate {
+        host_bytes: workload
+            .estimated
+            .ram_bytes
+            .value()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(
+                workload
+                    .estimated
+                    .tensor_arena_bytes
+                    .value()
+                    .copied()
+                    .unwrap_or(0),
+            ),
+        device_bytes: workload
+            .estimated
+            .vram_bytes
+            .value()
+            .copied()
+            .unwrap_or(0),
+        cpu_workers: workload
+            .estimated
+            .cpu_workers
+            .value()
+            .copied()
+            .unwrap_or(1),
+        gpu_in_flight: workload
+            .estimated
+            .gpu_in_flight
+            .value()
+            .copied()
+            .unwrap_or(0),
+        ready_deadline_ms: MeasuredValue::Unknown,
+    };
+    estimate
+        .validate()
+        .map_err(|error| LifecycleError::ResourceEstimate(error.to_string()))?;
+    if !estimate.fits(&descriptor.resource_constraints, budget) {
+        return Err(LifecycleError::ResourceEstimate(
+            "declared demand exceeds the candidate resource ceiling or the live budget".to_owned(),
+        ));
+    }
+    Ok(estimate)
+}
+
+/// Pure helper for stage 7: whether the observation clears the gate.
+pub fn validate_output(
+    descriptor: &StrictCandidateDescriptor,
+    output: &StrictOutputEvidence,
+) -> Result<(), LifecycleError> {
+    output
+        .validate()
+        .map_err(|error| LifecycleError::OutputRejected(error.to_string()))?;
+    if !descriptor.correctness_gate.admits(&output.correctness) {
+        return Err(LifecycleError::OutputRejected(
+            "correctness gate did not pass".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -4730,4 +5750,328 @@ mod dot_contract_tests {
         assert_eq!(redact_private_text("C:\\x"), REDACTED_TEXT);
         assert_eq!(redact_private_text("Windows 11"), "Windows 11");
     }
+}
+
+// ---------------------------------------------------------------------------
+// E01/E03 tests: envelope completeness and strict candidate lifecycle
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod e01_e03_tests {
+    use super::*;
+
+    fn nz_hash(byte: u8) -> String {
+        (0..32).map(|_| format!("{byte:02x}")).collect::<Vec<_>>().join("")
+    }
+
+    fn gate() -> CorrectnessGate {
+        CorrectnessGate {
+            minimum_evidence: EvidenceStatus::ParityOk,
+            require_reference: true,
+            max_abs_error: MeasuredValue::Known(1.0),
+            min_psnr_db: MeasuredValue::Unknown,
+        }
+    }
+
+    fn descriptor() -> StrictCandidateDescriptor {
+        let mut params = Vec::new();
+        for name in ["workgroup_x", "workgroup_y", "block_size", "tile_rows", "thread_count"] {
+            params.push(ParamRange::DiscreteU32 {
+                name: name.to_owned(),
+                values: vec![1, 4, 8, 16],
+            });
+        }
+        StrictCandidateDescriptor {
+            registration: CandidateRegistration {
+                id: "raw.color.v1".to_owned(),
+                algorithm_id: "raw_base_color".to_owned(),
+                backend: BackendId::Cuda,
+                kernel_entry: "raw_base_color_f32".to_owned(),
+                precision: Precision::F32,
+                params,
+                max_shared_memory_bytes: 16 * 1024,
+                max_threads_per_group: 256,
+                evidence: EvidenceStatus::ParityOk,
+            },
+            implementation_hash: nz_hash(0xab),
+            execution_entry: "aurora::raw::base_color::dispatch_cuda".to_owned(),
+            correctness_gate: gate(),
+            resource_constraints: ResourceBudget::conservative_mobile(),
+            acceleration: AdapterAcceleration::Hardware,
+        }
+    }
+
+    fn request() -> StrictExecutionRequest {
+        StrictExecutionRequest {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            policy_version: "strict.1".to_owned(),
+            candidate_id: "raw.color.v1".to_owned(),
+            algorithm_id: "raw_base_color".to_owned(),
+            backend: BackendId::Cuda,
+            device_index: 0,
+            precision: Precision::F32,
+            tuning: TuningParameters {
+                workgroup_x: 8,
+                workgroup_y: 8,
+                block_size: 4,
+                tile_rows: 16,
+                thread_count: 4,
+            },
+            input: InputSize {
+                width: 64,
+                height: 64,
+                channels: 4,
+                bytes_per_sample: 1,
+            },
+            timeout_ms: MeasuredValue::Unknown,
+        }
+    }
+
+    fn evidence() -> StrictOutputEvidence {
+        StrictOutputEvidence {
+            correctness: CorrectnessEvidence {
+                status: EvidenceStatus::ParityOk,
+                reference: MeasuredValue::Known("cpu.reference".to_owned()),
+                max_abs_error: MeasuredValue::Known(0.5),
+                psnr_db: MeasuredValue::Unknown,
+                compared_samples: MeasuredValue::Known(4096),
+            },
+            acceleration: AdapterAcceleration::Hardware,
+            status: ExecutionStatus::Completed,
+        }
+    }
+
+    fn receipt() -> DispatchReceipt {
+        let req = request();
+        DispatchReceipt {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            request: DispatchRequest {
+                policy_version: req.policy_version.clone(),
+                algorithm_id: req.algorithm_id.clone(),
+                requested_backend: req.backend,
+                parameters: RequestedParameters {
+                    workgroup: WorkgroupSize { x: 8, y: 8, z: 1 },
+                    block: WorkgroupSize { x: 8, y: 8, z: 1 },
+                    tile: TileGeometry { width: 64, height: 16, overlap_px: 0 },
+                    vector_width: 4,
+                    thread_count: 4,
+                },
+            },
+            effective: EffectiveParameters {
+                backend: BackendId::Cuda,
+                workgroup: WorkgroupSize { x: 8, y: 8, z: 1 },
+                block: WorkgroupSize { x: 8, y: 8, z: 1 },
+                tile: TileGeometry { width: 64, height: 16, overlap_px: 0 },
+                vector_width: 4,
+                thread_count: 4,
+                precision: Precision::F32,
+                draft_quality: QualityTier::Final,
+            },
+            requested_backend: BackendId::Cuda,
+            actual_backend: BackendId::Cuda,
+            device: DeviceIdentity {
+                backend: BackendId::Cuda,
+                device_index: 0,
+                name: MeasuredValue::Unknown,
+                architecture: MeasuredValue::Unknown,
+                driver_version: MeasuredValue::Unknown,
+            },
+            status: ExecutionStatus::Completed,
+            transfers: TransferVolume { host_to_device_bytes: 16, device_to_host_bytes: 16 },
+            elapsed: ElapsedTime {
+                total_output_us: 100,
+                kernel_us: MeasuredValue::Known(50),
+                transfer_us: MeasuredValue::Unknown,
+            },
+            resources: ResourceUsage {
+                peak_ram_bytes: MeasuredValue::Unknown,
+                peak_vram_bytes: MeasuredValue::Unknown,
+                peak_tensor_arena_bytes: MeasuredValue::Unknown,
+                cpu_workers: MeasuredValue::Unknown,
+                gpu_in_flight: MeasuredValue::Unknown,
+            },
+            fallback_reason: None,
+            correctness: evidence().correctness,
+        }
+    }
+
+    #[test]
+    fn envelopes_reject_inconsistent_reported_relationships() {
+        let mut memory = MemoryCapabilities {
+            ram_bytes: MeasuredValue::Known(64),
+            vram_bytes: MeasuredValue::Unknown,
+            uma_shared_pool: false,
+            total_addressable_bytes: MeasuredValue::Known(32),
+        };
+        assert!(memory.validate_relationships().is_err());
+        memory.total_addressable_bytes = MeasuredValue::Unknown;
+        assert!(memory.validate_relationships().is_ok());
+
+        let mut pressure = PressureMemory {
+            available_bytes: MeasuredValue::Unknown,
+            ram_used_bytes: MeasuredValue::Known(20),
+            ram_total_bytes: MeasuredValue::Known(16),
+            vram_used_bytes: MeasuredValue::Unknown,
+            vram_total_bytes: MeasuredValue::Unknown,
+            uma_shared_pool: false,
+        };
+        assert!(pressure.validate_relationships().is_err());
+        pressure.ram_total_bytes = MeasuredValue::Known(32);
+        assert!(pressure.validate_relationships().is_ok());
+    }
+
+    #[test]
+    fn dispatch_envelopes_validate_identity_and_geometry() {
+        let mut request = DispatchRequest {
+            policy_version: "p.1".to_owned(),
+            algorithm_id: "algorithm".to_owned(),
+            requested_backend: BackendId::Unknown,
+            parameters: RequestedParameters {
+                workgroup: WorkgroupSize { x: 8, y: 8, z: 1 },
+                block: WorkgroupSize { x: 8, y: 8, z: 1 },
+                tile: TileGeometry { width: 64, height: 64, overlap_px: 0 },
+                vector_width: 1,
+                thread_count: 1,
+            },
+        };
+        assert!(request.validate().is_err());
+        request.requested_backend = BackendId::Cuda;
+        assert!(request.validate().is_ok());
+        request.parameters.workgroup.x = 0;
+        assert!(request.validate().is_err());
+
+        let mut receipt = receipt();
+        assert!(receipt.validate().is_ok());
+        receipt.device.backend = BackendId::Unknown;
+        assert!(receipt.validate().is_err());
+    }
+
+    #[test]
+    fn strict_candidates_carry_executable_identity_and_gate() {
+        let mut descriptor = descriptor();
+        descriptor.validate().unwrap();
+        let req = request();
+        descriptor.matches_request(&req).unwrap();
+        descriptor.require_hardware().unwrap();
+
+        let mut bad = descriptor.clone();
+        bad.implementation_hash = "ABC".to_owned();
+        assert!(bad.validate().is_err());
+        let mut path = descriptor.clone();
+        path.execution_entry = "C:\\kernels\\x".to_owned();
+        assert!(path.validate().is_err());
+        let mut other = descriptor.clone();
+        other.registration.id = "other".to_owned();
+        assert!(other.matches_request(&req).is_err());
+        let mut soft = descriptor.clone();
+        soft.acceleration = AdapterAcceleration::Software;
+        assert!(soft.require_hardware().is_err());
+
+        let mut registry = StrictCandidateRegistry::new();
+        registry.candidates.push(descriptor.clone());
+        registry.validate().unwrap();
+        registry.candidates.push(descriptor);
+        assert!(registry.validate().is_err());
+        assert_eq!(registry.for_algorithm("raw_base_color").len(), 2);
+    }
+
+    #[test]
+    fn lifecycle_advances_only_forward_and_terminal_states_are_sticky() {
+        let mut lifecycle = StrictLifecycle::begin("raw.color.v1");
+        assert_eq!(lifecycle.phase, LifecyclePhase::Enumerated);
+        lifecycle.advance(LifecyclePhase::ParametersValidated).unwrap();
+        assert!(lifecycle.advance(LifecyclePhase::ReceiptCollected).is_err());
+        for phase in [
+            LifecyclePhase::ResourcesEstimated,
+            LifecyclePhase::ResourcesAcquired,
+            LifecyclePhase::Executing,
+            LifecyclePhase::AwaitingOutput,
+            LifecyclePhase::OutputValidated,
+            LifecyclePhase::ReceiptCollected,
+            LifecyclePhase::ResourcesReleased,
+        ] {
+            lifecycle.advance(phase).unwrap();
+        }
+        assert!(lifecycle.phase.is_terminal());
+        assert!(lifecycle.cancel().is_err());
+        assert!(lifecycle.advance(LifecyclePhase::Enumerated).is_err());
+        assert_eq!(lifecycle.history.len(), 9);
+    }
+
+    #[test]
+    fn strict_receipt_validation_refuses_fallback_and_software_adapter() {
+        let descriptor = descriptor();
+        let req = request();
+        let rec = receipt();
+        let out = evidence();
+        validate_strict_lifecycle_receipt(&rec, &req, &descriptor, &out).unwrap();
+
+        let mut fallback = rec.clone();
+        fallback.fallback_reason = Some(FallbackReason::Unavailable {
+            detail: "software fallback".to_owned(),
+        });
+        assert!(matches!(
+            validate_strict_lifecycle_receipt(&fallback, &req, &descriptor, &out),
+            Err(LifecycleError::ReceiptMismatch(_))
+        ));
+
+        let mut software = out.clone();
+        software.acceleration = AdapterAcceleration::Software;
+        assert!(matches!(
+            validate_strict_lifecycle_receipt(&rec, &req, &descriptor, &software),
+            Err(LifecycleError::SoftwareAdapterAsHardware(_))
+        ));
+
+        let mut missing = out.clone();
+        missing.acceleration = AdapterAcceleration::Unknown;
+        assert!(matches!(
+            validate_strict_lifecycle_receipt(&rec, &req, &descriptor, &missing),
+            Err(LifecycleError::InadmissibleAdapter(_))
+        ));
+
+        let mut weak = out.clone();
+        weak.correctness.max_abs_error = MeasuredValue::Known(100.0);
+        assert!(matches!(
+            validate_strict_lifecycle_receipt(&rec, &req, &descriptor, &weak),
+            Err(LifecycleError::OutputRejected(_))
+        ));
+
+        let estimate = ResourceEstimate {
+            host_bytes: 1024,
+            device_bytes: 4096,
+            cpu_workers: 1,
+            gpu_in_flight: 1,
+            ready_deadline_ms: MeasuredValue::Unknown,
+        };
+        estimate.validate().unwrap();
+        let budget = ResourceBudget::conservative_mobile();
+        let mut snapshot = ResourceBudgetSnapshot::minimal();
+        snapshot.tensor_arena_bytes = 4096;
+        snapshot.gpu_buffer_pool_bytes = 8192;
+        snapshot.cpu_workers = 2;
+        snapshot.gpu_in_flight = 2;
+        assert!(estimate.fits(&budget, &snapshot));
+        assert!(!estimate.fits(&budget, &ResourceBudgetSnapshot::minimal()));
+    }
+    #[test]
+    fn resource_budget_tightens_and_admits_candidate_geometry() {
+        let mobile = ResourceBudget::conservative_mobile();
+        let desktop = ResourceBudget::desktop_default();
+        let tightened = desktop.tightened(&mobile);
+        assert_eq!(tightened.max_threads_per_group, 256);
+        assert_eq!(tightened.max_concurrent_dispatches, 2);
+        assert_eq!(tightened.max_shared_memory_bytes, 16 * 1024);
+
+        // The descriptor's registration fits the mobile preset.
+        let candidate = descriptor().registration;
+        assert!(mobile.admits_candidate(&candidate));
+        let tiny = ResourceBudget {
+            max_shared_memory_bytes: 1,
+            max_threads_per_group: 1,
+            ..mobile
+        };
+        assert!(!tiny.admits_candidate(&candidate));
+    }
+
+
 }

@@ -1,11 +1,14 @@
 //! DS-08 / P1-Apple: real Metal RAW/Develop/Detail/NR host scheduling.
 //!
-//! This module is a **self-contained** host adapter. It intentionally does not
-//! modify `lib.rs`, `metal_runtime.rs` or the existing `metal/*` building
-//! blocks: a wiring owner can declare it with
-//! `#[path = "metal_host.rs"] pub mod metal_host;` when the engine is ready to
-//! consume it. Every symbol below is usable from that module without any
-//! further edits.
+//! This module is the real Metal host adapter. It exposes a production seam
+//! (`render_nef_preview` / `render_preview_from_bayer`) that converts the
+//! engine's decoded Bayer frame into the exact f32 plane the shipped kernels
+//! consume and returns the same `Rendered` value the preview path uses.
+//!
+//! Wiring status: `file_engine` / `mock::process` are outside this lane's edit
+//! scope, so this module does not rewrite their dispatch table. The renderer
+//! can call the seam above directly; until it does, the engine preview still
+//! uses its existing CPU/CUDA path. No execution is claimed without that call.
 //!
 //! What is real, and what is not:
 //!
@@ -443,6 +446,10 @@ impl MetalDeviceInfo {
 pub struct HostReceipt {
     pub stage: &'static str,
     pub command_buffers: u32,
+    /// Compute encoders created. Since F03 every dispatch in a frame shares one
+    /// open encoder, so this is `1` for a non-empty chain instead of one per
+    /// kernel.
+    pub compute_encoders: u32,
     pub dispatches: u32,
     pub readback_bytes: u64,
     pub unified_memory: bool,
@@ -454,11 +461,57 @@ impl Default for HostReceipt {
         Self {
             stage: "none",
             command_buffers: 0,
+            compute_encoders: 0,
             dispatches: 0,
             readback_bytes: 0,
             unified_memory: false,
             backend: MetalBackendKind::NativeMetal,
         }
+    }
+}
+
+/// Non-blocking state of a committed frame, derived from
+/// `MTLCommandBufferStatus` (0 NotEnqueued, 1 Enqueued, 2 Committed,
+/// 3 Scheduled, 4 Completed, 5 Error).
+///
+/// This is a pure mapping so the polling contract is testable without a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FramePoll {
+    /// The GPU has not finished; the caller may keep its thread busy.
+    Pending,
+    /// Outputs are complete and safe to copy.
+    Completed,
+    /// The command buffer finished with an error (device exception).
+    Failed,
+    /// The caller cancelled the frame; outputs are discarded.
+    Cancelled,
+}
+
+impl FramePoll {
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Classifies an `MTLCommandBufferStatus` raw value plus the per-frame cancel
+/// flag. `cancelled` wins because the caller explicitly abandoned the result.
+pub const fn frame_poll_from_status(status: usize, cancelled: bool) -> FramePoll {
+    if cancelled {
+        return FramePoll::Cancelled;
+    }
+    match status {
+        4 => FramePoll::Completed,
+        5 => FramePoll::Failed,
+        _ => FramePoll::Pending,
     }
 }
 
@@ -550,6 +603,120 @@ impl StoragePlan {
             scratch: storage_mode_for(BufferRole::GpuScratch, unified_memory),
             readback: storage_mode_for(BufferRole::Readback, unified_memory),
             unified_memory,
+        }
+    }
+}
+
+/// Frame bytes split across physical pools so no allocation is charged twice.
+///
+/// The resource ledger must never add a `StorageModeShared` allocation to both
+/// RAM and VRAM:
+///
+/// * **Unified memory** (Apple Silicon, integrated GPUs): CPU and GPU alias one
+///   physical pool. Every byte — staging, scratch and readback — is charged
+///   exactly once to [`Self::shared_pool_bytes`]; [`Self::host_pool_bytes`] and
+///   [`Self::device_local_bytes`] stay `0`. There is no separate VRAM.
+/// * **Discrete GPU**: CPU-visible `Shared` buffers live in host memory and are
+///   charged to [`Self::host_pool_bytes`]; GPU-only `Private` scratch is charged
+///   to [`Self::device_local_bytes`]. Neither pool sees the other's bytes.
+///
+/// `total_bytes()` is therefore always the sum of the disjoint pools, and the
+/// shared bytes appear in exactly one of `ram_bytes()` / `vram_bytes()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UmaMemoryUse {
+    /// Bytes in the single unified pool (CPU and GPU alias one allocation).
+    pub shared_pool_bytes: u64,
+    /// Host-only bytes on a discrete GPU (staging + readback).
+    pub host_pool_bytes: u64,
+    /// Device-local VRAM bytes on a discrete GPU (Private scratch only).
+    pub device_local_bytes: u64,
+}
+
+impl UmaMemoryUse {
+    /// Classifies the three role byte totals for one device topology.
+    ///
+    /// A `StorageModeShared` byte is charged to the unified pool on UMA and to
+    /// host memory on a discrete GPU — never to both. This is the invariant the
+    /// ledger consumes.
+    pub const fn classify(
+        unified_memory: bool,
+        staging_bytes: u64,
+        scratch_bytes: u64,
+        readback_bytes: u64,
+    ) -> Self {
+        let cpu_visible = staging_bytes.saturating_add(readback_bytes);
+        if unified_memory {
+            Self {
+                shared_pool_bytes: cpu_visible.saturating_add(scratch_bytes),
+                host_pool_bytes: 0,
+                device_local_bytes: 0,
+            }
+        } else {
+            Self {
+                shared_pool_bytes: 0,
+                host_pool_bytes: cpu_visible,
+                device_local_bytes: scratch_bytes,
+            }
+        }
+    }
+
+    /// Every physical byte of the frame, counted once.
+    pub const fn total_bytes(self) -> u64 {
+        self.shared_pool_bytes
+            .saturating_add(self.host_pool_bytes)
+            .saturating_add(self.device_local_bytes)
+    }
+
+    /// Bytes charged to system RAM. On UMA that is the whole shared pool.
+    pub const fn ram_bytes(self) -> u64 {
+        self.host_pool_bytes.saturating_add(self.shared_pool_bytes)
+    }
+
+    /// Bytes charged to separate device VRAM. Always `0` on UMA because those
+    /// bytes are already inside [`Self::ram_bytes`].
+    pub const fn vram_bytes(self) -> u64 {
+        self.device_local_bytes
+    }
+
+    /// The three charged pools are disjoint by construction, so summing them
+    /// can never double count a shared allocation. Kept as an assertable
+    /// predicate for ledger tests: RAM + VRAM always equals the physical total,
+    /// and `vram_bytes()` never contains `shared_pool_bytes`.
+    pub const fn charges_each_byte_once(self) -> bool {
+        self.total_bytes() == self.ram_bytes().saturating_add(self.vram_bytes())
+            && self.vram_bytes() == self.device_local_bytes
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.total_bytes() == 0
+    }
+}
+
+/// Number of compute encoders and buffer barriers a continuous multi-stage
+/// chain needs. One encoder stays open for the whole command buffer; a buffer
+/// barrier is required between every pair of dependent dispatches because
+/// Metal may overlap dispatches inside one encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinuousEncodingPlan {
+    pub command_buffers: u32,
+    pub encoders: u32,
+    pub barriers: u32,
+}
+
+impl ContinuousEncodingPlan {
+    pub const fn for_dispatches(dispatches: u32) -> Self {
+        if dispatches == 0 {
+            Self {
+                command_buffers: 0,
+                encoders: 0,
+                barriers: 0,
+            }
+        } else {
+            Self {
+                command_buffers: 1,
+                encoders: 1,
+                barriers: dispatches - 1,
+            }
         }
     }
 }
@@ -658,18 +825,34 @@ impl ProductionRequest<'_> {
         stages
     }
 
-    /// Dispatches the runtime plan actually encodes: 1 demosaic, 1 develop,
-    /// 7 denoise (two glue kernels + five NR kernels), 3 detail/histogram
-    /// kernels, and — only when the detail stage is absent — 1 transport blit
-    /// that moves the Private display frame into the Shared readback surface.
+    /// Dispatches the runtime plan actually encodes on a discrete GPU: 1
+    /// demosaic, 1 develop, 7 denoise (two glue kernels + five NR kernels), 3
+    /// detail/histogram kernels, and — only when the detail stage is absent — 1
+    /// transport blit that moves the Private display frame into the Shared
+    /// readback surface.
+    ///
+    /// This is the discrete-device worst case. On unified memory the final
+    /// kernel writes the Shared readback surface directly and the blit is
+    /// dropped; use [`Self::expected_dispatches_for`] for a device-accurate
+    /// count.
     pub fn expected_dispatches(&self) -> u32 {
+        self.expected_dispatches_for(false)
+    }
+
+    /// Device-accurate dispatch count.
+    ///
+    /// On unified memory the final RGBA8 stage targets the Shared readback
+    /// buffer directly, removing the extra full-frame copy that a discrete GPU
+    /// needs to move Private scratch into host-visible memory.
+    pub fn expected_dispatches_for(&self, unified_memory: bool) -> u32 {
         let mut count = 2;
         if self.denoise.is_some() {
             count += 7;
         }
         match self.detail_amount {
             Some(_) => count += 3,
-            None => count += 1,
+            None if !unified_memory => count += 1,
+            None => {}
         }
         count
     }
@@ -681,12 +864,16 @@ pub struct ProductionReceipt {
     pub stage: &'static str,
     /// Always 1: every stage is encoded into one command buffer.
     pub command_buffers: u32,
+    /// Always 1: a non-empty chain shares one open compute encoder.
+    pub compute_encoders: u32,
     /// Always 1: the single wait happens at readback.
     pub waits: u32,
     pub dispatches: u32,
     pub readback_bytes: u64,
     pub unified_memory: bool,
     pub storage: StoragePlan,
+    /// Frame bytes split so a shared allocation is charged to exactly one pool.
+    pub memory: UmaMemoryUse,
     pub backend: MetalBackendKind,
 }
 
@@ -695,6 +882,8 @@ pub struct ProductionReceipt {
 pub struct ProductionOutput {
     /// Final display-referred RGBA8 frame (`width * height * 4` bytes).
     pub rgba8: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
     /// 1024 bins when the detail/histogram stage ran.
     pub histogram: Option<Vec<u32>>,
     pub receipt: ProductionReceipt,
@@ -723,15 +912,21 @@ pub fn validate_production_request(request: &ProductionRequest<'_>) -> Result<us
     Ok(pixels)
 }
 
-fn production_receipt(host: HostReceipt, storage: StoragePlan) -> ProductionReceipt {
+fn production_receipt(
+    host: HostReceipt,
+    storage: StoragePlan,
+    memory: UmaMemoryUse,
+) -> ProductionReceipt {
     ProductionReceipt {
         stage: host.stage,
         command_buffers: host.command_buffers,
+        compute_encoders: host.compute_encoders,
         waits: 1,
         dispatches: host.dispatches,
         readback_bytes: host.readback_bytes,
         unified_memory: host.unified_memory,
         storage,
+        memory,
         backend: host.backend,
     }
 }
@@ -741,6 +936,273 @@ fn decode_histogram(bytes: &[u8]) -> Vec<u32> {
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// C01: real NEF -> Metal -> Preview seam.
+//
+// `file_engine` decodes NEF sensor data into [`crate::raw::BayerFrame`] (u16
+// photosites with crop margins and LibRaw's CFA table). The production chain
+// above consumes f32 photosites, so this adapter is the only missing link: it
+// crops to the visible area, normalises the stored samples against the black
+// and white levels, derives the 2x2 Bayer phase and converts to the exact
+// `width * height * 4` byte layout the demosaic kernel declares.
+//
+// The functions are host-independent (they never touch a device), so they are
+// unit tested on every platform. The `MetalEngineHost` entry points below use
+// them and then encode the chain; see `render_preview_from_bayer`.
+// ---------------------------------------------------------------------------
+
+/// A f32 Bayer plane ready for [`ProductionRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BayerPlane {
+    /// `width * height * 4` bytes of little-endian f32 photosites.
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// MSL pattern code: 0 = RGGB, 1 = BGGR, 2 = GRBG, 3 = GBRG.
+    pub cfa_pattern: u32,
+    /// Visible sensor area the plane was cropped from.
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Odd decimation stride applied for a preview-sized plane (`1` = full).
+    /// The stride is odd so the plane stays a valid Bayer mosaic: an odd step
+    /// flips `(x & 1, y & 1)` parity on every output pixel.
+    pub decimation: u32,
+}
+
+fn normalized_cfa_color(color: u8) -> u8 {
+    // LibRaw encodes the second green as 3; the MSL 2x2 table only knows G = 1.
+    if color == 3 { 1 } else { color & 3 }
+}
+
+/// Derives the MSL 2x2 Bayer pattern from LibRaw's CFA table at the visible
+/// origin.
+///
+/// The four arguments are the photosites of the 2x2 block in reading order:
+/// top-left, top-right, bottom-left, bottom-right. [`crate::BayerFrame::color_at`]
+/// evaluates LibRaw's packed `filters` table. The returned code is the MSL
+/// `pattern` nibble: `0 = RGGB, 1 = BGGR, 2 = GRBG, 3 = GBRG`. X-Trans (6x6) or
+/// any non-Bayer phase is refused rather than approximated with a 2x2 pattern.
+pub fn cfa_pattern_from_colors(
+    top_left: u8,
+    top_right: u8,
+    bottom_left: u8,
+    bottom_right: u8,
+) -> Result<u32, HostError> {
+    let key = (
+        normalized_cfa_color(top_left),
+        normalized_cfa_color(top_right),
+        normalized_cfa_color(bottom_left),
+        normalized_cfa_color(bottom_right),
+    );
+    match key {
+        // Row-major 2x2 blocks, low-first like the MSL `cfa_packed` table.
+        (0, 1, 1, 2) => Ok(0), // R G / G B  (RGGB)
+        (2, 1, 1, 0) => Ok(1), // B G / G R  (BGGR)
+        (1, 0, 2, 1) => Ok(2), // G R / B G  (GRBG)
+        (1, 2, 0, 1) => Ok(3), // G B / R G  (GBRG)
+        _ => Err(HostError::UnsupportedFeature(
+            "sensor CFA is not a supported 2x2 Bayer phase",
+        )),
+    }
+}
+
+/// Crops, normalises and converts a decoded NEF Bayer frame to the f32 plane
+/// the demosaic kernel consumes.
+///
+/// `max_long_side` bounds the preview plane. Decimation always uses an **odd**
+/// stride, because a Bayer colour depends only on the parity of the photosite
+/// coordinate: an odd stride flips that parity on every output step, keeping a
+/// valid 2x2 mosaic with the same phase as the visible origin. (An even stride
+/// would sample a single colour only.) This is a nearest-photosite proxy for
+/// preview, not the full-sensor export path. A value of `0` keeps full
+/// resolution.
+pub fn bayer_frame_to_plane(
+    frame: &crate::BayerFrame,
+    max_long_side: u32,
+) -> Result<BayerPlane, HostError> {
+    if frame.width == 0 || frame.height == 0 || frame.raw_width == 0 || frame.raw_height == 0 {
+        return Err(HostError::Invalid("Bayer frame has zero dimensions"));
+    }
+    if frame.left_margin + frame.width > frame.raw_width
+        || frame.top_margin + frame.height > frame.raw_height
+    {
+        return Err(HostError::Invalid("Bayer frame crop exceeds the raw plane"));
+    }
+    if frame.raw_width < 2 || frame.raw_height < 2 {
+        return Err(HostError::Invalid("Bayer frame is too small for a 2x2 phase"));
+    }
+    let raw_len = frame
+        .raw_width
+        .checked_mul(frame.raw_height)
+        .ok_or(HostError::Invalid("Bayer plane dimensions overflow"))?;
+    if frame.data.len() < raw_len {
+        return Err(HostError::Invalid("Bayer plane is shorter than its dimensions"));
+    }
+
+    // 2x2 block at the visible origin, read top-left -> bottom-right.
+    let cfa_pattern = cfa_pattern_from_colors(
+        frame.color_at(frame.left_margin, frame.top_margin),
+        frame.color_at(frame.left_margin + 1, frame.top_margin),
+        frame.color_at(frame.left_margin, frame.top_margin + 1),
+        frame.color_at(frame.left_margin + 1, frame.top_margin + 1),
+    )?;
+
+    let long_side = frame.width.max(frame.height) as u64;
+    let mut decimation = if max_long_side == 0 {
+        1u64
+    } else {
+        long_side
+            .div_ceil(u64::from(max_long_side.max(2)))
+            .max(1)
+    };
+    // A Bayer colour depends only on `(x & 1, y & 1)`. An odd stride flips
+    // that parity on every output step, so the decimated plane stays a valid
+    // mosaic with the same 2x2 phase as the visible origin. An even stride
+    // would sample a single parity in both axes and collapse the plane to one
+    // colour, so round any even target up to the next odd stride.
+    if decimation % 2 == 0 {
+        decimation += 1;
+    }
+    let step = decimation as usize;
+    let out_w = frame.width.div_ceil(step).max(1) as u32;
+    let out_h = frame.height.div_ceil(step).max(1) as u32;
+    let out_pixels = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .ok_or(HostError::Invalid("Bayer preview dimensions overflow"))?;
+    let mut bytes = Vec::with_capacity(out_pixels * 4);
+
+    let black = frame.black as f32;
+    let denom = (frame.maximum.saturating_sub(frame.black)).max(1) as f32;
+    for out_y in 0..out_h as usize {
+        let raw_y = frame.top_margin + out_y * step;
+        let Some(row) = frame.row(raw_y) else {
+            return Err(HostError::Invalid("Bayer row is out of range"));
+        };
+        for out_x in 0..out_w as usize {
+            let raw_x = frame.left_margin + out_x * step;
+            let Some(&sample) = row.get(raw_x) else {
+                return Err(HostError::Invalid("Bayer column is out of range"));
+            };
+            // Black subtraction and white-level normalisation; highlights above
+            // the nominal white level are kept so the develop toe can roll them.
+            let value = ((sample as f32) - black) / denom;
+            bytes.extend_from_slice(&value.max(0.0).to_le_bytes());
+        }
+    }
+
+    Ok(BayerPlane {
+        bytes,
+        width: out_w,
+        height: out_h,
+        cfa_pattern,
+        source_width: frame.width as u32,
+        source_height: frame.height as u32,
+        decimation: decimation.min(u32::MAX as u64) as u32,
+    })
+}
+
+/// Host-side develop/denoise/detail settings for a Metal preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetalPreviewSettings {
+    pub develop: DevelopSettings,
+    pub denoise: Option<DenoiseSettings>,
+    pub detail_amount: Option<f32>,
+}
+
+impl MetalPreviewSettings {
+    pub const fn neutral() -> Self {
+        Self {
+            develop: DevelopSettings::neutral(),
+            denoise: None,
+            detail_amount: None,
+        }
+    }
+
+    /// Maps the subset of [`crate::AdjustmentSet`] the three shipped Metal
+    /// kernels implement: white balance, exposure, highlight/shadow toe,
+    /// contrast, saturation, luminance NR. Curves, levels, masks, layers and
+    /// sharpening are *not* mapped here — the caller must not claim they ran.
+    pub fn from_adjustments(adjustments: &crate::AdjustmentSet) -> Self {
+        let wb = crate::processing::color::render_wb_gains(&adjustments.white_balance);
+        let denoise_active = adjustments.noise_reduction.luminance > 0.0
+            || adjustments.noise_reduction.color > 0.0
+            || adjustments.noise_reduction.single_pixel > 0.0;
+        let denoise = denoise_active.then(|| DenoiseSettings {
+            strength: (adjustments.noise_reduction.luminance / 100.0).clamp(0.0, 1.0),
+            details: (adjustments.noise_reduction.details / 100.0).clamp(0.0, 1.0),
+            scale: 1.0,
+        });
+        Self {
+            develop: DevelopSettings {
+                wb,
+                exposure_scale: 2f32.powf(adjustments.exposure.exposure.clamp(-8.0, 8.0)),
+                highlights: (adjustments.hdr.highlights / 100.0).clamp(-1.0, 1.0),
+                shadows: (adjustments.hdr.shadows / 100.0).clamp(-1.0, 1.0),
+                contrast: (adjustments.exposure.contrast / 50.0 * 0.8).clamp(-1.0, 1.0),
+                saturation: (1.0 + adjustments.exposure.saturation / 100.0).max(0.0),
+            },
+            denoise,
+            detail_amount: None,
+        }
+    }
+
+    /// Builds the borrowed production request for an already-converted plane.
+    pub fn request<'a>(&self, plane: &'a BayerPlane) -> ProductionRequest<'a> {
+        ProductionRequest {
+            bayer: &plane.bytes,
+            width: plane.width,
+            height: plane.height,
+            cfa_pattern: plane.cfa_pattern,
+            develop: self.develop,
+            denoise: self.denoise,
+            detail_amount: self.detail_amount,
+        }
+    }
+}
+
+/// Converts the 1024-bin device histogram (`R,G,B,luma`) into the engine's
+/// [`crate::Histogram`].
+///
+/// Clipped fractions are the luma bin at 0 and 255 divided by the luma total.
+/// The device histogram cannot report the joint "all three channels clipped"
+/// condition, so the two luma proxies are the honest approximation; a caller
+/// that needs the exact CPU definition should count on the CPU.
+pub fn histogram_from_metal(bins: &[u32]) -> crate::Histogram {
+    let mut histogram = crate::Histogram::default();
+    if bins.len() < HISTOGRAM_BINS {
+        return histogram;
+    }
+    histogram.red = bins[0..256].to_vec();
+    histogram.green = bins[256..512].to_vec();
+    histogram.blue = bins[512..768].to_vec();
+    histogram.luma = bins[768..1024].to_vec();
+    let total: u64 = histogram.luma.iter().map(|count| u64::from(*count)).sum();
+    if total > 0 {
+        histogram.clipped_shadows = histogram.luma[0] as f32 / total as f32;
+        histogram.clipped_highlights = histogram.luma[255] as f32 / total as f32;
+    }
+    histogram
+}
+
+/// Wraps one [`ProductionOutput`] as the `Rendered` preview type the render
+/// path returns.
+pub fn rendered_from_production(output: ProductionOutput) -> crate::mock::process::Rendered {
+    let histogram = output
+        .histogram
+        .as_deref()
+        .map(histogram_from_metal)
+        .unwrap_or_else(|| crate::processing::statistics::histogram(&output.rgba8));
+    crate::mock::process::Rendered {
+        rgba: output.rgba8,
+        width: output.width,
+        height: output.height,
+        histogram,
+        portrait_report: None,
+        bgra: false,
+        scopes: None,
+    }
 }
 
 /// Host slider-derived tuning, byte-compatible with `nr_gpu.metal`'s comments.
@@ -1248,6 +1710,83 @@ impl MetalEngineHost {
         }
     }
 
+    /// Encodes the production chain and commits it **without** waiting.
+    ///
+    /// The returned handle exposes a non-blocking [`PendingProductionFrame::poll`]
+    /// and a blocking [`PendingProductionFrame::finish`], so a preview loop can
+    /// submit work and keep servicing other requests instead of stalling on
+    /// `waitUntilCompleted` for a frame that is already superseded. Cancelling
+    /// abandons the result and never recycles a buffer the GPU may still read.
+    pub fn submit_production_frame(
+        &mut self,
+        request: &ProductionRequest<'_>,
+    ) -> Result<PendingProductionFrame<'_>, HostError> {
+        validate_production_request(request)?;
+        #[cfg(target_os = "macos")]
+        {
+            let inner = self.native_inner()?;
+            Ok(PendingProductionFrame {
+                inner: inner.submit_production_chain(request)?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = request;
+            Err(self.unavailable())
+        }
+    }
+
+    /// Real NEF -> Metal -> Preview.
+    ///
+    /// Converts a decoded [`crate::BayerFrame`] to the f32 photosite plane and
+    /// runs demosaic -> develop -> optional denoise -> detail/histogram. When
+    /// the GPU supports threadgroup atomics the combined detail kernel runs with
+    /// boost `0.0`, which yields a device histogram without inventing a
+    /// sharpening law. The returned [`crate::mock::process::Rendered`] is the
+    /// same preview value the CPU render path returns.
+    ///
+    /// This is the clean production seam: it does not depend on the mock engine
+    /// or on a private file layout. A caller in `file_engine`/`render` only has
+    /// to call it with the real decoded frame.
+    pub fn render_preview_from_bayer(
+        &mut self,
+        frame: &crate::BayerFrame,
+        adjustments: &crate::AdjustmentSet,
+        max_long_side: u32,
+    ) -> Result<crate::mock::process::Rendered, HostError> {
+        let plane = bayer_frame_to_plane(frame, max_long_side)?;
+        let mut settings = MetalPreviewSettings::from_adjustments(adjustments);
+        #[cfg(target_os = "macos")]
+        {
+            if settings.detail_amount.is_none() {
+                self.open()?;
+                if self.device_info()?.supports_threadgroup_atomics() {
+                    // Zero boost: no sharpening law is claimed, but the same
+                    // kernel still produces the 1024-bin histogram.
+                    settings.detail_amount = Some(0.0);
+                }
+            }
+        }
+        let request = settings.request(&plane);
+        self.open()?;
+        let output = self.process_production_frame(&request)?;
+        Ok(rendered_from_production(output))
+    }
+
+    /// Decodes a real NEF through the engine's Bayer front-end and renders a
+    /// Metal preview. The decode is CPU work (libraw / Aurora Raw); every pixel
+    /// stage after it runs on Metal.
+    pub fn render_nef_preview(
+        &mut self,
+        path: &std::path::Path,
+        adjustments: &crate::AdjustmentSet,
+        max_long_side: u32,
+    ) -> Result<crate::mock::process::Rendered, HostError> {
+        let frame = crate::raw::decode_bayer16(path)
+            .map_err(|error| HostError::Io(error.to_string()))?;
+        self.render_preview_from_bayer(&frame, adjustments, max_long_side)
+    }
+
     /// Storage-mode policy this device will use for the production chain.
     pub fn production_storage_plan(&self) -> Result<StoragePlan, HostError> {
         let info = self.device_info()?;
@@ -1263,6 +1802,68 @@ impl MetalEngineHost {
     }
 }
 
+/// A committed production frame that has not been waited on yet.
+///
+/// On non-macOS hosts the type still exists so callers can name it, but
+/// [`MetalEngineHost::submit_production_frame`] refuses before constructing one.
+pub struct PendingProductionFrame<'a> {
+    #[cfg(target_os = "macos")]
+    inner: apple::PendingProduction<'a>,
+    #[cfg(not(target_os = "macos"))]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl PendingProductionFrame<'_> {
+    /// Non-blocking state. Never calls `waitUntilCompleted`.
+    pub fn poll(&self) -> FramePoll {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.poll()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            FramePoll::Failed
+        }
+    }
+
+    /// Monotonic frame generation.
+    pub fn generation(&self) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.generation()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    /// Waits if needed and returns the frame. One wait at most.
+    pub fn finish(self) -> Result<ProductionOutput, HostError> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.finish()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(HostError::BackendUnavailable {
+                backend: MetalBackendKind::NativeMetal,
+                reason: HOST_UNAVAILABLE_REASON,
+            })
+        }
+    }
+
+    /// Abandons the result. Metal cannot cancel a committed command buffer, so
+    /// the GPU work still runs; this only drops the output request and keeps the
+    /// buffers alive via the command buffer's own resource retention.
+    pub fn cancel(self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.cancel();
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // macOS implementation (objc2 / objc2-metal / objc2-foundation)
 // ---------------------------------------------------------------------------
@@ -1274,16 +1875,17 @@ mod apple {
     use std::ffi::{CStr, c_void};
     use std::ptr::NonNull;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
     use objc2::msg_send;
     use objc2_foundation::{NSError, NSNumber, NSString, NSURL};
     use objc2_metal::{
-        MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-        MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice,
-        MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize, MTLCreateSystemDefaultDevice,
+        MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+        MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+        MTLDevice, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
+        MTLCreateSystemDefaultDevice,
     };
 
     // `MTLCreateSystemDefaultDevice` lives in CoreGraphics, not Metal.
@@ -1292,6 +1894,10 @@ mod apple {
 
     const MIN_BUFFER_CLASS: usize = 4096;
     const MAX_FREE_PER_CLASS: usize = 8;
+    /// Bytes retained per storage mode. Scratch planes grow with the sensor, so
+    /// an unbounded free list would pin a full-frame working set between
+    /// previews. Excess buffers are simply released to the driver.
+    const MAX_FREE_BYTES_PER_MODE: usize = 256 * 1024 * 1024;
     const MAX_INLINE_UNIFORM: usize = 4096;
 
     pub(crate) fn core_ml_class(name: &'static str) -> Result<&'static AnyClass, HostError> {
@@ -1397,9 +2003,17 @@ mod apple {
         }
     }
 
+    /// One size-class free list. Shared and Private buffers are kept strictly
+    /// apart: a `StorageModePrivate` buffer has no `contents` pointer, so
+    /// handing it to a CPU upload would dereference null. The earlier pool
+    /// mixed both modes in one list and could do exactly that after the first
+    /// frame recycled a scratch buffer.
     #[derive(Default)]
     struct PoolFree {
         shared: HashMap<usize, Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+        private: HashMap<usize, Vec<Retained<ProtocolObject<dyn MTLBuffer>>>>,
+        shared_bytes: usize,
+        private_bytes: usize,
     }
 
     struct BufferPool {
@@ -1428,9 +2042,16 @@ mod apple {
                 return Err(HostError::Invalid("cannot allocate a zero-length MTLBuffer"));
             }
             let class = Self::class(len);
-            if !private {
+            {
                 let mut free = self.free.lock().unwrap_or_else(|poison| poison.into_inner());
-                if let Some(buffer) = free.shared.get_mut(&class).and_then(Vec::pop) {
+                let free = &mut *free;
+                let (list, retained) = if private {
+                    (free.private.get_mut(&class), &mut free.private_bytes)
+                } else {
+                    (free.shared.get_mut(&class), &mut free.shared_bytes)
+                };
+                if let Some(buffer) = list.and_then(Vec::pop) {
+                    *retained = retained.saturating_sub(class);
                     self.reuses.fetch_add(1, Ordering::Relaxed);
                     return Ok(buffer);
                 }
@@ -1446,6 +2067,12 @@ mod apple {
             .ok_or_else(|| HostError::Invalid("newBufferWithLength returned nil"))?;
             self.allocations.fetch_add(1, Ordering::Relaxed);
             Ok(buffer)
+        }
+
+        /// Allocates without touching the bytes. Safe for buffers a kernel
+        /// fully overwrites; `Private` memory is never CPU-zeroed anyway.
+        fn alloc(&self, len: usize, private: bool) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, HostError> {
+            self.take(len, private)
         }
 
         fn upload(&self, bytes: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, HostError> {
@@ -1476,13 +2103,21 @@ mod apple {
             Ok(buffer)
         }
 
-        fn recycle(&self, buffer: Retained<ProtocolObject<dyn MTLBuffer>>) {
+        fn recycle(&self, buffer: Retained<ProtocolObject<dyn MTLBuffer>>, private: bool) {
             // Size class comes from `length`; `MTLBuffer.length` is available
             // on the protocol and does not need a separate tracker.
             let class = buffer.length().max(MIN_BUFFER_CLASS).next_power_of_two();
             let mut free = self.free.lock().unwrap_or_else(|poison| poison.into_inner());
-            let list = free.shared.entry(class).or_default();
-            if list.len() < MAX_FREE_PER_CLASS {
+            let free = &mut *free;
+            let (list, retained) = if private {
+                (free.private.entry(class).or_default(), &mut free.private_bytes)
+            } else {
+                (free.shared.entry(class).or_default(), &mut free.shared_bytes)
+            };
+            if list.len() < MAX_FREE_PER_CLASS
+                && retained.saturating_add(class) <= MAX_FREE_BYTES_PER_MODE
+            {
+                *retained = retained.saturating_add(class);
                 list.push(buffer);
             }
         }
@@ -1503,8 +2138,15 @@ mod apple {
         pool: BufferPool,
         pipelines:
             Mutex<HashMap<PipelineCacheKey, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+        /// One compiled `MTLLibrary` per MSL source. Before this cache every
+        /// kernel entry recompiled its whole source (`nr_gpu.metal` five times,
+        /// `detail_histogram.metal` three times), which dominated first-frame
+        /// latency.
+        libraries: Mutex<HashMap<u64, Retained<ProtocolObject<dyn MTLLibrary>>>>,
         compiled: AtomicUsize,
         pub(crate) dispatches: AtomicUsize,
+        encoders: AtomicUsize,
+        generation: AtomicU64,
     }
 
     impl HostInner {
@@ -1549,9 +2191,41 @@ mod apple {
                 info,
                 pool: BufferPool::new(pool_device),
                 pipelines: Mutex::new(HashMap::new()),
+                libraries: Mutex::new(HashMap::new()),
                 compiled: AtomicUsize::new(0),
                 dispatches: AtomicUsize::new(0),
+                encoders: AtomicUsize::new(0),
+                generation: AtomicU64::new(0),
             })
+        }
+
+        /// Returns the compiled library for `source`, compiling it at most once.
+        fn library(&self, source: &'static str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, HostError> {
+            let key = PipelineCacheKey::new(source, "").source_hash;
+            if let Some(library) = self
+                .libraries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(&key)
+                .cloned()
+            {
+                return Ok(library);
+            }
+            let library = autoreleasepool(|_| {
+                let options = MTLCompileOptions::new();
+                // FP32 parity with the WGSL/CPU twins depends on this.
+                #[allow(deprecated)]
+                options.setFastMathEnabled(false);
+                let ns_source = NSString::from_str(source);
+                self.device
+                    .newLibraryWithSource_options_error(&ns_source, Some(&options))
+                    .map_err(|error| HostError::Compile(error.to_string()))
+            })?;
+            let mut libraries = self
+                .libraries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            Ok(libraries.entry(key).or_insert(library).clone())
         }
 
         fn pipeline(
@@ -1568,16 +2242,10 @@ mod apple {
             if let Some(state) = cached {
                 return Ok(state);
             }
+            // Compile (or reuse) the whole source once; all entries of the same
+            // source share this `MTLLibrary`.
+            let library = self.library(request.source)?;
             let state = autoreleasepool(|_| -> Result<_, HostError> {
-                let options = MTLCompileOptions::new();
-                // FP32 parity with the WGSL/CPU twins depends on this.
-                #[allow(deprecated)]
-                options.setFastMathEnabled(false);
-                let source = NSString::from_str(request.source);
-                let library = self
-                    .device
-                    .newLibraryWithSource_options_error(&source, Some(&options))
-                    .map_err(|error| HostError::Compile(error.to_string()))?;
                 let function_name = NSString::from_str(request.entry);
                 let function = library.newFunctionWithName(&function_name).ok_or_else(|| {
                     HostError::Pipeline(format!("missing entry {}", request.entry))
@@ -1600,10 +2268,13 @@ mod apple {
             Ok(Batch {
                 inner: self,
                 command_buffer,
+                encoder: None,
                 buffers: Vec::new(),
                 requested: Vec::new(),
                 private: Vec::new(),
                 dispatches: 0,
+                encoders: 0,
+                generation: self.generation.fetch_add(1, Ordering::Relaxed) + 1,
             })
         }
 
@@ -1637,7 +2308,9 @@ mod apple {
             height: u32,
             pattern: u32,
         ) -> Result<(), HostError> {
-            let uniform = batch.upload(&demosaic_params(width, height, pattern))?;
+            // Uniforms go through `setBytes` (Metal copies them inline), so no
+            // staging buffer is allocated or copied for a 16-byte block.
+            let uniform = demosaic_params(width, height, pattern);
             let pipeline = batch.pipeline(DEMOSAIC_KEY)?;
             let grid = Grid::for_2d(width, height, &pipeline);
             batch.dispatch(
@@ -1645,7 +2318,7 @@ mod apple {
                 &[
                     Binding::Buffer(source),
                     Binding::Buffer(output),
-                    Binding::Buffer(uniform),
+                    Binding::Uniform(&uniform),
                 ],
                 grid,
             )
@@ -1664,8 +2337,7 @@ mod apple {
             if count == 0 || params.len() != DEVELOP_PARAMS_BYTES {
                 return Err(HostError::Invalid("invalid develop count or params"));
             }
-            let uniform = batch.upload(params)?;
-            let count_uniform = batch.upload(&count.to_le_bytes())?;
+            let count_uniform = count.to_le_bytes();
             let pipeline = batch.pipeline(DEVELOP_KEY)?;
             let grid = Grid::flat(count as usize, &pipeline, None)?;
             batch.dispatch(
@@ -1673,8 +2345,8 @@ mod apple {
                 &[
                     Binding::Buffer(source),
                     Binding::Buffer(output),
-                    Binding::Buffer(uniform),
-                    Binding::Buffer(count_uniform),
+                    Binding::Uniform(params),
+                    Binding::Uniform(&count_uniform),
                 ],
                 grid,
             )
@@ -1774,7 +2446,7 @@ mod apple {
             pixels: usize,
             amount: f32,
         ) -> Result<(), HostError> {
-            let uniform = batch.upload(&detail_params(width, height, amount))?;
+            let uniform = detail_params(width, height, amount);
 
             let grid_2d = {
                 let pipeline = batch.pipeline(DETAIL_H_KEY)?;
@@ -1785,7 +2457,7 @@ mod apple {
             batch.dispatch(
                 DETAIL_H_KEY,
                 &[
-                    Binding::Buffer(uniform),
+                    Binding::Uniform(&uniform),
                     Binding::Buffer(source),
                     Binding::Buffer(luma_h),
                 ],
@@ -1800,7 +2472,7 @@ mod apple {
             batch.dispatch(
                 DETAIL_V_KEY,
                 &[
-                    Binding::Buffer(uniform),
+                    Binding::Uniform(&uniform),
                     Binding::Skip,
                     Binding::Buffer(luma_h),
                     Binding::Buffer(luma_v),
@@ -1816,7 +2488,7 @@ mod apple {
             batch.dispatch(
                 DETAIL_SHARPEN_KEY,
                 &[
-                    Binding::Buffer(uniform),
+                    Binding::Uniform(&uniform),
                     Binding::Buffer(source),
                     Binding::Skip,
                     Binding::Buffer(luma_v),
@@ -1855,10 +2527,10 @@ mod apple {
                 push_u32(&mut bytes, height);
                 bytes
             };
-            let size_uniform = batch.upload(&size_bytes)?;
-            let apply_uniform = batch.upload(&tuning.luma_apply_bytes(width, height))?;
-            let count_uniform = batch.upload(&(pixels as u32).to_le_bytes())?;
-            let color_uniform = batch.upload(&tuning.color_bytes(width, height))?;
+            // Inline uniforms; only the 4.1 KiB range LUT needs a device buffer.
+            let apply_uniform = tuning.luma_apply_bytes(width, height);
+            let count_uniform = (pixels as u32).to_le_bytes();
+            let color_uniform = tuning.color_bytes(width, height);
 
             let grid_padded = {
                 let pipeline = batch.pipeline(NR_PAD_KEY)?;
@@ -1869,7 +2541,7 @@ mod apple {
                 &[
                     Binding::Buffer(frame),
                     Binding::Buffer(pad),
-                    Binding::Buffer(size_uniform),
+                    Binding::Uniform(&size_bytes),
                 ],
                 grid_padded,
             )?;
@@ -1883,7 +2555,7 @@ mod apple {
                     Binding::Buffer(frame),
                     Binding::Buffer(pad),
                     Binding::Buffer(lut),
-                    Binding::Buffer(apply_uniform),
+                    Binding::Uniform(&apply_uniform),
                 ],
                 grid_frame,
             )?;
@@ -1898,7 +2570,7 @@ mod apple {
                     Binding::Buffer(plane_l),
                     Binding::Buffer(plane_u),
                     Binding::Buffer(plane_v),
-                    Binding::Buffer(count_uniform),
+                    Binding::Uniform(&count_uniform),
                 ],
                 grid_flat,
             )?;
@@ -1914,7 +2586,7 @@ mod apple {
                     Binding::Buffer(plane_v),
                     Binding::Buffer(plane_hu),
                     Binding::Buffer(plane_hv),
-                    Binding::Buffer(color_uniform),
+                    Binding::Uniform(&color_uniform),
                 ],
                 grid_h,
             )?;
@@ -1929,7 +2601,7 @@ mod apple {
                     Binding::Buffer(plane_hu),
                     Binding::Buffer(plane_hv),
                     Binding::Buffer(frame),
-                    Binding::Buffer(color_uniform),
+                    Binding::Uniform(&color_uniform),
                 ],
                 grid_v,
             )
@@ -1951,7 +2623,6 @@ mod apple {
                 push_u32(&mut bytes, height);
                 bytes
             };
-            let uniform = batch.upload(&size_bytes)?;
             let pipeline = batch.pipeline(CHAIN_RGBA8_TO_RGB_KEY)?;
             let grid = Grid::flat(pixels, &pipeline, None)?;
             batch.dispatch(
@@ -1959,7 +2630,7 @@ mod apple {
                 &[
                     Binding::Buffer(source),
                     Binding::Buffer(output),
-                    Binding::Buffer(uniform),
+                    Binding::Uniform(&size_bytes),
                 ],
                 grid,
             )
@@ -1981,7 +2652,6 @@ mod apple {
                 push_u32(&mut bytes, height);
                 bytes
             };
-            let uniform = batch.upload(&size_bytes)?;
             let pipeline = batch.pipeline(CHAIN_RGB_TO_RGBA8_KEY)?;
             let grid = Grid::flat(pixels, &pipeline, None)?;
             batch.dispatch(
@@ -1989,7 +2659,7 @@ mod apple {
                 &[
                     Binding::Buffer(source),
                     Binding::Buffer(output),
-                    Binding::Buffer(uniform),
+                    Binding::Uniform(&size_bytes),
                 ],
                 grid,
             )
@@ -2061,19 +2731,39 @@ mod apple {
             Ok((dst, receipt))
         }
 
+        /// Commits the production chain without waiting.
+        pub(crate) fn submit_production_chain(
+            &self,
+            request: &ProductionRequest<'_>,
+        ) -> Result<PendingProduction<'_>, HostError> {
+            let (batch, shape) = self.encode_production(request)?;
+            let frame = batch.commit()?;
+            Ok(PendingProduction { frame, shape })
+        }
+
         /// Production chain. See [`MetalEngineHost::process_production_frame`].
-        ///
-        /// Buffers are allocated by role so the storage-mode policy is explicit:
-        /// staging (RAW plane + uniforms) and readback (display frame,
-        /// histogram) are Shared; every GPU-only intermediate is Private.
         pub(crate) fn production_chain(
             &self,
             request: &ProductionRequest<'_>,
         ) -> Result<ProductionOutput, HostError> {
+            self.submit_production_chain(request)?.finish()
+        }
+
+        /// Encodes the chain into one command buffer and one open encoder.
+        ///
+        /// A buffer is allocated by role: Staging/Readback are Shared, every
+        /// GPU-only intermediate is Private. On unified memory the final RGBA8
+        /// kernel writes the Shared readback surface directly, so no
+        /// Private->Shared blit is encoded and no full-frame copy happens.
+        fn encode_production(
+            &self,
+            request: &ProductionRequest<'_>,
+        ) -> Result<(Batch<'_>, ProductionShape), HostError> {
             let width = request.width;
             let height = request.height;
             let pixels = checked_pixels(width, height)?;
             let storage = StoragePlan::for_device(self.info.uses_unified_memory());
+            let unified = storage.unified_memory;
             if request.detail_amount.is_some() && !self.info.supports_threadgroup_atomics() {
                 return Err(HostError::UnsupportedFeature(
                     "detail histogram needs an Apple7+/A11+ GPU for threadgroup atomics",
@@ -2089,8 +2779,18 @@ mod apple {
             let linear = batch.alloc_role(pixels * 16, BufferRole::GpuScratch)?;
             self.encode_demosaic(&mut batch, raw, linear, width, height, request.cfa_pattern)?;
 
-            // develop -> RGBA8 (Private while it is only kernel input).
-            let mut display = batch.alloc_role(pixels * 4, BufferRole::GpuScratch)?;
+            let writes_final_shared = unified
+                && request.denoise.is_none()
+                && request.detail_amount.is_none();
+            let display_role = if writes_final_shared {
+                // On UMA, writing develop straight into the Shared readback
+                // surface costs no extra copy and removes the transport blit.
+                BufferRole::Readback
+            } else {
+                BufferRole::GpuScratch
+            };
+            // Develop writes every pixel, so no CPU zero-fill is needed.
+            let mut display = batch.alloc_role_uninit(pixels * 4, display_role)?;
             self.encode_develop(
                 &mut batch,
                 linear,
@@ -2102,7 +2802,7 @@ mod apple {
             if let Some(denoise) = request.denoise {
                 let tuning = denoise.tuning();
                 let lut_bytes = denoise.range_lut();
-                let frame = batch.alloc_role(pixels * 12, BufferRole::GpuScratch)?;
+                let frame = batch.alloc_role_uninit(pixels * 12, BufferRole::GpuScratch)?;
                 self.encode_rgba8_to_rgb(&mut batch, display, frame, width, height, pixels)?;
                 self.encode_nr_gpu(
                     &mut batch,
@@ -2113,17 +2813,23 @@ mod apple {
                     tuning,
                     &lut_bytes,
                 )?;
-                let denoised = batch.alloc_role(pixels * 4, BufferRole::GpuScratch)?;
+                let denoised_role = if unified && request.detail_amount.is_none() {
+                    BufferRole::Readback
+                } else {
+                    BufferRole::GpuScratch
+                };
+                let denoised =
+                    batch.alloc_role_uninit(pixels * 4, denoised_role)?;
                 self.encode_rgb_to_rgba8(&mut batch, frame, denoised, width, height, pixels)?;
                 display = denoised;
             }
 
-            if let Some(amount) = request.detail_amount {
+            let (output, hist, stage) = if let Some(amount) = request.detail_amount {
                 // The detail stage is final, so it writes straight into the
                 // Shared readback surface and needs no copy afterwards.
-                let detail_out = batch.alloc_role(pixels * 4, BufferRole::Readback)?;
-                // The histogram is read back too; `alloc_role` zeroes it, as the
-                // MSL requires.
+                let detail_out = batch.alloc_role_uninit(pixels * 4, BufferRole::Readback)?;
+                // The histogram accumulates with atomics and must arrive
+                // zeroed, so this one buffer keeps the CPU zero-fill.
                 let hist = batch.alloc_role(HISTOGRAM_BINS * 4, BufferRole::Readback)?;
                 self.encode_detail_histogram(
                     &mut batch,
@@ -2135,45 +2841,48 @@ mod apple {
                     pixels,
                     amount,
                 )?;
-                let mut dst = vec![0u8; pixels * 4];
-                let mut hist_bytes = vec![0u8; HISTOGRAM_BINS * 4];
-                let receipt = batch.finish_two(
-                    detail_out,
-                    &mut dst,
-                    hist,
-                    &mut hist_bytes,
-                    "production:demosaic>develop>detail+histogram",
-                )?;
-                return Ok(ProductionOutput {
-                    rgba8: dst,
-                    histogram: Some(decode_histogram(&hist_bytes)),
-                    receipt: production_receipt(receipt, storage),
-                    storage,
-                });
-            }
-
-            // No detail stage: the display buffer is Private, so copy it into a
-            // Readback (Shared) buffer through the flat blit. That copy is a
-            // transport step, not an image stage, so it is not counted in
-            // `expected_dispatches`.
-            let readback = batch.alloc_role(pixels * 4, BufferRole::Readback)?;
-            self.encode_blit_rgba8(&mut batch, display, readback, pixels)?;
-            let mut dst = vec![0u8; pixels * 4];
-            let receipt = batch.finish_one(
-                readback,
-                &mut dst,
-                if request.denoise.is_some() {
+                let stage = if request.denoise.is_some() {
+                    "production:demosaic>develop>denoise>detail+histogram"
+                } else {
+                    "production:demosaic>develop>detail+histogram"
+                };
+                (detail_out, Some(hist), stage)
+            } else if unified {
+                // develop or the NR reconstruction already wrote the Shared
+                // readback surface; there is nothing to transport.
+                let stage = if request.denoise.is_some() {
                     "production:demosaic>develop>denoise"
                 } else {
                     "production:demosaic>develop"
+                };
+                (display, None, stage)
+            } else {
+                // Discrete GPU: the final stage wrote Private VRAM, so copy it
+                // into the Shared readback surface once.
+                let readback = batch.alloc_role_uninit(pixels * 4, BufferRole::Readback)?;
+                self.encode_blit_rgba8(&mut batch, display, readback, pixels)?;
+                let stage = if request.denoise.is_some() {
+                    "production:demosaic>develop>denoise"
+                } else {
+                    "production:demosaic>develop"
+                };
+                (readback, None, stage)
+            };
+
+            let memory = batch.footprint(unified);
+            Ok((
+                batch,
+                ProductionShape {
+                    width,
+                    height,
+                    pixels,
+                    output,
+                    hist,
+                    stage,
+                    storage,
+                    memory,
                 },
-            )?;
-            Ok(ProductionOutput {
-                rgba8: dst,
-                histogram: None,
-                receipt: production_receipt(receipt, storage),
-                storage,
-            })
+            ))
         }
 
         /// Copies `source` into `dst` with a 1-thread-per-pixel kernel. Used to
@@ -2186,7 +2895,7 @@ mod apple {
             dst: usize,
             pixels: usize,
         ) -> Result<(), HostError> {
-            let count_uniform = batch.upload(&(pixels as u32).to_le_bytes())?;
+            let count_uniform = (pixels as u32).to_le_bytes();
             let pipeline = batch.pipeline(CHAIN_BLIT_RGBA8_KEY)?;
             let grid = Grid::flat(pixels, &pipeline, None)?;
             batch.dispatch(
@@ -2194,7 +2903,7 @@ mod apple {
                 &[
                     Binding::Buffer(source),
                     Binding::Buffer(dst),
-                    Binding::Buffer(count_uniform),
+                    Binding::Uniform(&count_uniform),
                 ],
                 grid,
             )
@@ -2211,6 +2920,10 @@ mod apple {
     struct Batch<'a> {
         inner: &'a HostInner,
         command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        /// One compute encoder kept open for the whole command buffer. Metal may
+        /// overlap dispatches inside one encoder, so `dispatch` inserts a buffer
+        /// barrier before every dispatch after the first.
+        encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
         buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
         /// Bytes actually requested per buffer (power-of-two capacity may be larger).
         requested: Vec<usize>,
@@ -2218,6 +2931,8 @@ mod apple {
         /// Private buffer is refused instead of dereferencing a null `contents`.
         private: Vec<bool>,
         dispatches: usize,
+        encoders: usize,
+        generation: u64,
     }
 
     impl<'a> Batch<'a> {
@@ -2229,16 +2944,35 @@ mod apple {
             Ok(self.buffers.len() - 1)
         }
 
-        /// Allocates by role: Staging/Readback get a Shared buffer the CPU can
-        /// map, GpuScratch gets a Private buffer no CPU access touches. The
-        /// buffer arrives zeroed.
-        fn alloc_role(&mut self, len: usize, role: BufferRole) -> Result<usize, HostError> {
+        fn alloc_role_with(
+            &mut self,
+            len: usize,
+            role: BufferRole,
+            zeroed: bool,
+        ) -> Result<usize, HostError> {
             let private = role == BufferRole::GpuScratch;
-            let buffer = self.inner.pool.zeroed(len, private)?;
+            let buffer = if zeroed {
+                self.inner.pool.zeroed(len, private)?
+            } else {
+                self.inner.pool.alloc(len, private)?
+            };
             self.buffers.push(buffer);
             self.requested.push(len);
             self.private.push(private);
             Ok(self.buffers.len() - 1)
+        }
+
+        /// Allocates by role: Staging/Readback get a Shared buffer the CPU can
+        /// map, GpuScratch gets a Private buffer no CPU access touches. Shared
+        /// buffers are zeroed; Private allocations are not CPU-mapped at all.
+        fn alloc_role(&mut self, len: usize, role: BufferRole) -> Result<usize, HostError> {
+            self.alloc_role_with(len, role, true)
+        }
+
+        /// Allocates a buffer a kernel fully overwrites, skipping the CPU
+        /// zero-fill. This removes a full-frame memset per output on UMA.
+        fn alloc_role_uninit(&mut self, len: usize, role: BufferRole) -> Result<usize, HostError> {
+            self.alloc_role_with(len, role, false)
         }
 
         fn alloc_shared(&mut self, len: usize) -> Result<usize, HostError> {
@@ -2262,6 +2996,24 @@ mod apple {
             self.inner.pipeline(key)
         }
 
+        /// Returns the batch's single encoder, creating it on first use.
+        fn encoder(&mut self) -> Result<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>, HostError> {
+            if self.encoder.is_none() {
+                let encoder = autoreleasepool(|_| self.command_buffer.computeCommandEncoder())
+                    .ok_or_else(|| {
+                        HostError::Command("computeCommandEncoder returned nil".into())
+                    })?;
+                self.encoder = Some(encoder);
+                self.encoders += 1;
+                self.inner.encoders.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(self
+                .encoder
+                .as_ref()
+                .expect("encoder was just created")
+                .clone())
+        }
+
         fn dispatch(
             &mut self,
             key: PipelineKey,
@@ -2273,20 +3025,38 @@ mod apple {
             if threads == 0 || threads > pipeline.maxTotalThreadsPerThreadgroup() {
                 return Err(HostError::Invalid("threadgroup exceeds pipeline limit"));
             }
-            // `computeCommandEncoder` is created per dispatch; the command
-            // buffer remains the single ordered batch for the whole frame.
+            // Validate every binding before touching the encoder so a bad id or
+            // an oversized inline uniform cannot leave a half-open encoder.
+            for binding in bindings {
+                match binding {
+                    Binding::Buffer(id) => {
+                        if self.buffers.get(*id).is_none() {
+                            return Err(HostError::Invalid("buffer id is out of range"));
+                        }
+                    }
+                    Binding::Uniform(bytes) => {
+                        if bytes.len() > MAX_INLINE_UNIFORM {
+                            return Err(HostError::Invalid("uniform exceeds setBytes 4 KiB limit"));
+                        }
+                    }
+                    Binding::Skip => {}
+                }
+            }
+            let encoder = self.encoder()?;
             autoreleasepool(|_| -> Result<(), HostError> {
-                let encoder = self
-                    .command_buffer
-                    .computeCommandEncoder()
-                    .ok_or_else(|| HostError::Command("computeCommandEncoder returned nil".into()))?;
+                // Dependent kernels share one encoder; a buffer barrier makes
+                // the previous dispatch's writes visible to this one.
+                if self.dispatches > 0 {
+                    encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                }
                 encoder.setComputePipelineState(&pipeline);
                 for (index, binding) in bindings.iter().enumerate() {
                     match binding {
                         Binding::Buffer(id) => {
-                            let buffer = self.buffers.get(*id).ok_or_else(|| {
-                                HostError::Invalid("buffer id is out of range")
-                            })?;
+                            let buffer = self
+                                .buffers
+                                .get(*id)
+                                .expect("bindings were validated before encoding");
                             // SAFETY: the buffer is owned by this batch for its
                             // entire lifetime; index is a literal MSL slot.
                             unsafe {
@@ -2294,9 +3064,6 @@ mod apple {
                             }
                         }
                         Binding::Uniform(bytes) => {
-                            if bytes.len() > MAX_INLINE_UNIFORM {
-                                return Err(HostError::Invalid("uniform exceeds setBytes 4 KiB limit"));
-                            }
                             let pointer = NonNull::new(bytes.as_ptr() as *mut c_void)
                                 .ok_or_else(|| HostError::Invalid("uniform pointer is null"))?;
                             // SAFETY: Metal copies the bytes before returning.
@@ -2311,7 +3078,6 @@ mod apple {
                     Grid::size(grid.groups),
                     Grid::size(grid.threads),
                 );
-                encoder.endEncoding();
                 Ok(())
             })?;
             self.dispatches += 1;
@@ -2319,16 +3085,43 @@ mod apple {
             Ok(())
         }
 
-        fn commit(self) -> Result<Committed<'a>, HostError> {
+        /// Bytes this frame holds, split so a Shared allocation is charged to
+        /// exactly one pool. The pool's power-of-two class is used, not the
+        /// requested size, because that is what is actually resident.
+        fn footprint(&self, unified_memory: bool) -> UmaMemoryUse {
+            let mut shared = 0u64;
+            let mut scratch = 0u64;
+            for (buffer, private) in self.buffers.iter().zip(self.private.iter()) {
+                let bytes = buffer.length() as u64;
+                if *private {
+                    scratch = scratch.saturating_add(bytes);
+                } else {
+                    shared = shared.saturating_add(bytes);
+                }
+            }
+            UmaMemoryUse::classify(unified_memory, 0, scratch, shared)
+        }
+
+        fn commit(mut self) -> Result<Committed<'a>, HostError> {
+            if let Some(encoder) = self.encoder.take() {
+                autoreleasepool(|_| encoder.endEncoding());
+            }
             autoreleasepool(|_| self.command_buffer.commit());
+            // `Batch` implements `Drop`, so its fields cannot be moved out
+            // here. Clone the retained command buffer (one refcount) and steal
+            // the vectors with `mem::take`; the values handed to `Committed`
+            // are exactly the ones the old by-value move produced.
             Ok(Committed {
                 inner: self.inner,
-                command_buffer: self.command_buffer,
-                buffers: self.buffers,
-                requested: self.requested,
-                private: self.private,
+                command_buffer: self.command_buffer.clone(),
+                buffers: std::mem::take(&mut self.buffers),
+                requested: std::mem::take(&mut self.requested),
+                private: std::mem::take(&mut self.private),
                 dispatches: self.dispatches as u32,
-                waited: false,
+                encoders: self.encoders as u32,
+                generation: self.generation,
+                completed: false,
+                cancelled: false,
             })
         }
 
@@ -2356,6 +3149,7 @@ mod apple {
             Ok(HostReceipt {
                 stage,
                 command_buffers: 1,
+                compute_encoders: frame.encoders,
                 dispatches: frame.dispatches,
                 readback_bytes: len as u64,
                 unified_memory: frame.inner.info.uses_unified_memory(),
@@ -2397,11 +3191,26 @@ mod apple {
             Ok(HostReceipt {
                 stage,
                 command_buffers: 1,
+                compute_encoders: frame.encoders,
                 dispatches: frame.dispatches,
                 readback_bytes: (len_a + len_b) as u64,
                 unified_memory: frame.inner.info.uses_unified_memory(),
                 backend: MetalBackendKind::NativeMetal,
             })
+        }
+    }
+
+    /// Closes a still-open compute encoder if a batch is abandoned on an error
+    /// path. `commit` ends the encoder itself before committing; this `Drop`
+    /// covers every early return (bad binding, nil encoder, pipeline or grid
+    /// failure) so the shared command buffer never keeps a dangling open
+    /// encoder, which would make the next frame's `computeCommandEncoder`
+    /// return nil.
+    impl Drop for Batch<'_> {
+        fn drop(&mut self) {
+            if let Some(encoder) = self.encoder.take() {
+                autoreleasepool(|_| encoder.endEncoding());
+            }
         }
     }
 
@@ -2412,34 +3221,71 @@ mod apple {
         requested: Vec<usize>,
         private: Vec<bool>,
         dispatches: u32,
-        waited: bool,
+        encoders: u32,
+        generation: u64,
+        /// Set once the command buffer reached a terminal status (Completed or
+        /// Error). Only then may its pooled buffers be recycled.
+        completed: bool,
+        cancelled: bool,
     }
 
     impl Committed<'_> {
+        fn generation(&self) -> u64 {
+            self.generation
+        }
+
+        /// Non-blocking status. Never calls `waitUntilCompleted`.
+        fn poll(&self) -> FramePoll {
+            frame_poll_from_status(
+                self.command_buffer.status().0 as usize,
+                self.cancelled,
+            )
+        }
+
+        fn command_error(&self) -> String {
+            self.command_buffer
+                .error()
+                .map_or_else(|| "unknown error".into(), |error| error.to_string())
+        }
+
+        /// Waits at most once. A frame that already finished skips the blocking
+        /// call entirely.
+        fn wait(&mut self) -> Result<(), HostError> {
+            if self.completed {
+                return Ok(());
+            }
+            if self.cancelled {
+                return Err(HostError::Command("frame was cancelled".into()));
+            }
+            let status = self.command_buffer.status();
+            if status == MTLCommandBufferStatus::Error {
+                self.completed = true;
+                return Err(HostError::Command(self.command_error()));
+            }
+            if status != MTLCommandBufferStatus::Completed {
+                autoreleasepool(|_| self.command_buffer.waitUntilCompleted());
+            }
+            let status = self.command_buffer.status();
+            self.completed = true;
+            if status == MTLCommandBufferStatus::Error {
+                Err(HostError::Command(self.command_error()))
+            } else if status != MTLCommandBufferStatus::Completed {
+                Err(HostError::Command(format!(
+                    "unexpected command buffer status {}",
+                    status.0
+                )))
+            } else {
+                Ok(())
+            }
+        }
+
         fn read(&mut self, output: usize, dst: &mut [u8]) -> Result<(), HostError> {
             if self.private.get(output).copied().unwrap_or(true) {
                 return Err(HostError::Invalid(
                     "a private scratch buffer cannot be read back",
                 ));
             }
-            if !self.waited {
-                self.waited = true;
-                autoreleasepool(|_| {
-                    self.command_buffer.waitUntilCompleted();
-                    let status = self.command_buffer.status();
-                    if status == MTLCommandBufferStatus::Error {
-                        Err(HostError::Command(
-                            self.command_buffer
-                                .error()
-                                .map_or_else(|| "unknown error".into(), |error| error.to_string()),
-                        ))
-                    } else if status != MTLCommandBufferStatus::Completed {
-                        Err(HostError::Command(format!("unexpected status {}", status.0)))
-                    } else {
-                        Ok(())
-                    }
-                })?;
-            }
+            self.wait()?;
             let len = self
                 .requested
                 .get(output)
@@ -2462,11 +3308,106 @@ mod apple {
 
     impl Drop for Committed<'_> {
         fn drop(&mut self) {
+            // A frame dropped before completion (or explicitly cancelled) is
+            // never recycled: the GPU may still be reading it. Metal retains the
+            // bound MTLBuffers until the command buffer completes, so releasing
+            // our handles here is safe; only pool reuse is forfeited.
+            if self.cancelled || !self.completed {
+                return;
+            }
             let buffers = std::mem::take(&mut self.buffers);
-            for buffer in buffers {
-                self.inner.pool.recycle(buffer);
+            let private = std::mem::take(&mut self.private);
+            for (buffer, private) in buffers.into_iter().zip(private) {
+                self.inner.pool.recycle(buffer, private);
             }
         }
+    }
+
+    /// Production frame committed but not waited on.
+    pub(crate) struct PendingProduction<'a> {
+        frame: Committed<'a>,
+        shape: ProductionShape,
+    }
+
+    impl PendingProduction<'_> {
+        pub(crate) fn poll(&self) -> FramePoll {
+            self.frame.poll()
+        }
+
+        pub(crate) fn generation(&self) -> u64 {
+            self.frame.generation()
+        }
+
+        pub(crate) fn finish(self) -> Result<ProductionOutput, HostError> {
+            let Self { mut frame, shape } = self;
+            let memory = shape.memory;
+            let mut dst = vec![0u8; shape.pixels * 4];
+            let receipt;
+            let histogram;
+            if let Some(hist) = shape.hist {
+                let mut hist_bytes = vec![0u8; HISTOGRAM_BINS * 4];
+                frame.read(shape.output, &mut dst)?;
+                frame.read(hist, &mut hist_bytes)?;
+                histogram = Some(decode_histogram(&hist_bytes));
+                receipt = production_receipt(
+                    HostReceipt {
+                        stage: shape.stage,
+                        command_buffers: 1,
+                        compute_encoders: frame.encoders,
+                        dispatches: frame.dispatches,
+                        readback_bytes: (shape.pixels * 4 + HISTOGRAM_BINS * 4) as u64,
+                        unified_memory: frame.inner.info.uses_unified_memory(),
+                        backend: MetalBackendKind::NativeMetal,
+                    },
+                    shape.storage,
+                    memory,
+                );
+            } else {
+                frame.read(shape.output, &mut dst)?;
+                histogram = None;
+                receipt = production_receipt(
+                    HostReceipt {
+                        stage: shape.stage,
+                        command_buffers: 1,
+                        compute_encoders: frame.encoders,
+                        dispatches: frame.dispatches,
+                        readback_bytes: (shape.pixels * 4) as u64,
+                        unified_memory: frame.inner.info.uses_unified_memory(),
+                        backend: MetalBackendKind::NativeMetal,
+                    },
+                    shape.storage,
+                    memory,
+                );
+            }
+            Ok(ProductionOutput {
+                rgba8: dst,
+                width: shape.width,
+                height: shape.height,
+                histogram,
+                receipt,
+                storage: shape.storage,
+            })
+        }
+
+        pub(crate) fn cancel(self) {
+            // `Committed`'s Drop sees `cancelled` and refuses pool reuse.
+            let mut frame = self.frame;
+            frame.cancelled = true;
+        }
+    }
+
+    /// Static description of an encoded production chain.
+    struct ProductionShape {
+        width: u32,
+        height: u32,
+        pixels: usize,
+        /// Index of the display output buffer.
+        output: usize,
+        /// Index of the histogram buffer when the detail stage ran.
+        hist: Option<usize>,
+        stage: &'static str,
+        storage: StoragePlan,
+        memory: UmaMemoryUse,
     }
 
     // -----------------------------------------------------------------------
@@ -2718,8 +3659,11 @@ mod tests {
         let good = vec![0u8; 2 * 2 * 4];
         let mut request = tiny_request(&good);
         assert_eq!(request.stage_names(), vec!["demosaic", "develop"]);
-        // 2 kernels + 1 readback blit (no detail stage).
+        // Discrete: 2 kernels + 1 readback blit. Unified: develop writes the
+        // Shared readback surface directly, so the blit disappears.
         assert_eq!(request.expected_dispatches(), 3);
+        assert_eq!(request.expected_dispatches_for(false), 3);
+        assert_eq!(request.expected_dispatches_for(true), 2);
 
         request.denoise = Some(DenoiseSettings {
             strength: 0.5,
@@ -2730,8 +3674,9 @@ mod tests {
             request.stage_names(),
             vec!["demosaic", "develop", "denoise"]
         );
-        // 2 + 7 + 1 blit.
+        // 2 + 7 + 1 blit on discrete; no blit on unified.
         assert_eq!(request.expected_dispatches(), 10);
+        assert_eq!(request.expected_dispatches_for(true), 9);
 
         request.detail_amount = Some(0.25);
         assert_eq!(
@@ -2740,11 +3685,237 @@ mod tests {
         );
         // 2 + 7 + 3, no blit because the detail stage writes the readback.
         assert_eq!(request.expected_dispatches(), 12);
+        assert_eq!(request.expected_dispatches_for(true), 12);
 
         // A detail-only frame is 2 + 3, again with no blit.
         let mut detail_only = tiny_request(&good);
         detail_only.detail_amount = Some(0.0);
         assert_eq!(detail_only.expected_dispatches(), 5);
+        assert_eq!(detail_only.expected_dispatches_for(true), 5);
+    }
+
+    #[test]
+    fn uma_memory_use_never_double_counts_shared_bytes() {
+        // UMA: one pool; the shared byte appears once and VRAM is zero.
+        let unified = UmaMemoryUse::classify(true, 100, 700, 200);
+        assert_eq!(unified.shared_pool_bytes, 1_000);
+        assert_eq!(unified.host_pool_bytes, 0);
+        assert_eq!(unified.device_local_bytes, 0);
+        assert_eq!(unified.total_bytes(), 1_000, "shared bytes were counted twice");
+        assert_eq!(unified.ram_bytes(), 1_000);
+        assert_eq!(unified.vram_bytes(), 0);
+        assert!(unified.charges_each_byte_once());
+
+        // Discrete: Shared staging/readback is host memory, Private scratch is
+        // VRAM, and neither pool contains the other's bytes.
+        let discrete = UmaMemoryUse::classify(false, 100, 700, 200);
+        assert_eq!(discrete.shared_pool_bytes, 0);
+        assert_eq!(discrete.host_pool_bytes, 300);
+        assert_eq!(discrete.device_local_bytes, 700);
+        assert_eq!(discrete.total_bytes(), 1_000);
+        assert_eq!(discrete.ram_bytes(), 300);
+        assert_eq!(discrete.vram_bytes(), 700);
+        assert!(discrete.charges_each_byte_once());
+        assert_eq!(discrete.ram_bytes() + discrete.vram_bytes(), discrete.total_bytes());
+
+        assert!(UmaMemoryUse::default().is_empty());
+    }
+
+    #[test]
+    fn continuous_encoding_plan_uses_one_encoder_for_many_dispatches() {
+        let plan = ContinuousEncodingPlan::for_dispatches(12);
+        assert_eq!(plan.command_buffers, 1);
+        assert_eq!(plan.encoders, 1);
+        assert_eq!(plan.barriers, 11);
+        let single = ContinuousEncodingPlan::for_dispatches(1);
+        assert_eq!(single.encoders, 1);
+        assert_eq!(single.barriers, 0);
+        let empty = ContinuousEncodingPlan::for_dispatches(0);
+        assert_eq!(empty.command_buffers, 0);
+        assert_eq!(empty.encoders, 0);
+    }
+
+    #[test]
+    fn frame_poll_maps_terminal_and_pending_statuses() {
+        assert_eq!(frame_poll_from_status(0, false), FramePoll::Pending);
+        assert_eq!(frame_poll_from_status(3, false), FramePoll::Pending);
+        assert_eq!(frame_poll_from_status(4, false), FramePoll::Completed);
+        assert_eq!(frame_poll_from_status(5, false), FramePoll::Failed);
+        // Cancellation wins even if the GPU already finished.
+        assert_eq!(frame_poll_from_status(4, true), FramePoll::Cancelled);
+        assert!(FramePoll::Completed.is_terminal());
+        assert!(!FramePoll::Pending.is_terminal());
+        assert_eq!(FramePoll::Cancelled.as_str(), "cancelled");
+    }
+
+    fn test_bayer_frame(width: usize, height: usize, filters: u32) -> crate::BayerFrame {
+        let raw_width = width + 2;
+        let raw_height = height + 2;
+        let mut data = vec![0u16; raw_width * raw_height];
+        for y in 0..raw_height {
+            for x in 0..raw_width {
+                // A ramp with known black/white endpoints.
+                data[y * raw_width + x] = (1000 + (x + y) * 97) as u16;
+            }
+        }
+        crate::BayerFrame {
+            raw_width,
+            raw_height,
+            width,
+            height,
+            top_margin: 1,
+            left_margin: 1,
+            stride: raw_width * 2,
+            bits: 16,
+            data,
+            filters,
+            colors: 3,
+            black: 1000,
+            maximum: 65535,
+            cam_mul: [1.0, 1.0, 1.0, 1.0],
+            rgb_cam: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        }
+    }
+
+    #[test]
+    fn cfa_pattern_covers_every_bayer_phase() {
+        // LibRaw packed tables for the four 2x2 phases.
+        assert_eq!(cfa_pattern_from_colors(0, 1, 1, 2), Ok(0)); // RGGB
+        assert_eq!(cfa_pattern_from_colors(2, 1, 1, 0), Ok(1)); // BGGR
+        assert_eq!(cfa_pattern_from_colors(1, 0, 2, 1), Ok(2)); // GRBG
+        assert_eq!(cfa_pattern_from_colors(1, 2, 0, 1), Ok(3)); // GBRG
+        // The second green (LibRaw code 3) is normalised to 1.
+        assert_eq!(cfa_pattern_from_colors(0, 3, 3, 2), Ok(0));
+        // A non-Bayer 2x2 phase is refused instead of being approximated.
+        assert!(matches!(
+            cfa_pattern_from_colors(0, 0, 1, 2),
+            Err(HostError::UnsupportedFeature(_))
+        ));
+    }
+
+    #[test]
+    fn bayer_frame_to_plane_crops_normalises_and_preserves_phase() {
+        let frame = test_bayer_frame(4, 4, 0x9494_9494);
+        let plane = bayer_frame_to_plane(&frame, 0).expect("full-resolution plane");
+        assert_eq!(plane.width, 4);
+        assert_eq!(plane.height, 4);
+        // Oracle: derive the expected phase straight from LibRaw's table at the
+        // visible origin instead of hard-coding a guess. `0x94949494` is RGGB
+        // at raw (0,0), so an odd/odd crop at (1,1) starts on blue -> MSL BGGR.
+        let lx = frame.left_margin;
+        let ty = frame.top_margin;
+        let expected_phase = cfa_pattern_from_colors(
+            frame.color_at(lx, ty),
+            frame.color_at(lx + 1, ty),
+            frame.color_at(lx, ty + 1),
+            frame.color_at(lx + 1, ty + 1),
+        )
+        .unwrap();
+        assert_eq!(expected_phase, 1, "0x94949494 cropped at (1,1) is BGGR");
+        assert_eq!(plane.cfa_pattern, expected_phase);
+        assert_eq!(plane.decimation, 1);
+        assert_eq!(plane.bytes.len(), 4 * 4 * 4);
+        // The visible origin is raw (1,1); the first sample is 1000 + 2*97.
+        let first = f32::from_le_bytes(plane.bytes[0..4].try_into().unwrap());
+        let expected = ((1000 + 2 * 97) as f32 - 1000.0) / (65535.0 - 1000.0);
+        assert!((first - expected).abs() < 1e-6, "first={first} expected={expected}");
+        // Black-level samples clamp to zero rather than going negative.
+        let mut black_frame = test_bayer_frame(2, 2, 0x9494_9494);
+        for sample in &mut black_frame.data {
+            *sample = 0;
+        }
+        let black_plane = bayer_frame_to_plane(&black_frame, 0).unwrap();
+        let value = f32::from_le_bytes(black_plane.bytes[0..4].try_into().unwrap());
+        assert_eq!(value, 0.0);
+
+        // A preview cap decimates by an odd stride: parity flips on every
+        // output step, so the plane stays a valid Bayer mosaic with the same
+        // 2x2 phase. An even stride would sample one colour only.
+        let preview = bayer_frame_to_plane(&frame, 2).expect("preview plane");
+        assert_eq!(preview.width, 2);
+        assert_eq!(preview.height, 2);
+        // ceil(4 / 2) = 2 is even, rounded up to the next odd stride, 3.
+        assert_eq!(preview.decimation, 3);
+        assert_eq!(preview.cfa_pattern, expected_phase);
+        assert_eq!(preview.bytes.len(), 2 * 2 * 4);
+        // Oracle: the four sampled photosites must still form a real 2x2 Bayer
+        // phase and reproduce the reported pattern.
+        let step = preview.decimation as usize;
+        assert_eq!(step % 2, 1, "preview stride must be odd");
+        let sampled = [
+            frame.color_at(lx, ty),
+            frame.color_at(lx + step, ty),
+            frame.color_at(lx, ty + step),
+            frame.color_at(lx + step, ty + step),
+        ];
+        assert_eq!(
+            cfa_pattern_from_colors(sampled[0], sampled[1], sampled[2], sampled[3]).unwrap(),
+            preview.cfa_pattern,
+            "preview phase does not match the sampled photosites"
+        );
+        assert!(
+            sampled.contains(&0) && sampled.contains(&2),
+            "even-stride decimation would collapse the mosaic to a single colour"
+        );
+
+        // A crop outside the raw plane is refused.
+        let mut bad = test_bayer_frame(4, 4, 0x9494_9494);
+        bad.left_margin = 0;
+        bad.width = bad.raw_width + 1;
+        assert!(matches!(
+            bayer_frame_to_plane(&bad, 0),
+            Err(HostError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn metal_preview_settings_map_the_supported_adjustments() {
+        let mut adjustments = crate::AdjustmentSet::default();
+        adjustments.noise_reduction = crate::NoiseReduction {
+            luminance: 0.0,
+            details: 0.0,
+            color: 0.0,
+            single_pixel: 0.0,
+        };
+        adjustments.exposure.exposure = 1.0;
+        adjustments.exposure.contrast = 50.0;
+        adjustments.exposure.saturation = 100.0;
+        adjustments.hdr.highlights = 50.0;
+        adjustments.hdr.shadows = -50.0;
+        let settings = MetalPreviewSettings::from_adjustments(&adjustments);
+        assert!((settings.develop.exposure_scale - 2.0).abs() < 1e-6);
+        assert!((settings.develop.contrast - 0.8).abs() < 1e-6);
+        assert!((settings.develop.saturation - 2.0).abs() < 1e-6);
+        assert!((settings.develop.highlights - 0.5).abs() < 1e-6);
+        assert!((settings.develop.shadows + 0.5).abs() < 1e-6);
+        assert!(settings.denoise.is_none());
+        assert!(settings.detail_amount.is_none());
+
+        let plane = bayer_frame_to_plane(&test_bayer_frame(2, 2, 0x9494_9494), 0).unwrap();
+        let request = settings.request(&plane);
+        assert_eq!(request.width, 2);
+        assert_eq!(request.height, 2);
+        assert_eq!(request.bayer.len(), 16);
+    }
+
+    #[test]
+    fn metal_histogram_maps_into_engine_bins() {
+        let mut bins = vec![0u32; HISTOGRAM_BINS];
+        bins[0] = 10; // red
+        bins[256] = 20; // green
+        bins[512] = 30; // blue
+        bins[768] = 40; // luma black
+        bins[768 + 255] = 60; // luma white
+        let histogram = histogram_from_metal(&bins);
+        assert_eq!(histogram.red[0], 10);
+        assert_eq!(histogram.green[0], 20);
+        assert_eq!(histogram.blue[0], 30);
+        assert_eq!(histogram.luma[0], 40);
+        assert_eq!(histogram.luma[255], 60);
+        assert!((histogram.clipped_shadows - 40.0 / 100.0).abs() < 1e-6);
+        assert!((histogram.clipped_highlights - 60.0 / 100.0).abs() < 1e-6);
+        // A short histogram is reported as empty, not as a false match.
+        assert_eq!(histogram_from_metal(&[1, 2, 3]), crate::Histogram::default());
     }
 
     #[test]
@@ -2778,6 +3949,21 @@ mod tests {
         assert!(matches!(
             host.process_production_frame(&tiny_request(&short)),
             Err(HostError::Invalid(_))
+        ));
+        // The async producer validates before refusing too.
+        assert!(matches!(
+            host.submit_production_frame(&tiny_request(&short)),
+            Err(HostError::Invalid(_))
+        ));
+        assert!(matches!(
+            host.submit_production_frame(&tiny_request(&good)),
+            Err(HostError::BackendUnavailable { .. })
+        ));
+        // The NEF adapter is host-independent; only the device stays closed.
+        let frame = test_bayer_frame(2, 2, 0x9494_9494);
+        assert!(matches!(
+            host.render_preview_from_bayer(&frame, &crate::AdjustmentSet::default(), 0),
+            Err(HostError::BackendUnavailable { .. })
         ));
         assert!(host.production_storage_plan().is_err());
     }
@@ -2921,16 +4107,25 @@ mod tests {
                 None
             },
         };
-        let expected = request.expected_dispatches();
+        let expected = request.expected_dispatches_for(info.unified_memory);
         let output = host
             .process_production_frame(&request)
             .expect("production chain failed");
+        assert_eq!(output.width, width);
+        assert_eq!(output.height, height);
         assert_eq!(output.rgba8.len(), pixels * 4);
         assert_eq!(output.receipt.command_buffers, 1);
+        assert_eq!(output.receipt.compute_encoders, 1, "the chain must share one encoder");
         assert_eq!(output.receipt.waits, 1);
         assert_eq!(output.receipt.dispatches, expected);
         assert_eq!(output.receipt.unified_memory, info.unified_memory);
         assert_eq!(output.storage, StoragePlan::for_device(info.unified_memory));
+        // The ledger split must never count a Shared byte in both RAM and VRAM.
+        assert!(output.receipt.memory.charges_each_byte_once());
+        assert!(output.receipt.memory.total_bytes() > 0);
+        if info.unified_memory {
+            assert_eq!(output.receipt.memory.vram_bytes(), 0);
+        }
         if info.supports_threadgroup_atomics() {
             let histogram = output.histogram.as_ref().expect("histogram stage ran");
             assert_eq!(histogram.len(), HISTOGRAM_BINS);
@@ -2946,11 +4141,12 @@ mod tests {
         // Demosaic + develop only, to prove the optional stages are optional.
         request.denoise = None;
         request.detail_amount = None;
-        let expected_minimal = request.expected_dispatches();
+        let expected_minimal = request.expected_dispatches_for(info.unified_memory);
         let minimal = host
             .process_production_frame(&request)
             .expect("minimal production chain failed");
         assert_eq!(minimal.receipt.dispatches, expected_minimal);
+        assert_eq!(minimal.receipt.compute_encoders, 1);
         assert!(minimal.histogram.is_none());
         assert_eq!(minimal.rgba8.len(), pixels * 4);
     }
@@ -2982,6 +4178,63 @@ mod tests {
         let mut host = MetalEngineHost::new(MetalBackendKind::NativeMetal);
         host.open().ok()?;
         Some(host)
+    }
+
+    /// Real NEF -> Metal -> Preview on a real device.
+    ///
+    /// Needs a NEF path; set `AURORA_METAL_NEF` to an existing file. Without it
+    /// the test returns instead of claiming a pass (CI has no licensed samples).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn device_real_nef_metal_preview_path() {
+        let Ok(path) = std::env::var("AURORA_METAL_NEF") else {
+            return;
+        };
+        let Some(mut host) = device_host() else { return };
+        let output = host
+            .render_nef_preview(
+                std::path::Path::new(&path),
+                &crate::AdjustmentSet::default(),
+                1400,
+            )
+            .expect("real NEF -> Metal -> Preview failed");
+        assert!(output.width > 0 && output.height > 0);
+        assert_eq!(
+            output.rgba.len(),
+            (output.width as usize) * (output.height as usize) * 4
+        );
+        assert_eq!(output.histogram.luma.len(), 256);
+    }
+
+    /// The async entry must not block on submit and must yield the same frame.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn device_async_submit_polls_until_complete() {
+        let Some(mut host) = device_host() else { return };
+        let (width, height) = (8u32, 6u32);
+        let pixels = (width * height) as usize;
+        let mut bayer = Vec::with_capacity(pixels * 4);
+        for index in 0..pixels {
+            push_f32(&mut bayer, 0.1 + (index % 17) as f32 * 0.01);
+        }
+        let request = ProductionRequest {
+            bayer: &bayer,
+            width,
+            height,
+            cfa_pattern: 0,
+            develop: DevelopSettings::neutral(),
+            denoise: None,
+            detail_amount: None,
+        };
+        let pending = host.submit_production_frame(&request).expect("submit");
+        assert!(pending.generation() > 0);
+        // Polls are non-blocking; keep polling until the GPU finishes.
+        while pending.poll() == FramePoll::Pending {
+            std::thread::yield_now();
+        }
+        let output = pending.finish().expect("async readback");
+        assert_eq!(output.rgba8.len(), pixels * 4);
+        assert_eq!(output.receipt.compute_encoders, 1);
     }
 
     #[cfg(target_os = "macos")]

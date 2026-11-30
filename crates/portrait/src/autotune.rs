@@ -616,6 +616,32 @@ impl CandidateSpec {
         !matches!(self.status, VerificationStatus::Unsupported)
             && self.status.as_u8() >= minimum.as_u8()
     }
+
+    /// The real execution entry this candidate dispatches into. This is the
+    /// kernel symbol a strict run must call; it is never a filesystem path.
+    pub const fn execution_entry(&self) -> &'static str {
+        self.kernel_entry
+    }
+
+    /// Evidence the candidate holds at registration time. This is not a
+    /// receipt: the strict runtime applies the declared gate to the measured
+    /// per-run observation, so a run can proceed from `Implemented` while the
+    /// published evidence only advances once that observation clears the gate.
+    pub const fn evidence(&self) -> VerificationStatus {
+        self.status
+    }
+
+    /// Stable composite identity used to tell two registrations apart:
+    /// `algorithm|backend|entry|precision`.
+    pub fn identity_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.algorithm_id,
+            self.backend.as_str(),
+            self.kernel_entry,
+            contract_precision_id(self.precision),
+        )
+    }
 }
 
 impl VerificationStatus {
@@ -634,6 +660,44 @@ impl VerificationStatus {
             Self::PerfOk => 10,
         }
     }
+}
+
+/// Deterministic 64-hex-digit identity prefix for a strict candidate.
+///
+/// This is a four-channel FNV-1a spread, NOT a cryptographic signature and NOT
+/// a device identity. It fingerprints only the caller-supplied stable strings
+/// (kernel source artifact, model bytes, fixed entry symbol), so changing any
+/// of them changes the version hash and invalidates stale profiles.
+pub fn candidate_version_hash(parts: &[&str]) -> &'static str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Four independent 64-bit lanes with distinct FNV primes/offset bases. A
+    // single 64-bit value would collide too easily for a registry key.
+    const PRIMES: [u64; 4] = [
+        0x100_0000_01b3,
+        0x100_0000_012b,
+        0x100_0000_009d,
+        0x100_0000_008f,
+    ];
+    const BASES: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0xcbf2_9ce4_8422_2323,
+        0xcbf2_9ce4_8422_2321,
+        0xcbf2_9ce4_8422_231f,
+    ];
+    let mut lanes = BASES;
+    for (i, part) in parts.iter().enumerate() {
+        for byte in part.as_bytes().iter().copied().chain([i as u8, 0xff]) {
+            for lane in 0..4 {
+                lanes[lane] = (lanes[lane] ^ u64::from(byte)).wrapping_mul(PRIMES[lane]);
+            }
+        }
+    }
+    let bytes: Vec<u8> = lanes
+        .into_iter()
+        .flat_map(|lane| lane.to_be_bytes())
+        .flat_map(|byte| [HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]])
+        .collect();
+    Box::leak(String::from_utf8(bytes).expect("hex digits").into_boxed_str())
 }
 
 impl ExecutionMode {
@@ -844,6 +908,109 @@ fn env_name(name: &str) -> bool {
 // Candidate registry
 // ---------------------------------------------------------------------------
 
+/// Strict identity of one executable kernel candidate.
+///
+/// `CandidateSpec` says a kernel exists; this descriptor binds that kernel to a
+/// concrete implementation hash, a real execution entry, a correctness gate and
+/// one launch's resource constraints. It mirrors the contract crate's
+/// `StrictCandidateDescriptor` but stays dependency-free so both crates can
+/// agree on the same stable string vocabulary without forming a cycle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrictCandidateSpec {
+    /// The ordinary registry row.
+    pub spec: CandidateSpec,
+    /// Hash of the exact implementation artifact (kernel/module/model bytes).
+    pub implementation_hash: &'static str,
+    /// Real fully-qualified execution entry symbol, not a file path.
+    pub execution_entry: &'static str,
+    /// Minimum correctness evidence before this candidate may execute.
+    pub required_evidence: VerificationStatus,
+    /// Whether a named reference is mandatory for the gate.
+    pub require_reference: bool,
+    /// Maximum absolute error allowed against the reference, when measured.
+    pub max_abs_error: Option<f32>,
+    /// Minimum PSNR allowed against the reference, when measured.
+    pub min_psnr_db: Option<f32>,
+    /// Resource ceiling for one launch.
+    pub resources: ResourceBudget,
+    /// Whether a physical accelerator must service this candidate.
+    pub requires_hardware: bool,
+}
+
+impl StrictCandidateSpec {
+    /// Validate the identity, hash shape, entry symbol, gate and budget.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.spec.validate()?;
+        self.resources.validate()?;
+        if self.implementation_hash.len() != 64
+            || !self
+                .implementation_hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err("implementation_hash must be 64 lowercase hex digits");
+        }
+        if self.execution_entry.trim().is_empty()
+            || self.execution_entry.contains('/')
+            || self.execution_entry.contains('\\')
+        {
+            return Err("execution_entry must name a symbol, not a path");
+        }
+        if self.required_evidence == VerificationStatus::Unsupported {
+            return Err("a strict candidate needs a real correctness gate");
+        }
+        if self.require_reference
+            && self.required_evidence >= VerificationStatus::ParityOk
+            && self.max_abs_error.is_none()
+            && self.min_psnr_db.is_none()
+        {
+            return Err("a parity gate needs at least one measured error bound");
+        }
+        for value in [self.max_abs_error, self.min_psnr_db].into_iter().flatten() {
+            if !value.is_finite() || value < 0.0 {
+                return Err("error bounds must be finite and non-negative");
+            }
+        }
+        if !self.spec.fits_budget(&self.resources) {
+            return Err("candidate geometry exceeds its own resource constraints");
+        }
+        Ok(())
+    }
+
+    /// Whether the candidate's *registration-time* evidence already meets its
+    /// declared gate.
+    ///
+    /// This is a static fact about the registration row, not a receipt. A
+    /// candidate that has only reached `Implemented` returns `false` here even
+    /// though it is still allowed to run; the strict runtime measures the
+    /// declared reference/error bounds on the actual run and refuses the
+    /// receipt unless they are met. Use [`Self::is_executable`] for the
+    /// execution-eligibility question.
+    pub fn gate_passed(&self) -> bool {
+        self.spec.meets_verification(self.required_evidence)
+    }
+
+    /// Whether the candidate's implementation exists and its gate is
+    /// enforceable against a real per-run observation.
+    ///
+    /// Eligibility deliberately does **not** require [`Self::gate_passed`]:
+    /// otherwise a freshly implemented candidate could never produce the first
+    /// receipt that proves its parity. The runtime still enforces
+    /// `require_reference` and the measured error bounds in `validate_output`,
+    /// and only publishes a receipt after that gate clears, so permitting an
+    /// `Implemented` candidate to run never promotes it to `ParityOk` on its
+    /// own.
+    pub fn is_executable(&self) -> bool {
+        self.spec.status >= VerificationStatus::Implemented
+            && self.required_evidence != VerificationStatus::Unsupported
+    }
+
+    /// Contract identifiers for the gate, using the shared vocabulary.
+    pub fn contract_gate_id(&self) -> &'static str {
+        contract_evidence_id(self.required_evidence)
+    }
+}
+
 /// Ordered registry of executable candidates.
 ///
 /// This is a lookup table over statically declared `CandidateSpec` entries. It
@@ -932,6 +1099,265 @@ impl CandidateRegistry {
         }
         Ok(())
     }
+}
+
+/// Strict candidate registry: every entry carries its executable identity,
+/// version hash, correctness gate and per-launch resource constraints.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StrictCandidateRegistry {
+    candidates: Vec<StrictCandidateSpec>,
+}
+
+impl StrictCandidateRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register one strict candidate. Duplicate ids and invalid entries are refused.
+    pub fn register(&mut self, candidate: StrictCandidateSpec) -> Result<(), &'static str> {
+        candidate.validate()?;
+        if self.get(candidate.spec.id).is_some() {
+            return Err("strict candidate id is already registered");
+        }
+        self.candidates.push(candidate);
+        Ok(())
+    }
+
+    /// Look up one strict candidate by id.
+    pub fn get(&self, id: &str) -> Option<&StrictCandidateSpec> {
+        self.candidates.iter().find(|candidate| candidate.spec.id == id)
+    }
+
+    /// All strict candidates in registration order.
+    pub fn all(&self) -> &[StrictCandidateSpec] {
+        &self.candidates
+    }
+
+    /// Number of registered strict candidates.
+    pub fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Whether the registry is empty.
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    /// Validate every entry and the uniqueness of ids and hashes.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            candidate.validate()?;
+            if self.candidates[..index]
+                .iter()
+                .any(|earlier| earlier.spec.id == candidate.spec.id)
+            {
+                return Err("strict candidate id is registered twice");
+            }
+            if self.candidates[..index].iter().any(|earlier| {
+                earlier.implementation_hash == candidate.implementation_hash
+                    && earlier.spec.backend == candidate.spec.backend
+            }) {
+                return Err("implementation hash is registered twice on one backend");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// First batch of five real executable candidate classes.
+///
+/// Every entry carries: unique id, stable algorithm/backend, real execution
+/// entry symbol, version hash derived from the actual artifact/entry strings,
+/// legal parameter bounds, correctness gate and per-launch resource limits.
+/// `Designed`/`Implemented` statuses are **not** promoted: the four CPU
+/// reference candidates declare `Implemented` and a `ParityOk` gate, so they
+/// are eligible to run (`is_executable`) but never pass the static gate
+/// (`gate_passed`) until a real per-run receipt measures the declared
+/// reference and error bound.
+pub fn first_batch_strict_candidates() -> StrictCandidateRegistry {
+    const RAW_COLOR_PARAMS: &[ParamBound] = &[
+        ParamBound::DiscreteU32 { name: "workgroup_x", values: &[8, 16, 32] },
+        ParamBound::DiscreteU32 { name: "workgroup_y", values: &[4, 8, 16] },
+        ParamBound::DiscreteU32 { name: "vector_load", values: &[1, 2, 4] },
+    ];
+    const RESIZE_PARAMS: &[ParamBound] = &[
+        ParamBound::DiscreteU32 { name: "lane_count", values: &[1, 4, 8] },
+        ParamBound::BoolFlag { name: "align_corners" },
+    ];
+    const DENOISE_PARAMS: &[ParamBound] = &[
+        ParamBound::U32Range { name: "scale_milli", min: 250, max: 1000, step: 250 },
+        ParamBound::DiscreteU32 { name: "lane_count", values: &[1, 4, 8] },
+    ];
+    const INFERENCE_PARAMS: &[ParamBound] = &[
+        ParamBound::DiscreteU32 { name: "lane_count", values: &[1, 4, 8] },
+        ParamBound::DiscreteU32 { name: "k_block", values: &[4, 8, 16] },
+    ];
+    const LOCAL_PIXEL_PARAMS: &[ParamBound] = &[
+        ParamBound::DiscreteU32 { name: "lane_count", values: &[1, 4, 8] },
+        ParamBound::BoolFlag { name: "skin_mask_present" },
+    ];
+
+    let mut registry = StrictCandidateRegistry::new();
+    let desktop = ResourceBudget::desktop_default();
+
+    // 1. RAW base color: the fused point-op grade (brightness/whiten/
+    //    temperature/saturation/LUT) executed by the SIMD fused-pixel kernel.
+    //    This operates on the decoded RGBA frame; RAW demosaic/develop itself is
+    //    the engine's job. The CPU fused path is the byte-exact reference; the
+    //    real exported symbol is `simd_ops::execute_fused_simd`.
+    let raw_color = StrictCandidateSpec {
+        spec: CandidateSpec {
+            id: "raw.base_color.cpu.fp32",
+            algorithm_id: "raw_base_color",
+            backend: Backend::Cpu,
+            kernel_entry: "execute_fused_simd",
+            precision: Precision::Fp32,
+            params: RAW_COLOR_PARAMS,
+            max_shared_mem_bytes: 0,
+            max_threads_per_group: 1024,
+            status: VerificationStatus::Implemented,
+        },
+        implementation_hash: candidate_version_hash(&[
+            "aurora.raw.base_color.v1",
+            "simd_ops::execute_fused_simd",
+        ]),
+        execution_entry: "aurora_portrait::simd_ops::execute_fused_simd",
+        required_evidence: VerificationStatus::ParityOk,
+        require_reference: true,
+        max_abs_error: Some(1.0),
+        min_psnr_db: None,
+        resources: desktop,
+        requires_hardware: false,
+    };
+
+    // 2. Image resize: NCHW bilinear resize executed by the portable SIMD
+    //    kernel. The real entry is `simd_ops::resize_bilinear_nchw_simd`; no
+    //    GPU variant is registered until a hardware route is actually wired.
+    let resize = StrictCandidateSpec {
+        spec: CandidateSpec {
+            id: "image.resize.cpu.fp32",
+            algorithm_id: "image_resize_bilinear",
+            backend: Backend::Cpu,
+            kernel_entry: "resize_bilinear_nchw_simd",
+            precision: Precision::Fp32,
+            params: RESIZE_PARAMS,
+            max_shared_mem_bytes: 0,
+            max_threads_per_group: 256,
+            status: VerificationStatus::Implemented,
+        },
+        implementation_hash: candidate_version_hash(&[
+            "aurora.image.resize.v1",
+            "simd_ops::resize_bilinear_nchw_simd",
+        ]),
+        execution_entry: "aurora_portrait::simd_ops::resize_bilinear_nchw_simd",
+        required_evidence: VerificationStatus::ParityOk,
+        require_reference: true,
+        max_abs_error: Some(1.0),
+        min_psnr_db: None,
+        resources: desktop,
+        requires_hardware: false,
+    };
+
+    // 3. Denoise + detail: the bilateral-difference PF0 detail kernel. The CPU
+    //    reference is the real `apply_bilateral_difference` entry; the gate is
+    //    parity against it, so a software adapter cannot claim hardware parity.
+    let denoise = StrictCandidateSpec {
+        spec: CandidateSpec {
+            id: "detail.denoise.bilateral.cpu.fp32",
+            algorithm_id: "denoise_detail_bilateral",
+            backend: Backend::Cpu,
+            kernel_entry: "apply_bilateral_difference",
+            precision: Precision::Fp32,
+            params: DENOISE_PARAMS,
+            max_shared_mem_bytes: 0,
+            max_threads_per_group: 1,
+            status: VerificationStatus::Implemented,
+        },
+        implementation_hash: candidate_version_hash(&[
+            "aurora.detail.denoise.v1",
+            "apply_bilateral_difference",
+            "bilateral_pass",
+        ]),
+        execution_entry: "aurora_portrait::kernels::spotless::apply_bilateral_difference",
+        required_evidence: VerificationStatus::ParityOk,
+        require_reference: true,
+        max_abs_error: Some(1.0),
+        min_psnr_db: None,
+        resources: ResourceBudget::conservative_mobile(),
+        requires_hardware: false,
+    };
+
+    // 4. Portrait base inference: the native CUDA graph executor, which opens
+    //    the checked-in inference PTX and runs the compiled graph. It is a
+    //    hardware-only entry; the gate stays at synthetic until a real device
+    //    parity run is recorded, so it never claims more than it proved.
+    let inference = StrictCandidateSpec {
+        spec: CandidateSpec {
+            id: "portrait.infer.native.cuda.fp32",
+            algorithm_id: "portrait_base_inference",
+            backend: Backend::Cuda,
+            kernel_entry: "ConvGemmKernels::conv2d_nchw",
+            precision: Precision::Fp32,
+            params: INFERENCE_PARAMS,
+            max_shared_mem_bytes: 48 * 1024,
+            max_threads_per_group: 256,
+            status: VerificationStatus::SyntheticOk,
+        },
+        implementation_hash: candidate_version_hash(&[
+            "aurora.portrait.infer.v1",
+            "ops_conv_gemm::ConvGemmKernels::conv2d_nchw",
+            "infer_conv_gemm.ptx",
+        ]),
+        execution_entry: "aurora_portrait::native_infer::session::NativeCudaSession::run_f32",
+        required_evidence: VerificationStatus::SyntheticOk,
+        require_reference: false,
+        max_abs_error: None,
+        min_psnr_db: None,
+        resources: desktop,
+        requires_hardware: true,
+    };
+
+    // 5. Local portrait pixel: facial-smooth PF90024 local composite, which
+    //    requires caller-supplied base/residual/mask planes and fixed uniforms.
+    let local_pixel = StrictCandidateSpec {
+        spec: CandidateSpec {
+            id: "portrait.local.facial_smooth.cpu.fp32",
+            algorithm_id: "portrait_local_pixel_facial_smooth",
+            backend: Backend::Cpu,
+            kernel_entry: "facial_smooth::apply",
+            precision: Precision::Fp32,
+            params: LOCAL_PIXEL_PARAMS,
+            max_shared_mem_bytes: 0,
+            max_threads_per_group: 1,
+            status: VerificationStatus::Implemented,
+        },
+        implementation_hash: candidate_version_hash(&[
+            "aurora.portrait.local.facial_smooth.v1",
+            "kernels::facial_smooth::apply",
+            "facial_smooth.rs",
+        ]),
+        execution_entry: "aurora_portrait::kernels::facial_smooth::apply",
+        required_evidence: VerificationStatus::ParityOk,
+        require_reference: true,
+        max_abs_error: Some(1.0),
+        min_psnr_db: None,
+        resources: ResourceBudget::conservative_mobile(),
+        requires_hardware: false,
+    };
+
+    for candidate in [
+        raw_color,
+        resize,
+        denoise,
+        inference,
+        local_pixel,
+    ] {
+        // Every entry is statically checked; a failure is a programming error
+        // and must surface at registration rather than be silently skipped.
+        registry.register(candidate).expect("first batch candidate must validate");
+    }
+    registry
 }
 
 #[cfg(test)]
@@ -1297,5 +1723,78 @@ mod dot_interface_tests {
         assert!(contains_private_identifier("%USERPROFILE%\\x"));
         assert!(!contains_private_identifier("NVIDIA GeForce RTX 4090"));
         assert!(!contains_private_identifier("551.00"));
+    }
+
+    #[test]
+    fn first_batch_candidates_have_unique_executable_identity() {
+        let registry = first_batch_strict_candidates();
+        registry.validate().unwrap();
+        assert_eq!(registry.len(), 5);
+        assert_eq!(
+            registry.all().iter().map(|c| c.spec.id).collect::<std::collections::BTreeSet<_>>().len(),
+            5
+        );
+        for candidate in registry.all() {
+            candidate.validate().unwrap();
+            assert_eq!(candidate.implementation_hash.len(), 64);
+            assert!(candidate.implementation_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            assert!(!candidate.execution_entry.is_empty());
+            assert_ne!(candidate.contract_gate_id(), "unsupported");
+            assert!(
+                candidate.is_executable(),
+                "{} implementation must be executable",
+                candidate.spec.id
+            );
+            assert!(!candidate.execution_entry.contains('/') && !candidate.execution_entry.contains('\\'));
+        }
+        // The four CPU-reference classes declare a parity gate, but their
+        // registration-time evidence is only `Implemented`: no receipt has
+        // proved parity yet, so the static gate must not report success.
+        let cpu_reference: Vec<_> = registry
+            .all()
+            .iter()
+            .filter(|c| c.contract_gate_id() == "parity_ok")
+            .collect();
+        assert!(cpu_reference.len() >= 4);
+        for candidate in cpu_reference {
+            assert!(
+                !candidate.gate_passed(),
+                "{} must not claim parity before a measured receipt",
+                candidate.spec.id
+            );
+        }
+        // The four families are all represented.
+        for algorithm in [
+            "raw_base_color",
+            "image_resize_bilinear",
+            "denoise_detail_bilateral",
+            "portrait_base_inference",
+            "portrait_local_pixel_facial_smooth",
+        ] {
+            assert!(registry.all().iter().any(|c| c.spec.algorithm_id == algorithm));
+        }
+    }
+
+    #[test]
+    fn candidate_version_hash_is_stable_and_changes_with_artifact() {
+        let a = candidate_version_hash(&["x", "y"]);
+        assert_eq!(a, candidate_version_hash(&["x", "y"]));
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, candidate_version_hash(&["x", "z"]));
+    }
+
+    #[test]
+    fn strict_registry_refuses_duplicate_ids_and_bad_gates() {
+        let mut registry = first_batch_strict_candidates();
+        let first = registry.all()[0].clone();
+        assert!(registry.register(first.clone()).is_err());
+        let mut bad = first.clone();
+        bad.spec.id = "new.id";
+        bad.implementation_hash = "not-a-hash";
+        assert!(registry.register(bad).is_err());
+        let mut no_gate = first;
+        no_gate.spec.id = "new.id";
+        no_gate.required_evidence = VerificationStatus::Unsupported;
+        assert!(registry.register(no_gate).is_err());
     }
 }

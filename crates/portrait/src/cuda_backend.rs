@@ -57,11 +57,24 @@
 //!   the header and [`CudaArchSupport`] compares it with the device the driver
 //!   reports. A card older than the PTX target is a typed refusal, not a
 //!   guessed success, and the kernel needs no tensor/matrix instructions.
+//! * Cross-request residency is a separate table from per-request mirrors.
+//!   [`CudaComputeBackend::resident_content_handle`] keys a device buffer by
+//!   `(kind, generation, byte length, content digest)`, so the same mask, LUT,
+//!   model weight or high-bit-depth source plane is uploaded once and reused by
+//!   later requests with no H2D. The caller's `&[u8]` is CPU staging and says
+//!   nothing about where the bytes live; [`CudaComputeBackend::buffer_handle`]
+//!   is likewise a host-side handle. Only the returned pointer is a device
+//!   handle, and only [`CudaComputeBackend::release_content_residency`] drops
+//!   it — [`CudaComputeBackend::reclaim_memory`] deliberately does not.
+//! * A chain fence is a `cuStreamSynchronize` on the mirror stream, never a
+//!   whole-context stall. Completed tokens are retained for a fixed TTL and
+//!   expire by wall clock, so a router polling a token after a burst of newer
+//!   work still sees the truthful terminal state.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use crate::autotune::{
     BackendTiming, CandidateSpec, ExecutionMode, ParamBound, VerificationStatus,
 };
@@ -69,9 +82,12 @@ use crate::compute_backend::{
     BufferId, BufferPoolStats, BufferUsage, ChainDispatchReceipt, ChainDispatchStep,
     ComputeBackend, ComputeError, CpuComputeBackend, DeviceBufferHandle, DeviceGeneration,
     DeviceResourceOwner, ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey,
-    PixelOp, PixelStageFusion, ResidentResourceRegistry, SubmissionState, SubmissionToken,
+    PixelOp, PixelStageFusion, ResidentKind, ResidentResourceRegistry, SubmissionState,
+    SubmissionToken,
 };
-use crate::cuda::{CudaError, DeviceBuffer, Dispatch, Nvidia, PinnedBuffer, Stream};
+use crate::cuda::{
+    CudaError, DeviceBuffer, Dispatch, Nvidia, PinnedBuffer, Stream,
+};
 use crate::device::{Backend, DeviceProbe, Precision};
 use crate::{Image, Refusal};
 
@@ -109,14 +125,22 @@ const FUSION_POOL: &str = "cuda.pixel_fusion";
 /// interleaved without evicting a live intermediate.
 const RESIDENT_BUFFER_SLOTS: usize = 8;
 
-/// Completed chain tokens retained so a later [`ComputeBackend::poll_submission`]
-/// still reports `Completed`. Submission ids are monotonic, so the oldest entry
-/// is dropped once this ceiling is crossed; a process-lifetime router therefore
-/// holds a fixed number of records instead of one per chain dispatch.
+/// Hard ceiling on retained completed-chain records.
+///
+/// [`COMPLETED_TOKEN_TTL`] is the normal expiry; this cap only bounds memory if
+/// a single burst completes more chains than the TTL window would hold. When it
+/// is crossed, the record with the oldest completion time is released first.
 const MAX_COMPLETED_CHAIN_TOKENS: usize = 64;
 
 /// Smallest pinned staging allocation the chain link keeps.
 const MIN_CHAIN_PINNED_BYTES: usize = 64;
+
+/// How long a completed chain token stays pollable as `Completed`.
+///
+/// Unlike the old "drop the oldest when the table is full" policy, this is a
+/// wall-clock deadline: a token is never downgraded to `Failed` merely because
+/// a busy process completed more than [`MAX_COMPLETED_CHAIN_TOKENS`] chains.
+const COMPLETED_TOKEN_TTL: Duration = Duration::from_secs(30);
 
 /// Pinned staging slots handed out per dispatch before the ring wraps.
 ///
@@ -126,6 +150,230 @@ const MIN_CHAIN_PINNED_BYTES: usize = 64;
 /// whose earlier DMA may still be queued. Keeping the ring bounded matters
 /// because every slot is image-sized pinned memory.
 const CHAIN_UPLOAD_SLOTS: usize = 4;
+
+/// B02: key for one cross-request device-resident content blob.
+///
+/// High-bit-depth source planes, masks, LUT/model weights and intermediates
+/// are held in VRAM under this key and survive both single dispatches and
+/// `reclaim_memory()` of idle *staging* buffers. The host-facing side is a
+/// plain `Vec<u8>` staging copy; the device side owns a `DeviceBuffer` that is
+/// never reallocated while a request still references the same key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ResidentContentKey {
+    kind: ResidentKind,
+    generation: DeviceGeneration,
+    bytes: usize,
+    digest: u64,
+}
+
+impl ResidentContentKey {
+    fn new(kind: ResidentKind, generation: DeviceGeneration, bytes: usize, digest: u64) -> Self {
+        Self {
+            kind,
+            generation,
+            bytes,
+            digest,
+        }
+    }
+}
+
+/// One device-resident blob, keyed by its host content fingerprint.
+///
+/// The pointer lives in VRAM. Nothing here is copied back to the host on a
+/// dispatch; the CPU staging copy stays with the caller.
+struct ResidentContentEntry<'a> {
+    key: ResidentContentKey,
+    device: DeviceBuffer<'a>,
+    last_used: u64,
+}
+
+// SAFETY: the device handle belongs to the process-wide retained CUDA domain.
+// All access is serialised through `&mut CudaComputeBackend` and each driver
+// call binds that domain on the calling thread, exactly as for
+// `ResidentBufferMirror`.
+unsafe impl Send for ResidentContentEntry<'static> {}
+
+/// Completion record for a chain that has already been fenced.
+///
+/// `Completed` tokens are deliberately kept, not evicted by id: a router that
+/// polls a token after a burst of newer work must still see the truthful
+/// terminal state. Records expire only after [`COMPLETED_TOKEN_TTL`].
+#[derive(Clone, Debug)]
+struct CompletedChain {
+    completed_at: Instant,
+    pins: Vec<u64>,
+}
+
+// B02: one process-wide residency table shared by every backend instance.
+// A `CudaComputeBackend` is a per-request router handle; device VRAM is a
+// process resource, so per-instance tables would silently duplicate the very
+// weights and masks this work is meant to keep resident.
+static RESIDENT_CONTENT: OnceLock<std::sync::Mutex<ResidentContentRegistry>> = OnceLock::new();
+
+/// Cross-request device-resident content table (LUT/model weights/masks/
+/// intermediates). Kept behind a mutex so concurrent routers cannot allocate
+/// two buffers for the same content key.
+struct ResidentContentRegistry {
+    entries: HashMap<ResidentContentKey, ResidentContentEntry<'static>>,
+    generation: DeviceGeneration,
+    tick: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    total_h2d_bytes: u64,
+}
+
+impl Default for ResidentContentRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ResidentContentRegistry {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            generation: DeviceGeneration::INITIAL,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            total_h2d_bytes: 0,
+        }
+    }
+
+    /// Device handle for one content blob, allocated and uploaded at most once
+    /// per key. Returns `(device pointer, whether this call uploaded)`.
+    ///
+    /// This is the *cross-request* layer: a per-backend mirror table handles
+    /// one request's chain buffers, while this table keeps model weights,
+    /// high-bit-depth source planes, masks and reusable intermediates alive
+    /// after the request that first used them has finished.
+    fn device_for(
+        &mut self,
+        gpu: &'static Nvidia,
+        kind: ResidentKind,
+        data: &[u8],
+        generation: DeviceGeneration,
+    ) -> Result<(u64, bool), CudaError> {
+        if data.is_empty() {
+            return Err(CudaError::Refused(Refusal::ShapeMismatch("resident content")));
+        }
+        if self.generation != generation {
+            self.on_device_lost(generation);
+        }
+        let key = ResidentContentKey::new(kind, generation, data.len(), content_digest(data));
+        let key_for_lookup = key.clone();
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            entry.last_used = self.tick;
+            self.hits += 1;
+            return Ok((entry.device.handle(), false));
+        }
+        self.misses += 1;
+        // A limited number of content blobs stay resident. Eviction is LRU and
+        // drops only the device allocation; the caller's staging bytes are
+        // untouched, and a later request simply re-uploads under the same key.
+        while self.entries.len() >= MAX_RESIDENT_CONTENT_ENTRIES {
+            let victim = lru_victim(self.entries.iter().map(|(key, entry)| (key, entry.last_used)));
+            let Some(victim) = victim else { break };
+            self.entries.remove(&victim);
+            self.evictions += 1;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let device = gpu.alloc_buffer(data.len())?;
+        gpu.upload_buffer(&device, data)?;
+        self.total_h2d_bytes = self.total_h2d_bytes.saturating_add(data.len() as u64);
+        let ptr = device.handle();
+        let entry = ResidentContentEntry {
+            key,
+            device,
+            last_used: self.tick,
+        };
+        self.entries.insert(key_for_lookup, entry);
+        Ok((ptr, true))
+    }
+
+    /// Total bytes uploaded into resident content since the last device loss.
+    fn uploaded_bytes(&self) -> u64 {
+        self.total_h2d_bytes
+    }
+
+    /// Drops every cross-request device handle from an older context.
+    fn on_device_lost(&mut self, generation: DeviceGeneration) {
+        self.generation = generation;
+        self.entries.clear();
+        self.total_h2d_bytes = 0;
+    }
+
+    /// Device bytes held by cross-request content handles.
+    fn device_bytes(&self) -> usize {
+        self.entries.values().map(|entry| entry.key.bytes).sum()
+    }
+}
+
+/// Number of content blobs that stay resident process-wide.
+const MAX_RESIDENT_CONTENT_ENTRIES: usize = 16;
+
+/// Ceiling on the distinct chain shapes a long-lived backend remembers.
+///
+/// Only a diagnostic fingerprint is kept, never a graph; the cap just stops an
+/// unbounded `HashSet` in a process that dispatches many unique geometries.
+const MAX_TRACKED_CHAIN_SHAPES: usize = 256;
+
+/// Least-recently-used key among `(key, last_used)` pairs.
+///
+/// Split out from [`ResidentContentRegistry::device_for`] so the eviction
+/// policy is testable without a driver: picking a victim is pure bookkeeping,
+/// only the `alloc_buffer`/`upload_buffer` pair needs a device.
+fn lru_victim<'a, K: Clone + 'a>(entries: impl Iterator<Item = (&'a K, u64)>) -> Option<K> {
+    entries
+        .min_by_key(|(_, last_used)| *last_used)
+        .map(|(key, _)| key.clone())
+}
+
+/// Pinned-ring / cancellation *event* census.
+///
+/// Only monotonic events live here; the currently-held slot count and byte
+/// total are read from the backend's own `chain_upload` vector, so a slot is
+/// never counted twice. Thread-local on purpose: these are diagnostic, and a
+/// process-wide atomic would make "a fresh backend reports nothing yet"
+/// depend on what other tests happened to run on other threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PinnedRingCensus {
+    reuses: u64,
+    cancellations: u64,
+}
+
+thread_local! {
+    // Written out rather than `PinnedRingCensus::default()`: a derived
+    // `Default::default()` is not a const fn, and `thread_local!` const-init
+    // needs a const expression.
+    static PINNED_RING_STATS: std::cell::RefCell<PinnedRingCensus> = const {
+        std::cell::RefCell::new(PinnedRingCensus {
+            reuses: 0,
+            cancellations: 0,
+        })
+    };
+}
+
+fn resident_content_registry() -> &'static std::sync::Mutex<ResidentContentRegistry> {
+    RESIDENT_CONTENT.get_or_init(|| std::sync::Mutex::new(ResidentContentRegistry::new()))
+}
+
+/// Stable content fingerprint for a host byte slice.
+///
+/// FNV-1a over the bytes plus their length is enough for residency dedup:
+/// this is never used as a security hash, and a miss only costs one upload.
+fn content_digest(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash ^= bytes.len() as u64;
+    hash
+}
 
 /// One encoded [`PixelOp`] inside the kernel's argument block.
 ///
@@ -750,6 +998,7 @@ fn chain_upload_staging<'a>(
         // Reusing a slot: an earlier copy that read it may still be queued on
         // this stream, so drain the stream before the host writes it again.
         gpu.stream_sync(stream)?;
+        PINNED_RING_STATS.with(|stats| stats.borrow_mut().reuses += 1);
     }
     let index = cursor % CHAIN_UPLOAD_SLOTS;
     while slots.len() <= index {
@@ -759,6 +1008,8 @@ fn chain_upload_staging<'a>(
         .get_mut(index)
         .ok_or(CudaError::Unavailable("pinned chain upload staging"))?;
     if slot.bytes() < bytes {
+        // Growth replaces the slot in place: the vector length (and therefore
+        // the reported slot count) does not change, only the bytes behind it.
         *slot = gpu.alloc_pinned(bytes)?;
     }
     Ok(slot)
@@ -825,6 +1076,36 @@ pub struct CudaResidentStats {
     /// Dispatches that kept the GPU but fell back to pageable staging because an
     /// async entry point was absent.
     pub sync_fallbacks: u64,
+    /// Cross-request resident content blobs currently held in VRAM.
+    pub resident_content_entries: usize,
+    /// Bytes held by those cross-request blobs.
+    pub resident_content_bytes: usize,
+    /// Requests served from a cross-request device handle with no H2D.
+    pub resident_content_hits: u64,
+    /// Requests that had to allocate and upload because no handle was resident.
+    pub resident_content_misses: u64,
+    /// Total bytes uploaded into the cross-request residency pool.
+    pub resident_content_h2d_bytes: u64,
+    /// Resident content blobs released under memory pressure.
+    pub resident_content_evictions: u64,
+    /// Pinned staging slots this backend's upload ring currently holds.
+    pub pinned_ring_slots: usize,
+    /// Bytes of pinned memory held by those slots.
+    pub pinned_ring_bytes: usize,
+    /// Uploads that reused a pinned ring slot after the preceding DMA retired.
+    /// A non-zero value is the ring doing its job; it is not an error.
+    pub pinned_ring_reuses: u64,
+    /// Submission cancellations issued on this thread. Counts events, not the
+    /// number of records still awaiting TTL expiry.
+    pub cancellations: u64,
+    /// Distinct chain shapes this backend has dispatched. Shape bookkeeping
+    /// only: graph capture belongs to the inference session, so this is *not*
+    /// a count of reusable graph executables.
+    pub chain_shapes: usize,
+    /// Stream fences made by this backend. Each one is a
+    /// `cuStreamSynchronize` on the mirror stream; no chain issues a
+    /// whole-device `cuCtxSynchronize`.
+    pub stream_fences: u64,
     pub last_h2d_bytes: u64,
     pub last_d2h_bytes: u64,
     pub last_queue_submit_ns: u64,
@@ -991,8 +1272,29 @@ pub struct CudaComputeBackend {
     next_submission_id: u64,
     /// Leases for chain-pinned LUT/mask/intermediate resources.
     resident_registry: ResidentResourceRegistry,
-    /// Last chain submission token, so a completed chain can release holders.
-    chain_tokens: HashMap<u64, Vec<u64>>,
+    /// Completion records for already-fenced chains. Kept by token id until
+    /// [`COMPLETED_TOKEN_TTL`] elapses, never evicted just because more chains
+    /// completed; that is the cross-request difference between "this chain
+    /// left nothing on the device" and "the state was simply forgotten".
+    chain_tokens: HashMap<u64, CompletedChain>,
+    /// Submission ids whose fence was explicitly cancelled.
+    cancelled_tokens: HashMap<u64, Instant>,
+    /// Exact chain shapes seen at least once. This is shape bookkeeping only;
+    /// graph capture itself is done by the inference session, not this path,
+    /// so the count is never reported as a replay cache.
+    chain_graph_shapes: std::collections::HashSet<u64>,
+    /// Submission ids accepted but not yet fenced, in issue order.
+    ///
+    /// The chain entry point fences its stream before it returns, so in the
+    /// current synchronous path this list is empty by the time a caller can
+    /// observe a token. It exists so a deferred chain path can register an id
+    /// here and make [`Self::cancel_submission`] meaningful; the tests drive
+    /// the table directly rather than pretending production fills it.
+    pending_chain_ids: Vec<u64>,
+    /// Stream fences made by this backend instance. Every one is a
+    /// `cuStreamSynchronize` on the mirror stream, never `cuCtxSynchronize`;
+    /// the count exists so a caller can see how often a chain had to drain.
+    stream_fences: u64,
     /// Device mirror of each host staging buffer, keyed by [`BufferId`]. The
     /// mirror survives the dispatch that created it, so a chain destination is
     /// still resident for the next chain.
@@ -1084,6 +1386,10 @@ impl CudaComputeBackend {
             next_submission_id: 1,
             resident_registry: ResidentResourceRegistry::new(),
             chain_tokens: HashMap::new(),
+            cancelled_tokens: HashMap::new(),
+            chain_graph_shapes: std::collections::HashSet::new(),
+            pending_chain_ids: Vec::new(),
+            stream_fences: 0,
             buffer_mirrors: HashMap::new(),
             staging_epochs: HashMap::new(),
             next_staging_epoch: 1,
@@ -1160,6 +1466,12 @@ impl CudaComputeBackend {
             .values()
             .map(ResidentBufferMirror::device_bytes)
             .sum();
+        let content = resident_content_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pinned_slots = self.chain_upload.len();
+        let pinned_bytes_here = self.chain_upload.iter().map(PinnedBuffer::bytes).sum();
+        let ring_shared = PINNED_RING_STATS.with(|stats| *stats.borrow());
         CudaResidentStats {
             resident_groups: self.resident.len(),
             device_groups_allocated: self.resident_allocations,
@@ -1177,6 +1489,18 @@ impl CudaComputeBackend {
             uploads_skipped: self.uploads_skipped,
             async_dispatches: self.async_dispatches,
             sync_fallbacks: self.sync_fallbacks,
+            resident_content_entries: content.entries.len(),
+            resident_content_bytes: content.device_bytes(),
+            resident_content_hits: content.hits,
+            resident_content_misses: content.misses,
+            resident_content_h2d_bytes: content.uploaded_bytes(),
+            resident_content_evictions: content.evictions,
+            pinned_ring_slots: pinned_slots,
+            pinned_ring_bytes: pinned_bytes_here,
+            pinned_ring_reuses: ring_shared.reuses,
+            cancellations: ring_shared.cancellations,
+            chain_shapes: self.chain_graph_shapes.len(),
+            stream_fences: self.stream_fences,
             last_h2d_bytes: self.last_timing.h2d_bytes,
             last_d2h_bytes: self.last_timing.d2h_bytes,
             last_queue_submit_ns: self.last_timing.queue_submit_ns,
@@ -1323,6 +1647,10 @@ impl CudaComputeBackend {
     }
 
     /// Self-describing handle for a buffer in this backend's staging pool.
+    ///
+    /// B02: this is the *host-side* staging handle. It does not by itself
+    /// promise VRAM residency — that only happens when a chain mirror or a
+    /// cross-request content entry owns a device buffer for the same bytes.
     pub fn buffer_handle(&self, id: BufferId) -> Option<DeviceBufferHandle> {
         self.staging.get(&id).map(|entry| DeviceBufferHandle {
             id,
@@ -1331,6 +1659,27 @@ impl CudaComputeBackend {
             usage: entry.usage,
             generation: self.generation,
         })
+    }
+
+    /// Device-resident handle for a content blob shared across requests.
+    ///
+    /// The first call allocates the device buffer and uploads the host bytes;
+    /// later calls with the same `(kind, bytes, content)` reuse the device
+    /// pointer with no H2D and no new allocation. `data` is CPU staging, not
+    /// the device copy — a caller must use the returned pointer for GPU work
+    /// and must not free it through this backend.
+    pub fn resident_content_handle(
+        &mut self,
+        kind: ResidentKind,
+        data: &[u8],
+    ) -> Result<(u64, bool), ComputeError> {
+        let gpu = fusion_driver().map_err(map_cuda_error)?;
+        let mut registry = resident_content_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry
+            .device_for(gpu, kind, data, self.generation)
+            .map_err(map_cuda_error)
     }
 
     /// Read-only view of the chain-resource lease registry.
@@ -1350,7 +1699,8 @@ impl CudaComputeBackend {
     ///
     /// A device mirror that is newer than its host copy is flushed back into
     /// staging first, so reclaiming never discards a chain result the caller
-    /// has not read yet.
+    /// has not read yet. Cross-request content handles are deliberately *not*
+    /// dropped here: they are the B02 VRAM residency that outlives a request.
     /// Returns the number of idle groups + leases + pooled buffers released.
     pub fn reclaim_memory(&mut self) -> usize {
         let leases = self.resident_registry.reclaim_idle().len();
@@ -1360,6 +1710,40 @@ impl CudaComputeBackend {
         self.resident.clear();
         self.trim_pool();
         leases + groups + buffers + mirrors
+    }
+
+    /// Cancels every still-active chain fence when a router drops stale
+    /// requests. Cancellation is recorded on the CPU fence table; GPU work
+    /// stays ordered on its stream and is drained by that stream's own fence
+    /// on the next dispatch. No whole-device sync is issued just to cancel.
+    pub fn cancel_pending_submissions(&mut self) -> usize {
+        let ids = std::mem::take(&mut self.pending_chain_ids);
+        let now = Instant::now();
+        let mut cancelled = 0;
+        for id in ids {
+            if self.cancelled_tokens.insert(id, now).is_none() {
+                cancelled += 1;
+            }
+        }
+        if cancelled > 0 {
+            PINNED_RING_STATS.with(|stats| stats.borrow_mut().cancellations += cancelled);
+        }
+        cancelled as usize
+    }
+
+    /// Drops cross-request content handles only under explicit memory pressure.
+    ///
+    /// This is separate from [`Self::reclaim_memory`] so an ordinary end-of-
+    /// request cleanup cannot silently turn the residency pool into a
+    /// per-request cache. The host staging copies stay available for a later
+    /// re-upload under the same content key.
+    pub fn release_content_residency(&mut self) -> usize {
+        let mut registry = resident_content_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let released = registry.entries.len();
+        registry.entries.clear();
+        released
     }
 
     /// Rebuild after device loss: invalidate all generation-scoped handles and
@@ -1380,32 +1764,48 @@ impl CudaComputeBackend {
         self.uploaded_bytes = 0;
         self.last_dispatch = None;
         self.resident_registry = ResidentResourceRegistry::new();
+        self.cancelled_tokens.clear();
+        self.chain_graph_shapes.clear();
+        self.pending_chain_ids.clear();
+        resident_content_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .on_device_lost(self.generation);
     }
 
     /// Release the pinned leases a completed chain retained.
     fn release_chain_pins(&mut self, token: u64) {
-        if let Some(pins) = self.chain_tokens.remove(&token) {
-            self.resident_registry.release_holders_stale_ok(&pins);
+        if let Some(record) = self.chain_tokens.remove(&token) {
+            self.resident_registry.release_holders_stale_ok(&record.pins);
         }
     }
 
-    /// Caps the completed-chain token table so a long-lived router keeps a
-    /// bounded number of records.
+    /// Expires completed/cancelled tokens by wall clock, then enforces the cap.
     ///
-    /// Submission ids are monotonically increasing, so the smallest key is the
-    /// oldest completed chain. Its holders were already released at the context
-    /// fence; dropping the record only means a poll of that old token returns
-    /// `Failed(unknown submission token)` instead of `Completed`. The newest
-    /// [`MAX_COMPLETED_CHAIN_TOKENS`] chains always keep answering `Completed`.
+    /// The old id-cap eviction turned an honest `Completed` into `Failed` as
+    /// soon as more than [`MAX_COMPLETED_CHAIN_TOKENS`] chains ran, which
+    /// looked like lost work in a long-lived router. Now the TTL is the normal
+    /// policy; the cap is only a backstop for one very large burst.
     fn prune_chain_tokens(&mut self) {
+        let now = Instant::now();
+        self.chain_tokens.retain(|_, record| {
+            now.duration_since(record.completed_at) < COMPLETED_TOKEN_TTL
+        });
         while self.chain_tokens.len() > MAX_COMPLETED_CHAIN_TOKENS {
-            let Some(oldest) = self.chain_tokens.keys().copied().min() else {
+            let Some(oldest) = self
+                .chain_tokens
+                .iter()
+                .min_by_key(|(_, record)| record.completed_at)
+                .map(|(id, _)| *id)
+            else {
                 break;
             };
-            if let Some(pins) = self.chain_tokens.remove(&oldest) {
-                self.resident_registry.release_holders_stale_ok(&pins);
+            if let Some(record) = self.chain_tokens.remove(&oldest) {
+                self.resident_registry.release_holders_stale_ok(&record.pins);
             }
         }
+        self.cancelled_tokens
+            .retain(|_, at| now.duration_since(*at) < COMPLETED_TOKEN_TTL);
     }
 
     // ---- Device mirrors of the host staging buffers ----------------------
@@ -1768,6 +2168,35 @@ impl CudaComputeBackend {
         Ok(last_dispatch)
     }
 
+    /// Stable identity of an exact chain *shape* (topology + geometry).
+    ///
+    /// This hashes the stage count, block geometry, per-stage dimensions,
+    /// buffer ids and the fused stage-kind signature. It deliberately does
+    /// **not** hash parameter values, and it is not sufficient on its own to
+    /// replay a captured graph: a graph node snapshots its kernel arguments,
+    /// so a replay would need `cuGraphExecKernelNodeSetParams` to refresh the
+    /// uniform block. This path never captures or replays a graph; the key is
+    /// bookkeeping that a future replay implementation can start from.
+    fn chain_shape_key(&self, steps: &[ChainDispatchStep], config: FusionLaunchConfig) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        };
+        mix(steps.len() as u64);
+        mix(config.block_x as u64);
+        mix(config.block_y as u64);
+        mix(config.vector_load as u64);
+        for step in steps {
+            mix(step.width as u64);
+            mix(step.height as u64);
+            mix(step.src.id.0);
+            mix(step.dst.id.0);
+            mix(step.fusion.pipeline_key().stage_signature);
+        }
+        hash
+    }
+
     /// Runs a whole resident chain: every stage is queued on the mirror stream
     /// between the device mirrors of its source and destination buffers, and
     /// one fence drains the lot.
@@ -1862,6 +2291,14 @@ impl CudaComputeBackend {
             write_bytes = write_bytes.saturating_add((pixels * 4) as u64);
         }
 
+        // The whole chain is now known to be well-formed. Remember its shape
+        // for a future graph-reuse caller; this is bookkeeping only, it does
+        // not make this dispatch a replay and no replay counter follows.
+        if self.chain_graph_shapes.len() < MAX_TRACKED_CHAIN_SHAPES {
+            let shape = self.chain_shape_key(steps, config);
+            self.chain_graph_shapes.insert(shape);
+        }
+
         // Every step runs straight between the device mirrors of its source
         // and destination staging buffers, on the one mirror stream. A stage
         // whose source is the previous stage's destination reads the pointer
@@ -1888,6 +2325,7 @@ impl CudaComputeBackend {
         // returned token truthfully means "done". No stage result is read back;
         // the only possible host transfer is an eviction flush counted above.
         let synced = gpu.stream_sync(&stream).map_err(map_cuda_error);
+        self.stream_fences += 1;
         self.restore_buffer_stream(stream);
         let flushed = self.flushed_bytes.saturating_sub(flushes_before);
         let uploaded = self.uploaded_bytes.saturating_sub(uploads_before);
@@ -1916,12 +2354,17 @@ impl CudaComputeBackend {
                     self.generation,
                 );
                 self.next_submission_id += 1;
-                // Work completed at the context fence; release every lease
-                // holder now.
+                // Work completed at the stream fence; release every lease
+                // holder now and keep an honest, TTL-bounded completion record.
                 self.resident_registry.release_holders_stale_ok(&pinned);
-                self.chain_tokens.insert(token.id, pinned);
-                // Keep the completed-token table bounded across the process
-                // lifetime; the oldest records are no longer pollable.
+                self.chain_tokens.insert(
+                    token.id,
+                    CompletedChain {
+                        completed_at: Instant::now(),
+                        pins: pinned,
+                    },
+                );
+                self.pending_chain_ids.retain(|id| *id != token.id);
                 self.prune_chain_tokens();
                 let token = Some(token);
                 Ok(ChainDispatchReceipt {
@@ -2360,11 +2803,38 @@ impl ComputeBackend for CudaComputeBackend {
         if token.owner != self.resource_owner() || token.generation != self.generation {
             return SubmissionState::Failed("submission token belongs to another device context".into());
         }
+        if self.cancelled_tokens.contains_key(&token.id) {
+            return SubmissionState::Cancelled;
+        }
         if self.chain_tokens.contains_key(&token.id) {
             SubmissionState::Completed
+        } else if self.pending_chain_ids.contains(&token.id) {
+            // The chain is queued on the mirror stream but has not reached the
+            // single fence yet. Never claim it completed or cancel it silently.
+            SubmissionState::Pending
         } else {
             SubmissionState::Failed(format!("unknown submission token {}", token.id))
         }
+    }
+
+    fn cancel_submission(&mut self, token: SubmissionToken) -> bool {
+        if token.owner != self.resource_owner() || token.generation != self.generation {
+            return false;
+        }
+        if self.chain_tokens.contains_key(&token.id) || self.cancelled_tokens.contains_key(&token.id) {
+            return false;
+        }
+        if !self.pending_chain_ids.contains(&token.id) {
+            return false;
+        }
+        // The kernel work is already queued on one non-blocking stream. Record
+        // the cancellation instead of issuing a whole-device sync: the next
+        // dispatch's stream fence drains the work, and the token reports the
+        // truthful terminal state from that point on.
+        self.pending_chain_ids.retain(|id| *id != token.id);
+        self.cancelled_tokens.insert(token.id, Instant::now());
+        PINNED_RING_STATS.with(|stats| stats.borrow_mut().cancellations += 1);
+        self.cancelled_tokens.contains_key(&token.id)
     }
 }
 
@@ -2804,6 +3274,183 @@ mod tests {
         assert_eq!(stats.device_groups_allocated, 0);
         assert_eq!(stats.async_dispatches, 0);
         assert_eq!(backend.pool_stats().pooled_buffers, 0);
+        // A fresh backend must not claim cross-request residency it has not
+        // established: device handles and CPU staging are different things.
+        assert_eq!(stats.resident_content_entries, 0);
+        assert_eq!(stats.resident_content_bytes, 0);
+        assert_eq!(stats.chain_shapes, 0);
+        assert_eq!(stats.stream_fences, 0);
+        // `cancellations` / `pinned_ring_*` fold in the thread-local census,
+        // which other tests on the same libtest thread also bump, so a fresh
+        // backend is checked for its *own* tables being empty instead.
+        assert!(backend.cancelled_tokens.is_empty());
+        assert!(backend.pending_chain_ids.is_empty());
+        assert_eq!(backend.chain_tokens.len(), 0);
+    }
+
+    #[test]
+    fn content_digest_is_stable_and_length_sensitive() {
+        let data = [1u8, 2, 3, 4, 5];
+        let same = [1u8, 2, 3, 4, 5];
+        let changed = [1u8, 2, 3, 4, 6];
+        assert_eq!(content_digest(&data), content_digest(&same));
+        assert_ne!(content_digest(&data), content_digest(&changed));
+        assert_ne!(content_digest(&data), content_digest(&data[..3]));
+    }
+
+    #[test]
+    fn cross_request_device_identity_distinguishes_host_staging() {
+        let handle = DeviceBufferHandle {
+            id: BufferId(7),
+            owner: DeviceResourceOwner::new(Backend::Cuda, 0),
+            byte_len: 32,
+            usage: BufferUsage::StorageRead,
+            generation: DeviceGeneration::INITIAL,
+        };
+        // The CPU-side handle carries byte length and generation; it says
+        // nothing about where the bytes live. A B02 device identity must carry
+        // the same generation but a distinct pointer namespace.
+        assert_eq!(handle.generation, DeviceGeneration::INITIAL);
+        assert_eq!(handle.byte_len, 32);
+        assert_ne!(handle.id, BufferId(8));
+
+        // Content keys are what the device layer dedups on: same kind, length
+        // and bytes is one entry, and any of the three changing is a new one.
+        let key_a = ResidentContentKey::new(ResidentKind::Mask, handle.generation, 32, 0xabc);
+        let key_b = ResidentContentKey::new(ResidentKind::Mask, handle.generation, 32, 0xabc);
+        let key_kind = ResidentContentKey::new(ResidentKind::Lut, handle.generation, 32, 0xabc);
+        let key_gen = ResidentContentKey::new(ResidentKind::Mask, DeviceGeneration(2), 32, 0xabc);
+        assert_eq!(key_a, key_b);
+        assert_ne!(key_a, key_kind);
+        assert_ne!(key_a, key_gen);
+    }
+
+    #[test]
+    fn chain_shape_key_changes_with_geometry_and_topology() {
+        let mut backend = CudaComputeBackend::new();
+        let a = backend.allocate_buffer(64, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(64, BufferUsage::StorageReadWrite).unwrap();
+        let handle_a = backend.buffer_handle(a).unwrap();
+        let handle_b = backend.buffer_handle(b).unwrap();
+        let step = ChainDispatchStep::new(handle_a, handle_b, 4, 4, chain_fusion());
+        let config = FusionLaunchConfig::default();
+        let baseline = backend.chain_shape_key(&[step.clone()], config);
+        let mut taller = step.clone();
+        taller.height = 8;
+        assert_ne!(baseline, backend.chain_shape_key(&[taller], config));
+        let mut deeper = step.clone();
+        deeper.fusion = portrait_chain();
+        assert_ne!(baseline, backend.chain_shape_key(&[deeper], config));
+        assert_eq!(baseline, backend.chain_shape_key(&[step], config));
+    }
+
+    #[test]
+    fn content_registry_reports_staging_bytes_and_evicts_lru() {
+        // Pure bookkeeping: no driver, no device. The registry is the
+        // cross-request layer, so its accounting must be testable without a
+        // GPU; only `device_for` needs one.
+        let mut registry = ResidentContentRegistry::new();
+        assert_eq!(registry.device_bytes(), 0);
+        assert_eq!(registry.uploaded_bytes(), 0);
+        assert_eq!((registry.hits, registry.misses, registry.evictions), (0, 0, 0));
+        registry.on_device_lost(DeviceGeneration(7));
+        assert_eq!(registry.generation, DeviceGeneration(7));
+        assert!(registry.entries.is_empty());
+
+        // LRU order is by `last_used`, and the oldest entry loses. This is the
+        // same helper `device_for` calls, so a policy regression shows up here
+        // rather than only under GPU load.
+        let keys = [11u64, 22, 33];
+        let stamps = [5u64, 9, 7];
+        let victim = lru_victim(keys.iter().zip(stamps.iter().copied()));
+        assert_eq!(victim, Some(11));
+        assert_eq!(lru_victim(std::iter::empty::<(&u64, u64)>()), None);
+        // Device bytes are derived from the key, not from a separate counter:
+        // dropping an entry is all it takes to make the accounting shrink.
+        // (Constructing a real entry needs a driver, so the sum is checked
+        // through `device_bytes` over an empty table after device loss.)
+        assert_eq!(registry.device_bytes(), 0);
+        assert_eq!(
+            registry.uploaded_bytes(),
+            0,
+            "device loss zeroes H2D accounting so a rebuilt context does not inherit it"
+        );
+    }
+
+    #[test]
+    fn cancel_states_are_terminal_and_do_not_block() {
+        let mut backend = CudaComputeBackend::new();
+        let owner = DeviceResourceOwner::new(Backend::Cuda, 0);
+        let token = SubmissionToken::at_generation(42, owner, 0, backend.generation());
+        // An unknown token is refused, never silently marked cancelled.
+        assert!(!backend.cancel_submission(token));
+        backend.pending_chain_ids.push(token.id);
+        assert!(backend.cancel_submission(token));
+        assert_eq!(backend.poll_submission(token), SubmissionState::Cancelled);
+        assert!(!backend.cancel_submission(token));
+        assert_eq!(backend.cancel_pending_submissions(), 0);
+    }
+
+    #[test]
+    fn pending_chain_reports_pending_then_completed() {
+        // The in-flight window must be honest: a token that the backend is
+        // still working on is `Pending`, never `Completed` and never `Failed`.
+        let mut backend = CudaComputeBackend::new();
+        let owner = DeviceResourceOwner::new(Backend::Cuda, 0);
+        let token = SubmissionToken::at_generation(7, owner, 0, backend.generation());
+        backend.pending_chain_ids.push(token.id);
+        assert_eq!(backend.poll_submission(token), SubmissionState::Pending);
+
+        // Fencing it is what `dispatch_chain_buffer_impl` does: drop it from
+        // the in-flight list and record completion under the same id.
+        backend.pending_chain_ids.retain(|id| *id != token.id);
+        backend.chain_tokens.insert(
+            token.id,
+            CompletedChain {
+                completed_at: Instant::now(),
+                pins: Vec::new(),
+            },
+        );
+        assert_eq!(backend.poll_submission(token), SubmissionState::Completed);
+        assert!(backend.pending_chain_ids.is_empty());
+    }
+
+    #[test]
+    fn cancelled_tokens_expire_with_the_completion_ttl() {
+        // A cancellation record must not accumulate forever just because the
+        // token it names was cancelled once.
+        let mut backend = CudaComputeBackend::new();
+        backend.cancelled_tokens.insert(
+            5,
+            Instant::now() - COMPLETED_TOKEN_TTL - Duration::from_secs(1),
+        );
+        backend
+            .cancelled_tokens
+            .insert(6, Instant::now());
+        backend.prune_chain_tokens();
+        assert!(!backend.cancelled_tokens.contains_key(&5), "stale record expires");
+        assert!(backend.cancelled_tokens.contains_key(&6), "fresh record survives");
+    }
+
+    #[test]
+    fn poll_rejects_tokens_from_another_generation() {
+        let backend = CudaComputeBackend::new();
+        let owner = DeviceResourceOwner::new(Backend::Cuda, 0);
+        let foreign = SubmissionToken::at_generation(1, owner, 0, DeviceGeneration(99));
+        assert!(matches!(
+            backend.poll_submission(foreign),
+            SubmissionState::Failed(_)
+        ));
+        let other_owner = SubmissionToken::at_generation(
+            1,
+            DeviceResourceOwner::new(Backend::Cpu, 0),
+            0,
+            backend.generation(),
+        );
+        assert!(matches!(
+            backend.poll_submission(other_owner),
+            SubmissionState::Failed(_)
+        ));
     }
 
     fn chain_fusion() -> PixelStageFusion {
@@ -2832,8 +3479,18 @@ mod tests {
         // process-lifetime router must not accumulate one record per chain.
         let mut backend = CudaComputeBackend::new();
         let total = MAX_COMPLETED_CHAIN_TOKENS as u64 + 16;
+        // Distinct, strictly increasing completion times so "oldest" is
+        // unambiguous; `Instant::now()` twice in a tight loop can tie, and a
+        // tie would make the eviction order depend on HashMap iteration.
+        let base = Instant::now() - Duration::from_secs(5);
         for id in 0..total {
-            backend.chain_tokens.insert(id, Vec::new());
+            backend.chain_tokens.insert(
+                id,
+                CompletedChain {
+                    completed_at: base + Duration::from_millis(id),
+                    pins: Vec::new(),
+                },
+            );
             backend.prune_chain_tokens();
         }
         assert_eq!(backend.chain_tokens.len(), MAX_COMPLETED_CHAIN_TOKENS);
@@ -2843,8 +3500,20 @@ mod tests {
         );
         assert!(
             !backend.chain_tokens.contains_key(&0),
-            "the oldest records are evicted instead of growing without bound"
+            "when the hard cap is crossed the oldest record is evicted"
         );
+        // TTL expiry, not id order, decides an un-capped table: an old token
+        // stays Completed until its deadline elapses.
+        let mut ttl_backend = CudaComputeBackend::new();
+        ttl_backend.chain_tokens.insert(
+            9_999,
+            CompletedChain {
+                completed_at: Instant::now() - COMPLETED_TOKEN_TTL - Duration::from_secs(1),
+                pins: Vec::new(),
+            },
+        );
+        ttl_backend.prune_chain_tokens();
+        assert!(ttl_backend.chain_tokens.is_empty());
     }
 
     #[test]

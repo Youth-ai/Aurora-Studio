@@ -5,7 +5,10 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::autotune::{AdapterProbeRecord, BackendTiming, CandidateSpec, ExecutionMode, VerificationStatus};
+use crate::autotune::{
+    first_batch_strict_candidates, AdapterProbeRecord, BackendTiming, CandidateSpec, ExecutionMode,
+    StrictCandidateRegistry, StrictCandidateSpec, VerificationStatus,
+};
 use crate::compute_backend::{
     BufferId, ChainDispatchReceipt, ChainDispatchStep, ComputeBackend, ComputeError,
     ComputeMemoryBudget, CpuComputeBackend, DeviceBufferHandle, DeviceGeneration,
@@ -15,8 +18,14 @@ use crate::compute_backend::{
 use crate::cuda_backend::{self, CudaComputeBackend, FusionLaunchConfig};
 use crate::device::{Backend, DeviceProbe, AUTO_GPU_PRIORITY};
 use crate::hip_backend::{HipComputeBackend, HIP_CANDIDATES};
+use crate::kernels::facial_smooth::{self as facial_smooth_kernel, Uniforms as FacialSmoothUniforms};
+use crate::kernels::spotless::{self as spotless_kernel, SpotlessBlurParams, SpotlessParams};
 use crate::metal_backend::{MetalComputeBackend, APPLE_CANDIDATES};
-use crate::simd_ops::{execute_fused_simd, SimdCapabilities};
+use crate::native_infer::backend::{
+    BackendKind, BackendRequest, NamedInputs, NamedOutputs, ShapeOverrides,
+};
+use crate::native_infer_graph::TensorShape;
+use crate::simd_ops::{self, execute_fused_simd, SimdCapabilities};
 use crate::sycl_openvino_backend::{probe_level_zero, SyclComputeBackend, INTEL_CANDIDATES};
 #[cfg(feature = "wgpu-backend")]
 use crate::wgpu_compute::{self as wgpu_backend, WgpuBackendSelector, WgpuComputeBackend};
@@ -400,6 +409,42 @@ pub fn probe_all_backends() -> Vec<AdapterProbeRecord> {
         .collect()
 }
 
+/// Classify an adapter probe as hardware, software or CPU.
+///
+/// A software rasterizer (WARP, SwiftShader, llvmpipe, Microsoft Basic Render
+/// Driver, or a `cpu/software` device type) is never reported as hardware
+/// acceleration, even though it may answer a Vulkan/DX12/Metal backend family.
+/// A record whose driver is not ready is `Unknown`, never hardware.
+pub fn classify_adapter(record: &AdapterProbeRecord) -> StrictAcceleration {
+    if record.backend == Backend::Cpu {
+        return StrictAcceleration::Cpu;
+    }
+    if !record.driver_ready {
+        return StrictAcceleration::Unknown;
+    }
+    let haystack = format!(
+        "{} {} {}",
+        record.device_name, record.api_version, record.notes
+    )
+    .to_ascii_lowercase();
+    const SOFTWARE_MARKERS: &[&str] = &[
+        "llvmpipe",
+        "swiftshader",
+        "warp",
+        "software",
+        "basic render driver",
+        "cpu/software",
+    ];
+    if SOFTWARE_MARKERS
+        .iter()
+        .any(|marker| haystack.contains(marker))
+    {
+        StrictAcceleration::Software
+    } else {
+        StrictAcceleration::Hardware
+    }
+}
+
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
@@ -490,6 +535,1032 @@ pub fn all_autotune_candidates() -> Vec<CandidateSpec> {
 
     // Android QNN/Vulkan and HarmonyOS candidates are deferred (not ported).
     specs
+}
+
+// ---------------------------------------------------------------------------
+// Strict candidate execution lifecycle (E03)
+// ---------------------------------------------------------------------------
+//
+// Every strict entry point is explicit and fail-closed. Nothing here silently
+// substitutes a CPU path when an accelerator is unavailable, and a software
+// GPU adapter can never be presented as hardware acceleration. The host owns
+// all real device handles and resources; these types only describe, validate
+// and record the lifecycle.
+
+/// Stable acceleration claim used by the strict lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StrictAcceleration {
+    /// Physical GPU/NPU observed by an adapter probe.
+    Hardware,
+    /// CPU-backed Vulkan/DX12/Metal adapter (WARP, SwiftShader, llvmpipe, ...).
+    Software,
+    /// Native CPU reference path.
+    Cpu,
+    /// No adapter observation was supplied.
+    Unknown,
+}
+
+impl StrictAcceleration {
+    /// Whether this claim may be reported as hardware acceleration.
+    pub const fn is_hardware(self) -> bool {
+        matches!(self, Self::Hardware)
+    }
+
+    /// Whether this is a CPU execution path, including a software adapter.
+    pub const fn is_software_path(self) -> bool {
+        matches!(self, Self::Software | Self::Cpu)
+    }
+
+    /// Stable contract identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Software => "software",
+            Self::Cpu => "cpu",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why a strict lifecycle call was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StrictLifecycleError {
+    /// The candidate id is not in the strict registry.
+    UnknownCandidate(String),
+    /// The descriptor itself is invalid.
+    InvalidCandidate(String),
+    /// A tuning value is outside the declared legal range.
+    InvalidParameters(String),
+    /// The declared demand exceeds the budget or device limits.
+    ResourceEstimate(String),
+    /// Resource acquisition failed; nothing was submitted.
+    ResourceAcquisition(String),
+    /// Strict execution cannot continue with this adapter observation.
+    InadmissibleAdapter(String),
+    /// A software adapter was presented as hardware acceleration.
+    SoftwareAdapterAsHardware(String),
+    /// The lifecycle phase does not permit this call.
+    InvalidPhase { from: &'static str, to: &'static str },
+    /// Execution failed on the actual device.
+    Execution(String),
+    /// Output correctness evidence did not clear the gate.
+    OutputRejected(String),
+    /// Receipt disagrees with the request or observed execution.
+    ReceiptMismatch(String),
+    /// Cancellation was requested or the job is no longer current.
+    Cancelled,
+}
+
+impl std::fmt::Display for StrictLifecycleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownCandidate(id) => write!(f, "unknown strict candidate: {id}"),
+            Self::InvalidCandidate(reason) => write!(f, "invalid strict candidate: {reason}"),
+            Self::InvalidParameters(reason) => write!(f, "invalid parameters: {reason}"),
+            Self::ResourceEstimate(reason) => write!(f, "resource estimate refused: {reason}"),
+            Self::ResourceAcquisition(reason) => write!(f, "resource acquisition failed: {reason}"),
+            Self::InadmissibleAdapter(reason) => write!(f, "inadmissible adapter: {reason}"),
+            Self::SoftwareAdapterAsHardware(reason) => {
+                write!(f, "software adapter presented as hardware: {reason}")
+            }
+            Self::InvalidPhase { from, to } => {
+                write!(f, "illegal lifecycle transition {from} -> {to}")
+            }
+            Self::Execution(reason) => write!(f, "execution failed: {reason}"),
+            Self::OutputRejected(reason) => write!(f, "output rejected: {reason}"),
+            Self::ReceiptMismatch(reason) => write!(f, "receipt mismatch: {reason}"),
+            Self::Cancelled => f.write_str("cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for StrictLifecycleError {}
+
+/// Lifecycle phase of one strict job. Transitions only move forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrictPhase {
+    Enumerated,
+    ParametersValidated,
+    ResourcesEstimated,
+    ResourcesAcquired,
+    Executing,
+    AwaitingOutput,
+    OutputValidated,
+    ReceiptCollected,
+    ResourcesReleased,
+    Cancelled,
+    Refused,
+}
+
+impl StrictPhase {
+    /// Stable identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enumerated => "enumerated",
+            Self::ParametersValidated => "parameters_validated",
+            Self::ResourcesEstimated => "resources_estimated",
+            Self::ResourcesAcquired => "resources_acquired",
+            Self::Executing => "executing",
+            Self::AwaitingOutput => "awaiting_output",
+            Self::OutputValidated => "output_validated",
+            Self::ReceiptCollected => "receipt_collected",
+            Self::ResourcesReleased => "resources_released",
+            Self::Cancelled => "cancelled",
+            Self::Refused => "refused",
+        }
+    }
+
+    /// Whether this phase is terminal.
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::ResourcesReleased | Self::Cancelled | Self::Refused)
+    }
+
+    fn permits(self, next: Self) -> bool {
+        use StrictPhase as P;
+        match self {
+            P::Enumerated => matches!(next, P::ParametersValidated | P::Cancelled | P::Refused),
+            P::ParametersValidated => matches!(next, P::ResourcesEstimated | P::Cancelled | P::Refused),
+            P::ResourcesEstimated => matches!(next, P::ResourcesAcquired | P::Cancelled | P::Refused),
+            P::ResourcesAcquired => matches!(next, P::Executing | P::Cancelled | P::Refused),
+            P::Executing => matches!(next, P::AwaitingOutput | P::Cancelled | P::Refused),
+            P::AwaitingOutput => matches!(next, P::OutputValidated | P::Cancelled | P::Refused),
+            P::OutputValidated => matches!(next, P::ReceiptCollected | P::Cancelled | P::Refused),
+            P::ReceiptCollected => matches!(next, P::ResourcesReleased | P::Cancelled),
+            P::ResourcesReleased | P::Cancelled | P::Refused => false,
+        }
+    }
+}
+
+/// Checked resource estimate for one strict launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrictResourceEstimate {
+    /// Host RAM bytes to charge.
+    pub host_bytes: u64,
+    /// Device-local bytes to charge.
+    pub device_bytes: u64,
+    /// CPU workers to occupy.
+    pub cpu_workers: u32,
+    /// GPU dispatches to occupy.
+    pub gpu_in_flight: u32,
+}
+
+impl StrictResourceEstimate {
+    /// Validate that the demand is bounded and non-empty.
+    pub fn validate(&self) -> Result<(), StrictLifecycleError> {
+        if self.host_bytes == 0 && self.device_bytes == 0 {
+            return Err(StrictLifecycleError::ResourceEstimate(
+                "a launch must charge at least one memory pool".to_owned(),
+            ));
+        }
+        if self.cpu_workers == 0 && self.gpu_in_flight == 0 {
+            return Err(StrictLifecycleError::ResourceEstimate(
+                "a launch must use at least one worker slot".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the demand fits inside the candidate's limits and the live
+    /// router memory budget.
+    pub fn fits(&self, candidate: &StrictCandidateSpec, budget: &ComputeMemoryBudget) -> bool {
+        self.device_bytes <= candidate.resources.max_vram_bytes
+            && self.host_bytes <= candidate.resources.max_staging_bytes
+            && self.cpu_workers <= candidate.resources.max_threads_per_group
+            && self.gpu_in_flight <= candidate.resources.max_concurrent_dispatches
+            && self.device_bytes <= budget.max_vram_bytes
+            && self.host_bytes <= budget.max_host_staging_bytes
+    }
+}
+
+/// A non-transferable local resource charge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StrictResourceGrant {
+    /// Opaque host-minted token.
+    pub token: String,
+    /// Candidate the grant is bound to.
+    pub candidate_id: String,
+    /// Exact estimate this grant funds.
+    pub estimate: StrictResourceEstimate,
+}
+
+/// Evidence observed by the host at the presentable output boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrictOutputObservation {
+    /// Acceleration claim from an independent adapter probe.
+    pub acceleration: StrictAcceleration,
+    /// Whether execution actually completed.
+    pub completed: bool,
+    /// Maximum absolute error against the candidate's reference.
+    pub max_abs_error: Option<f32>,
+    /// PSNR against the reference, when measured.
+    pub psnr_db: Option<f32>,
+    /// Reference identity, required by parity-gated candidates.
+    pub reference: Option<String>,
+    /// Samples compared.
+    pub compared_samples: Option<u64>,
+    /// Whole-output elapsed microseconds from submit to presentable output.
+    pub output_ready_us: u64,
+}
+
+/// Receipt collected after a strict run. Never claims a fallback as success.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrictLifecycleReceipt {
+    /// Candidate that actually ran.
+    pub candidate_id: String,
+    /// Backend family on the wire.
+    pub backend: Backend,
+    /// Independently observed acceleration.
+    pub acceleration: StrictAcceleration,
+    /// Execution status.
+    pub completed: bool,
+    /// Whole-output elapsed microseconds.
+    pub output_ready_us: u64,
+    /// Host/device bytes transferred.
+    pub host_to_device_bytes: u64,
+    pub device_to_host_bytes: u64,
+    /// Correctness evidence from the output gate.
+    pub max_abs_error: Option<f32>,
+    pub psnr_db: Option<f32>,
+    pub reference: Option<String>,
+    /// No fallback is ever recorded here: a strict run cannot fall back.
+    pub fallback_reason: Option<String>,
+}
+
+impl StrictLifecycleReceipt {
+    /// A receipt for a refused strict run: zero cost, no output, explicit reason.
+    pub fn refused(candidate_id: impl Into<String>, backend: Backend, reason: String) -> Self {
+        Self {
+            candidate_id: candidate_id.into(),
+            backend,
+            acceleration: StrictAcceleration::Unknown,
+            completed: false,
+            output_ready_us: 0,
+            host_to_device_bytes: 0,
+            device_to_host_bytes: 0,
+            max_abs_error: None,
+            psnr_db: None,
+            reference: None,
+            fallback_reason: Some(reason),
+        }
+    }
+}
+
+/// One strict job's full lifecycle state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrictJob {
+    /// Unique local job id.
+    pub id: u64,
+    /// Candidate selected before execution. No substitution is allowed.
+    pub candidate_id: String,
+    /// Current phase.
+    pub phase: StrictPhase,
+    /// Phases already completed, in order.
+    pub history: Vec<StrictPhase>,
+    /// Validated tuning values.
+    pub parameters: Vec<(String, u32)>,
+    /// Checked resource estimate, when computed.
+    pub estimate: Option<StrictResourceEstimate>,
+    /// Live resource grant, when acquired.
+    pub grant: Option<StrictResourceGrant>,
+    /// Collected receipt, when available.
+    pub receipt: Option<StrictLifecycleReceipt>,
+    /// Acceleration derived from the adapter probe that actually executed the
+    /// job, then cross-checked against the output observation. This is the
+    /// authoritative value `collect_receipt` compares the receipt against; a
+    /// caller cannot substitute a different claim at the receipt stage.
+    pub observed_acceleration: Option<StrictAcceleration>,
+    /// Output produced by strict execution, until `await_output` collects it.
+    pub output: Option<StrictExecutionOutput>,
+    /// Why this job was refused, when it was.
+    pub refusal: Option<String>,
+}
+
+impl StrictJob {
+    fn advance(&mut self, next: StrictPhase) -> Result<(), StrictLifecycleError> {
+        if !self.phase.permits(next) {
+            return Err(StrictLifecycleError::InvalidPhase {
+                from: self.phase.as_str(),
+                to: next.as_str(),
+            });
+        }
+        self.phase = next;
+        self.history.push(next);
+        Ok(())
+    }
+
+    /// Move a live job to the terminal `Refused` phase.
+    ///
+    /// A refusal is not an execution failure, so this returns a structural
+    /// error only when the current phase cannot be refused at all; an applied
+    /// refusal is `Ok` and records the reason in [`Self::refusal`].
+    fn refuse(&mut self, reason: impl Into<String>) -> Result<(), StrictLifecycleError> {
+        if self.phase.is_terminal() || !self.phase.permits(StrictPhase::Refused) {
+            return Err(StrictLifecycleError::InvalidPhase {
+                from: self.phase.as_str(),
+                to: StrictPhase::Refused.as_str(),
+            });
+        }
+        self.advance(StrictPhase::Refused)?;
+        self.refusal = Some(reason.into());
+        Ok(())
+    }
+}
+
+/// Concrete input for one strict candidate execution. Each variant names the
+/// real entry point that the candidate class executes; a mismatch between the
+/// selected candidate and the supplied input kind is refused, never coerced.
+pub enum StrictExecutionInput<'a> {
+    /// Fused RGBA8 point operations (RAW base color grading).
+    FusedPixel {
+        image: &'a Image,
+        fusion: &'a PixelStageFusion,
+    },
+    /// NCHW f32 bilinear resize; `out` receives the resized tensor.
+    BilinearResize {
+        input: &'a [f32],
+        input_shape: TensorShape,
+        output_shape: TensorShape,
+        scale_h: f32,
+        scale_w: f32,
+        align_corners: bool,
+        out: &'a mut [f32],
+    },
+    /// Bilateral detail/denoise over RGBA8.
+    BilateralDetail {
+        source: &'a Image,
+        blur_source: &'a Image,
+        face_mask: &'a Image,
+        skin_mask: Option<&'a Image>,
+        blur: SpotlessBlurParams,
+        params: SpotlessParams,
+    },
+    /// Native inference graph on the candidate's backend.
+    Inference {
+        backend: BackendKind,
+        model: &'a [u8],
+        shapes: &'a ShapeOverrides,
+        inputs: &'a NamedInputs<'a>,
+    },
+    /// Local facial-smooth pixel composite.
+    FacialSmooth {
+        source: &'a Image,
+        base: &'a Image,
+        residual: &'a Image,
+        mask_r: &'a [u8],
+        mask_b: &'a [u8],
+        skin_mask: &'a [u8],
+        uniforms: FacialSmoothUniforms,
+    },
+}
+
+/// Output of one strict execution. The payload is the real result of the
+/// candidate's registered entry, not a placeholder.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StrictExecutionOutput {
+    /// RGBA8 image result.
+    Rgba8(Image),
+    /// NCHW f32 tensor result.
+    Tensor { shape: TensorShape, values: Vec<f32> },
+    /// Named inference outputs.
+    Inference(NamedOutputs),
+}
+
+fn backend_kind_for(backend: Backend) -> Option<BackendKind> {
+    match backend {
+        Backend::Cpu => Some(BackendKind::Cpu),
+        Backend::Cuda => Some(BackendKind::Cuda),
+        Backend::Metal => Some(BackendKind::Metal),
+        Backend::Dx12 => Some(BackendKind::Dx12),
+        Backend::OpenCl => Some(BackendKind::OpenCl),
+        Backend::Vulkan | Backend::Hip | Backend::Sycl | Backend::Npu => None,
+    }
+}
+
+/// Strict lifecycle engine. The registry is fixed at construction; host code
+/// supplies real adapter evidence and real execution through [`FusionRouter`].
+///
+/// This mirrors `aurora_performance_contracts::StrictCandidateLifecycle` stage
+/// for stage, but it is intentionally not a Rust `impl` of that trait:
+/// `aurora-portrait` does not depend on the contracts crate, so the two sides
+/// stay in step through the same stable string vocabulary rather than through
+/// the type system. Each side keeps its own compile-time vocabulary test.
+pub struct StrictCandidateRuntime {
+    registry: StrictCandidateRegistry,
+    jobs: std::collections::BTreeMap<u64, StrictJob>,
+    next_job: u64,
+    next_grant: u64,
+}
+
+impl Default for StrictCandidateRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StrictCandidateRuntime {
+    /// Runtime with the first batch of five real executable candidates.
+    pub fn new() -> Self {
+        Self {
+            registry: first_batch_strict_candidates(),
+            jobs: std::collections::BTreeMap::new(),
+            next_job: 1,
+            next_grant: 1,
+        }
+    }
+
+    /// Runtime with a caller-supplied strict registry.
+    pub fn with_registry(registry: StrictCandidateRegistry) -> Self {
+        Self {
+            registry,
+            jobs: std::collections::BTreeMap::new(),
+            next_job: 1,
+            next_grant: 1,
+        }
+    }
+
+    /// 1. `enumerate_candidates`: list all strict candidates, or one family.
+    /// No ranking, no scoring and no selection happens here.
+    pub fn enumerate_candidates(
+        &self,
+        algorithm_id: Option<&str>,
+    ) -> Vec<&StrictCandidateSpec> {
+        self.registry
+            .all()
+            .iter()
+            .filter(|candidate| {
+                algorithm_id.is_none_or(|algorithm| candidate.spec.algorithm_id == algorithm)
+            })
+            .collect()
+    }
+
+    fn descriptor(&self, candidate_id: &str) -> Result<&StrictCandidateSpec, StrictLifecycleError> {
+        let candidate = self
+            .registry
+            .get(candidate_id)
+            .ok_or_else(|| StrictLifecycleError::UnknownCandidate(candidate_id.to_owned()))?;
+        candidate
+            .validate()
+            .map_err(|reason| StrictLifecycleError::InvalidCandidate(reason.to_owned()))?;
+        Ok(candidate)
+    }
+
+    fn job_mut(&mut self, job_id: u64) -> Result<&mut StrictJob, StrictLifecycleError> {
+        self.jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| StrictLifecycleError::Execution(format!("unknown job {job_id}")))
+    }
+
+    fn begin_job(&mut self, candidate_id: &str) -> Result<u64, StrictLifecycleError> {
+        self.descriptor(candidate_id)?;
+        let id = self.next_job;
+        self.next_job = self.next_job.checked_add(1).ok_or_else(|| {
+            StrictLifecycleError::Execution("strict job id space exhausted".to_owned())
+        })?;
+        self.jobs.insert(
+            id,
+            StrictJob {
+                id,
+                candidate_id: candidate_id.to_owned(),
+                phase: StrictPhase::Enumerated,
+                history: vec![StrictPhase::Enumerated],
+                parameters: Vec::new(),
+                estimate: None,
+                grant: None,
+                receipt: None,
+                observed_acceleration: None,
+                output: None,
+                refusal: None,
+            },
+        );
+        Ok(id)
+    }
+
+    /// 2. `validate_parameters`: check every supplied value against the
+    /// candidate's declared legal range. Unknown names are refused.
+    pub fn validate_parameters(
+        &mut self,
+        job_id: u64,
+        values: &[(&str, u32)],
+    ) -> Result<(), StrictLifecycleError> {
+        let candidate_id = self.job_mut(job_id)?.candidate_id.clone();
+        let candidate = self.descriptor(&candidate_id)?.clone();
+        let job = self.job_mut(job_id)?;
+        for (name, value) in values {
+            let bound = candidate.spec.params.iter().find(|bound| bound.name() == *name).ok_or_else(
+                || StrictLifecycleError::InvalidParameters(format!("undeclared parameter {name}")),
+            )?;
+            bound.check_u32(*value).map_err(|reason| {
+                StrictLifecycleError::InvalidParameters(reason.to_string())
+            })?;
+        }
+        job.parameters = values
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), *value))
+            .collect();
+        job.advance(StrictPhase::ParametersValidated)
+    }
+
+    /// 3. `estimate_resources`: compute and check this launch's resource
+    /// demand. No allocation happens here.
+    pub fn estimate_resources(
+        &mut self,
+        job_id: u64,
+        estimate: StrictResourceEstimate,
+        budget: &ComputeMemoryBudget,
+    ) -> Result<(), StrictLifecycleError> {
+        estimate.validate()?;
+        let candidate_id = self.job_mut(job_id)?.candidate_id.clone();
+        let candidate = self.descriptor(&candidate_id)?.clone();
+        if !estimate.fits(&candidate, budget) {
+            return Err(StrictLifecycleError::ResourceEstimate(
+                "declared demand exceeds candidate or router budget".to_owned(),
+            ));
+        }
+        let job = self.job_mut(job_id)?;
+        job.estimate = Some(estimate);
+        job.advance(StrictPhase::ResourcesEstimated)
+    }
+
+    /// 4. `acquire_resources`: reserve the checked demand. The host must keep
+    /// the reservation live until [`Self::release_resources`].
+    pub fn acquire_resources(&mut self, job_id: u64) -> Result<StrictResourceGrant, StrictLifecycleError> {
+        let (estimate, candidate_id) = {
+            let job = self.jobs.get(&job_id).ok_or_else(|| {
+                StrictLifecycleError::Execution(format!("unknown job {job_id}"))
+            })?;
+            let estimate = job.estimate.ok_or_else(|| {
+                StrictLifecycleError::ResourceAcquisition(
+                    "estimate_resources was not called".to_owned(),
+                )
+            })?;
+            (estimate, job.candidate_id.clone())
+        };
+        let token = self.next_grant;
+        self.next_grant = self.next_grant.checked_add(1).ok_or_else(|| {
+            StrictLifecycleError::ResourceAcquisition("grant id space exhausted".to_owned())
+        })?;
+        let grant = StrictResourceGrant {
+            token: format!("strict-grant-{token}"),
+            candidate_id,
+            estimate,
+        };
+        let job = self.job_mut(job_id)?;
+        job.grant = Some(grant.clone());
+        job.advance(StrictPhase::ResourcesAcquired)?;
+        Ok(grant)
+    }
+
+    /// 5. `execute_strict`: submit exactly the selected candidate. The adapter
+    /// observation is derived from the host's real probe record via
+    /// [`classify_adapter`], never from a caller-supplied acceleration claim: a
+    /// caller that asserts `Hardware` for a software adapter is rejected, and
+    /// no CPU substitution is attempted.
+    pub fn execute_strict(
+        &mut self,
+        job_id: u64,
+        adapter: Option<&AdapterProbeRecord>,
+        router: &mut FusionRouter,
+        input: StrictExecutionInput<'_>,
+    ) -> Result<(), StrictLifecycleError> {
+        let candidate_id = self.job_mut(job_id)?.candidate_id.clone();
+        let candidate = self.descriptor(&candidate_id)?.clone();
+        let backend = candidate.spec.backend;
+        let requires_hardware = candidate.requires_hardware;
+        if !candidate.is_executable() {
+            return Err(StrictLifecycleError::OutputRejected(format!(
+                "candidate {} has no executable implementation",
+                candidate.spec.id
+            )));
+        }
+        // Acceleration is authoritative only when derived from a probe record.
+        // The probe must also name the exact backend the candidate is bound to,
+        // so a GPU adapter can never service a CPU candidate (or vice versa).
+        let record = adapter.ok_or_else(|| {
+            StrictLifecycleError::InadmissibleAdapter(
+                "no adapter probe record was supplied".to_owned(),
+            )
+        })?;
+        if record.backend != backend {
+            return Err(StrictLifecycleError::InadmissibleAdapter(format!(
+                "adapter probe names {:?} but the candidate runs on {:?}",
+                record.backend, backend
+            )));
+        }
+        // A probe whose driver is not ready did not observe a usable backend.
+        // `classify_adapter` treats CPU as always present, so check readiness
+        // explicitly before trusting its answer for any family.
+        if !record.driver_ready {
+            return Err(StrictLifecycleError::InadmissibleAdapter(
+                "adapter probe is not ready; the backend was not observed".to_owned(),
+            ));
+        }
+        let acceleration = classify_adapter(record);
+        if acceleration == StrictAcceleration::Unknown {
+            return Err(StrictLifecycleError::InadmissibleAdapter(
+                "adapter probe is not ready; no acceleration can be observed".to_owned(),
+            ));
+        }
+        if requires_hardware {
+            match acceleration {
+                StrictAcceleration::Software => {
+                    return Err(StrictLifecycleError::SoftwareAdapterAsHardware(candidate_id));
+                }
+                StrictAcceleration::Cpu => {
+                    return Err(StrictLifecycleError::InadmissibleAdapter(
+                        "hardware-only candidate cannot run on the CPU reference path".to_owned(),
+                    ));
+                }
+                StrictAcceleration::Unknown => unreachable!("checked above"),
+                StrictAcceleration::Hardware => {}
+            }
+        }
+        // A CPU candidate must run the CPU reference path exactly; a software
+        // GPU adapter is not the CPU reference and must not be recorded as one.
+        match (backend, acceleration) {
+            (Backend::Cpu, StrictAcceleration::Hardware) => {
+                return Err(StrictLifecycleError::InadmissibleAdapter(
+                    "CPU candidate cannot claim hardware acceleration".to_owned(),
+                ));
+            }
+            (Backend::Cpu, StrictAcceleration::Software) => {
+                return Err(StrictLifecycleError::InadmissibleAdapter(
+                    "CPU candidate must run on the CPU reference path, not a software GPU adapter"
+                        .to_owned(),
+                ));
+            }
+            (strict_backend, accel)
+                if strict_backend != Backend::Cpu && !accel.is_hardware() =>
+            {
+                return Err(StrictLifecycleError::InadmissibleAdapter(format!(
+                    "{strict_backend:?} candidate requires a physical accelerator"
+                )));
+            }
+            _ => {}
+        }
+
+        // Dispatch to the candidate's real entry point. The input kind must
+        // match the registered algorithm; a mismatch is refused.
+        let executed = match (candidate.spec.algorithm_id, input) {
+            ("raw_base_color", StrictExecutionInput::FusedPixel { image, fusion }) => {
+                let outcome = router
+                    .dispatch_pixel_fusion(image, fusion, ExecutionMode::Strict, Some(backend))
+                    .map_err(|error| StrictLifecycleError::Execution(error.to_string()))?;
+                if outcome.fallback_reason.is_some() {
+                    return Err(StrictLifecycleError::Execution(
+                        "strict dispatch reported a fallback".to_owned(),
+                    ));
+                }
+                StrictExecutionOutput::Rgba8(outcome.image)
+            }
+            (
+                "image_resize_bilinear",
+                StrictExecutionInput::BilinearResize {
+                    input,
+                    input_shape,
+                    output_shape,
+                    scale_h,
+                    scale_w,
+                    align_corners,
+                    out,
+                },
+            ) => {
+                simd_ops::resize_bilinear_nchw_simd(
+                    input,
+                    input_shape,
+                    out,
+                    output_shape,
+                    scale_h,
+                    scale_w,
+                    align_corners,
+                )
+                .map_err(|error| StrictLifecycleError::Execution(error.to_string()))?;
+                StrictExecutionOutput::Tensor {
+                    shape: output_shape,
+                    values: out.to_vec(),
+                }
+            }
+            (
+                "denoise_detail_bilateral",
+                StrictExecutionInput::BilateralDetail {
+                    source,
+                    blur_source,
+                    face_mask,
+                    skin_mask,
+                    blur,
+                    params,
+                },
+            ) => {
+                let output = spotless_kernel::apply_bilateral_difference(
+                    source,
+                    blur_source,
+                    face_mask,
+                    skin_mask,
+                    blur,
+                    params,
+                )
+                .map_err(|error| StrictLifecycleError::Execution(format!("{error:?}")))?;
+                StrictExecutionOutput::Rgba8(output)
+            }
+            (
+                "portrait_base_inference",
+                StrictExecutionInput::Inference {
+                    backend: requested,
+                    model,
+                    shapes,
+                    inputs,
+                },
+            ) => {
+                let expected = backend_kind_for(backend).ok_or_else(|| {
+                    StrictLifecycleError::InadmissibleAdapter(
+                        "candidate backend has no native inference kind".to_owned(),
+                    )
+                })?;
+                if requested != expected {
+                    return Err(StrictLifecycleError::Execution(
+                        "inference input requests another backend".to_owned(),
+                    ));
+                }
+                let (_session, outputs) = crate::native_infer::dispatch::open_and_run(
+                    BackendRequest::Only(requested),
+                    model,
+                    shapes,
+                    inputs,
+                    |outputs| Ok::<_, String>(outputs),
+                )
+                .map_err(|error| StrictLifecycleError::Execution(error.to_string()))?;
+                StrictExecutionOutput::Inference(outputs)
+            }
+            (
+                "portrait_local_pixel_facial_smooth",
+                StrictExecutionInput::FacialSmooth {
+                    source,
+                    base,
+                    residual,
+                    mask_r,
+                    mask_b,
+                    skin_mask,
+                    uniforms,
+                },
+            ) => {
+                let output = facial_smooth_kernel::apply(
+                    source, base, residual, mask_r, mask_b, skin_mask, uniforms,
+                )
+                .map_err(|error| StrictLifecycleError::Execution(format!("{error:?}")))?;
+                StrictExecutionOutput::Rgba8(output)
+            }
+            (_, _) => {
+                return Err(StrictLifecycleError::Execution(
+                    "execution input kind does not match the registered candidate".to_owned(),
+                ));
+            }
+        };
+        let job = self.job_mut(job_id)?;
+        job.observed_acceleration = Some(acceleration);
+        job.output = Some(executed);
+        job.advance(StrictPhase::Executing)?;
+        Ok(())
+    }
+
+    /// 6. `await_output`: the host observes the presentable output boundary and
+    /// collects the result. No ready timestamp is fabricated from a launch or
+    /// kernel time; a missing presentable boundary is an error.
+    pub fn await_output(
+        &mut self,
+        job_id: u64,
+        observation: StrictOutputObservation,
+    ) -> Result<StrictExecutionOutput, StrictLifecycleError> {
+        if !observation.completed || observation.output_ready_us == 0 {
+            return Err(StrictLifecycleError::Execution(
+                "no presentable output was observed".to_owned(),
+            ));
+        }
+        let job = self.job_mut(job_id)?;
+        job.advance(StrictPhase::AwaitingOutput)?;
+        job.output.take().ok_or_else(|| {
+            StrictLifecycleError::Execution("strict run produced no output".to_owned())
+        })
+    }
+
+    /// 7. `validate_output`: apply the candidate's correctness gate to the
+    /// observed output. A missing reference or out-of-bound error is refused.
+    pub fn validate_output(
+        &mut self,
+        job_id: u64,
+        observation: &StrictOutputObservation,
+    ) -> Result<(), StrictLifecycleError> {
+        let (candidate_id, executed_acceleration) = {
+            let job = self.jobs.get(&job_id).ok_or_else(|| {
+                StrictLifecycleError::Execution(format!("unknown job {job_id}"))
+            })?;
+            (job.candidate_id.clone(), job.observed_acceleration)
+        };
+        let candidate = self.descriptor(&candidate_id)?.clone();
+        if !candidate.is_executable() {
+            return Err(StrictLifecycleError::OutputRejected(
+                "candidate has no executable implementation".to_owned(),
+            ));
+        }
+        // The observation must describe the adapter that actually executed the
+        // job. Validating with a different acceleration than the one derived at
+        // execution time would let a software run be re-labelled after the fact.
+        let Some(executed_acceleration) = executed_acceleration else {
+            return Err(StrictLifecycleError::InadmissibleAdapter(
+                "no adapter observation was recorded during execution".to_owned(),
+            ));
+        };
+        if observation.acceleration != executed_acceleration {
+            return Err(StrictLifecycleError::InadmissibleAdapter(
+                "output observation disagrees with the adapter that executed the candidate"
+                    .to_owned(),
+            ));
+        }
+        if observation.acceleration == StrictAcceleration::Unknown {
+            return Err(StrictLifecycleError::InadmissibleAdapter(
+                "no adapter observation at output boundary".to_owned(),
+            ));
+        }
+        if candidate.requires_hardware && !observation.acceleration.is_hardware() {
+            return Err(StrictLifecycleError::SoftwareAdapterAsHardware(
+                candidate_id.clone(),
+            ));
+        }
+        if candidate.spec.backend == Backend::Cpu
+            && observation.acceleration != StrictAcceleration::Cpu
+        {
+            return Err(StrictLifecycleError::InadmissibleAdapter(
+                "CPU candidate output was observed on a non-CPU adapter".to_owned(),
+            ));
+        }
+        if candidate.require_reference && observation.reference.is_none() {
+            return Err(StrictLifecycleError::OutputRejected(
+                "parity gate requires a named reference".to_owned(),
+            ));
+        }
+        if let (Some(limit), Some(actual)) = (candidate.max_abs_error, observation.max_abs_error) {
+            if !actual.is_finite() || actual > limit {
+                return Err(StrictLifecycleError::OutputRejected(
+                    "maximum absolute error exceeds the gate".to_owned(),
+                ));
+            }
+        }
+        if let (Some(limit), Some(actual)) = (candidate.min_psnr_db, observation.psnr_db) {
+            if !actual.is_finite() || actual < limit {
+                return Err(StrictLifecycleError::OutputRejected(
+                    "PSNR is below the gate".to_owned(),
+                ));
+            }
+        }
+        let job = self.job_mut(job_id)?;
+        job.observed_acceleration = Some(observation.acceleration);
+        job.advance(StrictPhase::OutputValidated)
+    }
+
+    /// 8. `collect_receipt`: publish the one strict receipt for this job.
+    /// A receipt can be collected only after output validation.
+    pub fn collect_receipt(
+        &mut self,
+        job_id: u64,
+        receipt: StrictLifecycleReceipt,
+    ) -> Result<StrictLifecycleReceipt, StrictLifecycleError> {
+        let (candidate_id, validated_acceleration) = {
+            let job = self.jobs.get(&job_id).ok_or_else(|| {
+                StrictLifecycleError::Execution(format!("unknown job {job_id}"))
+            })?;
+            (job.candidate_id.clone(), job.observed_acceleration)
+        };
+        let candidate = self.descriptor(&candidate_id)?.clone();
+        if receipt.candidate_id != candidate_id {
+            return Err(StrictLifecycleError::ReceiptMismatch(
+                "receipt names another candidate".to_owned(),
+            ));
+        }
+        // The wire backend must be the one the candidate is bound to; a CPU run
+        // cannot be filed under a CUDA receipt, and vice versa.
+        if receipt.backend != candidate.spec.backend {
+            return Err(StrictLifecycleError::ReceiptMismatch(format!(
+                "receipt backend {:?} does not match the executed candidate backend {:?}",
+                receipt.backend, candidate.spec.backend
+            )));
+        }
+        if receipt.fallback_reason.is_some() || !receipt.completed {
+            return Err(StrictLifecycleError::ReceiptMismatch(
+                "a strict receipt cannot describe a fallback or incomplete run".to_owned(),
+            ));
+        }
+        // The receipt's acceleration must be the one the output validation
+        // observed, not a value supplied fresh at receipt time.
+        let Some(validated_acceleration) = validated_acceleration else {
+            return Err(StrictLifecycleError::ReceiptMismatch(
+                "receipt collected before the output observation was validated".to_owned(),
+            ));
+        };
+        if receipt.acceleration == StrictAcceleration::Unknown {
+            return Err(StrictLifecycleError::ReceiptMismatch(
+                "receipt has no adapter observation".to_owned(),
+            ));
+        }
+        if receipt.acceleration != validated_acceleration {
+            return Err(StrictLifecycleError::ReceiptMismatch(
+                "receipt acceleration disagrees with the validated output observation".to_owned(),
+            ));
+        }
+        if candidate.spec.backend == Backend::Cpu
+            && receipt.acceleration != StrictAcceleration::Cpu
+        {
+            return Err(StrictLifecycleError::InadmissibleAdapter(
+                "a CPU candidate receipt must record the CPU reference path".to_owned(),
+            ));
+        }
+        if candidate.requires_hardware && !receipt.acceleration.is_hardware() {
+            return Err(StrictLifecycleError::SoftwareAdapterAsHardware(candidate_id));
+        }
+        let job = self.job_mut(job_id)?;
+        job.advance(StrictPhase::ReceiptCollected)?;
+        job.receipt = Some(receipt.clone());
+        Ok(receipt)
+    }
+
+    /// 9. `cancel`: request cancellation. Terminal jobs cannot be revived.
+    pub fn cancel(&mut self, job_id: u64) -> Result<(), StrictLifecycleError> {
+        let job = self.job_mut(job_id)?;
+        if job.phase == StrictPhase::ReceiptCollected {
+            return Err(StrictLifecycleError::InvalidPhase {
+                from: job.phase.as_str(),
+                to: StrictPhase::Cancelled.as_str(),
+            });
+        }
+        if job.phase.is_terminal() {
+            return Err(StrictLifecycleError::InvalidPhase {
+                from: job.phase.as_str(),
+                to: StrictPhase::Cancelled.as_str(),
+            });
+        }
+        job.advance(StrictPhase::Cancelled)
+    }
+
+    /// 10. `release_resources`: release the grant. Only callable after a
+    /// receipt was collected, or on a cancelled/refused job.
+    pub fn release_resources(&mut self, job_id: u64) -> Result<(), StrictLifecycleError> {
+        let job = self.job_mut(job_id)?;
+        if job.grant.is_none() {
+            return Err(StrictLifecycleError::ResourceAcquisition(
+                "no live grant to release".to_owned(),
+            ));
+        }
+        if job.phase == StrictPhase::ReceiptCollected {
+            job.advance(StrictPhase::ResourcesReleased)?;
+        } else if matches!(job.phase, StrictPhase::Cancelled | StrictPhase::Refused) {
+            // Terminal cleanup does not re-enter the forward phase chain.
+            job.phase = StrictPhase::ResourcesReleased;
+            job.history.push(StrictPhase::ResourcesReleased);
+        } else {
+            return Err(StrictLifecycleError::InvalidPhase {
+                from: job.phase.as_str(),
+                to: StrictPhase::ResourcesReleased.as_str(),
+            });
+        }
+        self.job_mut(job_id)?.grant = None;
+        Ok(())
+    }
+
+    /// Read-only view of one strict job.
+    pub fn job(&self, job_id: u64) -> Option<&StrictJob> {
+        self.jobs.get(&job_id)
+    }
+
+    /// Begin a strict job. This is the entry that fixes the candidate; it is
+    /// separate from `enumerate_candidates` so enumeration cannot mutate state.
+    pub fn begin_strict_job(&mut self, candidate_id: &str) -> Result<u64, StrictLifecycleError> {
+        self.begin_job(candidate_id)
+    }
+
+    /// Explicitly refuse a job with a reason. Terminal jobs cannot be refused
+    /// again. Host code calls this when external gates (lifecycle owner,
+    /// pressure, policy version) veto the job before submission.
+    ///
+    /// A refusal is a lifecycle decision, not an execution failure, so an
+    /// applied refusal returns `Ok(())` (the reason is recorded in
+    /// [`StrictJob::refusal`]); only an unknown job or a phase that cannot be
+    /// refused yields an error. Any live grant is released before returning,
+    /// so refusing with `?` can never leak reserved resources.
+    pub fn reject_job(
+        &mut self,
+        job_id: u64,
+        reason: impl Into<String>,
+    ) -> Result<(), StrictLifecycleError> {
+        let job = self.jobs.get_mut(&job_id).ok_or_else(|| {
+            StrictLifecycleError::Execution(format!("unknown job {job_id}"))
+        })?;
+        job.refuse(reason)?;
+        // The caller has no path back to `release_resources` once it returns,
+        // and a refused job has no work in flight; release synchronously.
+        if job.grant.is_some() {
+            job.phase = StrictPhase::ResourcesReleased;
+            job.history.push(StrictPhase::ResourcesReleased);
+            job.grant = None;
+        }
+        Ok(())
+    }
 }
 
 /// Outcome returned by [`FusionRouter::dispatch_pixel_fusion`].
@@ -1465,6 +2536,9 @@ mod tests {
         ResidentKind, SubmissionState, SubmissionToken, TextureFormat,
         PIXEL_FUSION_KERNEL_NAME,
     };
+    use crate::kernels::facial_smooth::Uniforms as FacialSmoothUniforms;
+    use crate::native_infer::backend::{BackendKind, NamedInputs, ShapeOverrides};
+    use crate::native_infer_graph::TensorShape;
 
     #[test]
     fn host_probe_and_candidates_are_consistent_and_non_empty() {
@@ -2065,4 +3139,430 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, ComputeError::BackendUnavailable(_)));
     }
+    // -----------------------------------------------------------------------
+    // E03 tests: strict candidate lifecycle
+    // -----------------------------------------------------------------------
+
+    fn strict_observation(acceleration: StrictAcceleration) -> StrictOutputObservation {
+        StrictOutputObservation {
+            acceleration,
+            completed: true,
+            max_abs_error: Some(0.5),
+            psnr_db: None,
+            reference: Some("cpu.reference".to_owned()),
+            compared_samples: Some(4096),
+            output_ready_us: 1000,
+        }
+    }
+
+    fn smooth_uniforms() -> FacialSmoothUniforms {
+        FacialSmoothUniforms {
+            legal_alpha: 0.0,
+            dark_circle_alpha: 0.0,
+            diff_factor: 0.0,
+            diff_factor2: 0.0,
+            color_threshold_factor: 0.0,
+            mix_alpha: 0.0,
+            diff_min_threshold: 0.0,
+            diff_max_threshold: 1.0,
+            high_freq_min_threshold: 0.0,
+            high_freq_max_threshold: 1.0,
+        }
+    }
+
+    fn prepare_cpu_job(runtime: &mut StrictCandidateRuntime, id: &str) -> u64 {
+        let job = runtime.begin_strict_job(id).unwrap();
+        runtime.validate_parameters(job, &[]).unwrap();
+        runtime
+            .estimate_resources(
+                job,
+                StrictResourceEstimate {
+                    host_bytes: 4096,
+                    device_bytes: 0,
+                    cpu_workers: 1,
+                    gpu_in_flight: 0,
+                },
+                &ComputeMemoryBudget::default(),
+            )
+            .unwrap();
+        runtime.acquire_resources(job).unwrap();
+        job
+    }
+
+    #[test]
+    fn strict_runtime_enumerates_five_real_candidate_classes() {
+        let runtime = StrictCandidateRuntime::new();
+        assert_eq!(runtime.enumerate_candidates(None).len(), 5);
+        for family in [
+            "raw_base_color",
+            "image_resize_bilinear",
+            "denoise_detail_bilateral",
+            "portrait_base_inference",
+            "portrait_local_pixel_facial_smooth",
+        ] {
+            assert_eq!(runtime.enumerate_candidates(Some(family)).len(), 1);
+        }
+        // Enumeration is a pure read: calling it again changes nothing.
+        assert_eq!(runtime.enumerate_candidates(None).len(), 5);
+    }
+
+    #[test]
+    fn strict_lifecycle_full_path_executes_local_pixel_candidate() {
+        let mut runtime = StrictCandidateRuntime::new();
+        let id = "portrait.local.facial_smooth.cpu.fp32";
+        let job = prepare_cpu_job(&mut runtime, id);
+
+        let mut router = FusionRouter::new();
+        let adapter = adapter_record(Backend::Cpu, "x86_64", "", true);
+        let source = Image::solid(4, 4, [120, 130, 140, 255]);
+        let base = source.clone();
+        let residual = source.clone();
+        let mask = vec![255u8; 16];
+        runtime
+            .execute_strict(
+                job,
+                Some(&adapter),
+                &mut router,
+                StrictExecutionInput::FacialSmooth {
+                    source: &source,
+                    base: &base,
+                    residual: &residual,
+                    mask_r: &mask,
+                    mask_b: &mask,
+                    skin_mask: &mask,
+                    uniforms: smooth_uniforms(),
+                },
+            )
+            .unwrap();
+        assert_eq!(runtime.job(job).unwrap().phase, StrictPhase::Executing);
+
+        let observation = strict_observation(StrictAcceleration::Cpu);
+        let output = runtime.await_output(job, observation.clone()).unwrap();
+        assert!(matches!(output, StrictExecutionOutput::Rgba8(_)));
+        runtime.validate_output(job, &observation).unwrap();
+        let receipt = StrictLifecycleReceipt {
+            candidate_id: id.to_owned(),
+            backend: Backend::Cpu,
+            acceleration: StrictAcceleration::Cpu,
+            completed: true,
+            output_ready_us: observation.output_ready_us,
+            host_to_device_bytes: 0,
+            device_to_host_bytes: 0,
+            max_abs_error: observation.max_abs_error,
+            psnr_db: None,
+            reference: observation.reference.clone(),
+            fallback_reason: None,
+        };
+        runtime.collect_receipt(job, receipt).unwrap();
+        runtime.release_resources(job).unwrap();
+        assert_eq!(runtime.job(job).unwrap().phase, StrictPhase::ResourcesReleased);
+    }
+
+    #[test]
+    fn strict_lifecycle_executes_resize_and_stops_on_wrong_input_kind() {
+        let mut runtime = StrictCandidateRuntime::new();
+        let job = prepare_cpu_job(&mut runtime, "image.resize.cpu.fp32");
+        let mut router = FusionRouter::new();
+        let adapter = adapter_record(Backend::Cpu, "x86_64", "", true);
+        let source = [0.0f32, 0.25, 0.5, 1.0];
+        let mut out = [0.0f32; 4];
+        let shape = TensorShape::new(1, 1, 2, 2);
+        runtime
+            .execute_strict(
+                job,
+                Some(&adapter),
+                &mut router,
+                StrictExecutionInput::BilinearResize {
+                    input: &source,
+                    input_shape: shape,
+                    output_shape: shape,
+                    scale_h: 1.0,
+                    scale_w: 1.0,
+                    align_corners: true,
+                    out: &mut out,
+                },
+            )
+            .unwrap();
+        let output = runtime
+            .await_output(job, strict_observation(StrictAcceleration::Cpu))
+            .unwrap();
+        match output {
+            StrictExecutionOutput::Tensor { shape: out_shape, values } => {
+                assert_eq!(out_shape, shape);
+                assert_eq!(values.len(), 4);
+            }
+            other => panic!("unexpected output {other:?}"),
+        }
+
+        // A different job with the wrong input kind is refused, not coerced.
+        let wrong = prepare_cpu_job(&mut runtime, "image.resize.cpu.fp32");
+        let image = Image::solid(2, 2, [0, 0, 0, 255]);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap();
+        let err = runtime
+            .execute_strict(
+                wrong,
+                Some(&adapter),
+                &mut router,
+                StrictExecutionInput::FusedPixel { image: &image, fusion: &fusion },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StrictLifecycleError::Execution(_)));
+        assert_eq!(runtime.job(wrong).unwrap().phase, StrictPhase::ResourcesAcquired);
+    }
+
+    #[test]
+    fn strict_lifecycle_order_is_enforced() {
+        let mut runtime = StrictCandidateRuntime::new();
+        let job = runtime
+            .begin_strict_job("portrait.local.facial_smooth.cpu.fp32")
+            .unwrap();
+        assert!(runtime.acquire_resources(job).is_err());
+        assert!(runtime.validate_parameters(job, &[("lane_count", 3)]).is_err());
+        runtime.validate_parameters(job, &[("lane_count", 4)]).unwrap();
+        assert!(runtime
+            .collect_receipt(
+                job,
+                StrictLifecycleReceipt::refused(
+                    "portrait.local.facial_smooth.cpu.fp32",
+                    Backend::Cpu,
+                    "early".to_owned(),
+                ),
+            )
+            .is_err());
+        runtime.cancel(job).unwrap();
+        assert!(runtime.release_resources(job).is_err());
+        assert_eq!(runtime.job(job).unwrap().phase, StrictPhase::Cancelled);
+    }
+
+    #[test]
+    fn software_adapter_never_satisfies_a_hardware_candidate() {
+        let mut runtime = StrictCandidateRuntime::new();
+        let job = runtime
+            .begin_strict_job("portrait.infer.native.cuda.fp32")
+            .unwrap();
+        runtime.validate_parameters(job, &[]).unwrap();
+        runtime
+            .estimate_resources(
+                job,
+                StrictResourceEstimate {
+                    host_bytes: 4096,
+                    device_bytes: 4096,
+                    cpu_workers: 1,
+                    gpu_in_flight: 1,
+                },
+                &ComputeMemoryBudget::default(),
+            )
+            .unwrap();
+        runtime.acquire_resources(job).unwrap();
+
+        let mut router = FusionRouter::new();
+        let software_adapter = adapter_record(
+            Backend::Cuda,
+            "llvmpipe (LLVM 15.0.7, 256 bits)",
+            "device_type=cpu/software",
+            true,
+        );
+        let unready_adapter = adapter_record(Backend::Cuda, "none", "unavailable", false);
+        let image = Image::solid(4, 4, [0, 0, 0, 255]);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap();
+        assert!(matches!(
+            runtime.execute_strict(
+                job,
+                Some(&software_adapter),
+                &mut router,
+                StrictExecutionInput::FusedPixel { image: &image, fusion: &fusion },
+            ),
+            Err(StrictLifecycleError::SoftwareAdapterAsHardware(_))
+        ));
+        assert!(matches!(
+            runtime.execute_strict(
+                job,
+                Some(&unready_adapter),
+                &mut router,
+                StrictExecutionInput::FusedPixel { image: &image, fusion: &fusion },
+            ),
+            Err(StrictLifecycleError::InadmissibleAdapter(_))
+        ));
+        assert_eq!(runtime.job(job).unwrap().phase, StrictPhase::ResourcesAcquired);
+        runtime.cancel(job).unwrap();
+        runtime.release_resources(job).unwrap();
+        assert_eq!(runtime.job(job).unwrap().phase, StrictPhase::ResourcesReleased);
+    }
+
+    #[test]
+    fn cpu_candidate_cannot_claim_hardware_acceleration() {
+        let mut runtime = StrictCandidateRuntime::new();
+        let job = prepare_cpu_job(&mut runtime, "portrait.local.facial_smooth.cpu.fp32");
+        let mut router = FusionRouter::new();
+        let hardware_adapter = adapter_record(
+            Backend::Cuda,
+            "NVIDIA GeForce RTX 4070 Ti",
+            "nvcc-compiled kernel loaded",
+            true,
+        );
+        let image = Image::solid(2, 2, [0, 0, 0, 255]);
+        let mask = vec![0u8; 4];
+        let err = runtime
+            .execute_strict(
+                job,
+                Some(&hardware_adapter),
+                &mut router,
+                StrictExecutionInput::FacialSmooth {
+                    source: &image,
+                    base: &image,
+                    residual: &image,
+                    mask_r: &mask,
+                    mask_b: &mask,
+                    skin_mask: &mask,
+                    uniforms: smooth_uniforms(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StrictLifecycleError::InadmissibleAdapter(_)));
+    }
+
+    #[test]
+    fn inference_candidate_refuses_the_cpu_reference_path() {
+        let mut runtime = StrictCandidateRuntime::new();
+        let job = runtime.begin_strict_job("portrait.infer.native.cuda.fp32").unwrap();
+        runtime.validate_parameters(job, &[]).unwrap();
+        runtime
+            .estimate_resources(
+                job,
+                StrictResourceEstimate {
+                    host_bytes: 4096,
+                    device_bytes: 4096,
+                    cpu_workers: 1,
+                    gpu_in_flight: 1,
+                },
+                &ComputeMemoryBudget::default(),
+            )
+            .unwrap();
+        runtime.acquire_resources(job).unwrap();
+        let mut router = FusionRouter::new();
+        let cpu_adapter = adapter_record(Backend::Cpu, "x86_64", "", true);
+        let model: Vec<u8> = Vec::new();
+        let shapes = ShapeOverrides::new();
+        let inputs = NamedInputs::new();
+        let err = runtime
+            .execute_strict(
+                job,
+                Some(&cpu_adapter),
+                &mut router,
+                StrictExecutionInput::Inference {
+                    backend: BackendKind::Cuda,
+                    model: &model,
+                    shapes: &shapes,
+                    inputs: &inputs,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, StrictLifecycleError::InadmissibleAdapter(_)));
+    }
+    fn adapter_record(
+        backend: Backend,
+        name: &str,
+        notes: &str,
+        driver_ready: bool,
+    ) -> AdapterProbeRecord {
+        AdapterProbeRecord {
+            backend,
+            platform: "test",
+            device_name: name.to_owned(),
+            driver_version: "1.0".to_owned(),
+            api_version: "test".to_owned(),
+            driver_ready,
+            supports_fp32: driver_ready,
+            supports_fp16: false,
+            supports_int8: false,
+            supports_subgroup: false,
+            max_workgroup_size: [64, 64, 1],
+            max_shared_mem_bytes: 0,
+            vram_bytes: 0,
+            status: if driver_ready {
+                VerificationStatus::DeviceOk
+            } else {
+                VerificationStatus::Unsupported
+            },
+            notes: notes.to_owned(),
+        }
+    }
+
+    #[test]
+    fn adapter_classifier_never_calls_a_software_rasterizer_hardware() {
+        assert_eq!(
+            classify_adapter(&adapter_record(Backend::Cpu, "x86_64", "", true)),
+            StrictAcceleration::Cpu
+        );
+        assert_eq!(
+            classify_adapter(&adapter_record(
+                Backend::Vulkan,
+                "llvmpipe (LLVM 15.0.7, 256 bits)",
+                "backend=vulkan; device_type=cpu/software",
+                true,
+            )),
+            StrictAcceleration::Software
+        );
+        assert_eq!(
+            classify_adapter(&adapter_record(
+                Backend::Dx12,
+                "Microsoft Basic Render Driver",
+                "device_type=cpu/software",
+                true,
+            )),
+            StrictAcceleration::Software
+        );
+        assert_eq!(
+            classify_adapter(&adapter_record(
+                Backend::Cuda,
+                "NVIDIA GeForce RTX 4070 Ti",
+                "nvcc-compiled pixel_fusion.ptx loaded",
+                true,
+            )),
+            StrictAcceleration::Hardware
+        );
+        assert_eq!(
+            classify_adapter(&adapter_record(Backend::Vulkan, "none", "unavailable", false)),
+            StrictAcceleration::Unknown
+        );
+    }
+
+
+    #[test]
+    fn strict_lifecycle_executes_raw_grade_through_the_fused_router() {
+        let mut runtime = StrictCandidateRuntime::new();
+        let job = prepare_cpu_job(&mut runtime, "raw.base_color.cpu.fp32");
+        let mut router = FusionRouter::new();
+        let adapter = adapter_record(Backend::Cpu, "x86_64", "", true);
+        let image = Image::solid(6, 4, [80, 120, 160, 255]);
+        let fusion = PixelStageFusion::new()
+            .with_stage(PixelOp::Brightness { delta: 0.1 })
+            .unwrap()
+            .with_stage(PixelOp::Saturation { amount: 0.2 })
+            .unwrap();
+        runtime
+            .execute_strict(
+                job,
+                Some(&adapter),
+                &mut router,
+                StrictExecutionInput::FusedPixel { image: &image, fusion: &fusion },
+            )
+            .unwrap();
+        let output = runtime
+            .await_output(job, strict_observation(StrictAcceleration::Cpu))
+            .unwrap();
+        match output {
+            StrictExecutionOutput::Rgba8(out) => {
+                assert_eq!((out.width, out.height), (image.width, image.height));
+                assert_eq!(out.pixels.len(), image.pixels.len());
+            }
+            other => panic!("unexpected output {other:?}"),
+        }
+    }
+
+
 }

@@ -36,13 +36,21 @@
                             library, thermal signal) and the device / correctness
                             / performance entry points with the ABI symbols each
                             must reach. Recorded, not verified.
+      hardware-platforms.json  Other hardware platforms (AMD HIP/ROCm, Intel
+                            Level Zero/OpenVINO, Android Vulkan/QNN, iOS/iPadOS,
+                            HarmonyOS) with an explicit BLOCKED or UNVERIFIED
+                            state and the fields needed to resume testing once
+                            the hardware exists. Nothing is claimed as run.
+      hardware-platforms.md A short human-readable restore-to-test guide built
+                            from the same data.
       bundle-manifest.json  Version, Git SHA, target, component statuses, the
                             SHA256 of every payload file, the packaging
                             toolchain, the AAPE backend vocabulary, the SHA256
                             of every checked-in kernel source, the legal model
                             allowlist, runtime dependencies, diagnostic tools,
-                            device entry points, test checklists, test assets,
-                            the privacy summary and the Dot AAPE slot state.
+                            device entry points, other-hardware platform states,
+                            test checklists, test assets, the privacy summary and
+                            the Dot AAPE slot state.
       PRIVACY-NOTICE.md     Uploads off by default; sanitized technical metrics
                             only; never photos, RAW, faces or paths.
       SHA256SUMS.txt        Covers the manifest itself as well.
@@ -830,6 +838,165 @@ function Get-TestChecklists {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Other hardware platforms (F05)
+#
+# The dual-machine round only has a Windows RTX 4070 Ti and a macOS Apple M2.
+# Every other accelerator/platform is recorded with an explicit state instead of
+# being implied by an OS name. A platform without hardware on hand is BLOCKED;
+# a platform whose code compiles but has never run on that hardware is
+# UNVERIFIED. Neither is ever written as passing. Each entry carries the fields
+# a tester needs to resume the platform once the hardware exists.
+# ---------------------------------------------------------------------------
+$script:HardwarePlatformIds = @(
+    'amd-hip-rocm', 'intel-level-zero', 'intel-openvino', 'android-vulkan',
+    'android-qnn', 'ios', 'ipados', 'harmonyos'
+)
+
+function Get-HardwarePlatformFacts {
+    param($Definition)
+
+    # Common resume fields. They describe how to lift a BLOCKED/UNVERIFIED
+    # platform, not what was observed; nothing here is claimed as run.
+    $resumeFields = [ordered]@{
+        requiredHardware = ''
+        requiredSdk = ''
+        buildEntry = ''
+        restoreSteps = @()
+        evidenceToCollect = @()
+        blockingReason = ''
+    }
+
+    $platforms = New-Object System.Collections.Generic.List[object]
+    $add = {
+        param(
+            [string]$Id, [string]$DisplayName, [string]$Backend,
+            [string]$Status, [string]$Reason, [string]$Hardware, [string]$Sdk,
+            [string]$BuildEntry, [string[]]$RestoreSteps, [string[]]$Evidence,
+            [string]$HostRequirement
+        )
+        $platforms.Add([ordered]@{
+            id = $Id
+            displayName = $DisplayName
+            backend = $Backend
+            status = $Status
+            statusBasis = 'This round has no hardware for this platform; the state is recorded, not observed.'
+            blockingReason = $Reason
+            resume = [ordered]@{
+                requiredHardware = $Hardware
+                requiredSdk = $Sdk
+                hostRequirement = $HostRequirement
+                buildEntry = $BuildEntry
+                restoreSteps = @($RestoreSteps)
+                evidenceToCollect = @($Evidence)
+            }
+            claimedInThisBundle = $false
+        })
+    }
+
+    & $add 'amd-hip-rocm' 'AMD HIP / ROCm' 'hip' 'BLOCKED' `
+        'No AMD GPU and no ROCm/HIP runtime on either profiling machine.' `
+        'AMD Radeon (RDNA2/RDNA3) GPU with a ROCm-supported Windows or Linux driver' `
+        'ROCm/HIP SDK with hipcc and the matching runtime' `
+        'scripts/build_hip_kernels.ps1 / scripts/build_hip_kernels.sh (kernel sources only)' `
+        @('Install ROCm/HIP and confirm hipcc --version reports the target GPU arch.',
+          'Build crates/engine/native/hip and crates/portrait/native/hip with build_hip_kernels.',
+          'Run the device-detection harness and confirm hip is declared, not inferred.',
+          'Run the correctness suite against the CPU reference, then the performance gate.') `
+        @('device-detection receipt showing backend=hip', 'correctness byte-exact vs CPU reference', 'warm P50/P95/P99 with request counters') `
+        'Linux host (preferred) or Windows with the HIP SDK'
+
+    & $add 'intel-level-zero' 'Intel Level Zero' 'sycl' 'BLOCKED' `
+        'No Intel Arc GPU and no oneAPI Level Zero loader on either profiling machine.' `
+        'Intel Arc / Data Center GPU with a Level Zero driver' `
+        'oneAPI DPC++/Level Zero SDK (ze_loader, ze_intel_gpu)' `
+        'scripts/build_intel_sycl.ps1 (SYCL kernel sources only)' `
+        @('Install the Intel GPU driver and oneAPI Level Zero runtime, then confirm zeinfo/ze_loader is loadable.',
+          'Build the intel kernel sources with build_intel_sycl.',
+          'Declare sycl through the device-detection harness, then confirm the loader selects the Arc device.',
+          'Run correctness against the CPU reference, then the performance gate.') `
+        @('device-detection receipt showing backend=sycl', 'correctness byte-exact vs CPU reference', 'warm P50/P95/P99 with request counters') `
+        'Windows or Linux host with an Intel Arc GPU'
+
+    & $add 'intel-openvino' 'Intel OpenVINO' 'npu' 'BLOCKED' `
+        'No Intel NPU (Core Ultra / Meteor Lake+) and no OpenVINO runtime on either profiling machine.' `
+        'Intel Core Ultra (Meteor Lake or newer) with an NPU, or an Intel GPU OpenVINO target' `
+        'OpenVINO runtime with the NPU or GPU plugin' `
+        'No dedicated build script in this repository; ONNX Runtime is the current inference path.' `
+        @('Install OpenVINO and confirm the NPU or GPU plugin enumerates.',
+          'Map the ONNX model set onto the OpenVINO plugin and record the device string.',
+          'Declare npu through the device-detection harness only when the plugin actually executes.',
+          'Record inference receipts distinguishing CPU/GPU/NPU execution.') `
+        @('device-detection receipt showing backend=npu', 'inference receipt with the executed device', 'correctness vs the CPU reference') `
+        'Windows or Linux host with an Intel NPU/GPU and OpenVINO'
+
+    & $add 'android-vulkan' 'Android Vulkan' 'vulkan' 'UNVERIFIED' `
+        'The Vulkan compute path compiles, but no Android device with a Vulkan driver has run it.' `
+        'Android device with a Vulkan 1.1+ driver (Adreno/Mali/Immortalis)' `
+        'Android NDK for the build; the Vulkan loader ships with the device' `
+        'scripts/build_all_platforms.ps1 -Target android-arm64 (compiles libaurora_portrait_ffi.so)' `
+        @('Connect an Android device with a Vulkan driver, then confirm vulkaninfo reports the device.',
+          'Install the built libaurora_portrait_ffi.so through the JNI bridge.',
+          'Run the device-detection harness, then confirm vulkan is declared and a pipeline is created.',
+          'Run correctness against the CPU reference, then the performance gate with counters.') `
+        @('device-detection receipt showing backend=vulkan', 'correctness byte-exact vs CPU reference', 'warm P50/P95/P99 with request counters') `
+        'Any host for the build; the device must be attached for the run'
+
+    & $add 'android-qnn' 'Qualcomm QNN / QAIRT' 'npu' 'BLOCKED' `
+        'No Qualcomm Snapdragon device and no QNN SDK on either profiling machine.' `
+        'Qualcomm Snapdragon device with an HTP/NPU' `
+        'Qualcomm QNN / QAIRT SDK and a device-matched HTP library' `
+        'scripts/build_all_platforms.ps1 -Target android-arm64 (JNI bridge only)' `
+        @('Install the QNN SDK and stage the matching HTP libraries for the device.',
+          'Load and validate the quantized model through QNN, then record the quantization check.',
+          'Declare npu through the device-detection harness only when the HTP context executes.',
+          'Record inference receipts distinguishing CPU/GPU/NPU execution.') `
+        @('device-detection receipt showing backend=npu', 'QNN inference receipt with quantization result', 'correctness vs the CPU reference') `
+        'Any host for the build; a Snapdragon device is required for the run'
+
+    & $add 'ios' 'iOS' 'metal' 'UNVERIFIED' `
+        'The Metal compute path compiles for aarch64-apple-ios, but no iPhone has run it.' `
+        'iPhone with an A-series/M-series chip on iOS 16+' `
+        'Xcode with the iphoneos SDK; a signing identity for device install' `
+        'scripts/build_all_platforms.ps1 -Target ios (macOS host)' `
+        @('Build libaurora_portrait.a with the iphoneos SDK and link it through the SwiftPM bridge.',
+          'Install the XCTest bundle on a real iPhone, then confirm Metal device enumeration.',
+          'Run the device-detection harness, then confirm metal is declared, not assumed from the OS.',
+          'Run correctness against the CPU reference, then the performance gate with counters.') `
+        @('device-detection receipt showing backend=metal', 'correctness byte-exact vs CPU reference', 'warm P50/P95/P99 with request counters') `
+        'macOS host with Xcode; an iPhone is required for the run'
+
+    & $add 'ipados' 'iPadOS' 'metal' 'UNVERIFIED' `
+        'Shares the aarch64-apple-ios library; no iPad has run it.' `
+        'iPad with an M-series or A-series chip on iPadOS 16+' `
+        'Xcode with the iphoneos SDK; a signing identity for device install' `
+        'scripts/build_all_platforms.ps1 -Target ipados (macOS host)' `
+        @('Build libaurora_portrait.a and link it through the SwiftPM bridge into a tablet app bundle.',
+          'Install the XCTest bundle on a real iPad, then confirm Metal device enumeration.',
+          'Run the device-detection harness, then confirm metal is declared and the tablet family is selected.',
+          'Run correctness against the CPU reference, then the performance gate with counters.') `
+        @('device-detection receipt showing backend=metal', 'correctness byte-exact vs CPU reference', 'warm P50/P95/P99 with request counters') `
+        'macOS host with Xcode; an iPad is required for the run'
+
+    & $add 'harmonyos' 'HarmonyOS' 'vulkan' 'UNVERIFIED' `
+        'The OHOS Vulkan path compiles through scripts/build_ohos_native.ps1, but no HarmonyOS device has run it.' `
+        'HarmonyOS NEXT device with a Vulkan driver' `
+        'OHOS Native SDK (node_api.h) for the build; the Vulkan loader ships with the device' `
+        'scripts/build_ohos_native.ps1 (delegated by build_all_platforms.ps1 -Target harmonyos)' `
+        @('Build libaurora_portrait_ohos.so with the OHOS Native SDK.',
+          'Install the NAPI test page on a real HarmonyOS NEXT device.',
+          'Run the device-detection harness, then confirm vulkan is declared and the shader ABI is accepted.',
+          'Run correctness against the CPU reference, then the performance gate with counters.') `
+        @('device-detection receipt showing backend=vulkan', 'correctness byte-exact vs CPU reference', 'warm P50/P95/P99 with request counters') `
+        'Windows/macOS/Linux host with the OHOS SDK; a HarmonyOS device is required for the run'
+
+    return [ordered]@{
+        note = 'Only windows-x64 (RTX 4070 Ti) and macos-arm64 (Apple M2) have hardware in this round. Every other platform is recorded as BLOCKED (no hardware) or UNVERIFIED (compiles, never ran on that hardware). A state here is never a pass.'
+        hardwareOnHand = @('windows-x64 (NVIDIA RTX 4070 Ti)', 'macos-arm64 (Apple M2)')
+        platforms = $platforms.ToArray()
+    }
+}
+
 function Get-DeviceSupportFacts {
     param($Definition)
     # What the built artifact needs on a real device, per platform. Recorded so
@@ -1217,6 +1384,9 @@ $deviceIncluded = @($deviceComponents | Where-Object { $_.Status -eq 'included' 
 $ffiSymbols = Get-FfiHeaderSymbols
 $testChecklists = Get-TestChecklists
 $deviceSupport = Get-DeviceSupportFacts -Definition $definition
+$hardwarePlatforms = Get-HardwarePlatformFacts -Definition $definition
+$hardwareBlocked = @($hardwarePlatforms.platforms | Where-Object { $_.status -eq 'BLOCKED' }).Count
+$hardwareUnverified = @($hardwarePlatforms.platforms | Where-Object { $_.status -eq 'UNVERIFIED' }).Count
 
 $dotAapeState = 'reserved'
 $dotAapeCount = 0
@@ -1357,6 +1527,11 @@ if ($DryRun) {
         Write-Host ("    {0,-20} {1} item(s)  test-checklists/{2}.json" -f $name, $testChecklists[$name].Count, $name)
     }
     Write-Host '  device-support.json     would be written (min API, ABI, thermal signal)'
+    Write-Host ("  hardware-platforms.json would be written ({0} BLOCKED, {1} UNVERIFIED, none claimed as run)" -f $hardwareBlocked, $hardwareUnverified)
+    foreach ($platform in $hardwarePlatforms.platforms) {
+        Write-Host ("    {0,-18} {1,-10} {2}" -f $platform.id, $platform.status, $platform.blockingReason)
+    }
+    Write-Host '  hardware-platforms.md   would be written (restore-to-test guide)'
     Write-Host '  PRIVACY-NOTICE.md       would be written (uploads off by default)'
     Write-Host '  bundle-manifest.json    would be written (version, Git SHA, toolchain, backends,'
     Write-Host '                          kernel hashes, model allowlist, runtime deps, diagnostics,'
@@ -1723,6 +1898,67 @@ $deviceSupportDoc = [ordered]@{
 }
 Write-TextFile -Path (Join-Path $bundleDir 'device-support.json') -Text (($deviceSupportDoc | ConvertTo-Json -Depth 8) + "`n")
 
+# --- hardware-platforms.json (F05) -----------------------------------------
+# Other hardware platforms, honestly labelled. Nothing here is a run result.
+$hardwareDoc = [ordered]@{
+    schema = 'aurora-studio-hardware-platforms/1'
+    target = $Target
+    targetTriple = $definition.Triple
+    generatedBy = 'scripts/package_test_bundle.ps1'
+    note = $hardwarePlatforms.note
+    hardwareOnHand = @($hardwarePlatforms.hardwareOnHand)
+    statusVocabulary = [ordered]@{
+        BLOCKED = 'No hardware or runtime for this platform exists on the profiling machines. The platform cannot be tested until the required hardware is supplied.'
+        UNVERIFIED = 'The platform compiles, but no run on that hardware has produced evidence. Compilation is not device evidence.'
+        DEVICE_OK = 'A real device run produced a receipt. Never written by the packager.'
+    }
+    platforms = @($hardwarePlatforms.platforms)
+}
+Write-TextFile -Path (Join-Path $bundleDir 'hardware-platforms.json') -Text (($hardwareDoc | ConvertTo-Json -Depth 10) + "`n")
+
+$hardwareReadmeLines = New-Object System.Collections.Generic.List[string]
+$hardwareReadmeLines.Add('# Other hardware platforms (F05)')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('This bundle is assembled on one of two machines: Windows + RTX 4070 Ti, or')
+$hardwareReadmeLines.Add('macOS + Apple M2. Every other platform below is recorded with an explicit')
+$hardwareReadmeLines.Add('state. The packager never writes a passing state.')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('| Platform | Backend | Status | Resume when hardware exists |')
+$hardwareReadmeLines.Add('|---|---|---|---|')
+foreach ($platform in $hardwarePlatforms.platforms) {
+    $hardwareReadmeLines.Add(('| {0} | {1} | {2} | {3} |' -f $platform.displayName, $platform.backend, $platform.status, $platform.resume.requiredHardware))
+}
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('## Restore-to-test guide fields')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('Each platform in `hardware-platforms.json` carries a `resume` object:')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('- `requiredHardware` - the device or GPU that must be present;')
+$hardwareReadmeLines.Add('- `requiredSdk` - the SDK/runtime to install;')
+$hardwareReadmeLines.Add('- `hostRequirement` - the host OS/architecture the build needs;')
+$hardwareReadmeLines.Add('- `buildEntry` - the checked-in build script for the platform;')
+$hardwareReadmeLines.Add('- `restoreSteps` - the ordered steps to bring the platform to a run;')
+$hardwareReadmeLines.Add('- `evidenceToCollect` - the receipts that would move it off BLOCKED/UNVERIFIED.')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('BLOCKED means no hardware exists. UNVERIFIED means it compiles but has')
+$hardwareReadmeLines.Add('never run on that hardware. Neither is device, parity or performance')
+$hardwareReadmeLines.Add('evidence; do not copy an expectation into a result.')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('## Profiling gate for the two machines on hand')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('The dual-machine profiling gate (A06) is a separate step, not part of')
+$hardwareReadmeLines.Add('packaging:')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('- Windows RTX 4070 Ti: `scripts/profile_rtx4070ti.ps1 -SamplesPath <frames.json>`')
+$hardwareReadmeLines.Add('- macOS Apple M2: `scripts/profile_apple_m2.sh --samples <frames.json>`')
+$hardwareReadmeLines.Add('')
+$hardwareReadmeLines.Add('Both require at least 100 warm samples for a PASS and 300 for a')
+$hardwareReadmeLines.Add('stable P99. Missing input/coalesce/cancel/drop counters are a FAIL.')
+$hardwareReadmeLines.Add('Cancelled or dropped requests keep the run CONDITIONAL at best, and')
+$hardwareReadmeLines.Add('-StrictNoDrops / --strict-no-drops turns them into a FAIL, so a low')
+$hardwareReadmeLines.Add('latency cannot be produced by silently discarding requests.')
+Write-TextFile -Path (Join-Path $bundleDir 'hardware-platforms.md') -Text (($hardwareReadmeLines -join "`n") + "`n")
+
 # ---------------------------------------------------------------------------
 # Component table and manifest
 # ---------------------------------------------------------------------------
@@ -1837,6 +2073,7 @@ $manifest = [ordered]@{
         candidates = $candidateManifestPath
         dotAape = $dotAapeFile
         deviceSupport = 'device-support.json'
+        hardwarePlatforms = 'hardware-platforms.json'
         testChecklists = 'test-checklists/'
     }
     privacy = [ordered]@{
@@ -1861,6 +2098,16 @@ $manifest = [ordered]@{
     runtimeDependencies = $runtimeDependencies
     diagnosticTools = @($diagnosticTools)
     deviceSupport = $deviceSupport
+    hardwarePlatforms = [ordered]@{
+        file = 'hardware-platforms.json'
+        guide = 'hardware-platforms.md'
+        hardwareOnHand = @($hardwarePlatforms.hardwareOnHand)
+        blocked = $hardwareBlocked
+        unverified = $hardwareUnverified
+        total = $hardwarePlatforms.platforms.Count
+        claimedAsRun = 0
+        note = $hardwarePlatforms.note
+    }
     deviceEntryPoints = [ordered]@{
         file = 'device-support.json'
         included = $deviceIncluded
@@ -1912,6 +2159,7 @@ $manifest = [ordered]@{
         'Kernel hashes cover checked-in sources only; no compiled kernel was executed.'
         'The model allowlist names third-party ONNX models that are never bundled or downloaded.'
         'Device entry points and test checklists are data: no item was executed and none is marked passed.'
+        'Other hardware platforms (AMD HIP/ROCm, Intel Level Zero/OpenVINO, Android Vulkan/QNN, iOS/iPadOS, HarmonyOS) are recorded as BLOCKED or UNVERIFIED; none is claimed as run.'
         'Manifest paths are relative; no host username, home directory or absolute path is recorded.'
         'Uploads are off by default; see PRIVACY-NOTICE.md.'
     )
@@ -1945,6 +2193,7 @@ Write-Host ("  kernels     : {0} checked-in source(s) hashed" -f $kernelHashes.C
 Write-Host ("  models      : {0} name(s) allowlisted; 0 bundled" -f $modelAllowlist.allowlist.Count)
 Write-Host ("  diagnostics : {0}/{1} included" -f $toolFilesIncluded, $diagnosticTools.Count)
 Write-Host ("  device      : {0}/{1} entry point(s) included; FFI header {2}" -f $deviceIncluded, $deviceComponents.Count, $(if ($ffiSymbols.Present) { 'present' } else { 'missing' }))
+Write-Host ("  hardware    : {0} BLOCKED, {1} UNVERIFIED, 0 claimed as run (hardware on hand: {2})" -f $hardwareBlocked, $hardwareUnverified, ($hardwarePlatforms.hardwareOnHand -join '; '))
 Write-Host ("  checklists  : thermal {0}, low-memory {1}, long-run {2}, cancellation {3} item(s) (not executed)" -f `
     $testChecklists['thermal'].Count, $testChecklists['lowMemory'].Count, $testChecklists['longRun'].Count, $testChecklists['cancellation'].Count)
 Write-Host ("  toolchain   : {0} / {1}" -f $toolchainFacts.rustc, $toolchainFacts.cargo)

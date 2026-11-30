@@ -58,6 +58,57 @@ const IDENTITY_FULL_BELOW: u64 = 2 << 20;
 /// 24 MP RGBA16 frame; `AURORA_RAW_PENDING_BYTES` overrides it.
 const MAX_PENDING_NATIVE_BYTES: usize = 256 << 20;
 
+/// Bytes one full-sensor RGBA16 frame of `width × height` needs.
+///
+/// Used to budget the retained pending frame: a full-resolution decode is kept
+/// only when it fits the pending byte budget, so the 1:1 zoom can be served from
+/// real sensor pixels instead of a proxy upscale, and a larger sensor frame is
+/// not retained speculatively.
+#[allow(dead_code)] // exposed for the 1:1 zoom wiring; tests pin the budget
+fn native_frame_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4 * std::mem::size_of::<u16>())
+}
+
+/// Whether a full-sensor frame of this size fits `budget` bytes.
+#[allow(dead_code)] // only reached through `native_frame_fits_pending`, itself not wired yet
+fn native_frame_fits_budget(width: u32, height: u32, budget: usize) -> bool {
+    native_frame_bytes(width, height).is_some_and(|bytes| bytes <= budget)
+}
+
+/// Whether a full-sensor frame of this size fits the *effective* pending native
+/// budget, honouring the `AURORA_RAW_PENDING_BYTES` override.
+///
+/// This must read the same [`pending_native_budget_bytes`] the retention path
+/// uses ([`remember_native`]): a caller that gates a 1:1 zoom on this answer
+/// would otherwise disagree with what was actually retained whenever the
+/// override moves the budget off its default.
+#[allow(dead_code)] // exposed for the 1:1 zoom wiring; tests pin the budget
+fn native_frame_fits_pending(width: u32, height: u32) -> bool {
+    native_frame_fits_budget(width, height, pending_native_budget_bytes())
+}
+
+/// What a source identity change invalidates: the decode and everything
+/// downstream, but not the identity itself. Expressed in the shared pipeline
+/// vocabulary so a caller that also owns tile/preview caches drops the same
+/// stages. `None` when the bytes behind a path did not change.
+#[allow(dead_code)] // exposed for the tile/preview cache wiring; tests pin it
+pub(crate) fn source_change_inval_mask(
+    before: Option<SourceIdentity>,
+    after: SourceIdentity,
+) -> Option<crate::preview_cache::InvalMask> {
+    use crate::preview_cache::{InvalMask, PipelineStage};
+
+    match before {
+        Some(previous) if previous != after => {
+            Some(InvalMask::for_stage(PipelineStage::Source))
+        }
+        // Unchanged, or a first sighting nothing cached could predate.
+        _ => None,
+    }
+}
+
 /// Long side the preview source decode requests.
 ///
 /// Shared by the folder engine and neighbour prefetch: a different long side
@@ -3261,5 +3312,93 @@ mod tests {
         }
         // Only the source stage itself reaches the decode.
         assert!(InvalMask::for_stage(PipelineStage::Source).invalidates_raw_decode());
+    }
+
+    // ── Native-frame budget and source invalidation (P78-D04) ───────────
+
+    /// A full-sensor RGBA16 frame is 8 bytes per pixel; the pending budget is
+    /// what decides whether a 1:1 zoom can reuse real sensor pixels.
+    #[test]
+    fn native_frame_bytes_and_pending_budget() {
+        // 24 MP: 6000 * 4000 * 8 = 192,000,000 B (~183 MiB), inside the default.
+        assert_eq!(native_frame_bytes(6000, 4000), Some(6000 * 4000 * 8));
+        assert!(native_frame_fits_budget(6000, 4000, MAX_PENDING_NATIVE_BYTES));
+        // 45 MP: 8192 * 5464 * 8 bytes does not fit the 256 MiB default budget.
+        assert_eq!(native_frame_bytes(8192, 5464), Some(8192 * 5464 * 8));
+        assert!(native_frame_bytes(8192, 5464).unwrap() > MAX_PENDING_NATIVE_BYTES);
+        assert!(!native_frame_fits_budget(8192, 5464, MAX_PENDING_NATIVE_BYTES));
+        // Degenerate dimensions never overflow into a false "fits".
+        assert_eq!(native_frame_bytes(0, 0), Some(0));
+        assert!(native_frame_fits_budget(0, 0, 0));
+        assert_eq!(native_frame_bytes(u32::MAX, u32::MAX), None);
+        assert!(!native_frame_fits_budget(u32::MAX, u32::MAX, usize::MAX));
+    }
+
+    /// D04-3: the fit check reads the *effective* budget, so an
+    /// `AURORA_RAW_PENDING_BYTES` override changes the answer exactly as the
+    /// retention path ([`remember_native`]) sees it.
+    #[test]
+    fn native_frame_fit_honours_the_pending_budget_override() {
+        with_pending_budget(None, || {
+            // 45 MP fits the default 256 MiB? No, it is ~342 MiB.
+            assert!(!native_frame_fits_pending(8192, 5464));
+        });
+        // Raise the budget above the frame: the same dimensions now fit.
+        with_pending_budget(Some("536870912"), || {
+            assert!(native_frame_fits_pending(8192, 5464));
+        });
+        // Lower it below a 24 MP frame: a frame that fits the default no longer
+        // fits the effective budget.
+        with_pending_budget(Some("1048576"), || {
+            assert!(!native_frame_fits_pending(6000, 4000));
+            assert!(native_frame_fits_pending(256, 256));
+        });
+    }
+
+    /// Runs `f` with `AURORA_RAW_PENDING_BYTES` pinned, restoring it afterwards.
+    /// Holds the shared source-epoch lock so no concurrent cache test observes
+    /// the override.
+    fn with_pending_budget<T>(budget: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _serial = crate::preview_cache::test_source_epoch_lock();
+        let previous = std::env::var_os("AURORA_RAW_PENDING_BYTES");
+        // SAFETY: every test that reads this variable holds the same serial lock.
+        unsafe {
+            match budget {
+                Some(value) => std::env::set_var("AURORA_RAW_PENDING_BYTES", value),
+                None => std::env::remove_var("AURORA_RAW_PENDING_BYTES"),
+            }
+        }
+        let result = f();
+        // SAFETY: as above; the lock is still held.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("AURORA_RAW_PENDING_BYTES", value),
+                None => std::env::remove_var("AURORA_RAW_PENDING_BYTES"),
+            }
+        }
+        result
+    }
+
+    /// A replaced source file invalidates the decode and everything downstream;
+    /// an unchanged file (or a first sighting) invalidates nothing.
+    #[test]
+    fn source_identity_changes_map_onto_the_pipeline_mask() {
+        use crate::preview_cache::PipelineStage;
+
+        let before = test_identity(0xAAAA);
+        assert_eq!(source_change_inval_mask(None, before), None, "first sighting is not a change");
+        assert_eq!(
+            source_change_inval_mask(Some(before), before),
+            None,
+            "an unchanged file keeps every cached stage"
+        );
+
+        let after = test_identity(0xBBBB);
+        let mask = source_change_inval_mask(Some(before), after).expect("a change is a change");
+        assert!(mask.invalidates_source());
+        assert!(mask.invalidates_raw_decode());
+        assert!(mask.contains(PipelineStage::Geometry));
+        assert!(mask.contains(PipelineStage::PortraitInference));
+        assert!(mask.contains(PipelineStage::Tile));
     }
 }

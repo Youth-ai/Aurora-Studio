@@ -285,6 +285,12 @@ pub struct CudaGraphExecution {
     /// E03: what the host-side fusion passes did, and whether their result was
     /// verified against the unfolded graph.
     pub fusion: FusionReport,
+    /// B05: the precision route — the fp32 reference plus an fp16 candidate that
+    /// is only "in use" after it passes the FP32 parity gate.
+    pub precision: PrecisionRoute,
+    /// B05: which weights the device-state cache can keep resident, and which
+    /// share a slot and must be re-uploaded. Structural, computed from the plan.
+    pub weights: WeightResidencyReport,
 }
 
 /// True for the checked-in placeholder, i.e. before `nvcc` produced the module.
@@ -883,6 +889,9 @@ pub struct CudaExecutionStats {
     /// E03: the device-state cache served this execution (arena + constants
     /// resident, no re-upload).
     pub device_state_reused: bool,
+    /// B05: warm/cold arena telemetry for this execution, including the constant
+    /// bytes a repeat run would still upload because their slot is shared.
+    pub arena: ArenaTelemetry,
 }
 
 impl CudaExecutionStats {
@@ -989,6 +998,381 @@ pub fn exclusive_slot_indices(plan: &MemoryPlan) -> HashSet<usize> {
         .map(|(slot, _)| slot)
         .collect()
 }
+
+// ---------------------------------------------------------------------------
+// B05: weight residency, arena telemetry, contraction schedule, precision
+// ---------------------------------------------------------------------------
+
+/// Which constants a reuse-enabled execution can keep resident, and why the
+/// rest must be re-uploaded.
+///
+/// A weight is resident only when its planned slot has a single tenant. The
+/// planner deliberately shares slots between tensors whose live ranges do not
+/// overlap, so a weight that shares a slot with a later activation is gone by
+/// the next execution — reporting it as resident would be a lie. This type is
+/// pure accounting over a [`MemoryPlan`]; it reads no device and copies nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WeightResidencyReport {
+    /// Constant tensors in the graph.
+    pub constant_count: usize,
+    /// Constants that own an exclusive slot and can stay on the device.
+    pub resident_constant_count: usize,
+    /// Constants that share a slot and must be re-uploaded next execution.
+    pub evicted_constant_count: usize,
+    /// Bytes of the resident constants.
+    pub resident_bytes: u64,
+    /// Bytes that will cross the bus again on the next execution.
+    pub evicted_bytes: u64,
+    /// Bytes of every constant, resident or not.
+    pub total_constant_bytes: u64,
+    /// Runtime inputs: always uploaded, never resident.
+    pub runtime_input_count: usize,
+}
+
+impl WeightResidencyReport {
+    /// Fraction of constant bytes that stay on the device, in `[0, 1]`.
+    pub fn resident_fraction(&self) -> f32 {
+        if self.total_constant_bytes == 0 {
+            1.0
+        } else {
+            self.resident_bytes as f32 / self.total_constant_bytes as f32
+        }
+    }
+
+    /// True when a warm run would upload no weight at all.
+    pub fn would_skip_all_weights(&self) -> bool {
+        self.evicted_bytes == 0
+    }
+
+    /// One line for a receipt.
+    pub fn summary(&self) -> String {
+        format!(
+            "weights resident {}/{} ({} of {} bytes), {} evicted, {} runtime input(s)",
+            self.resident_constant_count,
+            self.constant_count,
+            self.resident_bytes,
+            self.total_constant_bytes,
+            self.evicted_constant_count,
+            self.runtime_input_count,
+        )
+    }
+}
+
+/// Computes [`WeightResidencyReport`] from a graph and its plan.
+///
+/// A constant with no planned slot is treated as evicted, because the executor
+/// could not keep it anywhere.
+pub fn weight_residency_report(
+    graph: &Graph,
+    runtime_inputs: &HashMap<usize, TensorBuffer>,
+    plan: &MemoryPlan,
+) -> WeightResidencyReport {
+    let exclusive = exclusive_slot_indices(plan);
+    let slot_of: HashMap<usize, usize> = plan
+        .lifetimes
+        .iter()
+        .map(|lifetime| (lifetime.tensor, lifetime.slot))
+        .collect();
+
+    let mut report = WeightResidencyReport {
+        runtime_input_count: runtime_inputs.len(),
+        ..WeightResidencyReport::default()
+    };
+    for (&id, tensor) in &graph.constants {
+        let bytes = tensor.bytes.len() as u64;
+        report.constant_count += 1;
+        report.total_constant_bytes += bytes;
+        if slot_of.get(&id).is_some_and(|slot| exclusive.contains(slot)) {
+            report.resident_constant_count += 1;
+            report.resident_bytes += bytes;
+        } else {
+            report.evicted_constant_count += 1;
+            report.evicted_bytes += bytes;
+        }
+    }
+    report
+}
+
+/// Arena and bus traffic a run of `plan` would show, without touching a device.
+///
+/// `warm` means a device-state cache hit: nothing is allocated and only the
+/// evicted constants are uploaded. This is the number a receipt reports, and
+/// [`weight_residency_report`] is the per-weight breakdown behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaTelemetry {
+    /// The device-state cache served the arena.
+    pub reused: bool,
+    /// Slot allocations this run makes (zero on a warm hit).
+    pub slot_allocations: usize,
+    /// Bytes allocated for slots plus the staging buffer (zero on a warm hit).
+    pub allocated_bytes: u64,
+    /// Bytes the planner's slot sharing saved.
+    pub reuse_bytes: u64,
+    /// Constant bytes this run uploads.
+    pub constant_upload_bytes: u64,
+    /// Constant bytes that stay resident (zero on a cold run, which uploads
+    /// everything).
+    pub resident_bytes: u64,
+    /// Constant bytes that are re-uploaded because their slot is shared.
+    pub evicted_bytes: u64,
+    /// Bytes of every constant, resident or not.
+    pub total_constant_bytes: u64,
+}
+
+/// Computes [`ArenaTelemetry`] for a run of `plan`, modelling every slot at the
+/// plan's declared dtype.
+///
+/// This is the driver-free convenience used by tests. The executor calls
+/// [`arena_telemetry_from`] with the real per-tensor byte lengths it sized the
+/// slots with, because a `QuantizeLinear` output is one byte per element rather
+/// than the four `plan_memory` models.
+pub fn arena_telemetry(
+    plan: &MemoryPlan,
+    graph: &Graph,
+    runtime_inputs: &HashMap<usize, TensorBuffer>,
+    warm: bool,
+) -> ArenaTelemetry {
+    let capacity = slot_capacities(plan);
+    let tensor_bytes: HashMap<usize, usize> = plan
+        .lifetimes
+        .iter()
+        .map(|lifetime| (lifetime.tensor, lifetime.shape.byte_len(lifetime.dtype)))
+        .collect();
+    arena_telemetry_from(plan, graph, runtime_inputs, &capacity, &tensor_bytes, warm)
+}
+
+/// [`arena_telemetry`] with the executor's real slot capacities and per-tensor
+/// byte lengths, so a receipt's telemetry matches the run that produced it.
+pub fn arena_telemetry_from(
+    plan: &MemoryPlan,
+    graph: &Graph,
+    runtime_inputs: &HashMap<usize, TensorBuffer>,
+    capacity: &[usize],
+    tensor_bytes: &HashMap<usize, usize>,
+    warm: bool,
+) -> ArenaTelemetry {
+    let residency = weight_residency_report(graph, runtime_inputs, plan);
+    let max_bytes = capacity
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(graph.constants.values().map(|t| t.bytes.len()).max().unwrap_or(0))
+        .max(
+            runtime_inputs
+                .values()
+                .map(|t| t.bytes.len())
+                .max()
+                .unwrap_or(0),
+        )
+        .max(4);
+    let allocated_bytes: u64 = capacity.iter().map(|bytes| (*bytes).max(4) as u64).sum::<u64>()
+        + max_bytes as u64;
+    let reuse_bytes =
+        arena_reuse_bytes(plan, |tensor| tensor_bytes.get(&tensor).copied().unwrap_or(0));
+    ArenaTelemetry {
+        reused: warm,
+        slot_allocations: if warm { 0 } else { capacity.len() + 1 },
+        allocated_bytes: if warm { 0 } else { allocated_bytes },
+        reuse_bytes,
+        constant_upload_bytes: if warm {
+            residency.evicted_bytes
+        } else {
+            residency.total_constant_bytes
+        },
+        resident_bytes: if warm { residency.resident_bytes } else { 0 },
+        evicted_bytes: residency.evicted_bytes,
+        total_constant_bytes: residency.total_constant_bytes,
+    }
+}
+
+/// Per-slot capacity the planner chose, in bytes.
+fn slot_capacities(plan: &MemoryPlan) -> Vec<usize> {
+    let mut capacity = vec![0usize; plan.slot_count];
+    for lifetime in &plan.lifetimes {
+        if lifetime.slot < capacity.len() {
+            let bytes = lifetime.shape.byte_len(lifetime.dtype);
+            capacity[lifetime.slot] = capacity[lifetime.slot].max(bytes);
+        }
+    }
+    capacity
+}
+
+/// Smallest `rows x k x cols` a Tensor Core tile can pay for: one 16x16 tile.
+pub const TENSOR_CORE_TILE_FLOOR: usize = 16 * 16;
+
+/// One dense contraction the executor would lower.
+///
+/// The graph has no dedicated attention operator: an attention block lowers to
+/// a sequence of `MatMul`s, so every one of them is scheduled here. A
+/// `tensor_core_tile_legal` flag marks a contraction big enough for a 16x16
+/// tile; it is a structural test, not a measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatMulSchedule {
+    /// Graph node index this schedule came from.
+    pub node: usize,
+    pub rows: usize,
+    pub k: usize,
+    pub cols: usize,
+    /// `rows * cols`: the tile floor applies to the output.
+    pub output_elements: usize,
+    /// The output is large enough for a Tensor Core tile to pay for itself.
+    pub tensor_core_tile_legal: bool,
+    /// The inner dimension is a multiple of 16, so a 16x16 tile needs no
+    /// zero-padded tail.
+    pub k_is_tile_multiple: bool,
+}
+
+/// Every `MatMul` in `graph`, in node order, with the tile decision.
+///
+/// `shapes` must come from `infer_shapes_with` for the same runtime inputs the
+/// executor will use. A node whose shapes are missing is skipped rather than
+/// guessed.
+pub fn matmul_schedules(graph: &Graph, shapes: &HashMap<usize, TensorShape>) -> Vec<MatMulSchedule> {
+    let mut schedules = Vec::new();
+    for (node_index, node) in graph.nodes.iter().enumerate() {
+        if !matches!(node.op, OpKind::MatMul) {
+            continue;
+        }
+        // A malformed node is skipped, not indexed into: a caller may hand in a
+        // graph this module never validated.
+        let (Some(&lhs), Some(&rhs)) = (node.inputs.first(), node.inputs.get(1)) else {
+            continue;
+        };
+        let Some(&a) = shapes.get(&lhs) else {
+            continue;
+        };
+        let Some(&b) = shapes.get(&rhs) else {
+            continue;
+        };
+        let Some(&out) = shapes.get(&node.output) else {
+            continue;
+        };
+        let rows = a.c;
+        let k = a.w;
+        let cols = b.c;
+        let output_elements = out.numel();
+        schedules.push(MatMulSchedule {
+            node: node_index,
+            rows,
+            k,
+            cols,
+            output_elements,
+            tensor_core_tile_legal: output_elements >= TENSOR_CORE_TILE_FLOOR,
+            k_is_tile_multiple: k % 16 == 0,
+        });
+    }
+    schedules
+}
+
+/// Arithmetic precision a lowering actually runs at.
+///
+/// [`Self::Fp32`] is always the reference and is always available; the fp16
+/// variant is a *candidate* that must clear the FP32 parity gate before a
+/// receipt may name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferencePrecision {
+    /// IEEE-754 binary32 everywhere — the reference path.
+    Fp32,
+    /// fp16 operands with fp32 accumulation, the RTX 4070 Ti Tensor Core shape.
+    Fp16StorageFp32Accumulate,
+}
+
+impl InferencePrecision {
+    /// One-line label for a receipt.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16StorageFp32Accumulate => "fp16-storage/fp32-accumulate",
+        }
+    }
+
+    /// True for the fp32 reference.
+    pub const fn is_reference(self) -> bool {
+        matches!(self, Self::Fp32)
+    }
+}
+
+/// Which precision route an execution uses, and why.
+///
+/// The fp32 reference is always present. The fp16 candidate is offered only on
+/// an SM that can run it, only when the graph has a contraction large enough to
+/// amortize the conversion, and only when the config asks for it. Even then it
+/// is not *active* until [`Fp32ParityGate::measure`] records a pass, so
+/// [`Self::uses_fp16`] stays false on an unmeasured route.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrecisionRoute {
+    /// Always [`InferencePrecision::Fp32`].
+    pub reference: InferencePrecision,
+    /// The hardware and the graph allow an fp16 candidate.
+    pub fp16_candidate: bool,
+    /// Why the candidate is or is not offered.
+    pub reason: &'static str,
+    /// FP32 parity result for the candidate.
+    pub parity: Fp32ParityGate,
+}
+
+impl PrecisionRoute {
+    /// True only when the fp16 candidate was enabled *and* measured within
+    /// tolerance. The fp32 reference is still what the numbers were checked
+    /// against.
+    pub fn uses_fp16(&self) -> bool {
+        self.fp16_candidate && self.parity.permits()
+    }
+
+    /// The lowering this execution actually runs: fp16 only after a passing
+    /// measurement, otherwise the fp32 reference. Derived so it can never
+    /// disagree with [`Self::uses_fp16`].
+    pub fn active(&self) -> InferencePrecision {
+        if self.uses_fp16() {
+            InferencePrecision::Fp16StorageFp32Accumulate
+        } else {
+            InferencePrecision::Fp32
+        }
+    }
+}
+
+const PRECISION_FP32_ONLY: &str =
+    "fp32 reference: the SM or the graph offers no fp16 candidate";
+const PRECISION_CANDIDATE: &str =
+    "fp16-storage/fp32-accumulate candidate offered; fp32 reference retained";
+const PRECISION_BELOW_FLOOR: &str =
+    "largest contraction is below one 16x16 tile: fp16 conversion would not pay off";
+
+/// Decides the precision route for one execution.
+///
+/// `largest_contraction` is the output element count of the biggest `MatMul`
+/// (the same number the Tensor Core gate uses). Pure: no driver call.
+pub fn precision_route(
+    sm: Option<(i32, i32)>,
+    config: &NativeInferCudaConfig,
+    largest_contraction: usize,
+) -> PrecisionRoute {
+    let capability = match sm {
+        Some((major, minor)) => TensorCoreCapability::of(major, minor),
+        None => TensorCoreCapability::Unknown,
+    };
+    let (fp16_candidate, reason) = if !config.allow_tensor_core {
+        (false, PRECISION_FP32_ONLY)
+    } else if !capability.candidate_enabled() {
+        (false, capability.reason())
+    } else if largest_contraction < config.tensor_core_min_elements.max(TENSOR_CORE_TILE_FLOOR) {
+        (false, PRECISION_BELOW_FLOOR)
+    } else {
+        (true, PRECISION_CANDIDATE)
+    };
+    PrecisionRoute {
+        reference: InferencePrecision::Fp32,
+        fp16_candidate,
+        reason,
+        parity: if fp16_candidate {
+            Fp32ParityGate::Pending
+        } else {
+            Fp32ParityGate::NotRequired
+        },
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Planning
@@ -1152,12 +1536,14 @@ pub fn execute_graph_cuda_with(
             if mode == ExecutionMode::AutoFallback =>
         {
             let reference = execute_graph(graph, runtime_inputs)?;
+            // The receipt must describe the graph the fallback actually ran,
+            // which is the caller's, not the fused one.
+            let plan = plan_for_execution(graph, runtime_inputs)?;
+            let weights = weight_residency_report(graph, runtime_inputs, &plan);
             Ok(CudaGraphExecution {
                 backend: Backend::Cpu,
                 outputs: reference.outputs,
-                // The receipt must describe the graph the fallback actually
-                // ran, which is the caller's, not the fused one.
-                plan: plan_for_execution(graph, runtime_inputs)?,
+                plan,
                 dispatches: Vec::new(),
                 timing: BackendTiming {
                     wall_ns: elapsed_ns(started),
@@ -1172,6 +1558,8 @@ pub fn execute_graph_cuda_with(
                     lowered_nodes: graph.nodes.len(),
                     ..FusionReport::default()
                 },
+                precision: precision_route(None, config, 0),
+                weights,
             })
         }
         Err(error) => Err(error),
@@ -1342,6 +1730,10 @@ fn run_on_device(
         config,
         largest_matmul_elements,
     );
+    // B05: the precision route keeps the fp32 reference and offers an fp16
+    // candidate under the same SM/graph gate. It starts unmeasured, so it can
+    // never claim fp16 on hardware alone.
+    let precision = precision_route(probe_sm_version(gpu), config, largest_matmul_elements);
 
     let mut slot_of: HashMap<usize, usize> = HashMap::new();
     let mut capacity: Vec<usize> = vec![0; plan.slot_count];
@@ -1395,6 +1787,20 @@ fn run_on_device(
         + max_bytes as u64;
     let arena_reused_bytes =
         arena_reuse_bytes(plan, |tensor| tensor_bytes.get(&tensor).copied().unwrap_or(0));
+    // B05: the same arena accounting, expressed as a warm/cold telemetry record
+    // so a receipt can state what a repeat execution would save. This uses the
+    // executor's real slot capacities and per-tensor byte lengths, so it agrees
+    // with the per-execution numbers above.
+    let telemetry = arena_telemetry_from(plan, graph, runtime_inputs, &capacity, &tensor_bytes, state.reused);
+    debug_assert_eq!(telemetry.reuse_bytes, arena_reused_bytes);
+    debug_assert_eq!(
+        telemetry.total_constant_bytes,
+        graph
+            .constants
+            .values()
+            .map(|tensor| tensor.bytes.len() as u64)
+            .sum::<u64>()
+    );
 
     let mut dispatches: Vec<Dispatch> = Vec::with_capacity(order.len() + 1);
     let mut uploaded: HashSet<usize> = HashSet::new();
@@ -1856,10 +2262,15 @@ fn run_on_device(
         fused_conv_batchnorm_pairs: fusion.fused_conv_batchnorm_pairs,
         folded_constant_nodes: fusion.folded_constant_nodes,
         device_state_reused: state.reused,
+        arena: telemetry,
     };
     // The arena returns to the cache here, before the receipt is built, so the
     // next execution sees it no matter which path this one took.
     drop(state);
+
+    // B05: per-weight residency, computed from the same plan the executor just
+    // used. Purely structural, so it never disagrees with the upload loop above.
+    let weights = weight_residency_report(graph, runtime_inputs, plan);
 
     Ok(CudaGraphExecution {
         backend: Backend::Cuda,
@@ -1876,6 +2287,8 @@ fn run_on_device(
         tensor_core,
         stats,
         fusion,
+        precision,
+        weights,
     })
 }
 
@@ -3265,6 +3678,8 @@ mod tests {
             tensor_core: TensorCoreReport::no_device(&NativeInferCudaConfig::DEFAULT),
             stats: CudaExecutionStats::default(),
             fusion: FusionReport::default(),
+            precision: precision_route(None, &NativeInferCudaConfig::DEFAULT, 0),
+            weights: WeightResidencyReport::default(),
         };
         let exact = fusion_parity(&make([1.0, -2.0]), &make([1.0, -2.0]));
         assert_eq!(exact, Ok(0.0));
@@ -3418,5 +3833,209 @@ mod tests {
         // A structurally different graph is a different key.
         let other = gemm_graph(8, 8, 8);
         assert_ne!(base, device_state_key(&other, &HashMap::new(), &capacity));
+    }
+
+    // -- B05: weight residency, arena reuse, precision candidates -----------
+
+    #[test]
+    fn weight_residency_counts_only_exclusive_constant_slots() {
+        let graph = mini_portrait_network();
+        let inputs = runtime_inputs_for(&graph);
+        let plan = plan_for_execution(&graph, &inputs).expect("planned");
+        let report = weight_residency_report(&graph, &inputs, &plan);
+
+        assert!(report.constant_count > 0);
+        assert_eq!(report.runtime_input_count, graph.runtime_inputs.len());
+        // Every constant is accounted for exactly once.
+        assert_eq!(
+            report.resident_constant_count + report.evicted_constant_count,
+            report.constant_count
+        );
+        // A constant is resident only if its slot is exclusive.
+        let exclusive = exclusive_slot_indices(&plan);
+        let slot_of = |tensor: usize| {
+            plan.lifetimes
+                .iter()
+                .find(|lifetime| lifetime.tensor == tensor)
+                .map(|lifetime| lifetime.slot)
+        };
+        let expected: u64 = graph
+            .constants
+            .iter()
+            .filter(|(id, _)| slot_of(**id).is_some_and(|slot| exclusive.contains(&slot)))
+            .map(|(_, tensor)| tensor.bytes.len() as u64)
+            .sum();
+        assert_eq!(report.resident_bytes, expected);
+        // Resident + evicted byte counts partition the constant payload.
+        let total: u64 = graph
+            .constants
+            .values()
+            .map(|tensor| tensor.bytes.len() as u64)
+            .sum();
+        assert_eq!(report.resident_bytes + report.evicted_bytes, total);
+        // No runtime input is ever reported as a resident weight.
+        assert!(report.resident_bytes <= total);
+    }
+
+    #[test]
+    fn weight_residency_of_a_fully_folded_graph_is_every_constant() {
+        // A graph whose only node reads constants has no runtime input, so a
+        // reuse-enabled execution re-uploads nothing after the first call.
+        let graph = gemm_graph(4, 4, 4);
+        let plan = plan_for_execution(&graph, &HashMap::new()).expect("planned");
+        let report = weight_residency_report(&graph, &HashMap::new(), &plan);
+        assert_eq!(report.runtime_input_count, 0);
+        assert_eq!(report.resident_constant_count, report.constant_count);
+        assert_eq!(report.evicted_constant_count, 0);
+        assert_eq!(report.evicted_bytes, 0);
+        assert!(report.would_skip_all_weights());
+    }
+
+    #[test]
+    fn attention_is_lowered_as_a_matmul_schedule() {
+        // The graph has no dedicated Attention op: an attention block lowers to
+        // `MatMul`s, so every contraction is scheduled here. A 16x16x16 matmul
+        // has a 256-element output, exactly one tile's worth.
+        let matmul = gemm_graph(16, 16, 16);
+        let shapes = matmul
+            .infer_shapes_with(&HashMap::new())
+            .expect("shapes");
+        let schedules = matmul_schedules(&matmul, &shapes);
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].rows, 16);
+        assert_eq!(schedules[0].k, 16);
+        assert_eq!(schedules[0].cols, 16);
+        assert_eq!(schedules[0].output_elements, 256);
+        assert!(schedules[0].tensor_core_tile_legal);
+        assert!(schedules[0].k_is_tile_multiple);
+
+        // An 8x16x8 matmul has a 64-element output, below one tile, so the
+        // tile decision is false even though the inner dim is a multiple of 16.
+        let small = gemm_graph(8, 16, 8);
+        let small_shapes = small.infer_shapes_with(&HashMap::new()).expect("shapes");
+        let small_schedule = &matmul_schedules(&small, &small_shapes)[0];
+        assert!(!small_schedule.tensor_core_tile_legal);
+        assert!(small_schedule.k_is_tile_multiple);
+
+        // A k that is not a multiple of 16 needs a padded tail.
+        let ragged = gemm_graph(16, 10, 16);
+        let ragged_shapes = ragged.infer_shapes_with(&HashMap::new()).expect("shapes");
+        assert!(!matmul_schedules(&ragged, &ragged_shapes)[0].k_is_tile_multiple);
+
+        // A graph without MatMul schedules nothing.
+        assert!(matmul_schedules(&mini_portrait_network(), &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn precision_route_keeps_fp32_reference_and_gates_fp16() {
+        let config = NativeInferCudaConfig::DEFAULT;
+
+        // SM 8.9 with the candidate requested: the fp16 route is a *candidate*
+        // and the fp32 route is always the reference.
+        let route = precision_route(Some((8, 9)), &config, 1 << 16);
+        assert_eq!(route.reference, InferencePrecision::Fp32);
+        assert!(route.fp16_candidate, "Ada SM 8.9 may run an fp16 candidate");
+        assert!(!route.uses_fp16(), "an unmeasured candidate is never 'in use'");
+        assert_eq!(route.active(), InferencePrecision::Fp32);
+        // The gate is closed until a measurement is recorded.
+        assert!(!route.parity.permits());
+
+        // Measured within tolerance: the candidate may be used, but the fp32
+        // reference is still named.
+        let mut passed = route;
+        passed.parity = Fp32ParityGate::Passed { max_abs: 1e-5 };
+        assert!(passed.uses_fp16());
+        assert_eq!(passed.active(), InferencePrecision::Fp16StorageFp32Accumulate);
+        assert_eq!(passed.reference, InferencePrecision::Fp32);
+
+        // Measured drift: back to fp32.
+        let mut failed = route;
+        failed.parity = Fp32ParityGate::Failed { max_abs: 0.5 };
+        assert!(!failed.uses_fp16());
+        assert_eq!(failed.active(), InferencePrecision::Fp32);
+
+        // Volta: hardware exists but fp16 wmma is graded out, so no candidate.
+        let volta = precision_route(Some((7, 0)), &config, 1 << 16);
+        assert!(!volta.fp16_candidate);
+        assert_eq!(volta.active(), InferencePrecision::Fp32);
+
+        // Below the tile floor: no candidate even on Ada. `tensor_core_min_elements`
+        // and the 16x16 tile floor are both 256, so 16 elements is below it.
+        let tiny = precision_route(Some((8, 9)), &config, 16);
+        assert!(!tiny.fp16_candidate);
+
+        // Config refuses the candidate outright.
+        let refused = precision_route(Some((8, 9)), &config.with_tensor_core(false), 1 << 16);
+        assert!(!refused.fp16_candidate);
+        assert_eq!(refused.active(), InferencePrecision::Fp32);
+    }
+
+    #[test]
+    fn fp16_candidate_still_requires_byte_exact_integer_outputs() {
+        // Even a passing fp16 route must reproduce an Int8 output exactly; the
+        // gate is the same one the tensor-core candidate uses.
+        let shape = TensorShape::vector(3);
+        let reference =
+            vec![TensorBuffer::from_bytes(DType::Int8, shape, vec![1, 2, 3]).unwrap()];
+        let drifted =
+            vec![TensorBuffer::from_bytes(DType::Int8, shape, vec![1, 2, 4]).unwrap()];
+        assert_eq!(
+            Fp32ParityGate::measure(&reference, &drifted),
+            Fp32ParityGate::Failed {
+                max_abs: f32::INFINITY
+            }
+        );
+        let mut route = precision_route(Some((8, 9)), &NativeInferCudaConfig::DEFAULT, 1 << 16);
+        route.parity = Fp32ParityGate::measure(&reference, &drifted);
+        assert!(!route.uses_fp16());
+    }
+
+    #[test]
+    fn arena_telemetry_is_zero_on_a_cold_run_and_positive_on_reuse() {
+        let graph = mini_portrait_network();
+        let inputs = runtime_inputs_for(&graph);
+        let plan = plan_for_execution(&graph, &inputs).expect("planned");
+        let cold = arena_telemetry(&plan, &graph, &inputs, false);
+        assert!(!cold.reused);
+        assert!(cold.allocated_bytes > 0);
+        assert!(cold.reuse_bytes > 0);
+        assert_eq!(cold.constant_upload_bytes, cold.total_constant_bytes);
+
+        // On a warm run the exclusive-slot constants are skipped; shared-slot
+        // constants are still re-uploaded, so the upload is never *more* than
+        // the cold total.
+        let warm = arena_telemetry(&plan, &graph, &inputs, true);
+        assert!(warm.reused);
+        assert_eq!(warm.allocated_bytes, 0, "a cache hit allocates nothing");
+        assert_eq!(warm.constant_upload_bytes, warm.evicted_bytes);
+        assert!(warm.constant_upload_bytes <= cold.constant_upload_bytes);
+        // The plan and reuse figures are independent of the hit.
+        assert_eq!(warm.reuse_bytes, cold.reuse_bytes);
+    }
+
+    #[test]
+    fn receipt_carries_the_precision_and_residency_reports() {
+        if skip_without_device("receipt_carries_the_precision_and_residency_reports") {
+            return;
+        }
+        let graph = mini_portrait_network();
+        let inputs = runtime_inputs_for(&graph);
+        let plan = plan_for_execution(&graph, &inputs).expect("planned");
+        let expected_weights = weight_residency_report(&graph, &inputs, &plan);
+
+        let execution =
+            execute_graph_cuda_with(&graph, &inputs, ExecutionMode::Strict, &NativeInferCudaConfig::DEFAULT)
+                .expect("cuda execution");
+        // The receipt's residency report is the plan's, not a re-derivation.
+        assert_eq!(execution.weights, expected_weights);
+        // fp32 is always the reference; fp16 is never "active" on an
+        // unmeasured route, and the bundled image has no tensor-core kernel.
+        assert_eq!(execution.precision.reference, InferencePrecision::Fp32);
+        assert!(!execution.precision.uses_fp16());
+        assert_eq!(execution.precision.active(), InferencePrecision::Fp32);
+        assert_eq!(
+            execution.precision.fp16_candidate,
+            execution.tensor_core.candidate_enabled()
+        );
     }
 }

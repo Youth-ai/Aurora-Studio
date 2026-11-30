@@ -203,6 +203,61 @@ impl GraphStatus {
     }
 }
 
+/// Replay-path telemetry for a benchmark table or a receipt.
+///
+/// The replay runs the same kernels on the same pointers as the plain path, so
+/// the expected numeric difference is zero; `fp32_reference_retained` records
+/// that the plain FP32 pass is always what a replay is checked against and is
+/// never given up once a graph is installed. This is a *summary* of an existing
+/// [`GraphStatus`], not a second source of truth.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ReplayTelemetry {
+    /// Replays served from the installed graph.
+    pub replays: usize,
+    /// Record passes that produced an installed graph.
+    pub captures: usize,
+    /// `max|diff|` the installed graph showed against the plain FP32 pass.
+    pub last_verify_max_abs: Option<f32>,
+    /// The plain FP32 path is still available for every call (it always is:
+    /// a replay is an optimisation, and `SlotRun::Plain` is its fallback).
+    pub fp32_reference_retained: bool,
+    /// The graph is installed and serving calls.
+    pub active: bool,
+}
+
+impl ReplayTelemetry {
+    /// Builds the telemetry from a [`GraphStatus`].
+    pub fn from_status(status: &GraphStatus) -> Self {
+        Self {
+            replays: status.replays,
+            captures: status.captures,
+            last_verify_max_abs: status.last_verify_max_abs,
+            // The plain path is the fallback by construction; a session that
+            // could not replay a call ran the plain FP32 pass instead.
+            fp32_reference_retained: true,
+            active: status.active,
+        }
+    }
+
+    /// True when the replay was verified byte-identical to the plain pass.
+    pub fn bit_exact(&self) -> bool {
+        self.last_verify_max_abs == Some(0.0)
+    }
+
+    /// One line for a receipt.
+    pub fn summary(&self) -> String {
+        format!(
+            "replay active={} captures={} replays={} verify_max_abs={} fp32_reference={}",
+            self.active,
+            self.captures,
+            self.replays,
+            self.last_verify_max_abs
+                .map_or_else(|| "none".to_string(), |max| format!("{max:.3e}")),
+            self.fp32_reference_retained,
+        )
+    }
+}
+
 /// Builds the call signature from the graph's declared inputs.
 ///
 /// `shape_of` resolves the shape the caller is about to submit, which is how a
@@ -537,6 +592,17 @@ mod replay {
             self.lock().status.clone()
         }
 
+        /// B05: replay-path telemetry for the current session, derived from the
+        /// status so it can never disagree with it.
+        ///
+        /// Not yet wired into a caller: the receipt that consumes it lives in
+        /// `native_infer/session.rs`, outside this lane's edit scope. Kept here
+        /// so the summary and the status share one derivation.
+        #[allow(dead_code)]
+        pub(crate) fn telemetry(&self) -> ReplayTelemetry {
+            ReplayTelemetry::from_status(&self.lock().status)
+        }
+
         pub(crate) fn is_enabled(&self) -> bool {
             self.lock().enabled
         }
@@ -815,5 +881,43 @@ mod tests {
             Fallback::for_violation("something new"),
             Fallback::Unsupported(_)
         ));
+    }
+
+    #[test]
+    fn replay_telemetry_always_retains_the_fp32_reference() {
+        let active = GraphStatus {
+            enabled: true,
+            active: true,
+            nodes: 42,
+            captures: 1,
+            replays: 7,
+            last_verify_max_abs: Some(0.0),
+            ..GraphStatus::default()
+        };
+        let telemetry = ReplayTelemetry::from_status(&active);
+        assert_eq!(telemetry.replays, 7);
+        assert_eq!(telemetry.captures, 1);
+        assert!(telemetry.active);
+        assert!(telemetry.bit_exact(), "a zero verify_max_abs is bit-exact");
+        // The plain FP32 pass is never given up, active graph or not.
+        assert!(telemetry.fp32_reference_retained);
+        assert!(telemetry.summary().contains("fp32_reference=true"));
+
+        // A tolerance-only pass is not bit-exact but still keeps the reference.
+        let tolerated = GraphStatus {
+            last_verify_max_abs: Some(1e-9),
+            ..active.clone()
+        };
+        let telemetry = ReplayTelemetry::from_status(&tolerated);
+        assert!(!telemetry.bit_exact());
+        assert!(telemetry.fp32_reference_retained);
+
+        // A session with no graph yet keeps the reference too, and has no
+        // measurement to report.
+        let idle = ReplayTelemetry::from_status(&GraphStatus::default());
+        assert!(!idle.active);
+        assert!(idle.fp32_reference_retained);
+        assert_eq!(idle.last_verify_max_abs, None);
+        assert!(idle.summary().contains("verify_max_abs=none"));
     }
 }

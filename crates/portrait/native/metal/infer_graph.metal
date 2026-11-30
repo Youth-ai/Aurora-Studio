@@ -92,6 +92,7 @@ struct ScatterParams {
     uint num_updates; uint k; uint slice_size; uint out_elems; uint rank;
     int idx_off; int upd_off; int out_off;
     int strides[8];
+    int dims[8];
 };
 
 struct GatherParams {
@@ -676,9 +677,12 @@ kernel void k_scatter(device const long* indices [[buffer(0)]],
     int base = p.out_off;
     for (uint d = 0u; d < p.k; ++d) {
         long raw = indices[p.idx_off + (int)(gid * p.k + d)];
-        int coord = (int)raw;
-        if (coord < 0) { continue; }
-        base += coord * p.strides[d];
+        // Indices come from a (possibly untrusted) model constant. Reject the
+        // whole update if any coordinate is outside the target axis, otherwise
+        // `base` would point outside `out` and the write below would corrupt
+        // device memory. Validate in `long` before narrowing to `int`.
+        if (raw < 0 || raw >= (long)p.dims[d]) { return; }
+        base += (int)raw * p.strides[d];
     }
     for (uint s = 0u; s < p.slice_size; ++s) {
         out[base + (int)s] = updates[p.upd_off + (int)(gid * p.slice_size + s)];

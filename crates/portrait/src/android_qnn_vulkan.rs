@@ -1550,6 +1550,14 @@ pub struct QnnContextCache {
     max_bytes: u64,
     total_bytes: u64,
     next_seq: u64,
+    /// Raw address of the HTP library's `QnnContext_free`
+    /// (`Qnn_ErrorHandle_t (*)(Qnn_ContextHandle_t)`) as resolved by `dlsym`.
+    /// Installed only by [`QnnDynamicLoader::load`] after the library opened;
+    /// `None` on hosts without a real backend and in bookkeeping-only tests, in
+    /// which case no native handle is ever dereferenced.
+    context_free: Option<usize>,
+    /// Native contexts actually released through `context_free`.
+    released_contexts: u64,
 }
 
 impl Default for QnnContextCache {
@@ -1566,7 +1574,46 @@ impl QnnContextCache {
             max_bytes: max_bytes.max(1),
             total_bytes: 0,
             next_seq: 1,
+            context_free: None,
+            released_contexts: 0,
         }
+    }
+
+    /// Install (or clear) the `QnnContext_free` entry point resolved from the
+    /// HTP library. Only the loader that actually opened the library may pass
+    /// an address: a synthesized value would be called as a function pointer.
+    fn set_context_free(&mut self, address: Option<usize>) {
+        self.context_free = address;
+    }
+
+    /// Native contexts released through `QnnContext_free` so far.
+    pub fn released_contexts(&self) -> u64 {
+        self.released_contexts
+    }
+
+    /// Free one opaque native context at most once. Every caller clears the
+    /// owning slot before handing the handle here, so a repeated discard (or a
+    /// re-entrant failure path) cannot release the same handle twice.
+    fn free_handle(&mut self, handle: usize) {
+        if handle == 0 {
+            return;
+        }
+        if let Some(address) = self.context_free {
+            // SAFETY: `address` was obtained with `dlsym` for the HTP
+            // library's `QnnContext_free`, whose QNN signature is
+            // `Qnn_ErrorHandle_t QnnContext_free(Qnn_ContextHandle_t)`, and
+            // `handle` is the non-zero context that library created.
+            let free: unsafe extern "C" fn(*mut std::ffi::c_void) -> u64 =
+                unsafe { std::mem::transmute(address) };
+            unsafe { free(handle as *mut std::ffi::c_void) };
+            self.released_contexts = self.released_contexts.saturating_add(1);
+        }
+    }
+
+    /// Take the live handle out of `entry` and release it.
+    fn release_entry(&mut self, entry: &mut QnnContextEntry) {
+        let handle = std::mem::replace(&mut entry.native_context, 0);
+        self.free_handle(handle);
     }
 
     pub fn len(&self) -> usize {
@@ -1631,7 +1678,12 @@ impl QnnContextCache {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        // Move the entries out first so each live handle can be released
+        // through `&mut self` while the map is no longer borrowed.
+        let entries = std::mem::take(&mut self.entries);
+        for (_, mut entry) in entries {
+            self.release_entry(&mut entry);
+        }
         self.total_bytes = 0;
     }
 
@@ -1649,8 +1701,9 @@ impl QnnContextCache {
             .map(|(key, _)| key.clone());
         match oldest {
             Some(key) => {
-                if let Some(entry) = self.entries.remove(&key) {
+                if let Some(mut entry) = self.entries.remove(&key) {
                     self.total_bytes = self.total_bytes.saturating_sub(entry.binary_bytes);
+                    self.release_entry(&mut entry);
                 }
                 true
             }
@@ -1668,8 +1721,9 @@ impl QnnContextCache {
         if incoming_bytes > self.max_bytes {
             return Err("QNN context binary is larger than the cache budget");
         }
-        if let Some(existing) = self.entries.remove(key) {
+        if let Some(mut existing) = self.entries.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(existing.binary_bytes);
+            self.release_entry(&mut existing);
         }
         while !self.entries.is_empty() {
             let over_entries = self.entries.len() >= self.max_entries;
@@ -1756,17 +1810,32 @@ impl QnnContextCache {
             return Err("QNN context handle is null");
         }
         Self::verify_partition(&evidence, mode)?;
-        // Creating the context must not erase where its binary lives.
-        let (binary_path, binary_sha256, binary_bytes, inserted_seq) = match self.entries.get(&key)
-        {
-            Some(existing) => (
-                existing.binary_path.clone(),
-                existing.binary_sha256,
-                existing.binary_bytes,
-                existing.inserted_seq,
-            ),
-            None => (PathBuf::new(), [0u8; 32], 0, 0),
+        // Creating the context must not erase where its binary lives. If this
+        // key already held a different live handle, take ownership of it here
+        // and free it only after the map borrow ends; re-registering the same
+        // handle must not free the value the new entry is about to store.
+        let existing = self.entries.remove(&key);
+        let (binary_path, binary_sha256, binary_bytes, inserted_seq, stale) = match existing {
+            Some(mut entry) => {
+                let stale = if entry.native_context != 0 && entry.native_context != native_context
+                {
+                    Some(std::mem::replace(&mut entry.native_context, 0))
+                } else {
+                    None
+                };
+                (
+                    entry.binary_path,
+                    entry.binary_sha256,
+                    entry.binary_bytes,
+                    entry.inserted_seq,
+                    stale,
+                )
+            }
+            None => (PathBuf::new(), [0u8; 32], 0, 0, None),
         };
+        if let Some(handle) = stale {
+            self.free_handle(handle);
+        }
         let inserted_seq = if inserted_seq == 0 {
             self.take_seq()
         } else {
@@ -1803,11 +1872,17 @@ impl QnnContextCache {
             return Err("QNN context cache has no prepared binary for this key");
         }
         Self::verify_partition(&evidence, mode)?;
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.native_context = native_context;
+        let stale = if let Some(entry) = self.entries.get_mut(key) {
+            let previous = std::mem::replace(&mut entry.native_context, native_context);
             entry.evidence = evidence;
             entry.inference = None;
             entry.state = QnnContextLoadState::ContextCreated;
+            (previous != 0 && previous != native_context).then_some(previous)
+        } else {
+            None
+        };
+        if let Some(handle) = stale {
+            self.free_handle(handle);
         }
         Ok(())
     }
@@ -1839,15 +1914,19 @@ impl QnnContextCache {
     }
 
     pub fn mark_failed(&mut self, key: &QnnContextCacheKey) -> bool {
-        match self.entries.get_mut(key) {
+        let stale = match self.entries.get_mut(key) {
             Some(entry) => {
                 entry.state = QnnContextLoadState::Failed;
-                entry.native_context = 0;
                 entry.inference = None;
-                true
+                let handle = std::mem::replace(&mut entry.native_context, 0);
+                (handle != 0).then_some(handle)
             }
-            None => false,
+            None => return false,
+        };
+        if let Some(handle) = stale {
+            self.free_handle(handle);
         }
+        true
     }
 
     /// The only predicate that may be reported as "NPU inference works".
@@ -1927,6 +2006,10 @@ impl QnnDynamicLoader {
     pub fn load(&mut self) -> bool {
         #[cfg(target_os = "android")]
         {
+            // Freeing a cached context calls into the HTP library, so release
+            // every live handle before replacing (and dlclose-ing) the handle
+            // that created it.
+            self.state.cache.clear();
             // Keep the handles for the lifetime of the loader: the symbol
             // table stores addresses that a `dlclose` would invalidate.
             self.state.htp_library =
@@ -1942,6 +2025,9 @@ impl QnnDynamicLoader {
                 Some(library) => crate::android_qnn_vulkan::sys::load_qnn_symbols(library),
                 None => QnnSymbolTable::empty(),
             };
+            // Only a real `dlsym` address may become a callable free hook.
+            let context_free = self.state.symbols.address("QnnContext_free");
+            self.state.cache.set_context_free(context_free);
             // CPU backend is loaded only for explicit fallback diagnostics.
             // It is never promoted into an NPU candidate.
             let cpu = crate::android_qnn_vulkan::sys::load_library(QnnLibraryId::Cpu.filename());
@@ -1953,6 +2039,7 @@ impl QnnDynamicLoader {
             self.state.system_loaded = false;
             self.state.cpu_loaded = false;
             self.state.symbols = QnnSymbolTable::empty();
+            self.state.cache.set_context_free(None);
         }
         self.state.htp_loaded && self.state.system_loaded
     }
@@ -1966,9 +2053,10 @@ impl QnnDynamicLoader {
     }
 
     /// Cache lookup for `QnnContext_createFromBinary`. The binary bytes are
-    /// never copied into this Rust-side abstract cache; the native loader owns
-    /// the actual context. A returned handle proves a context exists, not that
-    /// any graph ran.
+    /// never copied into this Rust-side abstract cache; the entry owns the
+    /// native context and releases it through `QnnContext_free` when it is
+    /// evicted, replaced or marked failed. A returned handle proves a context
+    /// exists, not that any graph ran.
     pub fn cached_context(&self, key: &QnnContextCacheKey) -> Option<usize> {
         if !key.is_npu_key() || !self.state.htp_loaded {
             return None;
@@ -2125,8 +2213,19 @@ impl QnnDynamicLoader {
     }
 }
 
-/// Android-only `dlopen`/`dlsym` shim. Symbols are resolved lazily and kept
-/// opaque: the Rust side never calls a QNN function with an unverified handle.
+impl Drop for QnnDynamicLoader {
+    fn drop(&mut self) {
+        // `QnnContext_free` is resolved from `state.htp_library` and that
+        // handle is dropped as a field before `state.cache`; release every
+        // cached native context while the library is still open.
+        self.state.cache.clear();
+    }
+}
+
+/// Android-only `dlopen`/`dlsym` shim. Symbols are resolved lazily and kept as
+/// opaque addresses. The only QNN entry point the Rust side calls is
+/// `QnnContext_free`, through an address installed from a real `dlsym` and only
+/// for a non-zero handle the cache owns.
 #[cfg(target_os = "android")]
 pub mod sys {
     use std::ffi::CString;
@@ -6190,6 +6289,72 @@ mod tests {
         assert!(cache.mark_failed(&key(3)));
         assert_eq!(cache.get(&key(3)).unwrap().state, QnnContextLoadState::Failed);
         assert!(!cache.mark_failed(&key(1)));
+    }
+
+    #[test]
+    fn qnn_cache_frees_each_native_context_exactly_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn record_free(_context: *mut std::ffi::c_void) -> u64 {
+            FREED.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        let key = |n: u8| {
+            QnnContextCacheKey::with_graph_config(
+                [n; 32],
+                1024,
+                1,
+                &graph_config(Precision::Fp16),
+            )
+        };
+        FREED.store(0, Ordering::SeqCst);
+
+        let mut cache = QnnContextCache::new(2, 4096);
+        cache.set_context_free(Some(record_free as usize));
+
+        cache
+            .insert_context(key(1), 0x1000, strict_evidence(), ExecutionMode::Strict)
+            .unwrap();
+        assert_eq!(FREED.load(Ordering::SeqCst), 0);
+
+        // Discarding a failed context frees it once; a repeated failure on the
+        // now-empty entry cannot free the same handle twice.
+        assert!(cache.mark_failed(&key(1)));
+        assert_eq!(FREED.load(Ordering::SeqCst), 1);
+        assert!(cache.mark_failed(&key(1)));
+        assert_eq!(FREED.load(Ordering::SeqCst), 1);
+
+        cache
+            .insert_context(key(2), 0x2000, strict_evidence(), ExecutionMode::Strict)
+            .unwrap();
+        assert_eq!(FREED.load(Ordering::SeqCst), 1);
+
+        // Re-registering the same key with a new handle frees the old one.
+        cache
+            .insert_context(key(2), 0x3000, strict_evidence(), ExecutionMode::Strict)
+            .unwrap();
+        assert_eq!(FREED.load(Ordering::SeqCst), 2);
+
+        // FIFO eviction releases the handle of the evicted entry (key(1) has no
+        // live handle left, key(2) still owns 0x3000).
+        cache
+            .insert_prepared(key(3), "c.bin", [3u8; 32], 1024)
+            .unwrap();
+        assert_eq!(FREED.load(Ordering::SeqCst), 2);
+        cache
+            .insert_prepared(key(4), "d.bin", [4u8; 32], 1024)
+            .unwrap();
+        assert_eq!(FREED.load(Ordering::SeqCst), 3);
+
+        // Clearing releases the last live handles exactly once.
+        cache.clear();
+        assert_eq!(FREED.load(Ordering::SeqCst), 3);
+        assert_eq!(cache.released_contexts(), 3);
+        cache.clear();
+        assert_eq!(FREED.load(Ordering::SeqCst), 3);
     }
 
     #[test]

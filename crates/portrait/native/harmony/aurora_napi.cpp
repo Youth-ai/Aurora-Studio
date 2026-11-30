@@ -372,10 +372,31 @@ static bool encode_stages(const std::vector<StageParams> &stages,
                 lut_blob.insert(lut_blob.end(), s.lut.begin(), s.lut.end());
                 break;
             case 6: { // LUT3D: float-element offset + cube size
-                if (s.lut_size < 2 || s.lut.size() != s.lut_size * s.lut_size * s.lut_size * 12) {
+                // Compute the table size in 64-bit arithmetic. A uint32
+                // product wraps (1024^3 * 12 == 0 modulo 2^32), which would let
+                // an empty LUT pass this check while arg1 still asks the shader
+                // to sample a 1024^3 cube past the bound buffer.
+                if (s.lut_size < 2 || s.lut_size > static_cast<uint32_t>(INT32_MAX)) {
                     return false;
                 }
-                if (lut_blob.size() % 4 != 0) return false;
+                const uint64_t edge = static_cast<uint64_t>(s.lut_size);
+                if (edge > UINT64_MAX / edge) return false;
+                const uint64_t edge_squared = edge * edge;
+                if (edge_squared > UINT64_MAX / edge) return false;
+                const uint64_t cell_count = edge_squared * edge;
+                if (cell_count > UINT64_MAX / 12) return false;
+                const uint64_t expected_bytes = cell_count * 12;
+                if (static_cast<uint64_t>(s.lut.size()) != expected_bytes) {
+                    return false;
+                }
+                // The shader addresses the whole blob with int32 byte/element
+                // offsets, so cap both the existing blob and the appended table.
+                if (lut_blob.size() % 4 != 0 ||
+                    lut_blob.size() > static_cast<size_t>(INT32_MAX) ||
+                    expected_bytes > static_cast<uint64_t>(INT32_MAX) -
+                                         static_cast<uint64_t>(lut_blob.size())) {
+                    return false;
+                }
                 op.arg0 = static_cast<int32_t>(lut_blob.size() / 4);
                 op.arg1 = static_cast<int32_t>(s.lut_size);
                 lut_blob.insert(lut_blob.end(), s.lut.begin(), s.lut.end());

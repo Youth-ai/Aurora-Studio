@@ -555,6 +555,145 @@ emit_checklist() {
     } > "$BUNDLE_DIR/test-checklists/$stem.json"
 }
 
+# --- other hardware platforms (F05) -----------------------------------------
+# One line per platform, '|' separated, mirroring Get-HardwarePlatformFacts in
+# package_test_bundle.ps1:
+#   id|display|backend|status|reason|hardware|sdk|host|buildEntry|restore1;restore2|evidence1;evidence2
+# The dual-machine round only has a Windows RTX 4070 Ti and a macOS Apple M2;
+# every other platform is BLOCKED (no hardware) or UNVERIFIED (compiles, never
+# ran on that hardware). A state here is never a pass.
+HW_PLATFORMS=(
+    'amd-hip-rocm|AMD HIP / ROCm|hip|BLOCKED|No AMD GPU and no ROCm/HIP runtime on either profiling machine.|AMD Radeon (RDNA2/RDNA3) GPU with a ROCm-supported Windows or Linux driver|ROCm/HIP SDK with hipcc and the matching runtime|Linux host (preferred) or Windows with the HIP SDK|scripts/build_hip_kernels.ps1 / scripts/build_hip_kernels.sh (kernel sources only)|Install ROCm/HIP and confirm hipcc --version reports the target GPU arch.;Build crates/engine/native/hip and crates/portrait/native/hip with build_hip_kernels.;Run the device-detection harness and confirm hip is declared, not inferred.;Run the correctness suite against the CPU reference, then the performance gate.|device-detection receipt showing backend=hip;correctness byte-exact vs CPU reference;warm P50/P95/P99 with request counters'
+    'intel-level-zero|Intel Level Zero|sycl|BLOCKED|No Intel Arc GPU and no oneAPI Level Zero loader on either profiling machine.|Intel Arc / Data Center GPU with a Level Zero driver|oneAPI DPC++/Level Zero SDK (ze_loader, ze_intel_gpu)|Windows or Linux host with an Intel Arc GPU|scripts/build_intel_sycl.ps1 (SYCL kernel sources only)|Install the Intel GPU driver and oneAPI Level Zero runtime, then confirm zeinfo/ze_loader is loadable.;Build the intel kernel sources with build_intel_sycl.;Declare sycl through the device-detection harness, then confirm the loader selects the Arc device.;Run correctness against the CPU reference, then the performance gate.|device-detection receipt showing backend=sycl;correctness byte-exact vs CPU reference;warm P50/P95/P99 with request counters'
+    'intel-openvino|Intel OpenVINO|npu|BLOCKED|No Intel NPU (Core Ultra / Meteor Lake+) and no OpenVINO runtime on either profiling machine.|Intel Core Ultra (Meteor Lake or newer) with an NPU, or an Intel GPU OpenVINO target|OpenVINO runtime with the NPU or GPU plugin|Windows or Linux host with an Intel NPU/GPU and OpenVINO|No dedicated build script in this repository; ONNX Runtime is the current inference path.|Install OpenVINO and confirm the NPU or GPU plugin enumerates.;Map the ONNX model set onto the OpenVINO plugin and record the device string.;Declare npu through the device-detection harness only when the plugin actually executes.;Record inference receipts distinguishing CPU/GPU/NPU execution.|device-detection receipt showing backend=npu;inference receipt with the executed device;correctness vs the CPU reference'
+    'android-vulkan|Android Vulkan|vulkan|UNVERIFIED|The Vulkan compute path compiles, but no Android device with a Vulkan driver has run it.|Android device with a Vulkan 1.1+ driver (Adreno/Mali/Immortalis)|Android NDK for the build; the Vulkan loader ships with the device|Any host for the build; the device must be attached for the run|scripts/build_all_platforms.ps1 -Target android-arm64 (compiles libaurora_portrait_ffi.so)|Connect an Android device with a Vulkan driver, then confirm vulkaninfo reports the device.;Install the built libaurora_portrait_ffi.so through the JNI bridge.;Run the device-detection harness, then confirm vulkan is declared and a pipeline is created.;Run correctness against the CPU reference, then the performance gate with counters.|device-detection receipt showing backend=vulkan;correctness byte-exact vs CPU reference;warm P50/P95/P99 with request counters'
+    'android-qnn|Qualcomm QNN / QAIRT|npu|BLOCKED|No Qualcomm Snapdragon device and no QNN SDK on either profiling machine.|Qualcomm Snapdragon device with an HTP/NPU|Qualcomm QNN / QAIRT SDK and a device-matched HTP library|Any host for the build; a Snapdragon device is required for the run|scripts/build_all_platforms.ps1 -Target android-arm64 (JNI bridge only)|Install the QNN SDK and stage the matching HTP libraries for the device.;Load and validate the quantized model through QNN, then record the quantization check.;Declare npu through the device-detection harness only when the HTP context executes.;Record inference receipts distinguishing CPU/GPU/NPU execution.|device-detection receipt showing backend=npu;QNN inference receipt with quantization result;correctness vs the CPU reference'
+    'ios|iOS|metal|UNVERIFIED|The Metal compute path compiles for aarch64-apple-ios, but no iPhone has run it.|iPhone with an A-series/M-series chip on iOS 16+|Xcode with the iphoneos SDK; a signing identity for device install|macOS host with Xcode; an iPhone is required for the run|scripts/build_all_platforms.ps1 -Target ios (macOS host)|Build libaurora_portrait.a with the iphoneos SDK and link it through the SwiftPM bridge.;Install the XCTest bundle on a real iPhone, then confirm Metal device enumeration.;Run the device-detection harness, then confirm metal is declared, not assumed from the OS.;Run correctness against the CPU reference, then the performance gate with counters.|device-detection receipt showing backend=metal;correctness byte-exact vs CPU reference;warm P50/P95/P99 with request counters'
+    'ipados|iPadOS|metal|UNVERIFIED|Shares the aarch64-apple-ios library; no iPad has run it.|iPad with an M-series or A-series chip on iPadOS 16+|Xcode with the iphoneos SDK; a signing identity for device install|macOS host with Xcode; an iPad is required for the run|scripts/build_all_platforms.ps1 -Target ipados (macOS host)|Build libaurora_portrait.a and link it through the SwiftPM bridge into a tablet app bundle.;Install the XCTest bundle on a real iPad, then confirm Metal device enumeration.;Run the device-detection harness, then confirm metal is declared and the tablet family is selected.;Run correctness against the CPU reference, then the performance gate with counters.|device-detection receipt showing backend=metal;correctness byte-exact vs CPU reference;warm P50/P95/P99 with request counters'
+    'harmonyos|HarmonyOS|vulkan|UNVERIFIED|The OHOS Vulkan path compiles through scripts/build_ohos_native.ps1, but no HarmonyOS device has run it.|HarmonyOS NEXT device with a Vulkan driver|OHOS Native SDK (node_api.h) for the build; the Vulkan loader ships with the device|Windows/macOS/Linux host with the OHOS SDK; a HarmonyOS device is required for the run|scripts/build_ohos_native.ps1 (delegated by build_all_platforms.ps1 -Target harmonyos)|Build libaurora_portrait_ohos.so with the OHOS Native SDK.;Install the NAPI test page on a real HarmonyOS NEXT device.;Run the device-detection harness, then confirm vulkan is declared and the shader ABI is accepted.;Run correctness against the CPU reference, then the performance gate with counters.|device-detection receipt showing backend=vulkan;correctness byte-exact vs CPU reference;warm P50/P95/P99 with request counters'
+)
+HW_ON_HAND='windows-x64 (NVIDIA RTX 4070 Ti)|macos-arm64 (Apple M2)'
+HW_BLOCKED_COUNT=0
+HW_UNVERIFIED_COUNT=0
+for entry in "${HW_PLATFORMS[@]}"; do
+    case "${entry#*|*|*|}" in
+        BLOCKED*) HW_BLOCKED_COUNT=$((HW_BLOCKED_COUNT + 1)) ;;
+        UNVERIFIED*) HW_UNVERIFIED_COUNT=$((HW_UNVERIFIED_COUNT + 1)) ;;
+    esac
+done
+
+# Emit a JSON array of strings from a ';'-separated list.
+json_string_array() {
+    printf '['
+    first_item=1
+    old_ifs="$IFS"
+    IFS=';'
+    for item in $1; do
+        [ -n "$item" ] || continue
+        [ "$first_item" -eq 1 ] || printf ', '
+        printf '"%s"' "$(json_escape "$item")"
+        first_item=0
+    done
+    IFS="$old_ifs"
+    printf ']'
+}
+
+emit_hardware_platforms() {
+    {
+        printf '{\n'
+        printf '  "schema": "aurora-studio-hardware-platforms/1",\n'
+        printf '  "target": "%s",\n' "$TARGET"
+        printf '  "targetTriple": "%s",\n' "$TRIPLE"
+        printf '  "generatedBy": "scripts/package_test_bundle.sh",\n'
+        printf '  "note": "Only windows-x64 (RTX 4070 Ti) and macos-arm64 (Apple M2) have hardware in this round. Every other platform is recorded as BLOCKED (no hardware) or UNVERIFIED (compiles, never ran on that hardware). A state here is never a pass.",\n'
+        printf '  "hardwareOnHand": ['
+        first_item=1
+        old_ifs="$IFS"; IFS='|'
+        for item in $HW_ON_HAND; do
+            [ "$first_item" -eq 1 ] || printf ', '
+            printf '"%s"' "$(json_escape "$item")"
+            first_item=0
+        done
+        IFS="$old_ifs"
+        printf '],\n'
+        printf '  "statusVocabulary": {\n'
+        printf '    "BLOCKED": "No hardware or runtime for this platform exists on the profiling machines. The platform cannot be tested until the required hardware is supplied.",\n'
+        printf '    "UNVERIFIED": "The platform compiles, but no run on that hardware has produced evidence. Compilation is not device evidence.",\n'
+        printf '    "DEVICE_OK": "A real device run produced a receipt. Never written by the packager."\n'
+        printf '  },\n'
+        printf '  "platforms": [\n'
+        first_platform=1
+        for entry in "${HW_PLATFORMS[@]}"; do
+            old_ifs="$IFS"; IFS='|'
+            # shellcheck disable=SC2086
+            set -- $entry
+            IFS="$old_ifs"
+            p_id="$1"; p_display="$2"; p_backend="$3"; p_status="$4"; p_reason="$5"
+            p_hardware="$6"; p_sdk="$7"; p_host="$8"; p_build="$9"; p_restore="${10}"; p_evidence="${11}"
+            [ "$first_platform" -eq 1 ] || printf ',\n'
+            printf '    {\n'
+            printf '      "id": "%s",\n' "$(json_escape "$p_id")"
+            printf '      "displayName": "%s",\n' "$(json_escape "$p_display")"
+            printf '      "backend": "%s",\n' "$(json_escape "$p_backend")"
+            printf '      "status": "%s",\n' "$p_status"
+            printf '      "statusBasis": "This round has no hardware for this platform; the state is recorded, not observed.",\n'
+            printf '      "blockingReason": "%s",\n' "$(json_escape "$p_reason")"
+            printf '      "resume": {\n'
+            printf '        "requiredHardware": "%s",\n' "$(json_escape "$p_hardware")"
+            printf '        "requiredSdk": "%s",\n' "$(json_escape "$p_sdk")"
+            printf '        "hostRequirement": "%s",\n' "$(json_escape "$p_host")"
+            printf '        "buildEntry": "%s",\n' "$(json_escape "$p_build")"
+            printf '        "restoreSteps": '
+            json_string_array "$p_restore"
+            printf ',\n'
+            printf '        "evidenceToCollect": '
+            json_string_array "$p_evidence"
+            printf '\n      },\n'
+            printf '      "claimedInThisBundle": false\n'
+            printf '    }'
+            first_platform=0
+        done
+        printf '\n  ]\n}\n'
+    } > "$BUNDLE_DIR/hardware-platforms.json"
+
+    {
+        printf '# Other hardware platforms (F05)\n\n'
+        printf 'This bundle is assembled on one of two machines: Windows + RTX 4070 Ti, or\n'
+        printf 'macOS + Apple M2. Every other platform below is recorded with an explicit\n'
+        printf 'state. The packager never writes a passing state.\n\n'
+        printf '| Platform | Backend | Status | Resume when hardware exists |\n'
+        printf '|---|---|---|---|\n'
+        for entry in "${HW_PLATFORMS[@]}"; do
+            old_ifs="$IFS"; IFS='|'
+            # shellcheck disable=SC2086
+            set -- $entry
+            IFS="$old_ifs"
+            printf '| %s | %s | %s | %s |\n' "$2" "$3" "$4" "$6"
+        done
+        printf '\n## Restore-to-test guide fields\n\n'
+        printf 'Each platform in `hardware-platforms.json` carries a `resume` object:\n\n'
+        printf -- '- `requiredHardware` - the device or GPU that must be present;\n'
+        printf -- '- `requiredSdk` - the SDK/runtime to install;\n'
+        printf -- '- `hostRequirement` - the host OS/architecture the build needs;\n'
+        printf -- '- `buildEntry` - the checked-in build script for the platform;\n'
+        printf -- '- `restoreSteps` - the ordered steps to bring the platform to a run;\n'
+        printf -- '- `evidenceToCollect` - the receipts that would move it off BLOCKED/UNVERIFIED.\n\n'
+        printf 'BLOCKED means no hardware exists. UNVERIFIED means it compiles but has\n'
+        printf 'never run on that hardware. Neither is device, parity or performance\n'
+        printf 'evidence; do not copy an expectation into a result.\n'
+        printf '\n## Profiling gate for the two machines on hand\n\n'
+        printf 'The dual-machine profiling gate (A06) is a separate step, not part of\n'
+        printf 'packaging:\n\n'
+        printf -- '- Windows RTX 4070 Ti: `scripts/profile_rtx4070ti.ps1 -SamplesPath <frames.json>`\n'
+        printf -- '- macOS Apple M2: `scripts/profile_apple_m2.sh --samples <frames.json>`\n\n'
+        printf 'Both require at least 100 warm samples for a PASS and 300 for a\n'
+        printf 'stable P99. Missing input/coalesce/cancel/drop counters are a FAIL.\n'
+        printf 'Cancelled or dropped requests keep the run CONDITIONAL at best, and\n'
+        printf -- '-StrictNoDrops / --strict-no-drops turns them into a FAIL, so a low\n'
+        printf 'latency cannot be produced by silently discarding requests.\n'
+    } > "$BUNDLE_DIR/hardware-platforms.md"
+}
+
 # --- resolve plan -----------------------------------------------------------
 [ -n "$TARGET" ] || TARGET="$(default_target)"
 TRIPLE="$(target_triple "$TARGET")"
@@ -961,7 +1100,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf '  search dirs : %s\n\n' "${SEARCH_DIRS[*]}"
     printf '  bin/\n'
     if [ "$MAIN_INCLUDED" -eq 1 ]; then
-        for entry in "${FOUND_MAIN[@]}"; do
+        for entry in ${FOUND_MAIN[@]+"${FOUND_MAIN[@]}"}; do
             printf '    %-22s INCLUDED  bin/%s  <- %s\n' 'Aurora Studio' "${entry%%|*}" "${entry#*|}"
         done
     else
@@ -970,7 +1109,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     for index in 0 1 2; do
         found=0
-        for entry in "${FOUND_OPTIONAL[@]}"; do
+        for entry in ${FOUND_OPTIONAL[@]+"${FOUND_OPTIONAL[@]}"}; do
             if [ "${entry%%|*}" -eq "$index" ]; then found=1; fi
         done
         if [ "$found" -eq 1 ]; then
@@ -1023,10 +1162,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf '    %-20s %s item(s)  test-checklists/longRun.json\n' 'longRun' "${#CHECK_LONG_RUN[@]}"
     printf '    %-20s %s item(s)  test-checklists/cancellation.json\n' 'cancellation' "${#CHECK_CANCELLATION[@]}"
     printf '  device-support.json     would be written (min API, ABI, thermal signal)\n'
+    printf '  hardware-platforms.json would be written (%s BLOCKED, %s UNVERIFIED, none claimed as run)\n' "$HW_BLOCKED_COUNT" "$HW_UNVERIFIED_COUNT"
+    printf '  hardware-platforms.md   would be written (restore-to-test guide)\n'
     printf '  PRIVACY-NOTICE.md       would be written (uploads off by default)\n'
     printf '  bundle-manifest.json    would be written (version, Git SHA, toolchain, backends,\n'
     printf '                          kernel hashes, model allowlist, runtime deps, diagnostics,\n'
-    printf '                          device entry points, test checklists, Dot AAPE slot, target, SHA256)\n'
+    printf '                          device entry points, other-hardware states, test checklists,\n'
+    printf '                          Dot AAPE slot, target, SHA256)\n'
     printf '  SHA256SUMS.txt          would be written\n'
     printf '\ndry-run: no directories, copies, manifests or checksum files were written.\n'
     exit 0
@@ -1401,6 +1543,9 @@ esac
     printf '}\n'
 } > "$BUNDLE_DIR/device-support.json"
 
+# --- hardware-platforms.json (F05) -----------------------------------------
+emit_hardware_platforms
+
 # --- relative file list and hashes -----------------------------------------
 # `mapfile` is Bash 4+; macOS still ships Bash 3.2. Read the sorted list into
 # an array with a portable while loop, and use sed rather than find -printf.
@@ -1446,6 +1591,7 @@ CREATED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     printf '    "candidates": "%s",\n' "$CANDIDATE_FILE"
     printf '    "dotAape": "%s",\n' "$DOT_AAPE_FILE"
     printf '    "deviceSupport": "device-support.json",\n'
+    printf '    "hardwarePlatforms": "hardware-platforms.json",\n'
     printf '    "testChecklists": "test-checklists/"\n  },\n'
     printf '  "privacy": {\n'
     printf '    "notice": "PRIVACY-NOTICE.md",\n'
@@ -1577,6 +1723,24 @@ EOF
     printf '    "ffiHeaderPresent": %s,\n' "$(ffi_present_json)"
     printf '    "ffiHeaderPath": "crates/portrait/native/include/aurora_portrait_ffi.h",\n'
     printf '    "note": "Entry points are named with the C ABI symbols they must reach. An entry point that was not built is reserved; no stub is shipped."\n  },\n'
+    printf '  "hardwarePlatforms": {\n'
+    printf '    "file": "hardware-platforms.json",\n'
+    printf '    "guide": "hardware-platforms.md",\n'
+    printf '    "hardwareOnHand": ['
+    first_item=1
+    old_ifs="$IFS"; IFS='|'
+    for item in $HW_ON_HAND; do
+        [ "$first_item" -eq 1 ] || printf ', '
+        printf '"%s"' "$(json_escape "$item")"
+        first_item=0
+    done
+    IFS="$old_ifs"
+    printf '],\n'
+    printf '    "blocked": %s,\n' "$HW_BLOCKED_COUNT"
+    printf '    "unverified": %s,\n' "$HW_UNVERIFIED_COUNT"
+    printf '    "total": %s,\n' "${#HW_PLATFORMS[@]}"
+    printf '    "claimedAsRun": 0,\n'
+    printf '    "note": "Only windows-x64 (RTX 4070 Ti) and macos-arm64 (Apple M2) have hardware in this round. Every other platform is BLOCKED or UNVERIFIED; none is claimed as run."\n  },\n'
     printf '  "testChecklists": {\n'
     printf '    "directory": "test-checklists/",\n'
     printf '    "files": ["thermal.json", "lowMemory.json", "longRun.json", "cancellation.json"],\n'
@@ -1697,6 +1861,7 @@ EOF
     printf '    "Kernel hashes cover checked-in sources only; no compiled kernel was executed.",\n'
     printf '    "The model allowlist names third-party ONNX models that are never bundled or downloaded.",\n'
     printf '    "Device entry points and test checklists are data: no item was executed and none is marked passed.",\n'
+    printf '    "Other hardware platforms (AMD HIP/ROCm, Intel Level Zero/OpenVINO, Android Vulkan/QNN, iOS/iPadOS, HarmonyOS) are recorded as BLOCKED or UNVERIFIED; none is claimed as run.",\n'
     printf '    "Manifest paths are relative; no host username, home directory or absolute path is recorded.",\n'
     printf '    "Uploads are off by default; see PRIVACY-NOTICE.md."\n'
     printf '  ]\n}\n'
@@ -1732,6 +1897,7 @@ printf '  diagnostics : %s/%s included\n' "$TOOL_INCLUDED" "${#TOOL_NAMES[@]}"
 printf '  device      : %s/3 entry point(s) included; FFI header %s\n' \
     "$(device_included_json)" "$(ffi_present_label)"
 printf '  device file : %s\n' "$BUNDLE_DIR/device-support.json"
+printf '  hardware    : %s BLOCKED, %s UNVERIFIED, 0 claimed as run\n' "$HW_BLOCKED_COUNT" "$HW_UNVERIFIED_COUNT"
 printf '  checklists  : thermal %s, low-memory %s, long-run %s, cancellation %s item(s) (not executed)\n' \
     "${#CHECK_THERMAL[@]}" "${#CHECK_LOW_MEMORY[@]}" "${#CHECK_LONG_RUN[@]}" "${#CHECK_CANCELLATION[@]}"
 printf '  toolchain   : %s / %s\n' "$TOOLCHAIN_RUSTC" "$TOOLCHAIN_CARGO"

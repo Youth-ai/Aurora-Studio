@@ -85,7 +85,9 @@
 
     This script builds only. It does not launch the produced binaries, does not
     install them on a device, does not run tests, and a BUILT status is not
-    device, parity or performance evidence.
+    device, parity or performance evidence. Performance is gated separately by
+    scripts/profile_rtx4070ti.ps1 (Windows RTX 4070 Ti) and
+    scripts/profile_apple_m2.sh (macOS Apple M2).
 
 .PARAMETER Target
     windows-x64, windows-arm64, macos-arm64, linux-x64, linux-arm64,
@@ -1159,6 +1161,8 @@ Write-Host ("  git       : {0}" -f $script:GitRev)
 Write-Host ("  targets   : {0}" -f ($selected -join ', '))
 Write-Host ("  mode      : {0}" -f $(if ($DryRun) { 'dry-run (no directories, no builds, no report)' } else { 'build' }))
 Write-Host '  note      : a BUILT status proves compilation only; no runtime, device, parity or performance claim.'
+Write-Host '  profile   : performance is gated separately by scripts/profile_rtx4070ti.ps1 (Windows)'
+Write-Host '              and scripts/profile_apple_m2.sh (macOS); a build here is not a profile run.'
 Write-Host ''
 
 $cargoCheck = Get-CargoCheck

@@ -22,7 +22,7 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use aurora_engine::RenderQuality;
-use aurora_engine::bench_suite::{SimulationReplayExecutor, WorkflowReplayReport, WorkflowReplayRunner};
+use aurora_engine::bench_suite::{RealEngineBenchExecutor, WorkflowReplayReport, WorkflowReplayRunner};
 use aurora_engine::contracts::compute::{BackendPolicy, BackendSelection, select_backend};
 use aurora_engine::hardware_diag::{HardwareSelfCheckReport, HardwareSelfCheckRunner, SelfCheckOptions};
 use aurora_engine::perf_report::{
@@ -569,11 +569,22 @@ fn unix_ms() -> u64 {
 /// Run the workflow replay with a wall-clock ceiling. The runner itself has no
 /// timeout parameter, so the script is driven on a worker thread and a hung
 /// step becomes a recorded failure instead of a frozen UI.
-fn replay_with_timeout(timeout: Duration) -> Option<WorkflowReplayReport> {
+///
+/// This drives [`RealEngineBenchExecutor`] over the live engine, so the timings
+/// are real engine calls rather than the simulation. The executor is marked
+/// product-eligible only when the engine is the shipping folder/catalog engine
+/// (`library_root().is_some()`); a demo/mock engine still produces honest
+/// numbers, but they are not published as product performance.
+fn replay_with_timeout(
+    engine: Arc<dyn aurora_engine::ImageEngine>,
+    timeout: Duration,
+) -> Option<WorkflowReplayReport> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let product_eligible = engine.library_root().is_some();
         let mut runner = WorkflowReplayRunner::new();
-        let mut executor = SimulationReplayExecutor::headless();
+        let mut executor = RealEngineBenchExecutor::new(engine)
+            .with_product_engine(product_eligible);
         let _ = sender.send(runner.run(&mut executor));
     });
     receiver.recv_timeout(timeout).ok()
@@ -604,7 +615,10 @@ fn build_perf_report(
         git_sha: option_env!("AURORA_GIT_SHA").unwrap_or("unknown").to_string(),
         autotune_version: "hardware_diag.v1".to_string(),
         build_number: format!("{}", unix_ms()),
-        test_suite_version: "perf-center.v1".to_string(),
+        // v2: the Full workflow test now drives real `ImageEngine::render_preview`
+        // calls through `RealEngineBenchExecutor` instead of a simulation, so the
+        // suite identity changes with the measurement provenance.
+        test_suite_version: "perf-center.v2".to_string(),
         algorithm_kernel_hashes: kernel_hashes,
     };
 
@@ -718,13 +732,22 @@ fn build_perf_report(
     if let Some(replay) = replay {
         let mut rr = PerfExecutionRecord::new("workflow_replay", requested.clone(), actual.clone());
         rr.sample_count = replay.totals.steps.max(1);
-        rr.kernel_execution_ms = Some(replay.totals.kernel_execution_ms);
-        rr.mark_measured("kernel_execution_ms");
-        rr.output_ready_ms = Some(replay.totals.output_ready_ms);
-        rr.mark_measured("output_ready_ms");
-        rr.interaction_latency_ms = Some(replay.totals.end_to_end_ms);
-        rr.mark_measured("interaction_latency_ms");
+        // Only publish numbers that came from real engine calls. A simulated
+        // replay is a framework self-test, not product performance, so it is
+        // recorded as evidence with no latency metrics (all `null`).
+        if replay.measurement.is_real() {
+            rr.kernel_execution_ms = Some(replay.totals.kernel_execution_ms);
+            rr.mark_measured("kernel_execution_ms");
+            rr.output_ready_ms = Some(replay.totals.output_ready_ms);
+            rr.mark_measured("output_ready_ms");
+            rr.interaction_latency_ms = Some(replay.totals.end_to_end_ms);
+            rr.mark_measured("interaction_latency_ms");
+        }
         rr.effective_params.insert("steps".to_string(), replay.totals.steps.to_string());
+        rr.effective_params
+            .insert("measurement".to_string(), replay.measurement.as_str().to_string());
+        rr.effective_params
+            .insert("product_eligible".to_string(), replay.product_eligible.to_string());
         rr.effective_params
             .insert("inference_decoupled".to_string(), replay.inference_decoupled_from_viewport().to_string());
         rr.effective_params
@@ -835,10 +858,12 @@ impl PrefsView {
     /// heavier diagnostic; nothing heavy ever runs without this click.
     ///
     /// Both variants run the real `HardwareSelfCheckRunner` off the UI thread.
-    /// The full variant additionally drives `WorkflowReplayRunner` over a
-    /// synthetic product script, so no user photo is opened or modified. Every
-    /// backend call is isolated by the runner's per-stage timeout and panic
-    /// guard; cancellation is cooperative through a shared flag.
+    /// The full variant additionally drives `WorkflowReplayRunner` with a
+    /// `RealEngineBenchExecutor` over the live engine, so its timings are real
+    /// engine calls; the report only labels them product performance when the
+    /// engine is the shipping folder/catalog engine. Every backend call is
+    /// isolated by the runner's per-stage timeout and panic guard; cancellation
+    /// is cooperative through a shared flag.
     fn start_perf_test(&mut self, full: bool, cx: &mut Context<Self>) {
         if self.perf_phase.running() { return; }
         self.perf_run_token = self.perf_run_token.wrapping_add(1);
@@ -877,6 +902,7 @@ impl PrefsView {
         .detach();
 
         let cancel_for_run = cancel.clone();
+        let engine = self.state.read(cx).engine.clone();
         cx.spawn(async move |this, cx| {
             let started = Instant::now();
             let (self_check, replay, selection, probe) = cx
@@ -888,7 +914,13 @@ impl PrefsView {
                     let report = HardwareSelfCheckRunner::with_options(options).run();
                     let cancelled = cancel_for_run.load(Ordering::SeqCst) || report.cancel_observed;
                     let replay = if full && !cancelled {
-                        replay_with_timeout(Duration::from_secs(30))
+                        // The executor now renders every step through the live
+                        // engine, and the batch-export step renders Final frames
+                        // per photo, so the budget is larger than the old
+                        // simulation's. It is still a hard ceiling: a hung step
+                        // is dropped and reported as no replay rather than
+                        // freezing the UI, and cancellation still wins.
+                        replay_with_timeout(engine, Duration::from_secs(120))
                     } else {
                         None
                     };
@@ -1074,8 +1106,8 @@ impl PrefsView {
                         .on_click(cx.listener(|v, _, _, cx| { v.perf_autotune_notice = false; cx.notify(); }))))
             })
             .child(note(t(
-                "Tests are opt-in. Quick runs the real hardware self-check (CPU/adapters/driver/shader evidence plus a strict CPU parity dispatch). Full adds a WorkflowReplayRunner pass over synthetic assets. Both run off the UI thread with a per-stage timeout and cooperative cancellation; neither opens a user photo, changes a setting, or runs an endless stress loop.",
-                "测试需主动触发。快速自检真实执行硬件自检（CPU/适配器/驱动/着色器证据，并做一次严格 CPU 一致性派发）；完整测试额外用合成素材运行 WorkflowReplayRunner。两者都在 UI 线程之外执行，带分阶段超时与协作式取消；都不会打开用户照片、修改设置或执行无休止的压力循环。",
+                "Tests are opt-in. Quick runs the real hardware self-check (CPU/adapters/driver/shader evidence plus a strict CPU parity dispatch). Full adds a WorkflowReplayRunner pass that issues real engine preview calls. Both run off the UI thread with a per-stage timeout and cooperative cancellation; neither opens a user photo, changes a setting, or runs an endless stress loop. Timings are only reported as product performance when the shipping engine is in use.",
+                "测试需主动触发。快速自检真实执行硬件自检（CPU/适配器/驱动/着色器证据，并做一次严格 CPU 一致性派发）；完整测试额外用 WorkflowReplayRunner 发起真实的引擎预览调用。两者都在 UI 线程之外执行，带分阶段超时与协作式取消；都不会打开用户照片、修改设置或执行无休止的压力循环。仅在使用正式引擎时才把耗时作为产品性能上报。",
             ), cx));
 
         // --- Report -----------------------------------------------------------

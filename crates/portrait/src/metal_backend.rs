@@ -154,7 +154,91 @@ pub const fn storage_mode_for(unified_memory: bool, staging: bool) -> StorageMod
     }
 }
 
-/// Limits reported by a compiled Metal pipeline state.
+/// Classification of an `MTLCommandBuffer` status plus `NSError.code`.
+///
+/// The numeric status is `MTLCommandBufferStatus` (4 = Completed, 5 = Error).
+/// The code is the raw `NSError.code` carrying an `MTLCommandBufferError`:
+/// `PageFault = 3`, `AccessRevoked = 4`, `NotPermitted = 7`, `OutOfMemory = 8`,
+/// `InvalidResource = 9`, `Memoryless = 10`, `DeviceRemoved = 11`,
+/// `StackOverflow = 12` (mirrored from `objc2-metal 0.3.2`). Keeping the
+/// mapping pure makes device-exception handling testable without a GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalCommandFailure {
+    /// The device disappeared or access was revoked; handles are invalid.
+    DeviceLost,
+    /// The device ran out of memory.
+    OutOfMemory,
+    /// A bound resource was invalid.
+    InvalidResource,
+    /// Any other command-buffer failure.
+    Other,
+}
+
+// Raw `MTLCommandBufferError` values, mirrored as integers from
+// `objc2-metal 0.3.2` (`src/generated/MTLCommandBuffer.rs`). This module also
+// compiles on hosts where `objc2-metal` is not a dependency, so the values are
+// declared here instead of being imported from the crate.
+const MTL_ERROR_PAGE_FAULT: i64 = 3;
+const MTL_ERROR_ACCESS_REVOKED: i64 = 4;
+const MTL_ERROR_OUT_OF_MEMORY: i64 = 8;
+const MTL_ERROR_INVALID_RESOURCE: i64 = 9;
+const MTL_ERROR_DEVICE_REMOVED: i64 = 11;
+
+/// `Some(failure)` when the status/error pair represents a failed command, or
+/// `None` when it completed successfully.
+pub const fn classify_metal_command_failure(
+    status: usize,
+    error_code: Option<i64>,
+) -> Option<MetalCommandFailure> {
+    if status == 4 && error_code.is_none() {
+        return None;
+    }
+    Some(match error_code {
+        // AccessRevoked/Blacklisted (4) and DeviceRemoved (11): the device
+        // handles are dead, so the caller must rebuild before retrying.
+        Some(MTL_ERROR_ACCESS_REVOKED) | Some(MTL_ERROR_DEVICE_REMOVED) => {
+            MetalCommandFailure::DeviceLost
+        }
+        Some(MTL_ERROR_OUT_OF_MEMORY) => MetalCommandFailure::OutOfMemory,
+        // A GPU page fault (3) is an access to unmapped device memory and an
+        // invalid resource (9) is a bad binding; both mean the command touched
+        // memory it should not have.
+        Some(MTL_ERROR_PAGE_FAULT) | Some(MTL_ERROR_INVALID_RESOURCE) => {
+            MetalCommandFailure::InvalidResource
+        }
+        // Internal (1), Timeout (2), NotPermitted (7), Memoryless (10) and
+        // StackOverflow (12) are neither device loss nor OOM.
+        _ => MetalCommandFailure::Other,
+    })
+}
+
+#[allow(dead_code, reason = "only the Apple command path classifies NSError codes")]
+fn command_failure_error(failure: MetalCommandFailure, detail: String) -> ComputeError {
+    match failure {
+        MetalCommandFailure::DeviceLost => ComputeError::DeviceLost(detail),
+        MetalCommandFailure::OutOfMemory => ComputeError::BudgetExceeded(detail),
+        MetalCommandFailure::InvalidResource | MetalCommandFailure::Other => {
+            ComputeError::BackendUnavailable("Metal command failed")
+        }
+    }
+}
+
+/// Aligns a byte offset for `setBuffer:offset:atIndex:` (Metal requires buffer
+/// offsets to be suitably aligned; 256 is the safe common denominator).
+#[allow(dead_code, reason = "used by the Apple chain encoder only")]
+const UNIFORM_ARENA_ALIGN: usize = 256;
+
+#[allow(dead_code, reason = "used by the Apple chain encoder only")]
+const fn align_up(value: usize, align: usize) -> usize {
+    if align == 0 {
+        return value;
+    }
+    match value % align {
+        0 => value,
+        rem => value.saturating_add(align - rem),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MetalLimits {
     pub thread_execution_width: u32,
@@ -523,7 +607,13 @@ pub static APPLE_CANDIDATES: &[CandidateSpec] = &[
 
 #[derive(Debug)]
 struct BufferEntry {
+    /// Host mirror. Only the non-Apple reference path keeps bytes here; on
+    /// Apple targets the resident `StorageModeShared` `MTLBuffer` is the single
+    /// storage, so a full duplicate in host RAM would double-count a UMA image.
     data: Vec<u8>,
+    /// Logical byte length, tracked separately because the Apple path keeps no
+    /// host copy.
+    byte_len: usize,
     usage: BufferUsage,
 }
 
@@ -779,29 +869,38 @@ impl ComputeBackend for MetalComputeBackend {
         if !self.is_ready() {
             return Err(self.unavailable());
         }
-        let best = self
-            .free_pool
-            .iter()
-            .enumerate()
-            .filter(|(_, buf)| buf.capacity() >= byte_len)
-            .min_by_key(|(_, buf)| buf.capacity())
-            .map(|(idx, _)| idx);
-        let data = match best {
-            Some(idx) => {
-                let mut buf = self.free_pool.swap_remove(idx);
-                buf.clear();
-                buf.resize(byte_len, 0);
-                self.reuses += 1;
-                buf
-            }
-            None => {
-                self.allocations += 1;
-                vec![0u8; byte_len]
+        // On Apple targets the resident `StorageModeShared` surface is the only
+        // allocation; keeping a host `Vec` mirror would duplicate every image in
+        // unified memory. Non-Apple hosts (where this backend refuses device
+        // work) keep the host reference bytes.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let data = Vec::new();
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let data = {
+            let best = self
+                .free_pool
+                .iter()
+                .enumerate()
+                .filter(|(_, buf)| buf.capacity() >= byte_len)
+                .min_by_key(|(_, buf)| buf.capacity())
+                .map(|(idx, _)| idx);
+            match best {
+                Some(idx) => {
+                    let mut buf = self.free_pool.swap_remove(idx);
+                    buf.clear();
+                    buf.resize(byte_len, 0);
+                    self.reuses += 1;
+                    buf
+                }
+                None => {
+                    self.allocations += 1;
+                    vec![0u8; byte_len]
+                }
             }
         };
         let id = BufferId(self.next_buffer_id);
         self.next_buffer_id += 1;
-        self.active.insert(id, BufferEntry { data, usage });
+        self.active.insert(id, BufferEntry { data, byte_len, usage });
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             // Every managed buffer gets its resident Metal allocation up front,
@@ -810,6 +909,7 @@ impl ComputeBackend for MetalComputeBackend {
             let device = self.ready()?;
             let buffer = device.allocate_surface(byte_len)?;
             self.resident_buffers.insert(id, buffer);
+            self.allocations = self.allocations.saturating_add(1);
         }
         Ok(id)
     }
@@ -822,7 +922,11 @@ impl ComputeBackend for MetalComputeBackend {
             .active
             .remove(&id)
             .ok_or(ComputeError::BufferNotFound(id))?;
-        self.free_pool.push(entry.data);
+        // The Apple path keeps no host mirror, so an empty Vec must not enter
+        // the free list.
+        if !entry.data.is_empty() {
+            self.free_pool.push(entry.data);
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         self.resident_buffers.remove(&id);
         Ok(())
@@ -836,12 +940,15 @@ impl ComputeBackend for MetalComputeBackend {
             .active
             .get_mut(&id)
             .ok_or(ComputeError::BufferNotFound(id))?;
-        if entry.data.len() != data.len() {
+        if entry.byte_len != data.len() {
             return Err(ComputeError::BufferSizeMismatch {
-                expected: entry.data.len(),
+                expected: entry.byte_len,
                 actual: data.len(),
             });
         }
+        // Skip the redundant host mirror on Apple: the surface write below is
+        // the only copy needed on unified memory.
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         entry.data.copy_from_slice(data);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -883,7 +990,7 @@ impl ComputeBackend for MetalComputeBackend {
                     )
                 })?;
             let device = self.ready()?;
-            return Ok(unsafe { device.read_surface(buffer, entry.data.len()) });
+            return Ok(unsafe { device.read_surface(buffer, entry.byte_len) });
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
@@ -920,7 +1027,43 @@ impl ComputeBackend for MetalComputeBackend {
         if !self.is_ready() {
             return Err(self.unavailable());
         }
+        // Every Metal dispatch waits inside `encode_and_wait` /
+        // `encode_chain_wait` before returning, so the backend has no
+        // outstanding command buffers here and there is nothing to block on.
         Ok(())
+    }
+
+    /// Drops every cached handle after a device-loss event.
+    ///
+    /// `MetalContext` is process-wide and its device is shared by all adapters,
+    /// so the context must be reopened first; only then are per-backend buffer
+    /// and pipeline caches safe to rebuild. Handles from the dead generation are
+    /// discarded instead of being reused against a new device.
+    fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            apple::reset_shared_context();
+            let device = apple::MetalDevice::open()?;
+            self.state = MetalState::Ready(device);
+            self.active.clear();
+            self.resident_buffers.clear();
+            self.resident_textures.clear();
+            self.textures.clear();
+            self.free_pool.clear();
+            self.pipeline_cache.clear();
+            self.hits = 0;
+            self.misses = 0;
+            self.allocations = 0;
+            self.reuses = 0;
+            self.generation = DeviceGeneration(self.generation.0.checked_add(1).ok_or_else(|| {
+                ComputeError::DeviceLost("device generation overflow: u64::MAX".to_owned())
+            })?);
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            Err(self.unavailable())
+        }
     }
 
     fn dispatch_pixel_fusion(
@@ -1025,10 +1168,10 @@ impl ComputeBackend for MetalComputeBackend {
                 .active
                 .get(&id)
                 .ok_or(ComputeError::BufferNotFound(id))?;
-            if entry.data.len() != expected {
+            if entry.byte_len != expected {
                 return Err(ComputeError::BufferSizeMismatch {
                     expected,
-                    actual: entry.data.len(),
+                    actual: entry.byte_len,
                 });
             }
             if writable && !entry.usage.is_writable() {
@@ -1351,10 +1494,10 @@ impl ComputeBackend for MetalComputeBackend {
                     .active
                     .get(&handle.id)
                     .ok_or(ComputeError::BufferNotFound(handle.id))?;
-                if entry.data.len() != expected || handle.byte_len != expected {
+                if entry.byte_len != expected || handle.byte_len != expected {
                     return Err(ComputeError::BufferSizeMismatch {
                         expected,
-                        actual: entry.data.len(),
+                        actual: entry.byte_len,
                     });
                 }
                 if writable && !entry.usage.is_writable() {
@@ -1754,6 +1897,26 @@ mod apple {
             unsafe { send(object, selector, value) }
         }
 
+        /// `NSUInteger` argument (e.g. `memoryBarrierWithScope:`).
+        unsafe fn void_usize(&self, object: *mut c_void, selector: &str, value: usize) {
+            let Some(selector) = self.selector(selector) else {
+                return;
+            };
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector, value) }
+        }
+
+        /// Reads an integral Objective-C property (e.g. `NSError.code`).
+        unsafe fn isize0(&self, object: *mut c_void, selector: &str) -> isize {
+            let Some(selector) = self.selector(selector) else {
+                return 0;
+            };
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+                unsafe { std::mem::transmute(self.send) };
+            unsafe { send(object, selector) }
+        }
+
         unsafe fn void1(&self, object: *mut c_void, selector: &str, arg: *mut c_void) {
             let Some(selector) = self.selector(selector) else {
                 return;
@@ -1992,7 +2155,14 @@ mod apple {
         lut: Option<MetalBufferSlot>,
     }
 
+    #[derive(Clone, Copy)]
+    struct SlotHandle {
+        object: *mut c_void,
+        contents: *mut c_void,
+    }
+
     impl MetalBufferPool {
+        /// Returns `(SlotHandle, reused)`.
         unsafe fn ensure_slot(
             slot: &mut Option<MetalBufferSlot>,
             lib: Lib,
@@ -2000,21 +2170,35 @@ mod apple {
             need: usize,
             mode: usize,
             label: &'static str,
-        ) -> Result<(*mut c_void, bool), ComputeError> {
+        ) -> Result<(SlotHandle, bool), ComputeError> {
             let cap = need.max(4);
             if let Some(existing) = slot.as_ref() {
                 if existing.capacity >= cap {
-                    return Ok((existing.buffer.ptr, true));
+                    let contents = unsafe { lib.ptr0(existing.buffer.ptr, "contents") } as *mut c_void;
+                    if contents.is_null() {
+                        return Err(ComputeError::BackendUnavailable(label));
+                    }
+                    return Ok((
+                        SlotHandle {
+                            object: existing.buffer.ptr,
+                            contents,
+                        },
+                        true,
+                    ));
                 }
             }
             let raw = unsafe { lib.new_zero_buffer(device, cap, mode) };
             let buffer = unsafe { Owned::adopt(lib, raw) }.ok_or(ComputeError::BackendUnavailable(label))?;
-            let ptr = buffer.ptr;
+            let contents = unsafe { lib.ptr0(buffer.ptr, "contents") } as *mut c_void;
+            if contents.is_null() {
+                return Err(ComputeError::BackendUnavailable(label));
+            }
+            let object = buffer.ptr;
             *slot = Some(MetalBufferSlot {
                 buffer,
                 capacity: cap,
             });
-            Ok((ptr, false))
+            Ok((SlotHandle { object, contents }, false))
         }
 
         /// Resident `src`/`dst` surfaces for `byte_len` pixels.
@@ -2024,7 +2208,7 @@ mod apple {
             device: *mut c_void,
             byte_len: usize,
             mode: usize,
-        ) -> Result<((*mut c_void, *mut c_void), bool), ComputeError> {
+        ) -> Result<((SlotHandle, SlotHandle), bool), ComputeError> {
             let (src, src_reused) = unsafe {
                 Self::ensure_slot(&mut self.src, lib, device, byte_len, mode, "source buffer allocation failed")
             }?;
@@ -2042,14 +2226,14 @@ mod apple {
             params_len: usize,
             lut: &[u8],
             mode: usize,
-        ) -> Result<(*mut c_void, *mut c_void), ComputeError> {
+        ) -> Result<(SlotHandle, SlotHandle), ComputeError> {
             let (params, _) = unsafe {
                 Self::ensure_slot(&mut self.params, lib, device, params_len, mode, "parameter buffer allocation failed")
             }?;
-            let (lut_ptr, _) = unsafe {
+            let (lut_slot, _) = unsafe {
                 Self::ensure_slot(&mut self.lut, lib, device, lut.len(), mode, "LUT buffer allocation failed")
             }?;
-            Ok((params, lut_ptr))
+            Ok((params, lut_slot))
         }
     }
 
@@ -2199,6 +2383,18 @@ mod apple {
         Ok(context)
     }
 
+    /// Discards the cached device after `MTLCommandBufferErrorDeviceRemoved`
+    /// (or an equivalent device-lost failure). Other adapters that still hold
+    /// an `Arc<MetalContext>` will finish their in-flight work on the old
+    /// device; the next `shared_context()` opens a new one.
+    pub(super) fn reset_shared_context() {
+        let slot = METAL_CONTEXT.get_or_init(|| Mutex::new(None));
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
     pub struct MetalDevice {
         context: Arc<MetalContext>,
     }
@@ -2300,29 +2496,35 @@ mod apple {
                     .buffer_pool
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let ((src_ptr, dst_ptr), surfaces_reused) = unsafe {
+                let ((src_slot, dst_slot), surfaces_reused) = unsafe {
                     cache.ensure_surfaces(self.lib, self.device.ptr, src.len(), shared_mode)
                 }?;
-                let (params_ptr, lut_ptr) = unsafe {
+                let (params_slot, lut_slot) = unsafe {
                     cache.ensure_uniforms(self.lib, self.device.ptr, params.len(), lut_blob, shared_mode)
                 }?;
 
-                let write_shared = |buf: *mut c_void, data: &[u8]| {
-                    let ptr = self.lib.ptr0(buf, "contents") as *mut u8;
+                let write_shared = |slot: SlotHandle, data: &[u8]| {
+                    let ptr = slot.contents as *mut u8;
                     if !ptr.is_null() && !data.is_empty() {
                         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                     }
                 };
-                write_shared(params_ptr, params);
-                write_shared(src_ptr, src);
+                write_shared(params_slot, params);
+                write_shared(src_slot, src);
                 // Always upload a readable blob so `[[buffer(3)]]` is never a
                 // stale table from a previous chain.
                 let lut_fallback = [0u8; 4];
                 let lut = if lut_blob.len() >= 4 { lut_blob } else { &lut_fallback[..] };
-                write_shared(lut_ptr, lut);
+                write_shared(lut_slot, lut);
 
-                self.encode_and_wait(src_ptr, dst_ptr, params_ptr, lut_ptr, src.len())?;
-                self.lib.get_bytes(dst_ptr, dst.as_mut_ptr(), dst.len());
+                self.encode_and_wait(
+                    src_slot.object,
+                    dst_slot.object,
+                    params_slot.object,
+                    lut_slot.object,
+                    src.len(),
+                )?;
+                self.lib.get_bytes(dst_slot.object, dst.as_mut_ptr(), dst.len());
                 Ok(surfaces_reused)
             }
         }
@@ -2363,25 +2565,44 @@ mod apple {
                     .buffer_pool
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let (params_ptr, lut_ptr) = cache.ensure_uniforms(
+                let (params_slot, lut_slot) = cache.ensure_uniforms(
                     self.lib,
                     self.device.ptr,
                     params.len(),
                     lut_blob,
                     shared_mode,
                 )?;
-                let write_shared = |buf: *mut c_void, data: &[u8]| {
-                    let ptr = self.lib.ptr0(buf, "contents") as *mut u8;
+                let write_shared = |slot: SlotHandle, data: &[u8]| {
+                    let ptr = slot.contents as *mut u8;
                     if !ptr.is_null() && !data.is_empty() {
                         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
                     }
                 };
-                write_shared(params_ptr, params);
+                write_shared(params_slot, params);
                 let lut_fallback = [0u8; 4];
                 let lut = if lut_blob.len() >= 4 { lut_blob } else { &lut_fallback[..] };
-                write_shared(lut_ptr, lut);
-                self.encode_and_wait(src, dst, params_ptr, lut_ptr, byte_len)?;
+                write_shared(lut_slot, lut);
+                self.encode_and_wait(src, dst, params_slot.object, lut_slot.object, byte_len)?;
                 Ok(true)
+            }
+        }
+
+        /// Reads the command buffer's terminal status and maps device-loss /
+        /// OOM / invalid-resource failures to typed errors.
+        unsafe fn check_command(&self, command: *mut c_void) -> Result<(), ComputeError> {
+            let status = self.lib.usize0(command, "status");
+            let error = self.lib.ptr0(command, "error");
+            let code = if error.is_null() {
+                None
+            } else {
+                Some(self.lib.isize0(error, "code") as i64)
+            };
+            match classify_metal_command_failure(status, code) {
+                None => Ok(()),
+                Some(failure) => Err(command_failure_error(
+                    failure,
+                    format!("Metal command failed (status {status}, code {code:?})"),
+                )),
             }
         }
 
@@ -2430,11 +2651,7 @@ mod apple {
                 self.lib.void0(encoder.ptr, "endEncoding");
                 self.lib.void0(command.ptr, "commit");
                 self.lib.void0(command.ptr, "waitUntilCompleted");
-                let status = self.lib.usize0(command.ptr, "status");
-                let error = self.lib.ptr0(command.ptr, "error");
-                if status != 4 || !error.is_null() {
-                    return Err(ComputeError::BackendUnavailable("Metal command failed"));
-                }
+                self.check_command(command.ptr)?;
                 Ok(())
             }
         }
@@ -2466,7 +2683,7 @@ mod apple {
                 let command =
                     Owned::retain(self.lib, self.lib.ptr0(self.queue.ptr, "commandBuffer"))
                         .ok_or(ComputeError::BackendUnavailable("commandBuffer failed"))?;
-                let mut uniforms: Vec<Owned> = Vec::with_capacity(steps.len() * 2);
+                // Validate every step before allocating or encoding.
                 for step in steps {
                     if step.byte_len == 0 || step.byte_len % 4 != 0 {
                         return Err(ComputeError::InvalidParameter(
@@ -2478,49 +2695,86 @@ mod apple {
                             "chain step buffers must not be null",
                         ));
                     }
-                    let params_ptr = self.lib.new_zero_buffer(
-                        self.device.ptr,
-                        step.params.len().max(4),
-                        shared_mode,
-                    );
-                    let params = Owned::adopt(self.lib, params_ptr).ok_or(
-                        ComputeError::BackendUnavailable("chain parameter buffer allocation failed"),
-                    )?;
-                    let lut_ptr = self.lib.new_zero_buffer(
-                        self.device.ptr,
-                        step.lut.len().max(4),
-                        shared_mode,
-                    );
-                    let lut = Owned::adopt(self.lib, lut_ptr).ok_or(
-                        ComputeError::BackendUnavailable("chain LUT buffer allocation failed"),
-                    )?;
-                    let write_shared = |buf: *mut c_void, data: &[u8]| {
-                        let ptr = self.lib.ptr0(buf, "contents") as *mut u8;
-                        if !ptr.is_null() && !data.is_empty() {
-                            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+                }
+
+                // One aligned arena holds every step's parameters and LUTs.
+                // Previously each step allocated two MTLBuffers (2N allocations
+                // per chain); the whole chain now allocates one.
+                let mut uniform_len = 0usize;
+                for step in steps {
+                    uniform_len = align_up(uniform_len, UNIFORM_ARENA_ALIGN)
+                        .saturating_add(align_up(step.params.len().max(4), 4));
+                    uniform_len = align_up(uniform_len, UNIFORM_ARENA_ALIGN)
+                        .saturating_add(align_up(step.lut.len().max(4), 4));
+                }
+                let arena_raw = self
+                    .lib
+                    .new_zero_buffer(self.device.ptr, uniform_len.max(4), shared_mode);
+                let arena = Owned::adopt(self.lib, arena_raw).ok_or(
+                    ComputeError::BackendUnavailable("chain uniform arena allocation failed"),
+                )?;
+                let arena_ptr = self.lib.ptr0(arena.ptr, "contents") as *mut u8;
+                if arena_ptr.is_null() {
+                    return Err(ComputeError::BackendUnavailable(
+                        "chain uniform arena has no CPU-visible contents",
+                    ));
+                }
+                let write_shared = |offset: usize, data: &[u8]| {
+                    if !data.is_empty() {
+                        // SAFETY: `offset` and `data.len()` are bounded by the
+                        // single arena allocation built above.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                data.as_ptr(),
+                                arena_ptr.add(offset),
+                                data.len(),
+                            );
                         }
-                    };
-                    write_shared(params.ptr, step.params);
+                    }
+                };
+
+                // One encoder for the whole chain. A buffer barrier between
+                // dependent dispatches makes prior writes visible.
+                let encoder = Owned::retain(
+                    self.lib,
+                    self.lib.ptr0(command.ptr, "computeCommandEncoder"),
+                )
+                .ok_or(ComputeError::BackendUnavailable("compute encoder failed"))?;
+                // MTLBarrierScopeBuffers == 1.
+                const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
+                let mut cursor = 0usize;
+                for (index, step) in steps.iter().enumerate() {
+                    cursor = align_up(cursor, UNIFORM_ARENA_ALIGN);
+                    let params_offset = cursor;
+                    write_shared(params_offset, step.params);
+                    cursor = cursor.saturating_add(align_up(step.params.len().max(4), 4));
+                    cursor = align_up(cursor, UNIFORM_ARENA_ALIGN);
+                    let lut_offset = cursor;
                     let lut_fallback = [0u8; 4];
                     let lut_data = if step.lut.len() >= 4 {
                         step.lut
                     } else {
                         &lut_fallback[..]
                     };
-                    write_shared(lut.ptr, lut_data);
+                    write_shared(lut_offset, lut_data);
+                    cursor = cursor.saturating_add(align_up(lut_data.len().max(4), 4));
 
-                    let encoder = Owned::retain(
-                        self.lib,
-                        self.lib.ptr0(command.ptr, "computeCommandEncoder"),
-                    )
-                    .ok_or(ComputeError::BackendUnavailable("compute encoder failed"))?;
                     self.lib
                         .void1(encoder.ptr, "setComputePipelineState:", self.pipeline.ptr);
+                    if index > 0 {
+                        self.lib.void_usize(
+                            encoder.ptr,
+                            "memoryBarrierWithScope:",
+                            MTL_BARRIER_SCOPE_BUFFERS,
+                        );
+                    }
+                    // `setBuffer:offset:atIndex:` takes the MTLBuffer object
+                    // plus a byte offset into it — not the CPU contents pointer.
                     self.lib.buffer_at_index(
                         encoder.ptr,
                         "setBuffer:offset:atIndex:",
-                        params.ptr,
-                        0,
+                        arena.ptr,
+                        params_offset,
                         0,
                     );
                     self.lib.buffer_at_index(
@@ -2540,8 +2794,8 @@ mod apple {
                     self.lib.buffer_at_index(
                         encoder.ptr,
                         "setBuffer:offset:atIndex:",
-                        lut.ptr,
-                        0,
+                        arena.ptr,
+                        lut_offset,
                         3,
                     );
                     let pixel_count = u32::try_from(step.byte_len / 4).map_err(|_| {
@@ -2555,20 +2809,14 @@ mod apple {
                         [groups as usize, 1, 1],
                         [threads as usize, 1, 1],
                     );
-                    self.lib.void0(encoder.ptr, "endEncoding");
-                    uniforms.push(params);
-                    uniforms.push(lut);
                 }
+                self.lib.void0(encoder.ptr, "endEncoding");
                 self.lib.void0(command.ptr, "commit");
                 self.lib.void0(command.ptr, "waitUntilCompleted");
-                let status = self.lib.usize0(command.ptr, "status");
-                let error = self.lib.ptr0(command.ptr, "error");
-                if status != 4 || !error.is_null() {
-                    return Err(ComputeError::BackendUnavailable("Metal command failed"));
-                }
-                // `uniforms` is dropped here, after the wait, so no command in
-                // flight can still reference a released parameter buffer.
-                drop(uniforms);
+                self.check_command(command.ptr)?;
+                // `arena` is dropped after the wait, so no command in flight
+                // can reference a released uniform buffer.
+                drop(arena);
                 Ok(steps.len())
             }
         }
@@ -2952,6 +3200,55 @@ mod tests {
             encode_fusion_ops(1, 1, &fusion),
             Err(ComputeError::InvalidParameter(_))
         ));
+    }
+
+    #[test]
+    fn command_failures_map_device_loss_and_oom_to_typed_errors() {
+        // `MTLCommandBufferErrorMemoryless = 10`; a resource-limit condition,
+        // not device removal.
+        const MEMORYLESS: i64 = 10;
+        assert_eq!(classify_metal_command_failure(4, None), None);
+        assert_eq!(
+            classify_metal_command_failure(5, Some(MTL_ERROR_DEVICE_REMOVED)),
+            Some(MetalCommandFailure::DeviceLost)
+        );
+        assert_eq!(
+            classify_metal_command_failure(5, Some(MTL_ERROR_ACCESS_REVOKED)),
+            Some(MetalCommandFailure::DeviceLost)
+        );
+        assert_eq!(
+            classify_metal_command_failure(5, Some(MTL_ERROR_OUT_OF_MEMORY)),
+            Some(MetalCommandFailure::OutOfMemory)
+        );
+        assert_eq!(
+            classify_metal_command_failure(5, Some(MTL_ERROR_INVALID_RESOURCE)),
+            Some(MetalCommandFailure::InvalidResource)
+        );
+        assert_eq!(
+            classify_metal_command_failure(5, Some(MTL_ERROR_PAGE_FAULT)),
+            Some(MetalCommandFailure::InvalidResource)
+        );
+        assert_eq!(
+            classify_metal_command_failure(5, Some(MEMORYLESS)),
+            Some(MetalCommandFailure::Other)
+        );
+        assert_eq!(
+            classify_metal_command_failure(5, None),
+            Some(MetalCommandFailure::Other)
+        );
+    }
+
+    #[test]
+    fn uniform_arena_aligns_every_buffer_binding() {
+        assert_eq!(align_up(0, UNIFORM_ARENA_ALIGN), 0);
+        assert_eq!(align_up(1, UNIFORM_ARENA_ALIGN), 256);
+        assert_eq!(align_up(256, UNIFORM_ARENA_ALIGN), 256);
+        assert_eq!(align_up(257, UNIFORM_ARENA_ALIGN), 512);
+        // A 336-byte uniform plus a LUT still fits one aligned arena.
+        let params = align_up(PIXEL_FUSION_UNIFORMS_BYTES.max(4), 4);
+        let lut = align_up(768.max(4), 4);
+        let total = align_up(align_up(0, UNIFORM_ARENA_ALIGN) + params, UNIFORM_ARENA_ALIGN) + lut;
+        assert_eq!(total, 512 + 768);
     }
 
     #[test]

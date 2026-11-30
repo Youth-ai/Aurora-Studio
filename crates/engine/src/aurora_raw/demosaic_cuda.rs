@@ -54,6 +54,15 @@ thread_local! {
     static FUSED_HOST_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Device buffer slots requested by the fused chain on this thread. The slots
+/// come from the process-wide named pool, so this is a *slot* census, not a
+/// `cuMemAlloc` census; it is still the number that matters when deciding
+/// whether a second scratch allocation set was introduced.
+#[cfg(all(test, windows))]
+thread_local! {
+    static FUSED_DEVICE_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Records one host<->device copy made by the fused chain on this thread.
 #[cfg(test)]
 pub(crate) fn count_fused_host_copy() {
@@ -64,6 +73,90 @@ pub(crate) fn count_fused_host_copy() {
 #[cfg(test)]
 pub(crate) fn fused_host_copies() -> usize {
     FUSED_HOST_COPIES.with(|copies| copies.get())
+}
+
+/// Records the device slot count requested by one fused call.
+#[cfg(all(test, windows))]
+fn record_fused_device_slots(slots: usize) {
+    FUSED_DEVICE_SLOTS.with(|count| count.set(count.get() + slots));
+}
+
+/// Device buffer slots requested by the fused chain on the calling thread.
+#[cfg(all(test, windows))]
+pub(crate) fn fused_device_slots() -> usize {
+    FUSED_DEVICE_SLOTS.with(|count| count.get())
+}
+
+/// Buffer-slot contract of one fused demosaic -> linear-finish chain.
+///
+/// B01: the demosaic stage buffers are dead once the tightly packed RGB3
+/// buffer has been written. The Bayer chain therefore *aliases* its two
+/// float4 stage buffers as the linear tail's ping-pong scratch instead of
+/// allocating a second `out_pixels * 16` pair. X-Trans keeps three `f32`
+/// planes whose byte size cannot hold a float4 tail, so its plan is honest
+/// about needing two extra slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // consumed by the Windows CUDA chain
+pub(crate) struct FusedSlotPlan {
+    pub raw: usize,
+    pub stage_a: usize,
+    pub stage_b: usize,
+    pub rgb3: usize,
+    pub tail_a: usize,
+    pub tail_b: usize,
+    /// Total slots handed to `with_reusable_buffers`. Each launch path asserts
+    /// its `sizes` array has exactly this length, so the plan and the session
+    /// cannot drift apart without a debug-build failure.
+    pub slot_count: usize,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))] // consumed by the Windows CUDA chain
+impl FusedSlotPlan {
+    /// Bayer: `s1`/`s2` are `(w+16)*(h+16)*16` and `(w+12)*(h+12)*16`
+    /// bytes, both at least `w*h*16`, and neither is read after Stage 3b.
+    pub(crate) const BAYER: Self = Self {
+        raw: 0,
+        stage_a: 1,
+        stage_b: 2,
+        rgb3: 3,
+        tail_a: 1,
+        tail_b: 2,
+        slot_count: 4,
+    };
+
+    /// X-Trans: `plane`, `green`, `green_fixed` are `w*h*4` bytes and are
+    /// still too small for the float4 tail, which owns its own pair.
+    pub(crate) const XTRANS: Self = Self {
+        raw: 0,
+        stage_a: 1,
+        stage_b: 2,
+        rgb3: 4,
+        tail_a: 5,
+        tail_b: 6,
+        slot_count: 7,
+    };
+
+    /// True when the plan never asks for two different buffers at one index
+    /// and every named slot fits inside `slot_count`. Test-only: the runtime
+    /// path uses the constants directly and never re-checks them.
+    #[cfg(test)]
+    pub(crate) fn is_valid(self) -> bool {
+        let slots = [
+            self.raw,
+            self.stage_a,
+            self.stage_b,
+            self.rgb3,
+            self.tail_a,
+            self.tail_b,
+        ];
+        let mut ordered = slots.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        ordered.len() <= self.slot_count
+            && slots.iter().all(|slot| *slot < self.slot_count)
+            && self.tail_a != self.tail_b
+            && self.rgb3 != self.raw
+    }
 }
 
 /// Evaluates LibRaw's 2x2 Bayer filter bitmask at `(x, y)` (0=R, 1/3=G, 2=B).
@@ -107,7 +200,9 @@ fn bit_shifts_to_14(bits: u8) -> (u32, u32) {
 
 #[cfg(windows)]
 mod imp {
-    use super::{bit_shifts_to_14, demosaic_cuda_enabled, find_rggb_offset};
+    use super::{bit_shifts_to_14, demosaic_cuda_enabled, find_rggb_offset, FusedSlotPlan};
+    #[cfg(test)]
+    use super::record_fused_device_slots;
     use crate::aurora_raw::c1_raw_he::{NikonHeCropFrame, Stage1Params};
     use crate::aurora_raw::linear_post_cuda::{launch_finish_chain, linear_post_ptx_image};
     use aurora_portrait::cuda::{BufferSession, CudaError, Nvidia};
@@ -813,6 +908,10 @@ mod imp {
     }
 
     /// Bayer Stage 1/2/3 + linear finish over one VRAM allocation set.
+    ///
+    /// `FusedSlotPlan::BAYER` is the only layout this path uses: the tail
+    /// aliases the two float4 demosaic stage buffers, so the session asks the
+    /// named pool for four slots rather than the historical six.
     #[allow(clippy::too_many_arguments)]
     fn run_bayer_rggb_fused_inner(
         raw: &[u16],
@@ -852,29 +951,34 @@ mod imp {
         let stage1_bytes = stage1_pixels * 16; // float4
         let stage2_bytes = stage2_pixels * 16; // float4
         let out_bytes = out_pixels * 12; // [f32; 3]
-        let f4_bytes = out_pixels * 16; // float4 scratch for the linear tail
+
+        // Stage 1/2 buffers are float4 and at least `width*height*16` bytes.
+        // Stage 3b is the last reader, so the linear tail reuses them as its
+        // ping-pong pair instead of allocating two more float4 buffers.
+        let plan = FusedSlotPlan::BAYER;
+        debug_assert!(stage1_bytes >= out_pixels * 16);
+        debug_assert!(stage2_bytes >= out_pixels * 16);
+        let sizes = [raw_bytes, stage1_bytes, stage2_bytes, out_bytes];
+        debug_assert_eq!(sizes.len(), plan.slot_count);
 
         // The session is opened on the linear-post image because the tail has
         // more kernels than the head; the four demosaic kernels are reached
         // through `launch_from_image`, which resolves the same cached module.
         let gpu = Nvidia::open_ptx(linear_post_ptx_image())
             .map_err(|e| format!("CUDA open_ptx: {e:?}"))?;
-        let sizes = [
-            raw_bytes, stage1_bytes, stage2_bytes, out_bytes, f4_bytes, f4_bytes,
-        ];
         let mut out = vec![[0.0f32; 3]; out_pixels];
         let recovery = recovery_black(finish_black, width, height, wb);
 
         gpu.with_reusable_buffers("raw-demosaic-finish-bayer", &sizes, |session| {
-            session.upload(0, unsafe { bytes_of(raw_window) })?;
+            session.upload(plan.raw, unsafe { bytes_of(raw_window) })?;
             #[cfg(test)]
             super::count_fused_host_copy();
-            let buf_raw = session.handle(0);
-            let buf_s1 = session.handle(1);
-            let buf_s2 = session.handle(2);
-            let buf_rgb3 = session.handle(3);
-            let buf_a = session.handle(4);
-            let buf_b = session.handle(5);
+            let buf_raw = session.handle(plan.raw);
+            let buf_s1 = session.handle(plan.stage_a);
+            let buf_s2 = session.handle(plan.stage_b);
+            let buf_rgb3 = session.handle(plan.rgb3);
+            let buf_a = session.handle(plan.tail_a);
+            let buf_b = session.handle(plan.tail_b);
 
             launch_bayer_chain(
                 session, PTX, &params, buf_raw, buf_s1, buf_s2, buf_rgb3, width, height,
@@ -883,9 +987,11 @@ mod imp {
                 session, buf_rgb3, buf_a, buf_b, width, height, recovery, wb, iso, noise,
             )?;
 
-            session.download(3, unsafe { bytes_of_mut(&mut out) })?;
+            session.download(plan.rgb3, unsafe { bytes_of_mut(&mut out) })?;
             #[cfg(test)]
             super::count_fused_host_copy();
+            #[cfg(test)]
+            record_fused_device_slots(plan.slot_count);
             session.mark_consumed();
             Ok(())
         })
@@ -1027,22 +1133,33 @@ mod imp {
 
         let gpu = Nvidia::open_ptx(linear_post_ptx_image())
             .map_err(|e| format!("CUDA open_ptx: {e:?}"))?;
+        // The three X-Trans planes are `f32` and still in use at chroma
+        // rebuild time, so they cannot alias a float4 tail buffer. Keep two
+        // dedicated ping-pong slots; no third scratch is allocated.
+        let plan = FusedSlotPlan::XTRANS;
         let sizes = [
-            raw_bytes, plane_bytes, plane_bytes, plane_bytes, out_bytes, f4_bytes, f4_bytes,
+            raw_bytes,
+            plane_bytes,
+            plane_bytes,
+            plane_bytes,
+            out_bytes,
+            f4_bytes,
+            f4_bytes,
         ];
+        debug_assert_eq!(sizes.len(), plan.slot_count);
         let mut out = vec![[0.0f32; 3]; pixels];
 
         gpu.with_reusable_buffers("raw-demosaic-finish-xtrans", &sizes, |session| {
-            session.upload(0, unsafe { bytes_of(raw_window) })?;
+            session.upload(plan.raw, unsafe { bytes_of(raw_window) })?;
             #[cfg(test)]
             super::count_fused_host_copy();
-            let buf_raw = session.handle(0);
-            let buf_plane = session.handle(1);
-            let buf_green = session.handle(2);
+            let buf_raw = session.handle(plan.raw);
+            let buf_plane = session.handle(plan.stage_a);
+            let buf_green = session.handle(plan.stage_b);
             let buf_green_fixed = session.handle(3);
-            let buf_rgb3 = session.handle(4);
-            let buf_a = session.handle(5);
-            let buf_b = session.handle(6);
+            let buf_rgb3 = session.handle(plan.rgb3);
+            let buf_a = session.handle(plan.tail_a);
+            let buf_b = session.handle(plan.tail_b);
 
             launch_xtrans_chain(
                 session,
@@ -1060,9 +1177,11 @@ mod imp {
                 session, buf_rgb3, buf_a, buf_b, width, height, None, wb, iso, noise,
             )?;
 
-            session.download(4, unsafe { bytes_of_mut(&mut out) })?;
+            session.download(plan.rgb3, unsafe { bytes_of_mut(&mut out) })?;
             #[cfg(test)]
             super::count_fused_host_copy();
+            #[cfg(test)]
+            record_fused_device_slots(plan.slot_count);
             session.mark_consumed();
             Ok(())
         })
@@ -1521,9 +1640,94 @@ mod tests {
         );
     }
 
-    /// Boundaries: the fused entries refuse exactly the frames the standalone
-    /// entries refuse, so a caller can fall back on the same error shape.
+    /// The Bayer plan aliases the two float4 demosaic stage buffers as the
+    /// linear tail's ping-pong pair, so the fused chain asks the named pool for
+    /// four slots instead of six. Pure layout arithmetic: no driver needed, so
+    /// this runs on every host.
+    #[test]
+    fn fused_bayer_reuses_the_demosaic_scratch_for_the_linear_tail() {
+        let plan = super::FusedSlotPlan::BAYER;
+        assert!(plan.is_valid());
+        assert_eq!(plan.slot_count, 4, "Bayer must not add two tail buffers");
+        assert_eq!((plan.tail_a, plan.tail_b), (plan.stage_a, plan.stage_b));
+        assert_ne!(plan.rgb3, plan.tail_a);
+        assert_ne!(plan.rgb3, plan.raw);
+
+        // The historical layout put the tail at slots 4 and 5 for a total of
+        // six; aliasing removes exactly those two allocations.
+        let legacy_slots = 6usize;
+        assert_eq!(legacy_slots - plan.slot_count, 2);
+
+        // Stage 1/2 are padded float4 buffers: at every legal dimension they
+        // are at least as large as the tail's `width*height*16` scratch.
+        for (width, height) in [(16usize, 16usize), (17, 19), (64, 37), (192, 160)] {
+            let stage1 = (width + 16) * (height + 16) * 16;
+            let stage2 = (width + 12) * (height + 12) * 16;
+            let tail = width * height * 16;
+            assert!(stage1 >= tail, "{width}x{height}: stage1 too small for tail");
+            assert!(stage2 >= tail, "{width}x{height}: stage2 too small for tail");
+        }
+    }
+
+    #[test]
+    fn fused_xtrans_keeps_two_dedicated_tail_buffers() {
+        let plan = super::FusedSlotPlan::XTRANS;
+        assert!(plan.is_valid());
+        assert_eq!(plan.slot_count, 7);
+        assert_eq!((plan.tail_a, plan.tail_b), (5, 6));
+        assert_ne!(plan.tail_a, plan.stage_a);
+        assert_ne!(plan.tail_b, plan.stage_b);
+    }
+
+    #[test]
+    fn fused_finish_stages_can_share_one_session() {
+        use super::super::linear_post_cuda::{StagedFinish, LINEAR_FINISH_SLOTS};
+
+        // Both stages use the same slot shape, so the second one can re-enter
+        // the same named pool set while the first one's frame stays in VRAM.
+        // Constants only: this must hold on every host, not just Windows.
+        let highlight = StagedFinish::Highlight {
+            black: 1008,
+            wb: [1.85, 1.0, 1.55],
+        };
+        let noise = StagedFinish::ColorNoise;
+        assert!(matches!(highlight, StagedFinish::Highlight { .. }));
+        assert_eq!(noise, StagedFinish::ColorNoise);
+        assert_eq!(LINEAR_FINISH_SLOTS.rgb3, 0);
+        assert_eq!((LINEAR_FINISH_SLOTS.a, LINEAR_FINISH_SLOTS.b), (1, 2));
+        // The Bayer fused chain writes its tightly packed RGB3 into slot 3 and
+        // the tail ping-pongs on 1/2, so it never collides with the
+        // linear-post layout when both are resident at once.
+        let bayer = super::FusedSlotPlan::BAYER;
+        assert_eq!(bayer.rgb3, 3);
+        assert_eq!((bayer.tail_a, bayer.tail_b), (1, 2));
+    }
+
     #[cfg(windows)]
+    #[test]
+    fn fused_calls_request_one_stable_device_slot_set() {
+        let bayer = super::FusedSlotPlan::BAYER;
+        let xtrans = super::FusedSlotPlan::XTRANS;
+        assert_eq!(bayer.slot_count, 4);
+        assert_eq!(xtrans.slot_count, 7);
+        assert!(bayer.is_valid() && xtrans.is_valid());
+        let raw = vec![1800u16; 64 * 56];
+        let before = super::fused_device_slots();
+        let result = demosaic_and_finish_bayer_cuda(
+            &raw, 64, 56, 4, 4, 48, 40, 14, 0x9494_9494, 1024, [1.9, 1.0, 1.5],
+            [10.0, 20.0], 800,
+        );
+        if result.is_ok() {
+            assert_eq!(
+                super::fused_device_slots() - before,
+                bayer.slot_count,
+                "Bayer fused call must use the shared slot plan"
+            );
+        } else {
+            eprintln!("skipping device slot check (no CUDA device)");
+        }
+    }
+
     #[test]
     fn fused_entries_share_the_standalone_dimension_guards() {
         let raw = vec![1500u16; 64 * 64];

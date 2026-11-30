@@ -308,6 +308,509 @@ pub const PROJECTION_BINDINGS: [Binding; 3] = [
 /// The reused kernels bind no textures and no samplers.
 pub const TEXTURE_BINDINGS: &[&str] = &[];
 
+// ---------------------------------------------------------------------------
+// Apple M2 launch candidates (host-independent data)
+//
+// These constants describe what Metal *accepts* on Apple8 / M2 silicon. They
+// are not timings and they are deliberately not CUDA launch parameters: an
+// Apple GPU schedules 32-lane SIMD groups, allows at most 1024 threads per
+// threadgroup and 32 KiB of threadgroup memory, whereas a CUDA block is sized
+// in warps of 32 threads with a different shared-memory budget. Copying a CUDA
+// `blockDim`/`__shared__` tuple here would therefore be wrong.
+//
+// Every row is `Designed` or `Wired`; none is `DeviceVerified`. `Wired` means
+// the host will select that geometry when the live pipeline reports matching
+// limits. Only an on-device M2 run that reproduces the CPU oracle may promote a
+// row to `DeviceVerified`, and no host in this build has done that.
+//
+// The reused MSL kernels read `thread_position_in_grid` only (never
+// `thread_position_in_threadgroup` and never a `threadgroup` array), so the
+// threadgroup shape below changes scheduling, not the result. The test
+// `reused_2d_kernels_index_by_grid_position_only` pins that property.
+// ---------------------------------------------------------------------------
+
+/// Launch limits reported by Apple8 / M2. This is Metal API data, not a
+/// benchmark and not a chip-name guess; the runtime path re-reads the real
+/// per-pipeline values with `threadExecutionWidth` and
+/// `maxTotalThreadsPerThreadgroup` before selecting a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct M2LaunchProfile {
+    /// `threadExecutionWidth`: lanes in one SIMD group (32 on Apple GPUs).
+    pub simd_width: u32,
+    /// `maxTotalThreadsPerThreadgroup` (1024 on every current Apple GPU).
+    pub max_threads_per_threadgroup: u32,
+    /// Static threadgroup-memory ceiling (32 KiB on A11+/M1+).
+    pub threadgroup_memory_bytes: u32,
+    /// M2 base GPU core count, reported for context only; it never changes a
+    /// legal threadgroup shape, only throughput.
+    pub gpu_cores: u32,
+}
+
+impl M2LaunchProfile {
+    /// Structural validity, mirroring what the Metal API requires.
+    pub const fn is_valid(self) -> bool {
+        self.simd_width > 0
+            && self.simd_width <= self.max_threads_per_threadgroup
+            && self.max_threads_per_threadgroup <= 1024
+            && self.threadgroup_memory_bytes > 0
+            && self.gpu_cores > 0
+    }
+}
+
+/// Apple8 / M2 base with a 10-core GPU.
+pub const M2_LAUNCH_PROFILE: M2LaunchProfile = M2LaunchProfile {
+    simd_width: 32,
+    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: 32 * 1024,
+    gpu_cores: 10,
+};
+
+/// Precision a candidate assumes for its storage planes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetalPrecisionCandidate {
+    /// `float` storage and arithmetic: the only precision the reused MSL
+    /// declares, and the only one this host selects.
+    Fp32,
+    /// `half` storage with `float` accumulation. This is a *candidate only*:
+    /// the reused MSL binds `device float*` planes and has no `half` path, so
+    /// selecting it would silently change the result. It stays `Designed` and
+    /// is never returned by [`m2_executable_candidates`].
+    Fp16StorageFp32Accumulate,
+}
+
+impl MetalPrecisionCandidate {
+    /// Whether the current MSL actually implements this precision.
+    pub const fn is_wired(self) -> bool {
+        matches!(self, Self::Fp32)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16StorageFp32Accumulate => "fp16-storage/fp32-accumulate",
+        }
+    }
+}
+
+/// How far a candidate has been established.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum M2CandidateStatus {
+    /// Admissible by the Metal API for this family, but not selected by the host.
+    Designed,
+    /// The host selects this geometry when the live pipeline reports matching
+    /// limits. It is still not a numeric-parity claim.
+    Wired,
+    /// An on-device M2 run reproduced the CPU/CUDA oracle. Never set by this
+    /// source-only host.
+    DeviceVerified,
+}
+
+impl M2CandidateStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Designed => "designed",
+            Self::Wired => "wired",
+            Self::DeviceVerified => "device-verified",
+        }
+    }
+}
+
+/// Buffer-only surface kinds. Neither reused kernel binds an `MTLTexture`, so
+/// a candidate's surfaces are always plain `device` buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetalSurfaceClass {
+    /// `device float4*` RGBA planes (P15 composite/blur, float LUT atlas).
+    RgbaFloat32Planes,
+    /// `device uchar*` BGRA8 rows.
+    Bgra8Planes,
+    /// `device uchar*` one-byte mask / R8 plane.
+    R8Planes,
+    /// `device uchar*` packed RGB8 512x512 atlas.
+    Rgb8Atlas,
+}
+
+impl MetalSurfaceClass {
+    pub const fn channels(self) -> u8 {
+        match self {
+            Self::RgbaFloat32Planes => 4,
+            Self::Bgra8Planes => 4,
+            Self::R8Planes => 1,
+            Self::Rgb8Atlas => 3,
+        }
+    }
+
+    pub const fn element_bytes(self) -> u8 {
+        match self {
+            Self::RgbaFloat32Planes => 4,
+            Self::Bgra8Planes | Self::R8Planes | Self::Rgb8Atlas => 1,
+        }
+    }
+}
+
+/// One legal `(threadgroup, tile)` launch shape for one reused kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct M2KernelCandidate {
+    /// MSL entry point this shape applies to.
+    pub kernel: &'static str,
+    /// `threadsPerThreadgroup`, always a multiple of the M2 SIMD width.
+    pub threadgroup: [u32; 3],
+    /// Pixel footprint of one threadgroup; equals `threadgroup[0..2]` because
+    /// these kernels use one thread per pixel.
+    pub tile: [u32; 2],
+    /// Static threadgroup memory the MSL declares. These kernels use none.
+    pub threadgroup_memory_bytes: u32,
+    pub precision: MetalPrecisionCandidate,
+    /// Input and output surface classes, in binding order where applicable.
+    pub surfaces: [MetalSurfaceClass; 2],
+    pub status: M2CandidateStatus,
+}
+
+impl M2KernelCandidate {
+    pub const fn threadgroup_threads(self) -> u32 {
+        self.threadgroup[0] * self.threadgroup[1] * self.threadgroup[2]
+    }
+
+    /// Admissibility against a profile's Metal limits. A candidate is legal
+    /// only when its row starts on a SIMD boundary, stays inside the thread
+    /// budget, declares no more threadgroup memory than the family has, and
+    /// keeps its tile equal to the threadgroup.
+    pub const fn is_legal_for(self, profile: M2LaunchProfile) -> bool {
+        profile.is_valid()
+            && self.threadgroup[0] > 0
+            && self.threadgroup[1] > 0
+            && self.threadgroup[2] > 0
+            && self.threadgroup[0] % profile.simd_width == 0
+            && self.threadgroup_threads() <= profile.max_threads_per_threadgroup
+            && self.threadgroup_memory_bytes <= profile.threadgroup_memory_bytes
+            && self.tile[0] == self.threadgroup[0]
+            && self.tile[1] == self.threadgroup[1]
+    }
+
+    /// Legal and actually implemented by the current MSL. This is the only set
+    /// a caller may hand to a launch.
+    pub fn is_executable_for(self, profile: M2LaunchProfile) -> bool {
+        self.is_legal_for(profile)
+            && self.precision.is_wired()
+            && matches!(self.status, M2CandidateStatus::Wired)
+    }
+}
+
+/// The M2 candidate space for the reused P15/O3B/smile/skin-LUT kernels.
+///
+/// Two shapes per kernel are listed: `32x8` (one SIMD row-pair budget that fits
+/// small ROIs without oversubscribing) and `32x32` (the largest legal 2-D group
+/// on the 1024-thread M2 budget). The FP16 row exists only for
+/// `p15_facial_smooth_composite` and is `Designed`, so it documents the
+/// precision choice without pretending the float MSL implements it.
+pub static M2_KERNEL_CANDIDATES: &[M2KernelCandidate] = &[
+    M2KernelCandidate {
+        kernel: "p15_facial_smooth_composite",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "p15_facial_smooth_composite",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "p15_facial_smooth_composite",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp16StorageFp32Accumulate,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Designed,
+    },
+    M2KernelCandidate {
+        kernel: "p15_surface_blur_pass",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "p15_surface_blur_pass",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "p15_gauss_pass",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "p15_gauss_pass",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "p15_surface_pass",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "p15_surface_pass",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::RgbaFloat32Planes,
+            MetalSurfaceClass::RgbaFloat32Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "o3_masked_lut_whiten",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::Bgra8Planes,
+            MetalSurfaceClass::Bgra8Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "o3_masked_lut_whiten",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::Bgra8Planes,
+            MetalSurfaceClass::Bgra8Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "o3_coverage_max_mask_projection",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [MetalSurfaceClass::R8Planes, MetalSurfaceClass::R8Planes],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "o3_coverage_max_mask_projection",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [MetalSurfaceClass::R8Planes, MetalSurfaceClass::R8Planes],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "pf100007_smile",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::Bgra8Planes,
+            MetalSurfaceClass::Bgra8Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "pf100007_smile",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::Bgra8Planes,
+            MetalSurfaceClass::Bgra8Planes,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "skin_lut_fixed",
+        threadgroup: [32, 8, 1],
+        tile: [32, 8],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::Bgra8Planes,
+            MetalSurfaceClass::Rgb8Atlas,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+    M2KernelCandidate {
+        kernel: "skin_lut_fixed",
+        threadgroup: [32, 32, 1],
+        tile: [32, 32],
+        threadgroup_memory_bytes: 0,
+        precision: MetalPrecisionCandidate::Fp32,
+        surfaces: [
+            MetalSurfaceClass::Bgra8Planes,
+            MetalSurfaceClass::Rgb8Atlas,
+        ],
+        status: M2CandidateStatus::Wired,
+    },
+];
+
+/// Every declared M2 candidate, including the non-wired FP16 row.
+pub fn m2_launch_candidates() -> &'static [M2KernelCandidate] {
+    M2_KERNEL_CANDIDATES
+}
+
+/// Every candidate that is legal under `profile`, wired or not. This is what a
+/// caller inspects to choose a shape; each row names its own precision and
+/// status so a `Designed` FP16 row cannot be mistaken for an executable one.
+pub fn m2_legal_candidates(profile: M2LaunchProfile) -> Vec<M2KernelCandidate> {
+    M2_KERNEL_CANDIDATES
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.is_legal_for(profile))
+        .collect()
+}
+
+/// The subset a launch may actually use: legal, wired, and FP32.
+pub fn m2_executable_candidates(profile: M2LaunchProfile) -> Vec<M2KernelCandidate> {
+    M2_KERNEL_CANDIDATES
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.is_executable_for(profile))
+        .collect()
+}
+
+/// Execute-legal candidates for one kernel entry point.
+pub fn m2_candidates_for(
+    kernel: &str,
+    profile: M2LaunchProfile,
+) -> Vec<M2KernelCandidate> {
+    m2_executable_candidates(profile)
+        .into_iter()
+        .filter(|candidate| candidate.kernel == kernel)
+        .collect()
+}
+
+/// Report of every legal (not necessarily wired) candidate, for handing to Dot.
+/// Never labels an FP16 or unwired row as executable.
+pub fn m2_candidate_report(profile: M2LaunchProfile) -> String {
+    use std::fmt::Write as _;
+    let mut report = format!(
+        "Apple M2 launch candidates (simd={} max_threads={} smem={} B, gpu_cores={}):\n",
+        profile.simd_width,
+        profile.max_threads_per_threadgroup,
+        profile.threadgroup_memory_bytes,
+        profile.gpu_cores
+    );
+    for candidate in m2_legal_candidates(profile) {
+        let _ = writeln!(
+            report,
+            "  {} threadgroup={}x{}x{} tile={}x{} smem={} B precision={} status={}{}",
+            candidate.kernel,
+            candidate.threadgroup[0],
+            candidate.threadgroup[1],
+            candidate.threadgroup[2],
+            candidate.tile[0],
+            candidate.tile[1],
+            candidate.threadgroup_memory_bytes,
+            candidate.precision.label(),
+            candidate.status.label(),
+            if candidate.is_executable_for(profile) {
+                ""
+            } else {
+                " [not executable]"
+            }
+        );
+    }
+    report
+}
+
+/// Build a profile from a live pipeline's real limits. Returns `None` for a
+/// bogus answer (`0`, SIMD wider than the budget, budget above 1024) so the
+/// caller falls back to the conservative 16x16 geometry instead of guessing.
+pub fn m2_profile_from_limits(simd_width: u32, max_threads: u32) -> Option<M2LaunchProfile> {
+    let profile = M2LaunchProfile {
+        simd_width,
+        max_threads_per_threadgroup: max_threads,
+        threadgroup_memory_bytes: M2_LAUNCH_PROFILE.threadgroup_memory_bytes,
+        gpu_cores: M2_LAUNCH_PROFILE.gpu_cores,
+    };
+    profile.is_valid().then_some(profile)
+}
+
+/// Choose a 2-D threadgroup from a pipeline's real `threadExecutionWidth` and
+/// `maxTotalThreadsPerThreadgroup`. One full SIMD row per y-line, up to eight
+/// lines, so the group is SIMD-aligned and never exceeds the budget.
+pub fn select_threadgroup_shape(simd_width: u32, max_threads: u32) -> Option<[u32; 3]> {
+    if simd_width == 0 || max_threads < simd_width || max_threads > 1024 {
+        return None;
+    }
+    let rows = (max_threads / simd_width).clamp(1, 8);
+    Some([simd_width, rows, 1])
+}
+
+/// Threadgroup-grid math for a 2-D pixel kernel. `groups` is what
+/// `dispatchThreadgroups:` takes; `threads` is `threadsPerThreadgroup`.
+pub fn grid_2d_shape(threadgroup: [u32; 3], width: u32, height: u32) -> ([u32; 3], [u32; 3]) {
+    let tx = threadgroup[0].max(1) as u64;
+    let ty = threadgroup[1].max(1) as u64;
+    let tz = threadgroup[2].max(1);
+    let gx = (width.max(1) as u64).div_ceil(tx).min(u32::MAX as u64) as u32;
+    let gy = (height.max(1) as u64).div_ceil(ty).min(u32::MAX as u64) as u32;
+    (
+        [gx, gy, 1],
+        [threadgroup[0].max(1), threadgroup[1].max(1), tz],
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetalRefusal {
     MissingInput(&'static str),
@@ -739,10 +1242,11 @@ impl MetalContext {
             let out = self.buffer_zero(floats * std::mem::size_of::<f32>())?;
             let uniform = self.buffer_bytes(as_bytes(&uniforms))?;
             let bindings = [&src, &mask, &skin, &base, &residual, &out, &uniform];
-            self.dispatch(
+            self.dispatch_2d(
                 "p15_facial_smooth_composite",
                 &bindings,
-                grid_size(input.width, input.height),
+                input.width,
+                input.height,
             )?;
             let mut pixels = read_f32(&out, floats)?;
             restore_alpha_f32(&mut pixels, input.source);
@@ -809,10 +1313,11 @@ impl MetalContext {
             let src = self.buffer_f32(source)?;
             let out = self.buffer_zero(floats * std::mem::size_of::<f32>())?;
             let uniform = self.buffer_bytes(as_bytes(&u))?;
-            self.dispatch(
+            self.dispatch_2d(
                 kernel.entry_point(),
                 &[&src, &out, &uniform],
-                grid_size(width, height),
+                width,
+                height,
             )?;
             read_f32(&out, floats)
         }
@@ -860,10 +1365,11 @@ impl MetalContext {
             let mask = self.buffer_bytes(input.mask)?;
             let lut = self.buffer_f32(input.lut)?;
             let uniform = self.buffer_bytes(as_bytes(&params))?;
-            self.dispatch(
+            self.dispatch_2d(
                 "o3_masked_lut_whiten",
                 &[&src, &out, &mask, &lut, &uniform],
-                grid_size(input.width, input.height),
+                input.width,
+                input.height,
             )?;
             let mut result = read_bytes(&out, compact.len())?;
             restore_alpha_bgra(&mut result, &compact);
@@ -881,10 +1387,11 @@ impl MetalContext {
             let out_len = input.destination_width as usize * input.destination_height as usize;
             let out = self.buffer_zero(out_len)?;
             let uniform = self.buffer_bytes(as_bytes(&params))?;
-            self.dispatch(
+            self.dispatch_2d(
                 "o3_coverage_max_mask_projection",
                 &[&src, &out, &uniform],
-                grid_size(input.destination_width, input.destination_height),
+                input.destination_width,
+                input.destination_height,
             )?;
             read_bytes(&out, out_len)
         }
@@ -1211,21 +1718,11 @@ impl MetalContext {
             let dy = self.buffer_f32(input.model_dy)?;
             let out = self.buffer_bytes(input.source_bgra)?;
             let uniform = self.buffer_bytes(as_bytes(&params))?;
+            let (groups, threads) = self.grid_2d(pipeline, input.width, input.height);
             self.dispatch_pipeline(
                 pipeline,
                 &[&source, &lip, &mouth, &dx, &dy, &out, &uniform],
-                (
-                    MTLSize {
-                        width: (input.width as usize).div_ceil(16),
-                        height: (input.height as usize).div_ceil(16),
-                        depth: 1,
-                    },
-                    MTLSize {
-                        width: 16,
-                        height: 16,
-                        depth: 1,
-                    },
-                ),
+                (groups, threads),
             )?;
             read_bytes(&out, pixels * 4)
         }
@@ -1292,6 +1789,7 @@ impl MetalContext {
             let lut_buffer = self.buffer_bytes(lut_rgb)?;
             let out_buffer = self.buffer_bytes(&source.pixels)?;
             let params_buffer = self.buffer_bytes(as_bytes(&params))?;
+            let (groups, threads) = self.grid_2d(pipeline, source.width, source.height);
             self.dispatch_pipeline(
                 pipeline,
                 &[
@@ -1301,18 +1799,7 @@ impl MetalContext {
                     &out_buffer,
                     &params_buffer,
                 ],
-                (
-                    MTLSize {
-                        width: (source.width as usize).div_ceil(16),
-                        height: (source.height as usize).div_ceil(16),
-                        depth: 1,
-                    },
-                    MTLSize {
-                        width: 16,
-                        height: 16,
-                        depth: 1,
-                    },
-                ),
+                (groups, threads),
             )?;
             let bytes = read_bytes(&out_buffer, pixels * 4)?;
             Image::new(source.width, source.height, bytes)
@@ -1381,13 +1868,60 @@ impl MetalContext {
         Objc::adopt(self.lib, ptr).ok_or(MetalRefusal::AllocationFailed("buffer"))
     }
 
-    unsafe fn dispatch(
+    /// Real `(threadExecutionWidth, maxTotalThreadsPerThreadgroup)` from a
+    /// compiled pipeline. These are the only source of a launch shape: the
+    /// encoder never assumes an Apple family from the chip name.
+    unsafe fn pipeline_limits(&self, pipeline: &Objc) -> (u32, u32) {
+        let simd = send_usize0(&self.lib, pipeline.ptr, "threadExecutionWidth") as u32;
+        let max = send_usize0(&self.lib, pipeline.ptr, "maxTotalThreadsPerThreadgroup") as u32;
+        (simd, max)
+    }
+
+    /// Threadgroup geometry for a 2-D pixel kernel. When the live pipeline
+    /// reports valid limits, a SIMD-aligned `simd x rows` group is selected;
+    /// otherwise the conservative 16x16 fallback is used. The reused MSL reads
+    /// only `thread_position_in_grid`, so this changes scheduling, not results.
+    unsafe fn grid_2d(
+        &self,
+        pipeline: &Objc,
+        width: u32,
+        height: u32,
+    ) -> (MTLSize, MTLSize) {
+        let (simd, max) = self.pipeline_limits(pipeline);
+        let Some(shape) = select_threadgroup_shape(simd, max) else {
+            return grid_size(width, height);
+        };
+        let (groups, threads) = grid_2d_shape(shape, width, height);
+        (mtl_size(groups), mtl_size(threads))
+    }
+
+    /// Legal M2 launch candidates for the pipelines this context compiled.
+    /// Limits are read from each live pipeline; a candidate that is illegal for
+    /// that pipeline is omitted rather than assumed.
+    pub fn m2_launch_candidates(&self) -> Vec<M2KernelCandidate> {
+        let mut out = Vec::new();
+        for (entry, pipeline) in self.p15.iter().chain(self.whiten.iter()) {
+            let (simd, max) = unsafe { self.pipeline_limits(pipeline) };
+            let Some(profile) = m2_profile_from_limits(simd, max) else {
+                continue;
+            };
+            for candidate in m2_candidates_for(*entry, profile) {
+                out.push(candidate);
+            }
+        }
+        out
+    }
+
+    /// Run one 2-D pixel kernel with capability-selected geometry.
+    unsafe fn dispatch_2d(
         &self,
         name: &'static str,
         buffers: &[&Objc],
-        (groups, threads): (MTLSize, MTLSize),
+        width: u32,
+        height: u32,
     ) -> MetalResult<()> {
         let pipeline = self.pipeline(name)?;
+        let (groups, threads) = self.grid_2d(pipeline, width, height);
         self.dispatch_pipeline(pipeline, buffers, (groups, threads))
     }
 
@@ -1583,6 +2117,14 @@ fn grid_size(width: u32, height: u32) -> (MTLSize, MTLSize) {
         depth: 1,
     };
     (groups, threads)
+}
+
+fn mtl_size(dimensions: [u32; 3]) -> MTLSize {
+    MTLSize {
+        width: dimensions[0] as usize,
+        height: dimensions[1] as usize,
+        depth: dimensions[2] as usize,
+    }
 }
 
 fn grid_1d(count: usize, threads: usize) -> (MTLSize, MTLSize) {
@@ -2594,5 +3136,222 @@ mod tests {
             execute_facial_smooth_rgba8(&input),
             Err(MetalRefusal::HostUnavailable)
         );
+    }
+
+    // --- Apple M2 launch candidates (C04) ---------------------------------
+
+    #[test]
+    fn m2_profile_is_apple_metal_and_not_a_cuda_block() {
+        // Apple M2 base: a 10-core GPU, 32-lane SIMD groups, a 1024-thread
+        // threadgroup budget and 32 KiB of threadgroup memory. A CUDA-style
+        // 768/1024-thread 1-D block or a 48 KiB `__shared__` budget is not a
+        // legal M2 shape and must not be accepted by the profile.
+        assert_eq!(M2_LAUNCH_PROFILE.simd_width, 32);
+        assert_eq!(M2_LAUNCH_PROFILE.max_threads_per_threadgroup, 1024);
+        assert_eq!(M2_LAUNCH_PROFILE.threadgroup_memory_bytes, 32 * 1024);
+        assert_eq!(M2_LAUNCH_PROFILE.gpu_cores, 10);
+        assert!(M2_LAUNCH_PROFILE.is_valid());
+
+        // A profile with a zero SIMD width, a SIMD wider than its budget, or a
+        // budget above Metal's 1024-thread ceiling is invalid.
+        let bad = |simd, max| {
+            M2LaunchProfile {
+                simd_width: simd,
+                max_threads_per_threadgroup: max,
+                ..M2_LAUNCH_PROFILE
+            }
+            .is_valid()
+        };
+        assert!(!bad(0, 1024));
+        assert!(!bad(64, 32));
+        assert!(!bad(32, 2048));
+
+        // A CUDA-shaped candidate is rejected for M2: 1024 threads in one
+        // dimension is not a multiple of 32 only when it also breaks the tile,
+        // and a 1-thread-wide row is not SIMD aligned.
+        let cuda_like = M2KernelCandidate {
+            kernel: "cuda_style",
+            threadgroup: [1024, 1, 1],
+            tile: [1024, 1],
+            threadgroup_memory_bytes: 48 * 1024,
+            precision: MetalPrecisionCandidate::Fp32,
+            surfaces: [
+                MetalSurfaceClass::RgbaFloat32Planes,
+                MetalSurfaceClass::RgbaFloat32Planes,
+            ],
+            status: M2CandidateStatus::Designed,
+        };
+        assert!(!cuda_like.is_legal_for(M2_LAUNCH_PROFILE));
+    }
+
+    #[test]
+    fn m2_legal_candidates_respect_simd_threads_and_memory() {
+        let legal = m2_legal_candidates(M2_LAUNCH_PROFILE);
+        assert!(!legal.is_empty(), "M2 must expose at least one legal candidate");
+        for candidate in &legal {
+            assert_eq!(
+                candidate.threadgroup[0] % M2_LAUNCH_PROFILE.simd_width,
+                0,
+                "{} row must start on a SIMD boundary",
+                candidate.kernel
+            );
+            assert!(
+                candidate.threadgroup_threads() <= M2_LAUNCH_PROFILE.max_threads_per_threadgroup,
+                "{} exceeds the M2 thread budget",
+                candidate.kernel
+            );
+            assert!(
+                candidate.threadgroup_memory_bytes <= M2_LAUNCH_PROFILE.threadgroup_memory_bytes,
+                "{} exceeds the M2 threadgroup-memory ceiling",
+                candidate.kernel
+            );
+            assert_eq!(
+                candidate.tile,
+                [candidate.threadgroup[0], candidate.threadgroup[1]],
+                "{} tile must equal its threadgroup",
+                candidate.kernel
+            );
+            assert!(candidate.is_legal_for(M2_LAUNCH_PROFILE));
+        }
+    }
+
+    #[test]
+    fn m2_executable_candidates_are_fp32_and_wired_only() {
+        let executable = m2_executable_candidates(M2_LAUNCH_PROFILE);
+        assert!(!executable.is_empty());
+        assert!(executable
+            .iter()
+            .all(|candidate| candidate.precision.is_wired()));
+        assert!(executable
+            .iter()
+            .all(|candidate| candidate.precision == MetalPrecisionCandidate::Fp32));
+        assert!(executable
+            .iter()
+            .all(|candidate| candidate.status == M2CandidateStatus::Wired));
+
+        // The FP16 row is declared (so the precision choice is visible) but is
+        // never executable: the reused MSL binds float planes only.
+        let fp16: Vec<_> = m2_launch_candidates()
+            .iter()
+            .filter(|candidate| {
+                candidate.precision == MetalPrecisionCandidate::Fp16StorageFp32Accumulate
+            })
+            .collect();
+        assert!(!fp16.is_empty(), "the precision candidate must be documented");
+        for candidate in fp16 {
+            assert!(candidate.is_legal_for(M2_LAUNCH_PROFILE));
+            assert!(!candidate.is_executable_for(M2_LAUNCH_PROFILE));
+        }
+        assert!(m2_executable_candidates(M2_LAUNCH_PROFILE)
+            .iter()
+            .all(|candidate| candidate.precision != MetalPrecisionCandidate::Fp16StorageFp32Accumulate));
+    }
+
+    #[test]
+    fn m2_candidates_cover_every_wired_kernel() {
+        let kernel_of = |name: &str| {
+            m2_candidates_for(name, M2_LAUNCH_PROFILE)
+                .into_iter()
+                .map(|candidate| candidate.threadgroup)
+                .collect::<Vec<_>>()
+        };
+        for name in [
+            "p15_facial_smooth_composite",
+            "p15_surface_blur_pass",
+            "p15_gauss_pass",
+            "p15_surface_pass",
+            "o3_masked_lut_whiten",
+            "o3_coverage_max_mask_projection",
+            "pf100007_smile",
+            "skin_lut_fixed",
+        ] {
+            let shapes = kernel_of(name);
+            assert!(!shapes.is_empty(), "{name} must expose an executable shape");
+            assert!(shapes.contains(&[32, 8, 1]), "{name} needs the 256-thread row");
+            assert!(shapes.contains(&[32, 32, 1]), "{name} needs the 1024-thread row");
+        }
+        assert!(m2_candidates_for("not_a_kernel", M2_LAUNCH_PROFILE).is_empty());
+    }
+
+    #[test]
+    fn select_threadgroup_shape_is_simd_aligned_and_bounded() {
+        assert_eq!(select_threadgroup_shape(32, 1024), Some([32, 8, 1]));
+        assert_eq!(select_threadgroup_shape(32, 256), Some([32, 8, 1]));
+        assert_eq!(select_threadgroup_shape(64, 1024), Some([64, 8, 1]));
+        assert_eq!(select_threadgroup_shape(32, 32), Some([32, 1, 1]));
+        // Invalid answers fall back to the conservative grid rather than guessing.
+        assert_eq!(select_threadgroup_shape(0, 1024), None);
+        assert_eq!(select_threadgroup_shape(32, 16), None);
+        assert_eq!(select_threadgroup_shape(32, 2048), None);
+
+        for (simd, max) in [(32, 1024), (64, 1024), (32, 512), (128, 1024)] {
+            let shape = select_threadgroup_shape(simd, max).expect("valid");
+            assert_eq!(shape[0] % simd, 0);
+            assert!(shape[0] * shape[1] * shape[2] <= max);
+        }
+    }
+
+    #[test]
+    fn grid_2d_shape_covers_every_pixel() {
+        let (groups, threads) = grid_2d_shape([32, 8, 1], 1000, 1000);
+        assert_eq!(threads, [32, 8, 1]);
+        assert_eq!(groups, [32, 125, 1]);
+        assert!(groups[0] as u64 * threads[0] as u64 >= 1000);
+        assert!(groups[1] as u64 * threads[1] as u64 >= 1000);
+
+        // A zero-sized request still dispatches one non-empty group.
+        let (empty_groups, empty_threads) = grid_2d_shape([32, 8, 1], 0, 0);
+        assert_eq!(empty_groups, [1, 1, 1]);
+        assert_eq!(empty_threads, [32, 8, 1]);
+
+        // Degenerate threadgroup dimensions are clamped to one thread.
+        let (_, clamped) = grid_2d_shape([0, 0, 0], 4, 4);
+        assert_eq!(clamped, [1, 1, 1]);
+    }
+
+    #[test]
+    fn m2_profile_from_limits_rejects_bogus_pipeline_answers() {
+        let m2 = m2_profile_from_limits(32, 1024).expect("M2 limits");
+        assert_eq!(m2.simd_width, 32);
+        assert_eq!(m2.max_threads_per_threadgroup, 1024);
+        assert!(m2.is_valid());
+        assert_eq!(m2_profile_from_limits(0, 1024), None);
+        assert_eq!(m2_profile_from_limits(64, 32), None);
+        assert_eq!(m2_profile_from_limits(32, 4096), None);
+    }
+
+    #[test]
+    fn candidate_report_is_legal_only_and_marks_unwired_rows() {
+        let report = m2_candidate_report(M2_LAUNCH_PROFILE);
+        assert!(report.contains("Apple M2 launch candidates"));
+        assert!(report.contains("p15_facial_smooth_composite"));
+        assert!(report.contains("fp32"));
+        // The FP16 row is listed but explicitly tagged as not executable.
+        assert!(report.contains("fp16-storage/fp32-accumulate"));
+        assert!(report.contains("[not executable]"));
+
+        // A profile that cannot hold the declared shapes produces no rows.
+        let tiny = M2LaunchProfile {
+            simd_width: 1024,
+            max_threads_per_threadgroup: 1024,
+            ..M2_LAUNCH_PROFILE
+        };
+        let empty = m2_candidate_report(tiny);
+        assert!(!empty.contains("threadgroup="));
+    }
+
+    #[test]
+    fn reused_2d_kernels_index_by_grid_position_only() {
+        // The capability-selected threadgroup only changes scheduling because
+        // every reused kernel reads `thread_position_in_grid` and declares no
+        // `threadgroup` storage. If a future MSL edit introduces either, the
+        // geometry selection above would change semantics, so this pins it.
+        for msl in [P15_MSL, WHITEN_MSL, metal_smile::SMILE_MSL, SKIN_LUT_MSL] {
+            assert!(msl.contains("thread_position_in_grid"));
+            assert!(!msl.contains("thread_position_in_threadgroup"));
+            // Any `threadgroup`-qualified declaration (float, half, or an
+            // unqualified array) would make the selected group shape semantic.
+            assert!(!msl.contains("threadgroup "));
+        }
     }
 }

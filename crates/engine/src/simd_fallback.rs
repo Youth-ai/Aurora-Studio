@@ -267,6 +267,22 @@ unsafe fn narrow_u16_to_u8_avx2(src: &[u16], dst: &mut [u8], n: usize) {
         _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, bytes);
         i += 16;
     }
+    // Small-task block: the 16-wide loop above leaves 8..=15 samples on the
+    // scalar tail, which is most of a small export tile. One 128-bit load and
+    // the same exact integer identity cover eight samples instead.
+    if i + 8 <= n {
+        let raw = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        let q = quotient(_mm256_cvtepu16_epi32(raw));
+        let packed = _mm256_packus_epi32(q, q);
+        // Each 128-bit lane receives four u16 values; join the two low halves
+        // into q[0..8], then pack to eight bytes (low half only).
+        let lane0 = _mm256_castsi256_si128(packed);
+        let lane1 = _mm256_extracti128_si256::<1>(packed);
+        let words = _mm_unpacklo_epi64(lane0, lane1);
+        let bytes = _mm_packus_epi16(words, words);
+        _mm_storel_epi64(dst.as_mut_ptr().add(i) as *mut __m128i, bytes);
+        i += 8;
+    }
     while i < n {
         *dst.get_unchecked_mut(i) = ((*src.get_unchecked(i) as u32 * 255 + 32767) / 65535) as u8;
         i += 1;
@@ -354,12 +370,36 @@ pub fn pack_rgb_from_rgba_scalar(src: &[u8], dst: &mut [u8]) {
 unsafe fn pack_rgb_from_rgba_avx2(src: *const u8, dst: *mut u8, pixels: usize) {
     use std::arch::x86_64::*;
 
-    // Bytes 0,1,2 of every group of four: four pixels per shuffle.
-    let mask = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    // Eight pixels per 256-bit load. `_mm256_shuffle_epi8` works inside each
+    // 128-bit lane, so one lane packs four pixels into exactly twelve bytes
+    // (three dwords); the dword permute concatenates both lanes into the
+    // twenty-four output bytes, which leave in one 16-byte and one 8-byte store.
+    // This halves the loads/shuffles/stores per pixel versus the four-pixel
+    // SSE form the function used before.
+    let mask = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12,
+        13, 14, -1, -1, -1, -1,
+    );
+    let order = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 7, 7);
     let mut i = 0usize;
+    while i + 8 <= pixels {
+        let v = _mm256_loadu_si256(src.add(i * 4) as *const __m256i);
+        let packed = _mm256_shuffle_epi8(v, mask);
+        let merged = _mm256_permutevar8x32_epi32(packed, order);
+        let out = dst.add(i * 3);
+        _mm_storeu_si128(out as *mut __m128i, _mm256_castsi256_si128(merged));
+        _mm_storel_epi64(
+            out.add(16) as *mut __m128i,
+            _mm256_extracti128_si256::<1>(merged),
+        );
+        i += 8;
+    }
+    // Keep 4..=7 pixel buffers vectorised instead of dropping the whole small
+    // task to the scalar loop.
+    let mask4 = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
     while i + 4 <= pixels {
         let v = _mm_loadu_si128(src.add(i * 4) as *const __m128i);
-        let packed = _mm_shuffle_epi8(v, mask);
+        let packed = _mm_shuffle_epi8(v, mask4);
         let out = dst.add(i * 3);
         _mm_storel_epi64(out as *mut __m128i, packed);
         let high = _mm_srli_si128::<8>(packed);
@@ -384,6 +424,18 @@ unsafe fn pack_rgb_from_rgba_neon(src: *const u8, dst: *mut u8, pixels: usize) {
     // 0x80 selects zero for the unused lanes; only the low 12 bytes are stored.
     let table = vld1q_u8([0u8, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80].as_ptr());
     let mut i = 0usize;
+    // Two 128-bit loads cover eight pixels and leave in 16 + 8 + 4 bytes: the
+    // first table result supplies bytes 0..12, the second bytes 12..24. This
+    // removes one store per eight pixels versus the four-pixel form.
+    while i + 8 <= pixels {
+        let first = vqtbl1q_u8(vld1q_u8(src.add(i * 4)), table);
+        let second = vqtbl1q_u8(vld1q_u8(src.add(i * 4 + 16)), table);
+        let out = dst.add(i * 3);
+        vst1q_u8(out, first);
+        vst1_u8(out.add(12), vget_low_u8(second));
+        vst1q_lane_u32::<2>(out.add(20) as *mut u32, vreinterpretq_u32_u8(second));
+        i += 8;
+    }
     while i + 4 <= pixels {
         let v = vld1q_u8(src.add(i * 4));
         let packed = vqtbl1q_u8(v, table);
@@ -453,12 +505,29 @@ pub fn compact_rgba_to_rgb_scalar(buf: &mut [u8], pixels: usize) {
 unsafe fn compact_rgba_to_rgb_avx2(buf: *mut u8, pixels: usize) {
     use std::arch::x86_64::*;
 
-    let mask = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    let mask = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12,
+        13, 14, -1, -1, -1, -1,
+    );
+    let order = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 7, 7);
     let mut i = 0usize;
+    while i + 8 <= pixels {
+        // Load both lanes first: the store below overlaps bytes just read.
+        let v = _mm256_loadu_si256(buf.add(i * 4) as *const __m256i);
+        let packed = _mm256_shuffle_epi8(v, mask);
+        let merged = _mm256_permutevar8x32_epi32(packed, order);
+        let out = buf.add(i * 3);
+        _mm_storeu_si128(out as *mut __m128i, _mm256_castsi256_si128(merged));
+        _mm_storel_epi64(
+            out.add(16) as *mut __m128i,
+            _mm256_extracti128_si256::<1>(merged),
+        );
+        i += 8;
+    }
+    let mask4 = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
     while i + 4 <= pixels {
-        // Load first: the store below overlaps the bytes just read.
         let v = _mm_loadu_si128(buf.add(i * 4) as *const __m128i);
-        let packed = _mm_shuffle_epi8(v, mask);
+        let packed = _mm_shuffle_epi8(v, mask4);
         let out = buf.add(i * 3);
         _mm_storel_epi64(out as *mut __m128i, packed);
         let high = _mm_srli_si128::<8>(packed);
@@ -482,6 +551,17 @@ unsafe fn compact_rgba_to_rgb_neon(buf: *mut u8, pixels: usize) {
 
     let table = vld1q_u8([0u8, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80].as_ptr());
     let mut i = 0usize;
+    while i + 8 <= pixels {
+        // Load both source vectors before any store: the write range starts
+        // below the read range but every future read is further ahead.
+        let first = vqtbl1q_u8(vld1q_u8(buf.add(i * 4)), table);
+        let second = vqtbl1q_u8(vld1q_u8(buf.add(i * 4 + 16)), table);
+        let out = buf.add(i * 3);
+        vst1q_u8(out, first);
+        vst1_u8(out.add(12), vget_low_u8(second));
+        vst1q_lane_u32::<2>(out.add(20) as *mut u32, vreinterpretq_u32_u8(second));
+        i += 8;
+    }
     while i + 4 <= pixels {
         let v = vld1q_u8(buf.add(i * 4));
         let packed = vqtbl1q_u8(v, table);
@@ -791,6 +871,95 @@ mod tests {
         let mut buf = rgba_buffer(9);
         assert_eq!(compact_rgba_to_rgb(&mut buf), 9);
         assert_eq!(buf.len(), 27);
+    }
+
+    #[test]
+    fn pack_and_compact_small_task_blocks_match_scalar() {
+        // These sizes cross the new eight-pixel block, its four-pixel small-task
+        // remainder, and the scalar tail, and repeat the block enough times that
+        // an in-place overlap bug would show up.
+        for pixels in [0usize, 1, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17, 23, 24, 31, 32, 63, 64, 100] {
+            let src = rgba_buffer(pixels);
+            let mut expected = vec![0u8; pixels * 3];
+            pack_rgb_from_rgba_scalar(&src, &mut expected);
+
+            let mut scalar = src.clone();
+            compact_rgba_to_rgb_scalar(&mut scalar, pixels);
+
+            for backend in runtimes() {
+                let mut dst = vec![0u8; pixels * 3];
+                match backend {
+                    SimdBackend::Scalar => pack_rgb_from_rgba_scalar(&src, &mut dst),
+                    SimdBackend::Avx2 => {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        unsafe {
+                            pack_rgb_from_rgba_avx2(src.as_ptr(), dst.as_mut_ptr(), pixels)
+                        };
+                    }
+                    SimdBackend::Neon => {
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            pack_rgb_from_rgba_neon(src.as_ptr(), dst.as_mut_ptr(), pixels)
+                        };
+                    }
+                }
+                assert_eq!(dst, expected, "{backend:?} pack at {pixels} px");
+
+                let mut buf = src.clone();
+                match backend {
+                    SimdBackend::Scalar => compact_rgba_to_rgb_scalar(&mut buf, pixels),
+                    SimdBackend::Avx2 => {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        unsafe {
+                            compact_rgba_to_rgb_avx2(buf.as_mut_ptr(), pixels)
+                        };
+                    }
+                    SimdBackend::Neon => {
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            compact_rgba_to_rgb_neon(buf.as_mut_ptr(), pixels)
+                        };
+                    }
+                }
+                assert_eq!(
+                    &buf[..pixels * 3],
+                    &scalar[..pixels * 3],
+                    "{backend:?} in-place compact at {pixels} px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_small_task_block_matches_scalar_and_respects_guards() {
+        // 8..=15 samples now leave through the dedicated eight-sample block
+        // instead of the scalar tail; the guard bytes prove it never writes more
+        // than eight outputs.
+        let src: Vec<u16> = (0..24u16).map(|i| i.wrapping_mul(4099)).collect();
+        for len in [8usize, 9, 12, 15] {
+            let mut expected = vec![0u8; len + 4];
+            narrow_u16_to_u8_scalar(&src[..len], &mut expected[..len]);
+            for backend in runtimes() {
+                let mut dst = vec![0xAAu8; len + 4];
+                match backend {
+                    SimdBackend::Scalar => narrow_u16_to_u8_scalar(&src[..len], &mut dst[..len]),
+                    SimdBackend::Avx2 => {
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                        unsafe {
+                            narrow_u16_to_u8_avx2(&src, &mut dst, len)
+                        };
+                    }
+                    SimdBackend::Neon => {
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            narrow_u16_to_u8_neon(&src, &mut dst, len)
+                        };
+                    }
+                }
+                assert_eq!(&dst[..len], &expected[..len], "{backend:?} narrow at {len}");
+                assert_eq!(&dst[len..], &[0xAAu8; 4], "{backend:?} guard at {len}");
+            }
+        }
     }
 
     #[test]
