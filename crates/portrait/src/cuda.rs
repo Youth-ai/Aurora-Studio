@@ -4974,7 +4974,7 @@ mod driver {
 #[cfg(windows)]
 pub use driver::DeviceBuffer;
 #[cfg(windows)]
-pub use driver::Event;
+pub(crate) use driver::Event;
 #[cfg(windows)]
 pub(crate) use driver::GraphExec;
 #[cfg(windows)]

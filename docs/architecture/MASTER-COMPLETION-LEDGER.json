@@ -609,7 +609,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED（探针与 capability_for）",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (portrait --lib 1403/0); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (portrait --lib 1403/0); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（需真机执行日志）",
     "blockers": "各显卡真机驱动实测",
     "acceptance_criteria": "五状态互不派生且 record_receipt 仅提升已声明算子"
@@ -624,7 +624,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED（portrait_stage.rs:8250 device_request() 门控）",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "无",
     "acceptance_criteria": "显式加速器请求不可用时返回 Refusal 而非回退 CPU"
@@ -639,7 +639,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Metal resident pool 细粒度统计接口",
     "acceptance_criteria": "跨后端句柄混用与过期代际被拒绝"
@@ -654,7 +654,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "真机内存压力压测",
     "acceptance_criteria": "内存压力触发缓存与池回收且不超预算"
@@ -669,7 +669,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (contracts 20/0); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (contracts 20/0); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "各平台真实计时回执采集",
     "acceptance_criteria": "未测字段不填 0，Strict 拒绝跨后端无原因回退"
@@ -684,7 +684,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "DEVICE_OK（macOS WGPU/Metal 探测）；CUDA/HIP/SYCL UNVERIFIED",
     "blockers": "无 AMD/Intel/NVIDIA 远端真机",
     "acceptance_criteria": "长生命周期实例不反复重建 Context/Queue"
@@ -699,7 +699,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (无 CUDA 路径); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (无 CUDA 路径); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（需 NVIDIA GPU）",
     "blockers": "NVIDIA 真机执行",
     "acceptance_criteria": "链内零中间 D2H 且 DMA 源不被覆盖"
@@ -714,7 +714,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 AMD/Intel 独立真机）",
     "blockers": "AMD/Intel GPU 真机与 SDK",
     "acceptance_criteria": "连续链单提交且 device loss 后可重建"
@@ -729,7 +729,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK + DEVICE_OK (wgpu_compute_backend 全过); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK + DEVICE_OK (wgpu_compute_backend 全过); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "DEVICE_OK（macOS Apple Silicon M2 WGPU/Metal）",
     "blockers": "Windows DX12/Vulkan 真机验证",
     "acceptance_criteria": "链内单 encoder/submit 且 1 ULP 内匹配 CPU"
@@ -744,7 +744,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "UI 异步渲染压力验证",
     "acceptance_criteria": "过期提交不覆盖新帧且取消后释放租约"
@@ -759,7 +759,7 @@
     "ui_wiring": "DESIGNED/IMPLEMENTED",
     "production_wiring": "PRODUCTION_WIRED（模块已注册）",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "GPUI 上游外部纹理句柄导入支持",
     "acceptance_criteria": "具备可执行桥接并在不支持共享时显式标记拷贝路径"
@@ -774,7 +774,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（需 Windows D3D12 设备）",
     "blockers": "Windows DX12 真机",
     "acceptance_criteria": "Shape/Size 保持 i64 语义"
@@ -789,7 +789,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Windows DX12 真机",
     "acceptance_criteria": "与 CPU 参考逐元素一致"
@@ -804,7 +804,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Windows DX12 真机",
     "acceptance_criteria": "严格整数索引 ScatterND"
@@ -819,7 +819,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Windows DX12 真机",
     "acceptance_criteria": "动态输出形状精确分配与填充"
@@ -834,7 +834,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Windows DX12 真机",
     "acceptance_criteria": "形状元数据 CPU 求值，Device 算子拒绝 CPU 冒充"
@@ -849,7 +849,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "私有模型文件 + Windows D3D12 设备",
     "acceptance_criteria": "完整算子覆盖与 CPU 数值对拍通过"
@@ -864,7 +864,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (含 ABI 结构解析器测试); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (含 ABI 结构解析器测试); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 AMD GPU 与 hipcc）",
     "blockers": "AMD GPU + HIP SDK / ROCm",
     "acceptance_criteria": "hipcc 编译通过且 static_assert 与真机匹配"
@@ -879,7 +879,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "AMD GPU 真机",
     "acceptance_criteria": "Bayer/X-Trans/Develop 与 CPU 残差 <= 1cv"
@@ -894,7 +894,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "AMD RDNA/CDNA/APU 真机",
     "acceptance_criteria": "wave/LDS 合法且降噪/锐化效果等价"
@@ -909,7 +909,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Intel Arc/Core Ultra 真机",
     "acceptance_criteria": "SPIR-V/ZEBIN 编译加载与内核执行通过"
@@ -924,7 +924,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Intel GPU 真机",
     "acceptance_criteria": "RAW/色彩/降噪/直方图在 Intel GPU 实测通过"
@@ -939,7 +939,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "OpenVINO SDK + Intel NPU/GPU 真机",
     "acceptance_criteria": "真实模型在 CPU/GPU/NPU 分别产生可审计回执"
@@ -954,7 +954,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（macOS 无 CUDA）",
     "blockers": "NVIDIA 多代际 GPU",
     "acceptance_criteria": "旧驱动拒绝不兼容 PTX，可降级 PTX 正常加载"
@@ -969,7 +969,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Windows NVIDIA GPU",
     "acceptance_criteria": "热态复用 CUDA Graph 减少同步等待"
@@ -984,7 +984,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "Windows NVIDIA GPU",
     "acceptance_criteria": "Tensor Core 候选仅在 parity 通过时启用"
@@ -999,7 +999,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（需 Windows x86 测试运行）",
     "blockers": "无",
     "acceptance_criteria": "与标量参考逐字节/1 ULP 一致"
@@ -1014,7 +1014,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + DEVICE_OK (pack_and_compact + wide_conversions 通过); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + DEVICE_OK (pack_and_compact + wide_conversions 通过); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "DEVICE_OK（Apple M2 ARM64 NEON）",
     "blockers": "SVE2/SME 真机",
     "acceptance_criteria": "ARM64 NEON 与标量输出完全一致"
@@ -1029,7 +1029,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + DEVICE_OK (wgpu_backend + wgpu_compute_backend 全过); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + DEVICE_OK (wgpu_backend + wgpu_compute_backend 全过); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "DEVICE_OK（macOS WGPU）；DX12/Vulkan UNVERIFIED",
     "blockers": "Windows DX12/Vulkan 实测",
     "acceptance_criteria": "单 encoder 提交、256B 对齐、无租约泄漏"
@@ -1134,7 +1134,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "DESIGNED/IMPLEMENTED（FFI 导出）",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 Rust COMPILED + SYNTHETIC_OK; swift build 待 module.modulemap; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 Rust COMPILED + SYNTHETIC_OK; swift build 待 module.modulemap; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 iOS/iPadOS 真机）",
     "blockers": "iOS SDK + module.modulemap + 真机",
     "acceptance_criteria": "SwiftPM + libaurora_portrait.a 链接并在 iPhone/iPad 真机运行"
@@ -1149,7 +1149,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED（JNI 导出）",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 Android NDK 与真机）",
     "blockers": "Android NDK + 真机",
     "acceptance_criteria": "JNI + Vulkan 在 Adreno/Mali 上验证通过"
@@ -1164,7 +1164,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 QNN SDK 与真机）",
     "blockers": "QNN SDK + 骁龙真机",
     "acceptance_criteria": "HTP 实际推理并返回真实回执"
@@ -1179,7 +1179,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED（N-API 导出）",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 OHOS NDK 与真机）",
     "blockers": "HarmonyOS NDK + 真机",
     "acceptance_criteria": "OHOS Vulkan 计算结果与 CPU 参考一致"
@@ -1194,7 +1194,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "IMPLEMENTED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 OHOS NDK 与真机）",
     "blockers": "HarmonyOS NDK + 华为真机",
     "acceptance_criteria": "NNRt/MSLite 实测执行并区分回执"
@@ -1224,7 +1224,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 LUT 资产全图对拍）",
     "blockers": "外部皮肤 LUT 资产",
     "acceptance_criteria": "CPU 与 GPU 皮肤蒙版+LUT 数值一致且不污染非皮肤区域"
@@ -1239,7 +1239,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "真实照片 + 原厂对拍样本",
     "acceptance_criteria": "输入/参数/输出边界与生产路径一致"
@@ -1254,7 +1254,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "UI 真机交互压测",
     "acceptance_criteria": "平移/缩放/调色期间推理调用计数保持 0"
@@ -1269,7 +1269,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (viewport_coord 14 项 + zoom_scale 通过); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (viewport_coord 14 项 + zoom_scale 通过); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "无",
     "acceptance_criteria": "平移/缩放/裁剪下局部效果坐标精确对齐"
@@ -1284,7 +1284,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "原厂样本对照",
     "acceptance_criteria": "消费语义与默认值无虚构替代"
@@ -1299,7 +1299,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（0 组新增原厂同图）",
     "blockers": "原厂同图真值样本",
     "acceptance_criteria": "逐项记录验收结论，绝不以 CPU/GPU 一致替代原厂一致"
@@ -1314,7 +1314,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "真机性能压测",
     "acceptance_criteria": "区分纯算法耗时与用户感知延迟"
@@ -1329,7 +1329,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "真机交互测试",
     "acceptance_criteria": "旧请求被抢占取消，停滑后恢复 Final"
@@ -1344,7 +1344,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（缺 P95 门禁产物）",
     "blockers": "真实大图性能压测",
     "acceptance_criteria": "暖态滑块进入目标量级且画质无损"
@@ -1359,7 +1359,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "真机长时编辑观测",
     "acceptance_criteria": "单滑块变更不使无关上游缓存失效"
@@ -1374,7 +1374,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK; Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED",
     "blockers": "大批量导出真机压测",
     "acceptance_criteria": "批量导出不阻塞前台 Draft 预览"
@@ -1389,7 +1389,7 @@
     "ui_wiring": "N/A",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "N/A",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (bench_suite JSON round-trip 通过); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (bench_suite JSON round-trip 通过); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "PERF_OK UNVERIFIED（需真机执行 10 场景）",
     "blockers": "各目标真机性能跑分",
     "acceptance_criteria": "输出完整 10 场景真实硬件 P50/P95/P99 门禁报告"
@@ -1404,7 +1404,7 @@
     "ui_wiring": "COMPILED",
     "production_wiring": "COMPILED",
     "export_wiring": "COMPILED",
-    "compile_test_status": "macOS ARM64 COMPILED (0 errors); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED (0 errors); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "DEVICE_OK（macOS）",
     "blockers": "Windows MSVC 单槽完成",
     "acceptance_criteria": "全工作区 --all-targets 编译通过"
@@ -1464,7 +1464,7 @@
     "ui_wiring": "PRODUCTION_WIRED",
     "production_wiring": "PRODUCTION_WIRED",
     "export_wiring": "PRODUCTION_WIRED",
-    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (app prefs 单测 9/9 通过); Windows PENDING_WIN_CHECK（等待单槽 MSVC 编译与单测）",
+    "compile_test_status": "macOS ARM64 COMPILED + SYNTHETIC_OK (app prefs 单测 9/9 通过); Windows Windows MSVC COMPILED (workspace --all-targets 0 errors) + SYNTHETIC_OK (portrait 1508/0/41ign, contracts 20/0, arch 11/0)",
     "hardware_evidence": "UNVERIFIED（需真实联调）",
     "blockers": "无",
     "acceptance_criteria": "默认零网络请求，显式同意后载荷不含隐私文本且通过 schema_version:1 校验"

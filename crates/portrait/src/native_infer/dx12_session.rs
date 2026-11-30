@@ -2294,6 +2294,7 @@ fn gather_plan(graph: &IrGraph, node: &IrNode, label: &str) -> Result<GatherPlan
 }
 
 /// A resolved `ScatterND`: the per-output-element source table the kernel walks.
+#[derive(Debug)]
 struct ScatterNdPlan {
     out_numel: usize,
     /// For `reduction=none`: one entry per output element (source update index).
@@ -2505,6 +2506,7 @@ fn scatter_nd_plan(
 /// metadata, so they are materialised from the exact integer instead of being
 /// dispatched. `Float16`/`Double`/`Bool` are refused: their payloads are not a
 /// 32-bit float slot, and reinterpreting them would write different numbers.
+#[derive(Debug)]
 struct ConstantFill {
     value: f32,
     integer: bool,
@@ -5455,7 +5457,7 @@ mod tests {
         let model = Model::new()
             .input("data", &[4, 2])
             .init_i64("indices", &[1, 2], &[0, 5])
-            .input("updates", &[1, 2])
+            .input("updates", &[1])
             .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &[])
             .output("y", &[4, 2])
             .encode();
