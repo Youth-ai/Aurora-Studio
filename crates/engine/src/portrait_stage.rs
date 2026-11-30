@@ -4757,7 +4757,7 @@ const SUPPORTED_EFFECTS: &[u32] = &[
     117,    // Eyebrow color makeup, right
     118,    // Lower eyelash color makeup
     30007,  // Lower eyeliner color makeup
-    0,      // PF0 Spotless (skin+face mask, local blur; vendor blur FBO LIVE_ONLY)
+    0,      // PF0 Spotless (bilateral difference or legacy retouch)
     90085,  // PF90085 face skin-tone unify (reduced mask blend)
     21104,  // PF21104 nose flaws repair
     30188,  // PF30188 double-chin degree
@@ -9856,6 +9856,21 @@ fn apply_cpu_effect(
     match pf {
         0 => {
             if let Some(mask) = inputs.face_retouch {
+                if !std::env::var_os("AURORA_PF0_BILATERAL").is_some_and(|value| value == "0") {
+                    if let Some(face) = inputs.mask_u8(MaskKind::Face, width, height, region) {
+                        match apply_pf0_bilateral_approximation(current, degree, &mask.skin, &face) {
+                            Ok(output) => {
+                                if std::env::var_os("AURORA_EXPORT_TRACE").is_some() {
+                                    eprintln!("AURORA_PORTRAIT_PF0 route=bilateral_approximation");
+                                }
+                                return Ok(output);
+                            }
+                            Err(refusal) => {
+                                log::debug!("PF0 bilateral inputs refused: {refusal:?}");
+                            }
+                        }
+                    }
+                }
                 return apply_pf0_spotless_scaled(
                     current, degree, Some(&mask.skin), None, Some(mask.face_width),
                 );
@@ -9939,6 +9954,96 @@ fn apply_cpu_effect(
         // to leave the frame unchanged.
         _ => Err(Refusal::NotImplemented(pf)),
     }
+}
+
+/// Opt-in blur-difference approximation using the renderer's projected masks.
+/// Both color inputs use the current stage because this renderer has one frame.
+fn apply_pf0_bilateral_approximation(
+    current: &Image,
+    degree: f32,
+    skin: &[u8],
+    face: &[u8],
+) -> Result<Image, Refusal> {
+    use aurora_portrait::kernels::spotless::{
+        SpotlessBlurParams, SpotlessParams, apply_bilateral_difference, passes_draw_gate,
+    };
+
+    current.validate()?;
+    check_degree01(degree, "PF0 degree")?;
+    let pixels = current.pixel_count();
+    check_plane(skin.len(), pixels, "PF0 same-frame skin mask")?;
+    check_plane(face.len(), pixels, "PF0 same-frame face mask")?;
+    if !passes_draw_gate(degree) {
+        return Ok(current.clone());
+    }
+
+    let width = current.width as usize;
+    let height = current.height as usize;
+    let Some((skin_x0, skin_y0, skin_x1, skin_y1)) = mask_bbox(skin, width, height) else {
+        return Err(Refusal::MissingInput("PF0 same-frame skin support"));
+    };
+    let Some((face_x0, face_y0, face_x1, face_y1)) = mask_bbox(face, width, height) else {
+        return Err(Refusal::MissingInput("PF0 same-frame face support"));
+    };
+    let (min_x, min_y) = (skin_x0.max(face_x0), skin_y0.max(face_y0));
+    let (max_x, max_y) = (skin_x1.min(face_x1), skin_y1.min(face_y1));
+    if min_x > max_x || min_y > max_y {
+        return Err(Refusal::MissingInput("PF0 overlapping face and skin support"));
+    }
+
+    // The outermost tap is 28 frame pixels away. Include the bilinear footprint.
+    const HALO: usize = 32;
+    let x0 = min_x.saturating_sub(HALO);
+    let y0 = min_y.saturating_sub(HALO);
+    let x1 = (max_x + 1 + HALO).min(width);
+    let y1 = (max_y + 1 + HALO).min(height);
+    let crop_width = x1 - x0;
+    let crop_height = y1 - y0;
+    let bytes = crop_width * crop_height * 4;
+    let mut rgba = Vec::with_capacity(bytes);
+    let mut face_rgba = Vec::with_capacity(bytes);
+    let mut skin_rgba = Vec::with_capacity(bytes);
+    for y in y0..y1 {
+        let span = y * width + x0..y * width + x1;
+        rgba.extend_from_slice(&current.pixels[span.start * 4..span.end * 4]);
+        for (face, skin) in face[span.clone()].iter().zip(&skin[span]) {
+            face_rgba.extend_from_slice(&[*face, 0, 0, 255]);
+            skin_rgba.extend_from_slice(&[*skin, 0, 0, 255]);
+        }
+    }
+    let image = |pixels| Image {
+        width: crop_width as u32,
+        height: crop_height as u32,
+        pixels,
+    };
+    let crop = image(rgba);
+    let patched = apply_bilateral_difference(
+        &crop,
+        &crop,
+        &image(face_rgba),
+        Some(&image(skin_rgba)),
+        SpotlessBlurParams {
+            offset_pixels: 7.0,
+            color_dist_factor: 5.24,
+            scale: 0.5,
+        },
+        SpotlessParams {
+            dist_factor: 28.87,
+            dist_threshold: 0.5,
+            dark_diff_min_threshold: 0.0,
+            dark_diff_max_threshold: 0.3,
+            white_diff_factor: 0.7,
+            degree,
+        },
+    )?;
+
+    let mut output = current.clone();
+    let crop_stride = crop_width * 4;
+    for (row, pixels) in patched.pixels.chunks_exact(crop_stride).enumerate() {
+        let start = ((y0 + row) * width + x0) * 4;
+        output.pixels[start..start + crop_stride].copy_from_slice(pixels);
+    }
+    Ok(output)
 }
 
 /// PF0 Spotless: skin-masked, frequency-separated blemish healing.
@@ -16764,6 +16869,31 @@ mod tests {
         let target = beard.repair_for_stage(&current, Some(&reference));
         assert_eq!(&target.pixels, &[160, 173, 186, 255, 150, 165, 180, 255]);
         assert_eq!(beard.repair_for_stage(&reference, Some(&reference)).as_ref(), &repair);
+    }
+
+    #[test]
+    fn bilateral_spotless_moves_blemishes_only_inside_both_masks() {
+        let width = 41usize;
+        let height = 35usize;
+        let mut current = Image::solid(width as u32, height as u32, [172, 136, 112, 139]);
+        let mut face = vec![0; current.pixel_count()];
+        let mut skin = vec![0; current.pixel_count()];
+        let blemishes = [(12usize, 17usize), (22, 17), (29, 17)];
+        for (i, (cx, cy)) in blemishes.into_iter().enumerate() {
+            for y in cy - 1..=cy + 1 {
+                for x in cx - 1..=cx + 1 {
+                    let index = y * width + x;
+                    current.pixels[index * 4..index * 4 + 3].copy_from_slice(&[163, 127, 103]);
+                    face[index] = if i == 1 { 0 } else { 255 };
+                    skin[index] = if i == 2 { 0 } else { 255 };
+                }
+            }
+        }
+        let result = apply_pf0_bilateral_approximation(&current, 0.9, &skin, &face).unwrap();
+        assert!(result.pixel(12, 17)[0] > current.pixel(12, 17)[0]);
+        assert_eq!(result.pixel(12, 17)[3], current.pixel(12, 17)[3]);
+        assert_eq!(result.pixel(22, 17), current.pixel(22, 17));
+        assert_eq!(result.pixel(29, 17), current.pixel(29, 17));
     }
 
     #[test]

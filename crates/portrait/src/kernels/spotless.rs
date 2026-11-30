@@ -19,9 +19,7 @@
 //! read `s_texture`, `s_blur_texture` and `s_facemask_texture`, and no acne,
 //! blemish or repair model output appears anywhere in either file.
 //!
-//! Numeric uniform values are NOT recovered (pf0-contract FINDINGS section 7),
-//! so [`SpotlessParams`] deliberately has no `Default`; callers must pass the
-//! values observed at the vendor draw call. The fragment declares `mediump` /
+//! Callers supply the uniforms for the current draw. The fragment declares `mediump` /
 //! `lowp` inputs, so a real GPU may quantize; this CPU path is the f32 reference
 //! and makes no claim of byte-identity with a specific GPU.
 //!
@@ -29,7 +27,8 @@
 //! `spotless` row, and a second PF0 row would break the catalog's unique-PF
 //! assertion. This module adds a new pixel kernel only and changes no routing.
 
-use crate::Refusal;
+use crate::raster_fragment::{sample_bilinear, to_rgba8};
+use crate::{Image, Refusal};
 
 /// The five vendor uniforms plus the effect degree.
 ///
@@ -470,9 +469,179 @@ pub fn passes_draw_gate(degree: f32) -> bool {
     degree > DRAW_DEGREE_GATE
 }
 
+/// Current draw's resolved blur controls, in render pixels and normalized color.
+#[derive(Clone, Copy, Debug)]
+pub struct SpotlessBlurParams {
+    pub offset_pixels: f32,
+    pub color_dist_factor: f32,
+    pub scale: f32,
+}
+
+const CENTER_WEIGHT: f32 = 0.1802;
+const BILATERAL_TAPS: [(f32, f32); 8] = [
+    (-4.0, 0.0498),
+    (-3.0, 0.0901),
+    (-2.0, 0.1199),
+    (-1.0, 0.1501),
+    (1.0, 0.1501),
+    (2.0, 0.1199),
+    (3.0, 0.0901),
+    (4.0, 0.0498),
+];
+
+/// Generate the two-pass, quantized blur and evaluate Spotless on matching UVs.
+///
+/// The renderer supplies the blur source and the current composition separately.
+/// The face mask is sampled from red. Supplying a skin mask selects the skin-mask
+/// variant. Otherwise the Normal variant computes its HSV skin weight inline.
+pub fn apply_bilateral_difference(
+    source: &Image,
+    blur_source: &Image,
+    face_mask: &Image,
+    skin_mask: Option<&Image>,
+    blur_params: SpotlessBlurParams,
+    params: SpotlessParams,
+) -> Result<Image, Refusal> {
+    source.validate().map_err(|_| Refusal::ShapeMismatch(PF0_SOURCE))?;
+    blur_source.validate().map_err(|_| Refusal::ShapeMismatch(PF0_BLUR))?;
+    if (source.width, source.height) != (blur_source.width, blur_source.height) {
+        return Err(Refusal::ShapeMismatch(PF0_BLUR));
+    }
+    face_mask.validate().map_err(|_| Refusal::ShapeMismatch(PF0_FACE_MASK))?;
+    if let Some(skin_mask) = skin_mask {
+        skin_mask.validate().map_err(|_| Refusal::ShapeMismatch(PF0_SKIN_MASK))?;
+    }
+    params.validate()?;
+    let SpotlessBlurParams {
+        offset_pixels,
+        color_dist_factor,
+        scale,
+    } = blur_params;
+    if !offset_pixels.is_finite()
+        || offset_pixels < 0.0
+        || !color_dist_factor.is_finite()
+        || color_dist_factor < 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+        || scale > 1.0
+    {
+        return Err(Refusal::ValueOutOfRange(PF0_BLUR));
+    }
+    if !passes_draw_gate(params.degree) {
+        return Ok(source.clone());
+    }
+
+    let width = (source.width as f32 * scale).round() as u32;
+    let height = (source.height as f32 * scale).round() as u32;
+    let width = width.checked_add(width % 2).ok_or(Refusal::ShapeMismatch(PF0_BLUR))?;
+    let height = height.checked_add(height % 2).ok_or(Refusal::ShapeMismatch(PF0_BLUR))?;
+    let downsampled = render_texture(width, height, |u, v| sample_bilinear(blur_source, u, v))?;
+    let step = offset_pixels * 0.5;
+    let horizontal = bilateral_pass(&downsampled, [step / width as f32, 0.0], color_dist_factor)?;
+    drop(downsampled);
+    let blurred = bilateral_pass(&horizontal, [0.0, step / height as f32], color_dist_factor)?;
+    drop(horizontal);
+
+    render_texture(source.width, source.height, |u, v| {
+        let source_color = sample_bilinear(source, u, v);
+        let face = sample_bilinear(face_mask, u, v)[0];
+        if face <= 0.0 {
+            return source_color;
+        }
+        let [r, g, b, _] = sample_bilinear(&blurred, u, v);
+        let skin = skin_mask.map(|mask| sample_bilinear(mask, u, v)[0]);
+        shade(source_color, [r, g, b], face, skin, &params)
+    })
+}
+
+fn render_texture(
+    width: u32,
+    height: u32,
+    mut pixel: impl FnMut(f32, f32) -> [f32; 4],
+) -> Result<Image, Refusal> {
+    let bytes = expected_len(width, height).map_err(|_| Refusal::ShapeMismatch(PF0_BLUR))?;
+    let mut pixels = Vec::with_capacity(bytes);
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            pixels.extend_from_slice(&to_rgba8(pixel(u, v)));
+        }
+    }
+    Ok(Image { width, height, pixels })
+}
+
+fn bilateral_pass(
+    source: &Image,
+    step: [f32; 2],
+    color_dist_factor: f32,
+) -> Result<Image, Refusal> {
+    render_texture(source.width, source.height, |u, v| {
+        let center = sample_bilinear(source, u, v);
+        let mut weight_sum = CENTER_WEIGHT;
+        let mut color_sum = center.map(|channel| channel * CENTER_WEIGHT);
+        for (offset, spatial_weight) in BILATERAL_TAPS {
+            let sampled = sample_bilinear(source, u + offset * step[0], v + offset * step[1]);
+            let distance_sq: f32 = center.iter().zip(sampled)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+            let weight = spatial_weight * (1.0 - (distance_sq.sqrt() * color_dist_factor).min(1.0));
+            weight_sum += weight;
+            for (sum, channel) in color_sum.iter_mut().zip(sampled) {
+                *sum += channel * weight;
+            }
+        }
+        let min = f32::from_bits(0x3ecc_ccd0);
+        let max = f32::from_bits(0x3f00_0002);
+        let mix_amount = (weight_sum.clamp(min, max) - min) * 10.0;
+        std::array::from_fn(|i| mix(center[i], color_sum[i] / weight_sum, mix_amount))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bilateral_difference_keeps_mask_extent_degree_and_buffer_roles() {
+        let source = Image::solid(9, 7, [120, 100, 90, 157]);
+        let blur_source = Image::solid(9, 7, [170, 140, 130, 157]);
+        let face = Image::solid(2, 1, [255, 0, 0, 255]);
+        let skin = Image::solid(1, 3, [255, 0, 0, 255]);
+        let blur = SpotlessBlurParams {
+            offset_pixels: 7.0,
+            color_dist_factor: 5.24,
+            scale: 0.5,
+        };
+        let mut params = SpotlessParams {
+            degree: 0.5,
+            dist_factor: 28.87,
+            dist_threshold: 0.5,
+            dark_diff_min_threshold: 0.0,
+            dark_diff_max_threshold: 0.3,
+            white_diff_factor: 0.7,
+        };
+        let result = apply_bilateral_difference(
+            &source, &blur_source, &face, Some(&skin), blur, params,
+        ).unwrap();
+        assert_eq!(result, Image::solid(9, 7, [145, 120, 110, 157]));
+
+        params.degree = DRAW_DEGREE_GATE;
+        let gated = apply_bilateral_difference(
+            &source, &blur_source, &face, None, blur, params,
+        ).unwrap();
+        assert_eq!(gated, source);
+    }
+
+    #[test]
+    fn bilateral_pass_preserves_a_high_contrast_edge() {
+        let source = Image::new(
+            4, 1, vec![24, 24, 24, 255, 24, 24, 24, 255, 200, 200, 200, 255, 200, 200, 200, 255],
+        ).unwrap();
+        assert_eq!(bilateral_pass(&source, [0.25, 0.0], 5.24).unwrap(), source);
+        assert_ne!(bilateral_pass(&source, [0.25, 0.0], 0.0).unwrap(), source);
+    }
+
 
     fn params() -> SpotlessParams {
         SpotlessParams {
