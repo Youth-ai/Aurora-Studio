@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 aurora-engine.workspace = true
+aurora-performance-contracts.workspace = true
 gpui-kit.workspace = true
 ely-core.workspace = true
 serde.workspace = true

@@ -3,7 +3,7 @@
 //! Covers all 59 distinct ONNX operators discovered in the Aurora Studio model
 //! inventory (58 main-graph ops + `Abs` inside `If` subgraphs).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::native_infer::onnx_proto::{
@@ -27,6 +27,8 @@ pub enum GraphError {
     MissingAttribute { op_type: String, attr: &'static str },
     InvalidAttribute { op_type: String, detail: String },
     ShapeInferenceFailed { node: String, detail: String },
+    /// A caller-supplied runtime shape does not describe a graph input.
+    InvalidInputShape { input: String, detail: String },
 }
 
 impl fmt::Display for GraphError {
@@ -48,6 +50,9 @@ impl fmt::Display for GraphError {
             }
             Self::ShapeInferenceFailed { node, detail } => {
                 write!(f, "shape inference failed at node '{node}': {detail}")
+            }
+            Self::InvalidInputShape { input, detail } => {
+                write!(f, "invalid runtime shape for input '{input}': {detail}")
             }
         }
     }
@@ -318,6 +323,46 @@ impl Op {
             Self::If(_) => "If",
         }
     }
+
+    /// `true` for the operators the CPU shape/parameter evaluator is allowed to
+    /// run.
+    ///
+    /// This is the *op-level* capability, not a proof that a particular node is
+    /// metadata: whether a node may be evaluated on the CPU is decided per node
+    /// by [`IrGraph::execution_partition`], because `Add` on two size vectors is
+    /// shape metadata while `Add` on two activation tensors is real tensor math.
+    /// [`crate::native_infer::cpu_shape_eval::is_cpu_shape_op`] delegates here so
+    /// there is exactly one list.
+    pub fn is_shape_metadata_op(&self) -> bool {
+        matches!(
+            self,
+            Op::Shape { .. }
+                | Op::Size
+                | Op::Constant { .. }
+                | Op::ConstantOfShape { .. }
+                | Op::Gather { .. }
+                | Op::Slice
+                | Op::Concat { .. }
+                | Op::Unsqueeze { .. }
+                | Op::Squeeze { .. }
+                | Op::Reshape { .. }
+                | Op::Expand
+                | Op::Tile
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod { .. }
+                | Op::Equal
+                | Op::Less
+                | Op::Greater
+                | Op::GreaterOrEqual
+                | Op::And
+                | Op::Where
+                | Op::Cast { .. }
+                | Op::Identity
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -367,6 +412,301 @@ pub struct IrGraph {
     pub outputs: Vec<TensorId>,
     pub weights: HashMap<TensorId, TensorProto>,
     pub name_to_id: HashMap<String, TensorId>,
+}
+
+// ---------------------------------------------------------------------------
+// Execution partition: shape metadata vs. real tensor math
+// ---------------------------------------------------------------------------
+
+/// What the CPU is allowed to compute for one node.
+///
+/// The distinction is load-bearing, not cosmetic. Evaluating `Shape -> Gather ->
+/// Concat` on the host yields *shape metadata*: integers that describe the
+/// tensor, never tensor elements. Evaluating `Conv` or `Relu` on the host yields
+/// actual model activations, and doing that would be a CPU fallback masquerading
+/// as GPU inference. [`IrGraph::execution_partition`] therefore marks every node
+/// it can evaluate on the host as [`Self::ShapeMetadataOnly`] and everything else
+/// as [`Self::Device`], and the session refuses to treat a metadata node's output
+/// as a device tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodePartition {
+    /// Pure shape/parameter metadata, evaluated on the CPU
+    /// ([`crate::native_infer::cpu_shape_eval::CpuShapeEvaluator`]). No model
+    /// tensor elements are computed here; results are integer/boolean shape
+    /// values or copies of constants.
+    ShapeMetadataOnly,
+    /// Real tensor math. Must run on the GPU (CUDA) — never silently on the CPU.
+    Device,
+}
+
+impl NodePartition {
+    pub fn is_shape_metadata(self) -> bool {
+        self == Self::ShapeMetadataOnly
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShapeMetadataOnly => "ShapeMetadataOnly",
+            Self::Device => "Device",
+        }
+    }
+}
+
+/// Result of [`IrGraph::execution_partition`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionPartition {
+    /// One entry per node in `IrGraph::nodes`, in node order.
+    pub nodes: Vec<NodePartition>,
+    /// Every size/shape value in the graph: the outputs of metadata nodes plus
+    /// the integer-like and scalar initializers that seed them. A tensor here
+    /// carries no model pixels.
+    pub metadata_tensors: HashSet<TensorId>,
+    /// Device-op nodes whose output shape is still dynamic. These are the nodes
+    /// that force a per-run allocation, and the ones a strict
+    /// [`crate::native_infer::arena::replan_for_runtime_shapes`] refuses.
+    pub dynamic_device_nodes: Vec<NodeId>,
+}
+
+impl ExecutionPartition {
+    pub fn metadata_node_count(&self) -> usize {
+        self.nodes.iter().filter(|p| p.is_shape_metadata()).count()
+    }
+
+    pub fn device_node_count(&self) -> usize {
+        self.nodes.len() - self.metadata_node_count()
+    }
+
+    pub fn is_metadata_tensor(&self, id: TensorId) -> bool {
+        self.metadata_tensors.contains(&id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic-shape operator coverage (C06)
+// ---------------------------------------------------------------------------
+
+/// How a dynamic-shape model's operator is expected to be executed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpCoverage {
+    /// Real tensor math on the GPU. Required for every activation op of a
+    /// dynamic-shape model such as `subjectMasking.onnx`.
+    Device,
+    /// Shape-only work the CPU may do, but only on nodes the execution partition
+    /// proves are metadata.
+    ShapeMetadata,
+    /// Not executed at all (`Constant` / `Identity` are folded away).
+    Folded,
+}
+
+/// One entry of a [`DynamicShapeContract`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpRequirement {
+    pub op: &'static str,
+    pub coverage: OpCoverage,
+}
+
+/// An explicit, checkable statement of which operators a dynamic-shape model is
+/// allowed to contain, and how each one is executed.
+///
+/// A dynamic-shape model has no static arena plan at load time, so a missing
+/// kernel cannot be caught by "the arena has no slot for it". This contract is
+/// the check: [`Self::check`] walks the graph and fails with the exact op and
+/// node names that have no declared coverage. It never guesses — an op that is
+/// absent from the requirement list is a failure, not an implicit CPU fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicShapeContract {
+    pub model: String,
+    pub requirements: Vec<OpRequirement>,
+}
+
+/// One node that the contract rejects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoverageViolation {
+    pub node: NodeId,
+    pub node_name: String,
+    pub op: String,
+    pub reason: String,
+}
+
+impl DynamicShapeContract {
+    pub fn new(model: impl Into<String>, requirements: Vec<OpRequirement>) -> Self {
+        Self {
+            model: model.into(),
+            requirements,
+        }
+    }
+
+    pub fn requirement(&self, op_name: &str) -> Option<OpCoverage> {
+        self.requirements
+            .iter()
+            .find(|r| r.op == op_name)
+            .map(|r| r.coverage)
+    }
+
+    /// Check `graph` against this contract.
+    ///
+    /// A `Device` op must be a real device op and must not be scheduled as
+    /// metadata; a `ShapeMetadata` op must be reachable only through the
+    /// metadata partition; a `Folded` op must not be present at all. Every op
+    /// with no requirement is reported as a violation.
+    pub fn check(&self, graph: &IrGraph) -> Vec<CoverageViolation> {
+        let partition = graph.execution_partition();
+        let mut violations = Vec::new();
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            let op_name = node.op.name();
+            let node_partition = partition.nodes[idx];
+            match self.requirement(op_name) {
+                None => violations.push(CoverageViolation {
+                    node: node.id,
+                    node_name: node.name.clone(),
+                    op: op_name.to_owned(),
+                    reason: format!(
+                        "'{op_name}' has no declared coverage in the {} contract",
+                        self.model
+                    ),
+                }),
+                Some(OpCoverage::Device) => {
+                    if node_partition.is_shape_metadata() {
+                        violations.push(CoverageViolation {
+                            node: node.id,
+                            node_name: node.name.clone(),
+                            op: op_name.to_owned(),
+                            reason: format!(
+                                "'{op_name}' is declared Device but the partition scheduled it as ShapeMetadataOnly"
+                            ),
+                        });
+                    }
+                }
+                Some(OpCoverage::ShapeMetadata) => {
+                    if !node_partition.is_shape_metadata() {
+                        violations.push(CoverageViolation {
+                            node: node.id,
+                            node_name: node.name.clone(),
+                            op: op_name.to_owned(),
+                            reason: format!(
+                                "'{op_name}' is declared ShapeMetadata but the node operates on real tensor data"
+                            ),
+                        });
+                    }
+                }
+                Some(OpCoverage::Folded) => violations.push(CoverageViolation {
+                    node: node.id,
+                    node_name: node.name.clone(),
+                    op: op_name.to_owned(),
+                    reason: format!("'{op_name}' is declared Folded but is still present"),
+                }),
+            }
+        }
+        violations
+    }
+
+    /// [`Self::check`] as a hard gate.
+    pub fn enforce(&self, graph: &IrGraph) -> Result<(), GraphError> {
+        let violations = self.check(graph);
+        if violations.is_empty() {
+            return Ok(());
+        }
+        let first = &violations[0];
+        Err(GraphError::ShapeInferenceFailed {
+            node: first.node_name.clone(),
+            detail: format!(
+                "{} dynamic-shape coverage violation(s); first: {} ({})",
+                violations.len(),
+                first.reason,
+                first.op
+            ),
+        })
+    }
+
+    /// The contract every shipped dynamic-shape model is held to.
+    ///
+    /// `subjectMasking.onnx` is the reference dynamic-shape model: a
+    /// feature-pyramid segmentation net whose `Resize` targets are built from
+    /// `Shape -> Gather -> Concat` chains, so its intermediate shapes depend on
+    /// the input resolution. Everything that computes pixels must be a GPU op;
+    /// only the size arithmetic may be evaluated on the host.
+    pub fn subject_masking() -> Self {
+        use OpCoverage::{Device, ShapeMetadata};
+        Self::new(
+            "subjectMasking.onnx",
+            vec![
+                // --- real tensor math (GPU) ---
+                OpRequirement { op: "Conv", coverage: Device },
+                OpRequirement { op: "ConvTranspose", coverage: Device },
+                OpRequirement { op: "MatMul", coverage: Device },
+                OpRequirement { op: "Gemm", coverage: Device },
+                OpRequirement { op: "BatchNormalization", coverage: Device },
+                OpRequirement { op: "BatchNormFused", coverage: Device },
+                OpRequirement { op: "InstanceNormalization", coverage: Device },
+                OpRequirement { op: "MaxPool", coverage: Device },
+                OpRequirement { op: "AveragePool", coverage: Device },
+                OpRequirement { op: "GlobalAveragePool", coverage: Device },
+                OpRequirement { op: "ReduceMean", coverage: Device },
+                OpRequirement { op: "ReduceSum", coverage: Device },
+                OpRequirement { op: "ReduceMax", coverage: Device },
+                OpRequirement { op: "Resize", coverage: Device },
+                OpRequirement { op: "Pad", coverage: Device },
+                OpRequirement { op: "Pow", coverage: Device },
+                OpRequirement { op: "Sqrt", coverage: Device },
+                OpRequirement { op: "Reciprocal", coverage: Device },
+                OpRequirement { op: "Abs", coverage: Device },
+                OpRequirement { op: "Sin", coverage: Device },
+                OpRequirement { op: "Cos", coverage: Device },
+                OpRequirement { op: "Relu", coverage: Device },
+                OpRequirement { op: "PRelu", coverage: Device },
+                OpRequirement { op: "LeakyRelu", coverage: Device },
+                OpRequirement { op: "Sigmoid", coverage: Device },
+                OpRequirement { op: "HardSwish", coverage: Device },
+                OpRequirement { op: "HardSigmoid", coverage: Device },
+                OpRequirement { op: "Erf", coverage: Device },
+                OpRequirement { op: "Gelu", coverage: Device },
+                OpRequirement { op: "SiLU", coverage: Device },
+                OpRequirement { op: "Clip", coverage: Device },
+                OpRequirement { op: "Softmax", coverage: Device },
+                OpRequirement { op: "Transpose", coverage: Device },
+                OpRequirement { op: "Split", coverage: Device },
+                OpRequirement { op: "ScatterND", coverage: Device },
+                OpRequirement { op: "DynamicQuantizeLinear", coverage: Device },
+                // --- shape metadata (CPU, metadata nodes only) ---
+                OpRequirement { op: "Shape", coverage: ShapeMetadata },
+                OpRequirement { op: "Size", coverage: ShapeMetadata },
+                OpRequirement { op: "Constant", coverage: ShapeMetadata },
+                OpRequirement { op: "ConstantOfShape", coverage: ShapeMetadata },
+                OpRequirement { op: "Gather", coverage: ShapeMetadata },
+                OpRequirement { op: "Slice", coverage: ShapeMetadata },
+                OpRequirement { op: "Concat", coverage: ShapeMetadata },
+                OpRequirement { op: "Unsqueeze", coverage: ShapeMetadata },
+                OpRequirement { op: "Squeeze", coverage: ShapeMetadata },
+                OpRequirement { op: "Reshape", coverage: ShapeMetadata },
+                OpRequirement { op: "Expand", coverage: ShapeMetadata },
+                OpRequirement { op: "Tile", coverage: ShapeMetadata },
+                OpRequirement { op: "Add", coverage: ShapeMetadata },
+                OpRequirement { op: "Sub", coverage: ShapeMetadata },
+                OpRequirement { op: "Mul", coverage: ShapeMetadata },
+                OpRequirement { op: "Div", coverage: ShapeMetadata },
+                OpRequirement { op: "Mod", coverage: ShapeMetadata },
+                OpRequirement { op: "Equal", coverage: ShapeMetadata },
+                OpRequirement { op: "Less", coverage: ShapeMetadata },
+                OpRequirement { op: "Greater", coverage: ShapeMetadata },
+                OpRequirement { op: "GreaterOrEqual", coverage: ShapeMetadata },
+                OpRequirement { op: "And", coverage: ShapeMetadata },
+                OpRequirement { op: "Where", coverage: ShapeMetadata },
+                OpRequirement { op: "Cast", coverage: ShapeMetadata },
+                OpRequirement { op: "Identity", coverage: ShapeMetadata },
+                // --- control flow: branch bodies are validated separately ---
+                OpRequirement { op: "If", coverage: Device },
+            ],
+        )
+    }
+
+    /// Same coverage list, applied to any dynamic-shape model that has no
+    /// model-specific contract yet. Explicitly *not* a silent pass: callers
+    /// still get every violation for ops outside the list.
+    pub fn generic_dynamic(model: impl Into<String>) -> Self {
+        let mut contract = Self::subject_masking();
+        contract.model = model.into();
+        contract
+    }
 }
 
 impl IrGraph {
@@ -626,6 +966,132 @@ impl IrGraph {
         Ok(())
     }
 
+    /// Classify every node as CPU shape metadata or real device tensor math.
+    ///
+    /// A node is [`NodePartition::ShapeMetadataOnly`] only when its op is in the
+    /// metadata op set ([`Op::is_shape_metadata_op`]) **and** every input it
+    /// reads is a metadata value: a size/axis tensor produced by an earlier
+    /// metadata node, or an integer-like (or scalar) initializer. Nothing that
+    /// carries model pixels may reach a metadata node.
+    ///
+    /// Three ops carry their own rule on top of that:
+    ///
+    /// - `Shape` / `Size` may read an activation, because their contract is to
+    ///   read its shape and never its elements;
+    /// - `Constant` is metadata when it is integer-like or scalar, and device
+    ///   when it is a float tensor;
+    /// - `ConstantOfShape` is metadata only for integer fills (masks, indices);
+    ///   a float fill is an activation;
+    /// - `Cast` is metadata only when its source dtype is integer/bool, so
+    ///   `Cast(Float -> Int64)` on a feature map stays device math.
+    ///
+    /// The result is a fixed point over the graph in node order (the IR is
+    /// topologically ordered), so a chain of `Shape -> Gather -> Concat ->
+    /// Reshape` is metadata throughout, while `Add(activation, bias)` is Device.
+    /// A `Reshape` whose *target* is metadata but whose *data* is an activation
+    /// is Device: the target only says how to lay the pixels out, it does not
+    /// make the node a shape computation.
+    pub fn execution_partition(&self) -> ExecutionPartition {
+        // Integer/bool initializers are size values (`[3, 64]`, an axis list, a
+        // `0` fill); float initializers are math operands (a bias, `sqrt(2)`).
+        // Only the former may feed a metadata node.
+        let is_integer_like = |dt: DataType| {
+            matches!(
+                dt,
+                DataType::Int64 | DataType::Int32 | DataType::Bool | DataType::Uint8
+            )
+        };
+        // A scalar operand is a coefficient (`Mul(size, 2.0)`, `Div(size, 2.0)`),
+        // not a tensor of pixels: it can join a size computation. The *other*
+        // operand still has to be metadata, so `Mul(activation, 2.0)` stays
+        // Device.
+        let is_metadata_operand =
+            |tp: &TensorProto| is_integer_like(tp.data_type) || tp.elem_count() <= 1;
+        // Size-valued initializers start the set: they are metadata the model
+        // already states.
+        let mut metadata_tensors: HashSet<TensorId> = HashSet::new();
+        for (&id, tp) in &self.weights {
+            if is_metadata_operand(tp) {
+                metadata_tensors.insert(id);
+            }
+        }
+
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        let mut dynamic_device_nodes = Vec::new();
+
+        // `Cast` of a device activation is device math (`Cast(Float -> Int64)` on
+        // landmarks is a real kernel), so it needs its own rule: metadata only
+        // when its *source dtype* is an integer/bool tensor.
+        let cast_of_integer_source = |node: &IrNode| {
+            let Some(Some(src)) = node.inputs.first() else {
+                return false;
+            };
+            match self.tensors.get(src.0) {
+                Some(info) => is_integer_like(info.dtype),
+                // An unknown tensor cannot be proven to be a size value.
+                None => false,
+            }
+        };
+
+        for node in &self.nodes {
+            let inputs_are_metadata = node
+                .inputs
+                .iter()
+                .flatten()
+                .all(|id| metadata_tensors.contains(id));
+            let metadata = match &node.op {
+                // The only ops allowed to look at an activation: they read its
+                // shape, never its elements.
+                Op::Shape { .. } | Op::Size => true,
+                // A constant is a size value only when it is scalar or integer.
+                Op::Constant { value } => is_metadata_operand(value),
+                // `ConstantOfShape` fills a tensor: integer fills are masks and
+                // indices, float fills are activations.
+                Op::ConstantOfShape { value } => is_integer_like(value.data_type),
+                Op::Cast { .. } => inputs_are_metadata && cast_of_integer_source(node),
+                op => op.is_shape_metadata_op() && inputs_are_metadata,
+            };
+
+            let partition = if metadata {
+                NodePartition::ShapeMetadataOnly
+            } else {
+                NodePartition::Device
+            };
+            nodes.push(partition);
+
+            for out in node.outputs.iter().flatten() {
+                if metadata {
+                    metadata_tensors.insert(*out);
+                } else {
+                    metadata_tensors.remove(out);
+                }
+            }
+
+            if partition == NodePartition::Device
+                && node.outputs.iter().flatten().any(|id| {
+                    self.tensors
+                        .get(id.0)
+                        .map_or(true, |info| info.static_shape().is_none())
+                })
+            {
+                dynamic_device_nodes.push(node.id);
+            }
+        }
+
+        // A tensor produced by metadata and consumed by a device node is still a
+        // metadata value (a size), so it stays in the set. A graph output is
+        // never metadata.
+        for &id in &self.outputs {
+            metadata_tensors.remove(&id);
+        }
+
+        ExecutionPartition {
+            nodes,
+            metadata_tensors,
+            dynamic_device_nodes,
+        }
+    }
+
     /// Static shape and dtype propagation across the graph.
     ///
     /// `input_overrides` lets callers supply concrete dimensions for dynamic
@@ -636,6 +1102,113 @@ impl IrGraph {
         input_overrides: &HashMap<String, Vec<usize>>,
     ) -> Result<usize, GraphError> {
         self.infer_shapes_with_constants(input_overrides, &HashMap::new())
+    }
+
+    /// Bind concrete runtime shapes to the graph inputs for this pass.
+    ///
+    /// Unlike [`Self::infer_shapes`], which accepts a `name -> dims` map for any
+    /// tensor and silently ignores unknown names, this validates that every
+    /// entry names a real graph input and that the rank matches the declared
+    /// one. It is what a dynamic-shape re-plan is driven by: the caller states
+    /// the input shapes of *this* inference and the planner recomputes the plan.
+    pub fn apply_runtime_input_shapes(
+        &mut self,
+        runtime_shapes: &HashMap<String, Vec<usize>>,
+    ) -> Result<(), GraphError> {
+        for (name, dims) in runtime_shapes {
+            let Some(&id) = self.name_to_id.get(name) else {
+                return Err(GraphError::InvalidInputShape {
+                    input: name.clone(),
+                    detail: "no such tensor in the graph".into(),
+                });
+            };
+            let info = &self.tensors[id.0];
+            if !info.is_graph_input {
+                return Err(GraphError::InvalidInputShape {
+                    input: name.clone(),
+                    detail: "tensor is not a graph input".into(),
+                });
+            }
+            if let Some(declared) = &info.shape
+                && declared.len() != dims.len()
+            {
+                return Err(GraphError::InvalidInputShape {
+                    input: name.clone(),
+                    detail: format!("rank {} does not match declared rank {}", dims.len(), declared.len()),
+                });
+            }
+            if dims.contains(&0) {
+                return Err(GraphError::InvalidInputShape {
+                    input: name.clone(),
+                    detail: format!("zero-sized dimension in {dims:?}"),
+                });
+            }
+            self.tensors[id.0].shape = Some(dims.iter().map(|&d| Some(d)).collect());
+        }
+        Ok(())
+    }
+
+    /// Forget every shape that [`Self::infer_shapes`] derived.
+    ///
+    /// Re-planning a dynamic model for a new input resolution must start from a
+    /// clean slate: otherwise the dimensions resolved for the previous
+    /// resolution look like declarations and are kept. This IR records no
+    /// `value_info`, so the only shapes it can vouch for are initializer dims
+    /// and graph inputs (which the caller re-binds anyway). Every other tensor,
+    /// including the graph outputs, is cleared and re-derived — a stale output
+    /// shape would size the download buffer wrongly.
+    pub fn reset_inferred_shapes(&mut self) {
+        let mut weight_shapes: HashMap<TensorId, Vec<Option<usize>>> = HashMap::new();
+        for (&id, tp) in &self.weights {
+            weight_shapes.insert(
+                id,
+                tp.dims
+                    .iter()
+                    .map(|&d| if d >= 0 { Some(d as usize) } else { None })
+                    .collect(),
+            );
+        }
+        for info in &mut self.tensors {
+            if let Some(dims) = weight_shapes.get(&info.id) {
+                info.shape = Some(dims.clone());
+            } else if info.is_graph_input {
+                // Kept so `apply_runtime_input_shapes` can still check the rank
+                // of the binding; every bound input is then overwritten.
+            } else {
+                info.shape = None;
+            }
+        }
+    }
+
+    /// Inferred shapes of every graph input, `name -> dims`.
+    pub fn input_shapes(&self) -> HashMap<String, Vec<usize>> {
+        let mut out = HashMap::new();
+        for &id in &self.inputs {
+            let info = &self.tensors[id.0];
+            if let Some(shape) = info.static_shape() {
+                out.insert(info.name.clone(), shape);
+            }
+        }
+        out
+    }
+
+    /// `true` when at least one device-op output has no static shape.
+    pub fn has_dynamic_device_shapes(&self) -> bool {
+        !self.execution_partition().dynamic_device_nodes.is_empty()
+    }
+
+    /// The distinct operators this graph uses, with how many nodes each has.
+    ///
+    /// This is the raw material of the C06 coverage list: run it on a shipped
+    /// dynamic-shape model (`subjectMasking.onnx`) and compare the result with
+    /// [`DynamicShapeContract::subject_masking`]. An op that appears here but
+    /// not in the contract is exactly what `enforce` will reject.
+    pub fn op_inventory(&self) -> BTreeMap<&'static str, usize> {
+        let mut inventory: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for node in &self.nodes {
+            *inventory.entry(node.op.name()).or_insert(0) += 1;
+        }
+        inventory
     }
 
     /// [`Self::infer_shapes`] with a caller-supplied integer constant seed.
@@ -1740,5 +2313,361 @@ fn parse_op(np: &NodeProto, parent: &IrGraph) -> Result<Op, GraphError> {
             op_type: other.to_owned(),
             node: np.name.clone(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_graph(name: &str) -> IrGraph {
+        IrGraph {
+            name: name.into(),
+            tensors: Vec::new(),
+            nodes: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            weights: HashMap::new(),
+            name_to_id: HashMap::new(),
+        }
+    }
+
+    /// `x[1,3,H,W] -> Conv(3->4,1x1) -> Relu -> y`, H/W dynamic.
+    fn conv_graph() -> IrGraph {
+        let mut g = empty_graph("conv");
+        let inp = g.register_tensor(
+            "x".into(),
+            DataType::Float,
+            Some(vec![Some(1), Some(3), None, None]),
+            false,
+            true,
+            false,
+        );
+        g.inputs.push(inp);
+        let w = g.register_tensor(
+            "w".into(),
+            DataType::Float,
+            Some(vec![Some(4), Some(3), Some(1), Some(1)]),
+            true,
+            false,
+            false,
+        );
+        g.weights.insert(
+            w,
+            TensorProto::from_f32("w", vec![4, 3, 1, 1], &vec![0.25; 12]),
+        );
+        let c0 = g.register_tensor("c0".into(), DataType::Float, None, false, false, false);
+        let y = g.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        g.outputs.push(y);
+        g.nodes.push(IrNode {
+            id: NodeId(0),
+            name: "conv".into(),
+            op: Op::Conv(ConvAttrs {
+                kernel_shape: Some(vec![1, 1]),
+                strides: vec![1, 1],
+                pads: vec![0, 0, 0, 0],
+                dilations: vec![1, 1],
+                group: 1,
+            }),
+            inputs: vec![Some(inp), Some(w)],
+            outputs: vec![Some(c0)],
+        });
+        g.nodes.push(IrNode {
+            id: NodeId(1),
+            name: "relu".into(),
+            op: Op::Relu,
+            inputs: vec![Some(c0)],
+            outputs: vec![Some(y)],
+        });
+        g
+    }
+
+    #[test]
+    fn execution_partition_separates_pixels_from_sizes() {
+        let mut g = conv_graph();
+        // Add a size chain: Shape(c0) -> Gather(0) -> Unsqueeze(0).
+        let shape_t = g.register_tensor("c0_shape".into(), DataType::Int64, None, false, false, false);
+        let idx = g.register_tensor("idx".into(), DataType::Int64, Some(vec![Some(0)]), true, false, false);
+        g.weights.insert(idx, TensorProto::from_i64("idx", vec![1], &[0]));
+        let s0 = g.register_tensor("s0".into(), DataType::Int64, None, false, false, false);
+        let s1 = g.register_tensor("s1".into(), DataType::Int64, None, false, false, false);
+        g.nodes.push(IrNode { id: NodeId(2), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(g.name_to_id["c0"])], outputs: vec![Some(shape_t)] });
+        g.nodes.push(IrNode { id: NodeId(3), name: "gather".into(), op: Op::Gather { axis: 0 }, inputs: vec![Some(shape_t), Some(idx)], outputs: vec![Some(s0)] });
+        g.nodes.push(IrNode { id: NodeId(4), name: "unsq".into(), op: Op::Unsqueeze { axes: Some(vec![0]) }, inputs: vec![Some(s0)], outputs: vec![Some(s1)] });
+
+        let partition = g.execution_partition();
+        assert_eq!(partition.nodes.len(), 5);
+        assert_eq!(partition.nodes[0], NodePartition::Device, "Conv is real math");
+        assert_eq!(partition.nodes[1], NodePartition::Device, "Relu is real math");
+        assert_eq!(partition.nodes[2], NodePartition::ShapeMetadataOnly, "Shape reads metadata only");
+        assert_eq!(partition.nodes[3], NodePartition::ShapeMetadataOnly);
+        assert_eq!(partition.nodes[4], NodePartition::ShapeMetadataOnly);
+        assert!(partition.is_metadata_tensor(shape_t));
+        assert!(partition.is_metadata_tensor(s1));
+        assert!(!partition.is_metadata_tensor(g.name_to_id["c0"]));
+        assert_eq!(partition.metadata_node_count(), 3);
+        assert_eq!(partition.device_node_count(), 2);
+        // Both device nodes are dynamic before any resolution.
+        assert_eq!(partition.dynamic_device_nodes, vec![NodeId(0), NodeId(1)]);
+    }
+
+    #[test]
+    fn graph_inputs_and_outputs_are_never_metadata_tensors() {
+        let mut g = empty_graph("io_meta");
+        let inp = g.register_tensor("x".into(), DataType::Int64, Some(vec![Some(4)]), false, true, false);
+        g.inputs.push(inp);
+        let out = g.register_tensor("y".into(), DataType::Int64, None, false, false, true);
+        g.outputs.push(out);
+        g.nodes.push(IrNode { id: NodeId(0), name: "id".into(), op: Op::Identity, inputs: vec![Some(inp)], outputs: vec![Some(out)] });
+        let partition = g.execution_partition();
+        // Even an Int64 graph input is data the caller binds, not a size the
+        // planner may compute; and an `Identity` over it is not metadata.
+        assert!(!partition.is_metadata_tensor(inp));
+        assert!(!partition.is_metadata_tensor(out));
+        assert_eq!(partition.nodes[0], NodePartition::Device);
+    }
+
+    #[test]
+    fn apply_runtime_input_shapes_validates_names_rank_and_zero_dims() {
+        let mut g = conv_graph();
+        let ok = HashMap::from([("x".to_string(), vec![1, 3, 40, 40])]);
+        g.apply_runtime_input_shapes(&ok).expect("valid binding");
+        assert_eq!(
+            g.tensors[g.name_to_id["x"].0].static_shape(),
+            Some(vec![1, 3, 40, 40])
+        );
+
+        let mut g = conv_graph();
+        let unknown = HashMap::from([("nope".to_string(), vec![1, 3, 40, 40])]);
+        assert!(matches!(
+            g.apply_runtime_input_shapes(&unknown),
+            Err(GraphError::InvalidInputShape { .. })
+        ));
+
+        let mut g = conv_graph();
+        let not_input = HashMap::from([("y".to_string(), vec![1, 4, 40, 40])]);
+        assert!(matches!(
+            g.apply_runtime_input_shapes(&not_input),
+            Err(GraphError::InvalidInputShape { .. })
+        ));
+
+        let mut g = conv_graph();
+        let wrong_rank = HashMap::from([("x".to_string(), vec![1, 3, 40])]);
+        assert!(matches!(
+            g.apply_runtime_input_shapes(&wrong_rank),
+            Err(GraphError::InvalidInputShape { .. })
+        ));
+
+        let mut g = conv_graph();
+        let zero = HashMap::from([("x".to_string(), vec![1, 3, 0, 40])]);
+        assert!(matches!(
+            g.apply_runtime_input_shapes(&zero),
+            Err(GraphError::InvalidInputShape { .. })
+        ));
+    }
+
+    #[test]
+    fn reset_inferred_shapes_keeps_declarations_only() {
+        let mut g = conv_graph();
+        let ok = HashMap::from([("x".to_string(), vec![1, 3, 40, 40])]);
+        g.apply_runtime_input_shapes(&ok).unwrap();
+        g.infer_shapes(&HashMap::new()).unwrap();
+        assert_eq!(
+            g.tensors[g.name_to_id["y"].0].static_shape(),
+            Some(vec![1, 4, 40, 40])
+        );
+
+        g.reset_inferred_shapes();
+        // Intermediates and inferred graph outputs go back to unknown, so a
+        // re-plan cannot inherit the previous resolution's shape.
+        assert!(g.tensors[g.name_to_id["c0"].0].static_shape().is_none());
+        assert!(g.tensors[g.name_to_id["y"].0].static_shape().is_none());
+        // Weights keep their declared dims, and the bound input keeps its shape
+        // so the next binding can still be rank-checked.
+        assert_eq!(
+            g.tensors[g.name_to_id["w"].0].static_shape(),
+            Some(vec![4, 3, 1, 1])
+        );
+        assert_eq!(
+            g.tensors[g.name_to_id["x"].0].static_shape(),
+            Some(vec![1, 3, 40, 40])
+        );
+    }
+
+    #[test]
+    fn input_shapes_reports_only_resolved_inputs() {
+        let mut g = conv_graph();
+        assert!(g.input_shapes().is_empty(), "H/W are still dynamic");
+        let ok = HashMap::from([("x".to_string(), vec![1, 3, 40, 40])]);
+        g.apply_runtime_input_shapes(&ok).unwrap();
+        assert_eq!(g.input_shapes().get("x"), Some(&vec![1, 3, 40, 40]));
+    }
+
+    #[test]
+    fn has_dynamic_device_shapes_tracks_the_activation_shapes() {
+        let mut g = conv_graph();
+        assert!(g.has_dynamic_device_shapes());
+        let ok = HashMap::from([("x".to_string(), vec![1, 3, 40, 40])]);
+        g.apply_runtime_input_shapes(&ok).unwrap();
+        g.infer_shapes(&HashMap::new()).unwrap();
+        assert!(!g.has_dynamic_device_shapes());
+    }
+
+    #[test]
+    fn subject_masking_contract_accepts_a_dynamic_fpn_and_rejects_unknown_ops() {
+        let mut g = conv_graph();
+        // A `Resize` driven by a shape chain, as in the real FPN.
+        let shape_t = g.register_tensor("y_shape".into(), DataType::Int64, None, false, false, false);
+        let sizes = g.register_tensor("sizes".into(), DataType::Int64, None, false, false, false);
+        let up = g.register_tensor("up".into(), DataType::Float, None, false, false, true);
+        g.outputs.push(up);
+        g.nodes.push(IrNode { id: NodeId(2), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(g.name_to_id["y"])], outputs: vec![Some(shape_t)] });
+        g.nodes.push(IrNode { id: NodeId(3), name: "cast".into(), op: Op::Cast { to: DataType::Float }, inputs: vec![Some(shape_t)], outputs: vec![Some(sizes)] });
+        g.nodes.push(IrNode {
+            id: NodeId(4),
+            name: "resize".into(),
+            op: Op::Resize(ResizeAttrs {
+                mode: ResizeMode::Nearest,
+                coord_mode: CoordTransformMode::HalfPixel,
+                nearest_mode: NearestMode::RoundPreferFloor,
+                cubic_coeff_a: -0.75,
+            }),
+            inputs: vec![Some(g.name_to_id["y"]), None, None, Some(sizes)],
+            outputs: vec![Some(up)],
+        });
+
+        let contract = DynamicShapeContract::subject_masking();
+        let violations = contract.check(&g);
+        assert!(
+            violations.is_empty(),
+            "a Shape -> Cast -> Resize FPN must satisfy the contract: {violations:?}"
+        );
+        contract.enforce(&g).expect("contract holds");
+    }
+
+    #[test]
+    fn a_declared_device_op_is_accepted_on_pixels() {
+        // DynamicQuantizeLinear is declared Device and runs on an activation.
+        let mut g = empty_graph("dql");
+        let x = g.register_tensor("x".into(), DataType::Float, Some(vec![Some(2), Some(4)]), false, true, false);
+        g.inputs.push(x);
+        let y = g.register_tensor("y".into(), DataType::Uint8, None, false, false, false);
+        let sc = g.register_tensor("sc".into(), DataType::Float, None, false, false, false);
+        let zp = g.register_tensor("zp".into(), DataType::Uint8, None, false, false, false);
+        g.nodes.push(IrNode { id: NodeId(0), name: "dql".into(), op: Op::DynamicQuantizeLinear, inputs: vec![Some(x)], outputs: vec![Some(y), Some(sc), Some(zp)] });
+        g.outputs.push(y);
+        let contract = DynamicShapeContract::subject_masking();
+        assert!(contract.check(&g).is_empty(), "{:?}", contract.check(&g));
+    }
+
+    #[test]
+    fn contract_reports_an_undeclared_op_by_name() {
+        // Use an op the contract really does not list.
+        let contract = DynamicShapeContract::subject_masking();
+        let mut g2 = empty_graph("undeclared");
+        let x = g2.register_tensor("x".into(), DataType::Float, Some(vec![Some(2), Some(4)]), false, true, false);
+        g2.inputs.push(x);
+        let y = g2.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        g2.outputs.push(y);
+        g2.nodes.push(IrNode { id: NodeId(0), name: "matmul_integer".into(), op: Op::MatMulInteger, inputs: vec![Some(x), Some(x)], outputs: vec![Some(y)] });
+
+        let violations = contract.check(&g2);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].op, "MatMulInteger");
+        assert_eq!(violations[0].node_name, "matmul_integer");
+        assert!(violations[0].reason.contains("no declared coverage"));
+        let err = contract.enforce(&g2).expect_err("undeclared op must fail");
+        assert!(format!("{err}").contains("MatMulInteger"));
+    }
+
+    #[test]
+    fn contract_rejects_a_device_op_scheduled_as_metadata() {
+        // A contract that calls `Add` Device must fail on a size `Add`.
+        let mut g = empty_graph("add_size");
+        let a = g.register_tensor("a".into(), DataType::Int64, Some(vec![Some(2)]), true, false, false);
+        g.weights.insert(a, TensorProto::from_i64("a", vec![2], &[1, 2]));
+        let b = g.register_tensor("b".into(), DataType::Int64, Some(vec![Some(2)]), true, false, false);
+        g.weights.insert(b, TensorProto::from_i64("b", vec![2], &[3, 4]));
+        let y = g.register_tensor("y".into(), DataType::Int64, None, false, false, true);
+        g.outputs.push(y);
+        g.nodes.push(IrNode { id: NodeId(0), name: "add".into(), op: Op::Add, inputs: vec![Some(a), Some(b)], outputs: vec![Some(y)] });
+
+        let mut contract = DynamicShapeContract::subject_masking();
+        for r in &mut contract.requirements {
+            if r.op == "Add" {
+                r.coverage = OpCoverage::Device;
+            }
+        }
+        let violations = contract.check(&g);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].reason.contains("declared Device"));
+    }
+
+    #[test]
+    fn contract_rejects_a_shape_metadata_op_that_runs_on_pixels() {
+        // A contract that calls `Add` ShapeMetadata must fail on `Add(x, x)`.
+        let mut g = empty_graph("add_pixels");
+        let x = g.register_tensor("x".into(), DataType::Float, Some(vec![Some(1), Some(3)]), false, true, false);
+        g.inputs.push(x);
+        let y = g.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        g.outputs.push(y);
+        g.nodes.push(IrNode { id: NodeId(0), name: "add".into(), op: Op::Add, inputs: vec![Some(x), Some(x)], outputs: vec![Some(y)] });
+
+        let contract = DynamicShapeContract::subject_masking();
+        let violations = contract.check(&g);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].reason.contains("operates on real tensor data"));
+    }
+
+    #[test]
+    fn contract_rejects_a_folded_op_that_is_still_present() {
+        let mut g = empty_graph("identity");
+        let x = g.register_tensor("x".into(), DataType::Float, Some(vec![Some(1)]), false, true, false);
+        g.inputs.push(x);
+        let y = g.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        g.outputs.push(y);
+        g.nodes.push(IrNode { id: NodeId(0), name: "id".into(), op: Op::Identity, inputs: vec![Some(x)], outputs: vec![Some(y)] });
+
+        let mut contract = DynamicShapeContract::subject_masking();
+        for r in &mut contract.requirements {
+            if r.op == "Identity" {
+                r.coverage = OpCoverage::Folded;
+            }
+        }
+        let violations = contract.check(&g);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].reason.contains("still present"));
+    }
+
+    #[test]
+    fn op_inventory_lists_every_distinct_operator() {
+        let g = conv_graph();
+        let inventory = g.op_inventory();
+        assert_eq!(inventory.get("Conv"), Some(&1));
+        assert_eq!(inventory.get("Relu"), Some(&1));
+        assert_eq!(inventory.len(), 2);
+    }
+
+    #[test]
+    fn op_metadata_set_matches_the_cpu_evaluator() {
+        use crate::native_infer::cpu_shape_eval::is_cpu_shape_op;
+        for op in [
+            Op::Shape { start: None, end: None },
+            Op::Size,
+            Op::Gather { axis: 0 },
+            Op::Slice,
+            Op::Concat { axis: 0 },
+            Op::Reshape { allowzero: false },
+            Op::Add,
+            Op::Cast { to: DataType::Float },
+            Op::Where,
+        ] {
+            assert!(op.is_shape_metadata_op(), "{} must be metadata-capable", op.name());
+            assert!(is_cpu_shape_op(&op));
+        }
+        for op in [Op::Conv(ConvAttrs { kernel_shape: None, strides: vec![1, 1], pads: vec![0, 0, 0, 0], dilations: vec![1, 1], group: 1 }), Op::Relu, Op::Softmax { axis: -1 }] {
+            assert!(!op.is_shape_metadata_op(), "{} must never run on the CPU", op.name());
+            assert!(!is_cpu_shape_op(&op));
+        }
     }
 }

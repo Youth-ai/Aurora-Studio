@@ -95,6 +95,8 @@ pub mod resource_governor;
 pub mod xmp_sidecar;
 /// CPU reference kernels for pending product effects (classical edge denoise, retouch, surface smooth, lens blur).
 pub mod pending_effects;
+/// GPU-to-GPUI direct display handoff contracts, fence lifecycle, and fallback classification.
+pub mod gpu_display_bridge;
 mod exif;
 mod file_engine;
 pub mod param_contract;

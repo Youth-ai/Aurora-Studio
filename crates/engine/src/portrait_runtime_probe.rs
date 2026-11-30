@@ -81,6 +81,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use aurora_portrait::autotune::ExecutionMode;
+use aurora_portrait::device::{
+    Backend, ExecutionReceipt, FallbackCause, OperatorCapabilityRegistry, OperatorEvidence,
+    OperatorId, ReceiptViolation,
+};
 use aurora_portrait::Refusal;
 
 use crate::portrait_probe_inputs::{
@@ -349,6 +354,31 @@ fn vulkan_device_available() -> bool {
     aurora_portrait::wgpu_backend::vulkan_available()
 }
 
+/// The backend family the portable WGPU adapter really resolved to.
+///
+/// `wgpu_backend` initialises a Vulkan adapter first and otherwise takes the
+/// platform's primary backend (Metal on macOS, DX12 on Windows). Reporting such
+/// a lane as Vulkan would be a false label, so the family is read from the
+/// adapter that actually answered. An adapter family this build has no
+/// [`Backend`] for yields `None`: the lane is then not offered as operator
+/// evidence, and a strict request for it is refused rather than mislabelled.
+fn wgpu_adapter_family() -> Option<Backend> {
+    let info = aurora_portrait::wgpu_backend::adapter_info()?;
+    match info.backend {
+        "vulkan" => Some(Backend::Vulkan),
+        "dx12" => Some(Backend::Dx12),
+        "metal" => Some(Backend::Metal),
+        other => {
+            log::warn!(
+                "wgpu adapter '{}' resolved to backend '{other}'; this build has no portrait \
+                 backend family for it",
+                info.name
+            );
+            None
+        }
+    }
+}
+
 /// Portrait `ParamFlag`s that have a compiled WGSL/WGPU compute path.
 fn wgpu_supports_pf(pf: u32) -> bool {
     matches!(pf, 8070 | 30096 | 90005 | 90007)
@@ -441,14 +471,23 @@ pub(crate) fn device_request() -> DeviceRequest {
 /// compatibility runtime insufficient, and this build has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DevicePlan {
-    /// CPU fallback is disallowed.
+    /// Unified policy this plan enforces. An explicitly requested accelerator
+    /// lane is `Strict`; `Auto` and an explicit CPU request are `AutoFallback`.
+    pub mode: ExecutionMode,
+    /// CPU fallback is disallowed. Always true for `Strict`.
     pub strict_gpu: bool,
+    /// Recorded when an automatic policy chose a lane instead of a request.
+    /// Never set for a strict plan: strict refuses, it does not substitute.
+    pub fallback: Option<FallbackCause>,
     /// The native CUDA render lane is usable.
     pub cuda: bool,
     /// The Metal render lane is usable.
     pub metal: bool,
-    /// The WGPU/Vulkan compute lane is usable.
-    pub wgpu: bool,
+    /// Backend family the portable WGPU lane really resolved to, when it is
+    /// usable. `wgpu_backend` prefers a Vulkan adapter and otherwise takes the
+    /// platform's primary backend, so an adapter is recorded under the family
+    /// that answered — Vulkan, Metal or Dx12 — never under a hardcoded Vulkan.
+    pub wgpu_family: Option<Backend>,
     /// The request cannot be served here; every model-backed row must say so.
     pub refusal: Option<&'static str>,
 }
@@ -456,12 +495,41 @@ pub(crate) struct DevicePlan {
 impl DevicePlan {
     pub(crate) fn cpu_only() -> Self {
         Self {
+            mode: ExecutionMode::AutoFallback,
             strict_gpu: false,
+            fallback: None,
             cuda: false,
             metal: false,
-            wgpu: false,
+            wgpu_family: None,
             refusal: None,
         }
+    }
+
+    /// The policy this plan enforces.
+    pub(crate) fn execution_mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    /// Whether the portable WGPU compute lane is usable, whichever adapter
+    /// family it resolved to.
+    pub(crate) fn wgpu(&self) -> bool {
+        self.wgpu_family.is_some()
+    }
+
+    /// Whether the CPU reference lane may serve a row under this plan.
+    pub(crate) fn cpu_fallback_allowed(&self) -> bool {
+        !self.strict_gpu
+    }
+}
+
+/// Classify an automatic plan: a usable accelerator is the automatic choice;
+/// when none is usable the CPU reference is the implicit fallback, which only
+/// `AutoFallback` may take.
+fn auto_fallback(cuda: bool, metal: bool, wgpu: bool) -> Option<FallbackCause> {
+    if cuda || metal || wgpu {
+        Some(FallbackCause::AutomaticSelection)
+    } else {
+        Some(FallbackCause::CpuReference)
     }
 }
 
@@ -469,33 +537,50 @@ impl DevicePlan {
 /// only honoured when this build really has that lane and a device answers. A
 /// local CUDA device never satisfies a WGPU/Vulkan request, and a CPU request is
 /// never reported as GPU.
+///
+/// The plan also carries the unified [`ExecutionMode`]. Every explicit
+/// accelerator request — working or not — is `Strict`: a missing lane is a
+/// refusal, never a silent CPU downgrade. `Auto` is `AutoFallback` and records
+/// which lane it had to use.
 pub(crate) fn resolve_device(request: DeviceRequest, host: &HostFacts) -> DevicePlan {
     match request {
         DeviceRequest::Cpu => DevicePlan::cpu_only(),
-        DeviceRequest::Auto => DevicePlan {
-            strict_gpu: false,
+        DeviceRequest::Auto => {
             // The render lane only: a real device is enough, whichever provider
             // happened to be loaded for inference.
-            cuda: host.native_cuda,
-            metal: metal_device_available(),
-            wgpu: wgpu_device_available(),
-            refusal: None,
-        },
+            let cuda = host.native_cuda;
+            let metal = metal_device_available();
+            let wgpu_family = wgpu_adapter_family();
+            let wgpu = wgpu_family.is_some();
+            DevicePlan {
+                mode: ExecutionMode::AutoFallback,
+                strict_gpu: false,
+                fallback: auto_fallback(cuda, metal, wgpu),
+                cuda,
+                metal,
+                wgpu_family,
+                refusal: None,
+            }
+        }
         DeviceRequest::Cuda => {
             if host.native_cuda {
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: true,
                     metal: false,
-                    wgpu: false,
+                    wgpu_family: None,
                     refusal: None,
                 }
             } else {
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: false,
                     metal: false,
-                    wgpu: false,
+                    wgpu_family: None,
                     refusal: Some(
                         "CUDA was requested but no native CUDA device resolved on this host",
                     ),
@@ -505,56 +590,77 @@ pub(crate) fn resolve_device(request: DeviceRequest, host: &HostFacts) -> Device
         DeviceRequest::Metal => {
             if metal_device_available() {
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: false,
                     metal: true,
-                    wgpu: false,
+                    wgpu_family: None,
                     refusal: None,
                 }
             } else {
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: false,
                     metal: false,
-                    wgpu: false,
+                    wgpu_family: None,
                     refusal: Some("Metal was requested but no Metal device resolved on this host"),
                 }
             }
         }
         DeviceRequest::Wgpu => {
-            if wgpu_device_available() {
+            // The lane is named by the adapter that resolved: a Metal or Dx12
+            // WGPU adapter is not Vulkan evidence.
+            if let Some(family) = wgpu_adapter_family() {
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: false,
                     metal: false,
-                    wgpu: true,
+                    wgpu_family: Some(family),
                     refusal: None,
                 }
             } else {
+                let refusal = if wgpu_device_available() {
+                    "wgpu was requested but the resolved adapter's backend family is unknown, so no portrait lane can be attributed"
+                } else {
+                    "wgpu was requested but no WGPU adapter resolved on this host"
+                };
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: false,
                     metal: false,
-                    wgpu: false,
-                    refusal: Some("wgpu was requested but no WGPU adapter resolved on this host"),
+                    wgpu_family: None,
+                    refusal: Some(refusal),
                 }
             }
         }
         DeviceRequest::Vulkan => {
             if vulkan_device_available() {
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: false,
                     metal: false,
-                    wgpu: true,
+                    // `vulkan_device_available` only accepts a real Vulkan
+                    // adapter, so the family is known.
+                    wgpu_family: Some(Backend::Vulkan),
                     refusal: None,
                 }
             } else {
                 DevicePlan {
+                    mode: ExecutionMode::Strict,
                     strict_gpu: true,
+                    fallback: None,
                     cuda: false,
                     metal: false,
-                    wgpu: false,
+                    wgpu_family: None,
                     refusal: Some(
                         "Vulkan was requested but no Vulkan WGPU adapter resolved on this host",
                     ),
@@ -562,17 +668,21 @@ pub(crate) fn resolve_device(request: DeviceRequest, host: &HostFacts) -> Device
             }
         }
         DeviceRequest::Dx12 => DevicePlan {
+            mode: ExecutionMode::Strict,
             strict_gpu: true,
+            fallback: None,
             cuda: false,
             metal: false,
-            wgpu: false,
+            wgpu_family: None,
             refusal: Some("dx12 was requested but this build has no dx12 portrait lane"),
         },
         DeviceRequest::Unsupported(name) => DevicePlan {
+            mode: ExecutionMode::Strict,
             strict_gpu: true,
+            fallback: None,
             cuda: false,
             metal: false,
-            wgpu: false,
+            wgpu_family: None,
             // Named at compile time so the reason is a `'static` string.
             refusal: Some(match name {
                 "dx11" => "dx11 was requested but this build has no dx11 portrait lane",
@@ -1237,9 +1347,23 @@ pub(crate) fn assemble_for(
                 continue;
             }
         }
-        if plan.wgpu && plan.strict_gpu && !plan.cuda && !plan.metal && wgpu_supports_pf(entry.pf) {
-            row_ctx.strict_gpu = false;
-            refined = true;
+        if plan.wgpu()
+            && plan.strict_gpu
+            && !plan.cuda
+            && !plan.metal
+            && wgpu_supports_pf(entry.pf)
+        {
+            // Strict portable WGPU: the row's backend gate is decided here from
+            // the compiled WGSL kernel list (which runs on whichever adapter
+            // family resolved). Every other gate is still evaluated, and the CPU
+            // lane is never a substitute — clearing `strict_gpu` here would have
+            // admitted these rows through `cpu_ready`, which strict execution
+            // forbids.
+            entry.availability = match strict_gate_gap(descriptor, &row_ctx) {
+                Some(gap) => gap,
+                None => RuntimeAvailability::Available,
+            };
+            continue;
         }
         if refined {
             entry.availability = descriptor.evaluate_availability(&row_ctx);
@@ -1310,6 +1434,229 @@ pub(crate) fn assemble_for(
         .filter(|entry| entry.availability.is_available())
         .count();
     snapshot
+}
+
+/// Dependency gates for a row whose backend gate the probe decides itself.
+///
+/// The registry cannot see the WGPU/Vulkan lane, so a strict WGPU request
+/// evaluates every non-backend gate here. `cpu_available` is deliberately not
+/// consulted: a strict request never runs on the CPU reference, so it can never
+/// be the reason a row passes.
+fn strict_gate_gap(
+    descriptor: &crate::portrait_registry::EffectDescriptor,
+    ctx: &RuntimeProbeContext,
+) -> Option<RuntimeAvailability> {
+    let missing_models: Vec<InputDependency> = descriptor
+        .dependencies
+        .iter()
+        .copied()
+        .filter(|dep| dep.is_model_backed() && !ctx.available_models.contains(dep))
+        .collect();
+    if !missing_models.is_empty() {
+        return Some(RuntimeAvailability::MissingModel {
+            required: missing_models,
+        });
+    }
+    let missing_assets: Vec<InputDependency> = descriptor
+        .dependencies
+        .iter()
+        .copied()
+        .filter(|dep| dep.is_asset_backed() && !ctx.available_assets.contains(dep))
+        .collect();
+    if !missing_assets.is_empty() {
+        return Some(RuntimeAvailability::MissingAsset {
+            required: missing_assets,
+        });
+    }
+    let missing_inputs: Vec<InputDependency> = descriptor
+        .dependencies
+        .iter()
+        .copied()
+        .filter(|dep| dep.is_per_job_input() && !ctx.available_inputs.contains(dep))
+        .collect();
+    if !missing_inputs.is_empty() {
+        return Some(RuntimeAvailability::MissingInput {
+            required: missing_inputs,
+        });
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Operator-level evidence
+// ---------------------------------------------------------------------------
+
+/// Operator-level view of the same facts the per-photo snapshot describes.
+///
+/// Four rules keep it honest:
+///
+/// * a present device lane never makes an operator executable: `driver_ready`
+///   comes from the lane, and `kernel_compiled` only from that row's own static
+///   support, so one ready GPU is not 148 ready algorithms;
+/// * a lane is named by the backend it really is: the portable WGPU lane is
+///   recorded against the adapter family that resolved (Vulkan, Metal or Dx12),
+///   never against a hardcoded Vulkan;
+/// * nothing here promotes `real_executed` — the probe runs input producers,
+///   not effect kernels, so only [`record_execution_receipt`] can supply it;
+/// * `numeric_verified` and `perf_verified` are never set: they require an
+///   explicit comparison and benchmark this module does not perform.
+///
+/// The ledger is returned only after
+/// [`OperatorCapabilityRegistry::validate`] accepts it: an inconsistent ledger
+/// is reported and replaced by an empty one rather than counted as evidence.
+pub(crate) fn operator_capabilities(
+    host: &HostFacts,
+    plan: DevicePlan,
+    snapshot: &PortraitCapabilitySnapshot,
+    receipts: &[ExecutionReceipt],
+) -> OperatorCapabilityRegistry {
+    let mut registry = OperatorCapabilityRegistry::new();
+    // Device presence is recorded, but the registry never reads it as operator
+    // readiness. A portable WGPU lane is recorded under the family it resolved
+    // to; a Metal or Dx12 adapter is not Vulkan presence.
+    registry.register_backend(Backend::Cpu, host.backend_ready());
+    registry.register_backend(Backend::Cuda, plan.cuda);
+    let wgpu_family = plan.wgpu_family;
+    let wgpu_on_metal = wgpu_family == Some(Backend::Metal);
+    registry.register_backend(Backend::Metal, plan.metal || wgpu_on_metal);
+    if let Some(family) = wgpu_family.filter(|family| *family != Backend::Metal) {
+        registry.register_backend(family, true);
+    }
+
+    for entry in &snapshot.effects {
+        let support = entry.static_support;
+        if support.is_stored_only() {
+            continue;
+        }
+        let operator = OperatorId::Effect(entry.pf);
+        // The CPU reference lane still needs the inference runtime that feeds
+        // its models, so neither state is claimed on a host without one. This
+        // keeps the evidence valid (no kernel without a driver) and
+        // conservative rather than optimistic.
+        let cpu_ready = host.backend_ready();
+        registry.declare(
+            Backend::Cpu,
+            operator,
+            OperatorEvidence::declared(cpu_ready, cpu_ready && support.cpu_reference),
+        );
+        if plan.cuda {
+            registry.declare(
+                Backend::Cuda,
+                operator,
+                OperatorEvidence::declared(true, support.cuda_kernel),
+            );
+        }
+        // One physical backend can be reachable through two kernel families: a
+        // native Metal lane and the portable WGPU lane whose adapter also
+        // resolved to Metal. The row is executable when either kernel exists.
+        if plan.metal || wgpu_on_metal {
+            let kernel = (plan.metal && support.metal_kernel)
+                || (wgpu_on_metal && wgpu_supports_pf(entry.pf));
+            registry.declare(
+                Backend::Metal,
+                operator,
+                OperatorEvidence::declared(true, kernel),
+            );
+        }
+        // The portable WGPU lane on a family without a native lane of its own is
+        // registered against the adapter that resolved — Vulkan or Dx12 — not
+        // against a hardcoded Vulkan.
+        if let Some(family) = wgpu_family.filter(|family| *family != Backend::Metal) {
+            registry.declare(
+                family,
+                operator,
+                OperatorEvidence::declared(true, wgpu_supports_pf(entry.pf)),
+            );
+        }
+    }
+    // Receipts are the only source of `real_executed`, and each one promotes
+    // exactly the operator and backend that really ran. A receipt for a pair
+    // this ledger never declared is refused instead of inventing evidence.
+    for receipt in receipts {
+        if let Err(error) = registry.record_receipt(receipt) {
+            log::warn!(
+                "portrait execution receipt for {} on {} was not folded in: {error}",
+                receipt.operator,
+                receipt.actual_backend
+            );
+        }
+    }
+    // A ledger that cannot prove its own consistency must not be read as
+    // evidence. Report the violation and hand back nothing to count.
+    if let Err(violation) = registry.validate() {
+        log::error!("portrait operator evidence is inconsistent: {violation}");
+        return OperatorCapabilityRegistry::new();
+    }
+    registry
+}
+
+// ---------------------------------------------------------------------------
+// Execution receipt ledger
+// ---------------------------------------------------------------------------
+
+/// Frames whose receipts are remembered. A capability query only ever reads the
+/// receipts of its own photo.
+pub(crate) const RECEIPT_CAPACITY: usize = 16;
+
+#[derive(Clone, Debug)]
+struct ReceiptEntry {
+    identity: FrameIdentity,
+    receipt: ExecutionReceipt,
+}
+
+fn receipt_cache() -> &'static Mutex<Vec<ReceiptEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<ReceiptEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Record one render-path execution receipt for `identity`'s frame.
+///
+/// The probe never runs an effect kernel, so it cannot produce a receipt; this
+/// is the door the render path uses once it has one. It is the only source of
+/// `real_executed`, so it is not a passive sink: `mode` is the policy the
+/// dispatch actually ran under, and a receipt that [`ExecutionReceipt::validate`]
+/// rejects against it is refused before it reaches the ledger. A receipt that
+/// names an operator/backend pair the capability registry never declared is
+/// likewise not promotable (see [`OperatorCapabilityRegistry::record_receipt`]).
+///
+/// A newer receipt replaces an older one for the same operator and actual
+/// backend, so a re-render does not grow the ledger, and the ledger never keeps
+/// more than [`RECEIPT_CAPACITY`] receipts.
+#[allow(dead_code)] // The render path adopts this once it emits receipts.
+pub(crate) fn record_execution_receipt(
+    identity: &FrameIdentity,
+    receipt: ExecutionReceipt,
+    mode: ExecutionMode,
+) -> Result<(), ReceiptViolation> {
+    receipt.validate(mode)?;
+    let mut entries = receipt_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries.retain(|entry| {
+        !(entry.identity == *identity
+            && entry.receipt.operator == receipt.operator
+            && entry.receipt.actual_backend == receipt.actual_backend)
+    });
+    entries.push(ReceiptEntry {
+        identity: identity.clone(),
+        receipt,
+    });
+    while entries.len() > RECEIPT_CAPACITY {
+        entries.remove(0);
+    }
+    Ok(())
+}
+
+/// Receipts recorded for exactly this frame. Another photo's receipts never
+/// leak into this one.
+pub(crate) fn receipts_for(identity: &FrameIdentity) -> Vec<ExecutionReceipt> {
+    receipt_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|entry| entry.identity == *identity)
+        .map(|entry| entry.receipt.clone())
+        .collect()
 }
 
 /// Fold one produced row verdict into the registry's own answer.
@@ -1678,7 +2025,25 @@ pub(crate) fn capability_for(
         }
         _ => (None, None),
     };
-    let snapshot = assemble_with_rows(&host, facts.as_deref(), rows.as_deref());
+    let plan = resolve_device(device_request(), &host);
+    let snapshot = assemble_for(&host, facts.as_deref(), rows.as_deref(), plan);
+    if log::log_enabled!(log::Level::Debug) {
+        // Operator evidence is a diagnostic view, not a second availability
+        // answer: it never changes the snapshot, it only reports how many rows
+        // are compiled, how many really ran, and how many were verified.
+        let receipts = identity.map(receipts_for).unwrap_or_default();
+        let registry = operator_capabilities(&host, plan, &snapshot, &receipts);
+        log::debug!(
+            "portrait operator evidence for {image:?}: {} declared, {} executable, {} executed, {} numeric-verified, {} perf-verified (mode={:?}, cpu_fallback={})",
+            registry.declared_count(),
+            registry.executable_count(),
+            registry.executed_count(),
+            registry.numeric_verified_count(),
+            registry.perf_verified_count(),
+            plan.execution_mode(),
+            plan.cpu_fallback_allowed()
+        );
+    }
     log::debug!(
         "portrait capability for {image:?}: {}/{} available, rows={}, detail={detail}",
         snapshot.available_effects,
@@ -1691,6 +2056,11 @@ pub(crate) fn capability_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurora_portrait::autotune::ExecutionMode;
+    use aurora_portrait::device::{
+        Backend, ExecutionReceipt, FallbackCause, OperatorId, ResourceOwner, ResourceResidency,
+        TransferBytes,
+    };
     use crate::portrait_probe_inputs::{PfInputProof, RowReadiness};
 
     fn host(runtime: bool, landmarks: bool, parsing: bool) -> HostFacts {
@@ -2195,7 +2565,7 @@ mod tests {
         assert!(plan.strict_gpu);
 
         let snapshot = assemble_for(&facts, Some(&provable_frame()), None, plan);
-        if plan.wgpu {
+        if plan.wgpu() {
             assert!(
                 plan.refusal.is_none(),
                 "a host with a real WGPU adapter must honour DeviceRequest::Wgpu"
@@ -2264,7 +2634,7 @@ mod tests {
 
         // And a CPU request never reports the card.
         let cpu = resolve_device(DeviceRequest::Cpu, &facts);
-        assert!(!cpu.cuda && !cpu.metal && !cpu.wgpu && !cpu.strict_gpu);
+        assert!(!cpu.cuda && !cpu.metal && !cpu.wgpu() && !cpu.strict_gpu);
     }
 
     #[test]
@@ -2516,6 +2886,301 @@ mod tests {
             !empty_snapshot.by_pf(30059).unwrap().availability.is_available(),
             "PF30059 must stay unavailable without SkinMask/Landmarks194, got {:?}",
             empty_snapshot.by_pf(30059).unwrap().availability
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // A02: operator-level evidence
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_present_accelerator_lane_does_not_prove_operator_execution() {
+        let mut facts = host(true, true, true);
+        facts.native_cuda = true;
+        let plan = resolve_device(DeviceRequest::Cuda, &facts);
+        let snapshot = assemble_for(&facts, Some(&provable_frame()), None, plan);
+        let registry = operator_capabilities(&facts, plan, &snapshot, &[]);
+
+        // The lane is present and the driver answered...
+        assert!(registry
+            .backend_presence(Backend::Cuda)
+            .is_some_and(|presence| presence.driver_ready));
+        // ...but no operator gains execution or verification from it.
+        assert_eq!(registry.executed_count(), 0, "a probe is not an execution");
+        assert_eq!(registry.numeric_verified_count(), 0);
+        assert_eq!(registry.perf_verified_count(), 0);
+
+        // Usability tracks each row's own CUDA kernel, not the ready lane.
+        for entry in &snapshot.effects {
+            if entry.static_support.is_stored_only() {
+                continue;
+            }
+            assert_eq!(
+                registry.operator_usable(Backend::Cuda, OperatorId::Effect(entry.pf)),
+                entry.static_support.cuda_kernel,
+                "PF{} did not follow its own CUDA kernel state",
+                entry.pf
+            );
+        }
+        assert!(
+            snapshot
+                .by_pf(90005)
+                .expect("PF90005 is registered")
+                .static_support
+                .cuda_kernel
+        );
+        assert!(registry.operator_usable(Backend::Cuda, OperatorId::Effect(90005)));
+        assert!(!registry.operator_executed(Backend::Cuda, OperatorId::Effect(90005)));
+        assert!(registry.validate().is_ok());
+    }
+
+    #[test]
+    fn a_wgpu_lane_is_registered_under_the_adapter_that_resolved() {
+        let facts = host(true, true, true);
+        let plan = resolve_device(DeviceRequest::Wgpu, &facts);
+        let Some(family) = plan.wgpu_family else {
+            // No WGPU adapter here (or a family this build cannot name): the
+            // request must be refused, not silently retargeted.
+            assert!(plan.refusal.is_some());
+            return;
+        };
+
+        let snapshot = assemble_for(&facts, Some(&provable_frame()), None, plan);
+        let registry = operator_capabilities(&facts, plan, &snapshot, &[]);
+        assert!(
+            registry
+                .backend_presence(family)
+                .is_some_and(|presence| presence.driver_ready),
+            "the resolved adapter family {family} is the lane that must be present"
+        );
+        if family != Backend::Vulkan {
+            assert!(
+                registry.backend_presence(Backend::Vulkan).is_none(),
+                "a {family} WGPU adapter was registered as Vulkan evidence"
+            );
+        }
+        // The compiled WGSL kernels belong to that family, not to Vulkan.
+        assert!(
+            wgpu_supports_pf(90005),
+            "PF90005 must keep a WGSL kernel for this assertion to mean anything"
+        );
+        assert!(registry.operator_usable(family, OperatorId::Effect(90005)));
+        assert!(!registry.operator_executed(family, OperatorId::Effect(90005)));
+        assert!(registry.validate().is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // A06: execution receipts
+    // -----------------------------------------------------------------------
+
+    fn sample_receipt(pf: u32, requested: Option<Backend>, actual: Backend) -> ExecutionReceipt {
+        ExecutionReceipt {
+            operator: OperatorId::Effect(pf),
+            requested_backend: requested,
+            actual_backend: actual,
+            resource_owner: ResourceOwner {
+                backend: actual,
+                device_index: 0,
+                residency: if actual == Backend::Cpu {
+                    ResourceResidency::HostMemory
+                } else {
+                    ResourceResidency::DeviceMemory
+                },
+            },
+            transfer_bytes: TransferBytes::new(1024, 0),
+            alloc_count: Some(2),
+            sync_count: Some(1),
+            elapsed_ns: Some(500),
+            fallback_reason: match requested {
+                Some(requested) if requested == actual => None,
+                Some(_) => Some(FallbackCause::RequestedUnavailable),
+                None => Some(FallbackCause::AutomaticSelection),
+            },
+        }
+    }
+
+    #[test]
+    fn an_execution_receipt_promotes_only_the_operator_that_ran() {
+        let mut facts = host(true, true, true);
+        facts.native_cuda = true;
+        let plan = resolve_device(DeviceRequest::Cuda, &facts);
+        let snapshot = assemble_for(&facts, Some(&provable_frame()), None, plan);
+        let receipts = [sample_receipt(90005, Some(Backend::Cuda), Backend::Cuda)];
+        let mut registry = operator_capabilities(&facts, plan, &snapshot, &receipts);
+
+        let whitening = OperatorId::Effect(90005);
+        assert!(registry.operator_executed(Backend::Cuda, whitening));
+        assert!(
+            !registry.operator_executed(Backend::Cuda, OperatorId::Effect(90007)),
+            "a receipt for one operator is not evidence for another"
+        );
+        assert!(
+            !registry.operator_executed(Backend::Cpu, whitening),
+            "a CUDA receipt is not CPU evidence"
+        );
+        assert_eq!(
+            registry.numeric_verified_count(),
+            0,
+            "execution is not numeric verification"
+        );
+        assert_eq!(registry.perf_verified_count(), 0);
+
+        // Verification is recorded separately, after execution.
+        registry
+            .mark_numeric_verified(Backend::Cuda, whitening)
+            .unwrap();
+        assert_eq!(registry.numeric_verified_count(), 1);
+    }
+
+    #[test]
+    fn a_receipt_for_an_undeclared_lane_is_not_folded_in() {
+        let mut facts = host(true, true, true);
+        facts.native_cuda = true;
+        let plan = resolve_device(DeviceRequest::Cuda, &facts);
+        let snapshot = assemble_for(&facts, Some(&provable_frame()), None, plan);
+
+        // Nothing in this CUDA plan declares a Vulkan lane, so a Vulkan receipt
+        // must not invent one.
+        let receipts = [sample_receipt(90005, Some(Backend::Vulkan), Backend::Vulkan)];
+        let registry = operator_capabilities(&facts, plan, &snapshot, &receipts);
+        assert!(registry.backend_presence(Backend::Vulkan).is_none());
+        assert!(!registry.operator_executed(Backend::Vulkan, OperatorId::Effect(90005)));
+        assert!(!registry.operator_usable(Backend::Vulkan, OperatorId::Effect(90005)));
+        assert_eq!(
+            registry.executed_count(),
+            0,
+            "a receipt for an undeclared lane was counted as execution"
+        );
+    }
+
+    #[test]
+    fn receipts_are_bound_to_the_frame_that_produced_them() {
+        let first = identity("receipt-first.png");
+        let mut second = identity("receipt-second.png");
+        second.token = Some(77);
+
+        record_execution_receipt(
+            &first,
+            sample_receipt(90005, Some(Backend::Cuda), Backend::Cuda),
+            ExecutionMode::AutoFallback,
+        )
+        .unwrap();
+        assert_eq!(receipts_for(&first).len(), 1);
+        assert!(
+            receipts_for(&second).is_empty(),
+            "another photo's receipt leaked into this one"
+        );
+
+        // A re-render replaces the receipt instead of growing the ledger.
+        record_execution_receipt(
+            &first,
+            sample_receipt(90005, Some(Backend::Cuda), Backend::Cuda),
+            ExecutionMode::AutoFallback,
+        )
+        .unwrap();
+        assert_eq!(receipts_for(&first).len(), 1);
+
+        // Another actual backend is another execution, not a replacement.
+        record_execution_receipt(
+            &first,
+            sample_receipt(90005, Some(Backend::Cuda), Backend::Cpu),
+            ExecutionMode::AutoFallback,
+        )
+        .unwrap();
+        assert_eq!(receipts_for(&first).len(), 2);
+    }
+
+    #[test]
+    fn an_invalid_receipt_is_refused_before_it_reaches_the_ledger() {
+        let frame_id = identity("receipt-refused.png");
+
+        // Strict execution cannot have moved from the requested CUDA to CPU.
+        let substituted = sample_receipt(90005, Some(Backend::Cuda), Backend::Cpu);
+        assert_eq!(
+            record_execution_receipt(&frame_id, substituted, ExecutionMode::Strict),
+            Err(ReceiptViolation::BackendSubstituted {
+                requested: Backend::Cuda,
+                actual: Backend::Cpu,
+            })
+        );
+        assert!(
+            receipts_for(&frame_id).is_empty(),
+            "a refused receipt was written to the ledger"
+        );
+
+        // Under auto-fallback the same move is legitimate and is recorded.
+        record_execution_receipt(
+            &frame_id,
+            sample_receipt(90005, Some(Backend::Cuda), Backend::Cpu),
+            ExecutionMode::AutoFallback,
+        )
+        .unwrap();
+        assert_eq!(receipts_for(&frame_id).len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // A03: strict versus auto-fallback
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn strict_and_auto_fallback_policies_are_explicitly_different() {
+        // ORT only, no native accelerator on this fixture.
+        let facts = host(true, true, true);
+
+        let strict = resolve_device(DeviceRequest::Cuda, &facts);
+        assert_eq!(strict.execution_mode(), ExecutionMode::Strict);
+        assert!(!strict.cpu_fallback_allowed());
+        assert!(strict.refusal.is_some());
+        assert_eq!(
+            strict.fallback, None,
+            "a strict plan refuses instead of substituting another lane"
+        );
+        assert_eq!(
+            assemble_for(&facts, Some(&provable_frame()), None, strict).available_effects,
+            0
+        );
+
+        let auto = resolve_device(DeviceRequest::Auto, &facts);
+        assert_eq!(auto.execution_mode(), ExecutionMode::AutoFallback);
+        assert!(auto.cpu_fallback_allowed());
+
+        // An explicit CPU request is not a GPU policy: the CPU lane is the
+        // requested lane and needs no strictness of its own.
+        let cpu = resolve_device(DeviceRequest::Cpu, &facts);
+        assert_eq!(cpu.execution_mode(), ExecutionMode::AutoFallback);
+        assert!(cpu.cpu_fallback_allowed());
+
+        // The automatic classifier records which lane it had to use.
+        assert_eq!(
+            auto_fallback(false, false, false),
+            Some(FallbackCause::CpuReference)
+        );
+        assert_eq!(
+            auto_fallback(true, false, false),
+            Some(FallbackCause::AutomaticSelection)
+        );
+    }
+
+    #[test]
+    fn strict_wgpu_backend_gate_never_consults_the_cpu_lane() {
+        let descriptor =
+            crate::portrait_registry::descriptor_by_pf(90005).expect("PF90005 is registered");
+        // The CPU reference is available, yet a strict WGPU request must not be
+        // admitted through it: the row's own dependency gate is reported.
+        let ctx = RuntimeProbeContext {
+            cpu_available: true,
+            ..RuntimeProbeContext::default()
+        };
+        let gap = strict_gate_gap(descriptor, &ctx);
+        let named = matches!(
+            &gap,
+            Some(RuntimeAvailability::MissingModel { .. })
+                | Some(RuntimeAvailability::MissingAsset { .. })
+                | Some(RuntimeAvailability::MissingInput { .. })
+        );
+        assert!(
+            named,
+            "a strict WGPU row must name its dependency gap, got {gap:?}"
         );
     }
 }

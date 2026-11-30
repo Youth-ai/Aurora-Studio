@@ -30,6 +30,25 @@
 //!   queue handle ([`VulkanExecutionState::DeviceReady`]) is still not a
 //!   dispatch, and [`require_vulkan_execution_evidence`] refuses the claim in
 //!   both modes until the receipt verifies.
+//! * The Vulkan object flow is checked stage by stage before the native side
+//!   calls the driver: [`VulkanPipelinePlan`] (pipeline layout, descriptor set
+//!   layout, specialisation constants), [`VulkanCommandRecorder`]
+//!   (`vkBeginCommandBuffer` .. `vkCmdDispatch` .. `vkEndCommandBuffer`) and
+//!   [`VulkanFenceCycle`] (`vkQueueSubmit` / `vkWaitForFences`). The native
+//!   executor returns the array described by [`VULKAN_NATIVE_RECEIPT_SLOTS`],
+//!   which [`VulkanExecutionSession::record_native_dispatch`] converts into the
+//!   same verified receipt.
+//! * [`validate_vulkan_candidate`] refuses a candidate whose `workgroup_x` is
+//!   not a multiple of the reported wavefront or whose `tile_rows` violates the
+//!   architecture's quantum, so an Adreno 64-wide wave, a Mali 32-wide warp and
+//!   an Immortalis/Valhall part each only receive shapes they can run.
+//! * For QNN, [`QnnHtpSession`] requires the ordered
+//!   [`QnnContextStep`] construction log to reach `GraphFinalized`, a
+//!   [`QnnModelGraph`] whose quantisation and calibration check out, and
+//!   [`QnnExecutionLog`] entries from real `QnnGraph_execute` calls before
+//!   [`QnnHtpSession::npu_ready`] can be true. An execute is only counted when
+//!   the output byte count was read back from the native output tensor, not
+//!   when the caller merely asserted the planned size.
 //!
 //! # Strict independence
 //!
@@ -1441,12 +1460,19 @@ pub struct QnnInferenceReceipt {
     /// Executes whose output bytes matched the CPU/reference lane.
     pub parity_verified_executes: u64,
     pub ops_on_fallback: usize,
+    /// `QnnGraph_finalize` completed for the executed graph.
+    pub graph_finalized: bool,
+    /// Output bytes read back from the live QNN output tensor
+    /// (`Qnn_Tensor_t.dataSize`) and matched against the plan. A count the
+    /// caller merely asserted — or echoed from the plan — never lands here.
+    pub output_bytes_verified: u64,
 }
 
 impl QnnInferenceReceipt {
     /// The minimum for "this ran on the NPU". Deliberately stricter than
-    /// [`QnnPartitionEvidence::verify_strict`] in two ways: an execute must have
-    /// succeeded at least once, and its output shape must have been checked.
+    /// [`QnnPartitionEvidence::verify_strict`] in several ways: the graph must
+    /// have been finalized, an execute must have succeeded at least once, its
+    /// output shape must have been checked, and its output byte count verified.
     pub fn verify_npu_inference(&self) -> Result<(), &'static str> {
         if !self.is_dsp_device {
             return Err("QNN inference did not run on a DSP device");
@@ -1462,6 +1488,12 @@ impl QnnInferenceReceipt {
         }
         if self.shape_verified_executes == 0 {
             return Err("QNN graph output shape was never verified");
+        }
+        if !self.graph_finalized {
+            return Err("QNN graph was never finalized");
+        }
+        if self.output_bytes_verified == 0 {
+            return Err("QNN execute output was never byte-verified");
         }
         Ok(())
     }
@@ -1559,6 +1591,31 @@ impl QnnContextCache {
 
     pub fn get(&self, key: &QnnContextCacheKey) -> Option<&QnnContextEntry> {
         self.entries.get(key)
+    }
+
+    /// Re-hash a binary just before it is handed to
+    /// `QnnContext_createFromBinary` and compare it with the digest recorded at
+    /// preparation time. A mismatch means the file was replaced or corrupted,
+    /// so the cached context no longer corresponds to this key.
+    pub fn verify_binary_digest(
+        &self,
+        key: &QnnContextCacheKey,
+        observed_sha256: [u8; 32],
+    ) -> Result<(), &'static str> {
+        let entry = self
+            .entries
+            .get(key)
+            .ok_or("QNN context cache has no entry for this key")?;
+        if entry.binary_sha256 == [0u8; 32] {
+            return Err("QNN context binary digest is unknown");
+        }
+        if observed_sha256 == [0u8; 32] {
+            return Err("observed QNN context binary digest is unknown");
+        }
+        if entry.binary_sha256 != observed_sha256 {
+            return Err("QNN context binary digest does not match the cache entry");
+        }
+        Ok(())
     }
 
     pub fn keys(&self) -> Vec<&QnnContextCacheKey> {
@@ -1941,6 +1998,45 @@ impl QnnDynamicLoader {
             return Err(reason);
         }
         self.state.cache.insert_context(key, native_context, evidence, mode)
+    }
+
+    /// Register a compiled context binary that exists on disk but has not been
+    /// created yet. Refused when the HTP backend is not loaded: an entry for a
+    /// library that cannot create it would be a dead cache row.
+    pub fn insert_prepared(
+        &mut self,
+        key: QnnContextCacheKey,
+        binary_path: impl Into<PathBuf>,
+        binary_sha256: [u8; 32],
+        binary_bytes: u64,
+    ) -> Result<(), &'static str> {
+        if !self.state.htp_loaded {
+            return Err("QAIRT HTP backend is not loaded");
+        }
+        self.state
+            .cache
+            .insert_prepared(key, binary_path, binary_sha256, binary_bytes)
+    }
+
+    /// `QnnContext_createFromBinary` returned a non-null handle for a binary
+    /// registered with [`QnnDynamicLoader::insert_prepared`].
+    pub fn mark_context_created(
+        &mut self,
+        key: &QnnContextCacheKey,
+        native_context: usize,
+        evidence: QnnPartitionEvidence,
+        mode: ExecutionMode,
+    ) -> Result<(), &'static str> {
+        if !self.state.htp_loaded {
+            return Err("QAIRT HTP backend is not loaded");
+        }
+        if let Err(reason) = QnnContextCache::verify_partition(&evidence, mode) {
+            self.state.rejected_contexts = self.state.rejected_contexts.saturating_add(1);
+            return Err(reason);
+        }
+        self.state
+            .cache
+            .mark_context_created(key, native_context, evidence, mode)
     }
 
     /// Record a real HTP graph execution for a cached context.
@@ -2590,6 +2686,12 @@ pub struct VulkanDispatchReceipt {
     pub fence_signaled: u64,
     pub hw_buffer_acquires: u64,
     pub hw_buffer_releases: u64,
+    /// `vkCreatePipelineLayout` returned a non-null layout.
+    pub pipeline_layout_created: bool,
+    /// `vkAllocateDescriptorSets` returned the set the command buffer bound.
+    pub descriptor_set_created: bool,
+    /// `vkBeginCommandBuffer .. vkEndCommandBuffer` completed with a dispatch.
+    pub command_buffer_recorded: bool,
 }
 
 impl VulkanDispatchReceipt {
@@ -2614,6 +2716,15 @@ impl VulkanDispatchReceipt {
         }
         if self.hw_buffer_acquires != self.hw_buffer_releases {
             return Err("AHardwareBuffer acquire/release counts differ");
+        }
+        if !self.pipeline_layout_created {
+            return Err("Vulkan pipeline layout was never created");
+        }
+        if !self.descriptor_set_created {
+            return Err("Vulkan descriptor set was never allocated");
+        }
+        if !self.command_buffer_recorded {
+            return Err("Vulkan command buffer was never recorded");
         }
         Ok(())
     }
@@ -2737,6 +2848,22 @@ impl VulkanExecutionSession {
 
     pub fn dispatch_verified(&self) -> bool {
         self.state() == VulkanExecutionState::DispatchVerified
+    }
+
+    /// Accept the native executor's receipt array
+    /// (`nativeVulkanSelfTest`, [`VULKAN_NATIVE_RECEIPT_SLOTS`]).
+    ///
+    /// The array is parsed into a [`VulkanDispatchReceipt`] and then goes
+    /// through the same strict verification as [`Self::record_dispatch`], so a
+    /// partially created pipeline or a failed `VkResult` is refused here too.
+    pub fn record_native_dispatch(
+        &mut self,
+        slots: &[i64],
+        device_name: &str,
+    ) -> Result<(), &'static str> {
+        let report = VulkanNativeDispatchReport::from_slots(slots)?;
+        let receipt = report.to_receipt(device_name)?;
+        self.record_dispatch(receipt)
     }
 }
 
@@ -2995,6 +3122,804 @@ pub fn require_dispatch_evidence(
         ExecutionMode::AutoFallback => {
             Err("Vulkan dispatch is not verified; fall back to the CPU reference")
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G02: compute pipeline, descriptor set, command buffer, submit and fence
+// ---------------------------------------------------------------------------
+//
+// The native executor owns the real `VkDevice`. Everything below is the
+// host-checkable *shape* of the calls it must make, in the order it must make
+// them. Nothing here calls Vulkan: the types validate a plan and a recorded
+// command sequence, and the receipt only reaches `DispatchVerified` once the
+// native side reports that each object was created and each step returned
+// `VK_SUCCESS`.
+
+/// Descriptor binding indices declared by both fused-pixel shader variants.
+pub const VULKAN_BINDING_UNIFORMS: u32 = 0;
+pub const VULKAN_BINDING_LUT_BLOB: u32 = 1;
+pub const VULKAN_BINDING_SRC: u32 = 2;
+pub const VULKAN_BINDING_DST: u32 = 3;
+pub const VULKAN_BINDING_LUT3D_F16: u32 = 4;
+
+/// Descriptor set both sources declare (`set = 0`).
+pub const VULKAN_DESCRIPTOR_SET_INDEX: u32 = 0;
+
+/// `constant_id` of the reported subgroup width in the Adreno source.
+pub const VULKAN_SPEC_CONST_SUBGROUP_SIZE: u32 = 0;
+
+/// Largest push-constant block the Vulkan core guarantees (`maxPushConstantsSize`
+/// is at least this).
+pub const VULKAN_MAX_PUSH_CONSTANT_BYTES: u32 = 128;
+
+/// `VkDescriptorType::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`.
+pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
+
+/// Kernel entry point both sources export.
+pub const VULKAN_FUSION_ENTRY_POINT: &str = "main";
+
+/// Descriptor roles in the fused-pixel shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VulkanDescriptorClass {
+    /// `readonly buffer` in the shader.
+    StorageBufferReadOnly,
+    /// `writeonly buffer` in the shader.
+    StorageBufferWriteOnly,
+}
+
+impl VulkanDescriptorClass {
+    /// `VkDescriptorType` value for this binding.
+    pub const fn vk_descriptor_type(self) -> u32 {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StorageBufferReadOnly => "storage_buffer_readonly",
+            Self::StorageBufferWriteOnly => "storage_buffer_writeonly",
+        }
+    }
+}
+
+/// One `VkDescriptorSetLayoutBinding` the pipeline layout declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanDescriptorBinding {
+    pub binding: u32,
+    pub class: VulkanDescriptorClass,
+    /// Smallest `VkBuffer` size this binding may point at.
+    pub min_bytes: u64,
+}
+
+/// What the host must create before `vkCmdDispatch` is legal.
+///
+/// Derived from the *selected shader program* and the *reported device
+/// features*, so a pipeline can never be built for a source the device cannot
+/// run. `bindings` order matches the binding indices, and binding 4 exists only
+/// for the `AURORA_PF_FP16` variant, exactly like the source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VulkanPipelinePlan {
+    pub variant: AndroidShaderVariant,
+    pub entry_point: &'static str,
+    /// `layout(local_size_x = ...)`; must equal the compiled module's value.
+    pub local_size_x: u32,
+    pub set_index: u32,
+    pub bindings: Vec<VulkanDescriptorBinding>,
+    /// Bytes of `vkCmdPushConstants`. Zero: every parameter travels in binding 0.
+    pub push_constant_bytes: u32,
+    /// `(constant_id, value)` pairs for `VkSpecializationInfo`.
+    pub specialization: Vec<(u32, u32)>,
+    pub uses_fp16_lut_tables: bool,
+}
+
+impl VulkanPipelinePlan {
+    /// Build the plan for one selected program.
+    ///
+    /// Refuses a plan the device cannot legally run: a local size above the
+    /// reported workgroup limit, an Adreno 64-wide pipeline on a device that
+    /// does not report a 64-wide subgroup, an FP16 LUT table without FP16
+    /// storage, or an empty dispatch extent.
+    pub fn for_program(
+        program: &AndroidShaderProgram,
+        features: &VulkanDeviceFeatures,
+        extent_pixels: u64,
+    ) -> Result<Self, &'static str> {
+        if program.local_size_x == 0 {
+            return Err("Vulkan shader local_size_x is zero");
+        }
+        if features.max_workgroup_invocations == 0 {
+            return Err("vulkan workgroup limit was not reported");
+        }
+        if program.local_size_x > features.max_workgroup_invocations {
+            return Err("Vulkan shader local_size_x exceeds the reported workgroup limit");
+        }
+        if extent_pixels == 0 {
+            return Err("Vulkan dispatch extent is empty");
+        }
+        let pixel_bytes = extent_pixels.saturating_mul(4);
+        let mut bindings = Vec::with_capacity(5);
+        bindings.push(VulkanDescriptorBinding {
+            binding: VULKAN_BINDING_UNIFORMS,
+            class: VulkanDescriptorClass::StorageBufferReadOnly,
+            min_bytes: PIXEL_FUSION_UNIFORMS_BYTES as u64,
+        });
+        bindings.push(VulkanDescriptorBinding {
+            binding: VULKAN_BINDING_LUT_BLOB,
+            class: VulkanDescriptorClass::StorageBufferReadOnly,
+            // One 32-bit word keeps the binding legal for a LUT-less chain.
+            min_bytes: 4,
+        });
+        bindings.push(VulkanDescriptorBinding {
+            binding: VULKAN_BINDING_SRC,
+            class: VulkanDescriptorClass::StorageBufferReadOnly,
+            min_bytes: pixel_bytes,
+        });
+        bindings.push(VulkanDescriptorBinding {
+            binding: VULKAN_BINDING_DST,
+            class: VulkanDescriptorClass::StorageBufferWriteOnly,
+            min_bytes: pixel_bytes,
+        });
+
+        let mut specialization: Vec<(u32, u32)> = Vec::new();
+        if program.variant == AndroidShaderVariant::AdrenoSubgroup64 {
+            // The Adreno module is only legal on a real 64-wide subgroup, and
+            // the specialisation constant must carry the width the device
+            // reports, not a constant the host wishes for.
+            if !features.supports_subgroup || features.subgroup_size != 64 {
+                return Err("Adreno subgroup-64 pipeline needs a reported 64-wide subgroup");
+            }
+            specialization.push((VULKAN_SPEC_CONST_SUBGROUP_SIZE, features.subgroup_size));
+        }
+
+        if program.uses_fp16_lut_tables {
+            if !(features.supports_fp16_storage && features.supports_fp16_arithmetic) {
+                return Err("FP16 LUT tables need reported FP16 storage and arithmetic");
+            }
+            bindings.push(VulkanDescriptorBinding {
+                binding: VULKAN_BINDING_LUT3D_F16,
+                class: VulkanDescriptorClass::StorageBufferReadOnly,
+                // One RGB float16 triple.
+                min_bytes: 6,
+            });
+        }
+
+        Ok(Self {
+            variant: program.variant,
+            entry_point: VULKAN_FUSION_ENTRY_POINT,
+            local_size_x: program.local_size_x,
+            set_index: VULKAN_DESCRIPTOR_SET_INDEX,
+            bindings,
+            push_constant_bytes: 0,
+            specialization,
+            uses_fp16_lut_tables: program.uses_fp16_lut_tables,
+        })
+    }
+
+    pub fn binding(&self, binding: u32) -> Option<&VulkanDescriptorBinding> {
+        self.bindings.iter().find(|entry| entry.binding == binding)
+    }
+
+    /// Every declared binding is unique, uses a storage buffer, and carries a
+    /// legal minimum size.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.entry_point.is_empty() {
+            return Err("Vulkan pipeline has no entry point");
+        }
+        if self.local_size_x == 0 {
+            return Err("Vulkan pipeline local_size_x is zero");
+        }
+        if self.push_constant_bytes > VULKAN_MAX_PUSH_CONSTANT_BYTES
+            || self.push_constant_bytes % 4 != 0
+        {
+            return Err("Vulkan push-constant range is invalid");
+        }
+        let mut seen: Vec<u32> = Vec::with_capacity(self.bindings.len());
+        for binding in &self.bindings {
+            if seen.contains(&binding.binding) {
+                return Err("Vulkan descriptor layout declares a duplicate binding");
+            }
+            if binding.class.vk_descriptor_type() != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER {
+                return Err("Vulkan fused pipeline only declares storage buffers");
+            }
+            if binding.min_bytes == 0 {
+                return Err("Vulkan descriptor binding has an empty minimum size");
+            }
+            seen.push(binding.binding);
+        }
+        for required in [
+            VULKAN_BINDING_UNIFORMS,
+            VULKAN_BINDING_LUT_BLOB,
+            VULKAN_BINDING_SRC,
+            VULKAN_BINDING_DST,
+        ] {
+            if !seen.contains(&required) {
+                return Err("Vulkan descriptor layout is missing a fused-pixel binding");
+            }
+        }
+        let has_f16 = seen.contains(&VULKAN_BINDING_LUT3D_F16);
+        if has_f16 != self.uses_fp16_lut_tables {
+            return Err("Vulkan descriptor layout disagrees with the FP16 LUT variant");
+        }
+        if self.variant == AndroidShaderVariant::AdrenoSubgroup64 && self.specialization.is_empty()
+        {
+            return Err("Adreno subgroup-64 pipeline is missing its specialisation constant");
+        }
+        Ok(())
+    }
+
+    /// Total descriptor bytes a pool of one set must reserve.
+    pub fn descriptor_bytes(&self) -> u64 {
+        self.bindings
+            .iter()
+            .fold(0u64, |total, binding| total.saturating_add(binding.min_bytes))
+    }
+}
+
+/// One recorded `vkCmd*` call, in recording order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VulkanCommand {
+    BindPipeline,
+    BindDescriptorSet { set: u32 },
+    PushConstants { bytes: u32 },
+    Dispatch { groups_x: u32, groups_y: u32, groups_z: u32 },
+}
+
+/// Strict `vkBeginCommandBuffer .. vkEndCommandBuffer` recorder.
+///
+/// The ordering rules are the ones the validation layers enforce: a pipeline is
+/// bound once, its descriptor set only after it, and `vkCmdDispatch` only after
+/// both. Recording never executes anything.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VulkanCommandRecorder {
+    begun: bool,
+    ended: bool,
+    pipeline_bound: bool,
+    descriptor_bound: bool,
+    dispatch_count: u64,
+    commands: Vec<VulkanCommand>,
+}
+
+impl VulkanCommandRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin(&mut self) -> Result<(), &'static str> {
+        if self.begun && !self.ended {
+            return Err("Vulkan command buffer is already recording");
+        }
+        self.begun = true;
+        self.ended = false;
+        self.pipeline_bound = false;
+        self.descriptor_bound = false;
+        self.dispatch_count = 0;
+        self.commands.clear();
+        Ok(())
+    }
+
+    pub fn bind_pipeline(&mut self) -> Result<(), &'static str> {
+        if !self.begun || self.ended {
+            return Err("Vulkan command buffer is not recording");
+        }
+        if self.pipeline_bound {
+            return Err("Vulkan compute pipeline is already bound");
+        }
+        self.pipeline_bound = true;
+        self.commands.push(VulkanCommand::BindPipeline);
+        Ok(())
+    }
+
+    pub fn bind_descriptor_set(&mut self, set: u32) -> Result<(), &'static str> {
+        if !self.begun || self.ended {
+            return Err("Vulkan command buffer is not recording");
+        }
+        if !self.pipeline_bound {
+            return Err("Vulkan pipeline must be bound before its descriptor set");
+        }
+        if self.descriptor_bound {
+            return Err("Vulkan descriptor set is already bound");
+        }
+        self.descriptor_bound = true;
+        self.commands.push(VulkanCommand::BindDescriptorSet { set });
+        Ok(())
+    }
+
+    pub fn push_constants(&mut self, bytes: u32) -> Result<(), &'static str> {
+        if !self.begun || self.ended {
+            return Err("Vulkan command buffer is not recording");
+        }
+        if !self.pipeline_bound {
+            return Err("Vulkan pipeline must be bound before push constants");
+        }
+        if bytes == 0 || bytes % 4 != 0 || bytes > VULKAN_MAX_PUSH_CONSTANT_BYTES {
+            return Err("Vulkan push-constant range is invalid");
+        }
+        self.commands.push(VulkanCommand::PushConstants { bytes });
+        Ok(())
+    }
+
+    pub fn dispatch(&mut self, geometry: &VulkanLaunchGeometry) -> Result<(), &'static str> {
+        if !self.begun || self.ended {
+            return Err("Vulkan command buffer is not recording");
+        }
+        if !self.pipeline_bound {
+            return Err("Vulkan pipeline must be bound before vkCmdDispatch");
+        }
+        if !self.descriptor_bound {
+            return Err("Vulkan descriptor set must be bound before vkCmdDispatch");
+        }
+        if geometry.groups_x == 0 || geometry.groups_y == 0 || geometry.groups_z == 0 {
+            return Err("Vulkan dispatch grid is empty");
+        }
+        self.dispatch_count = self.dispatch_count.saturating_add(1);
+        self.commands.push(VulkanCommand::Dispatch {
+            groups_x: geometry.groups_x,
+            groups_y: geometry.groups_y,
+            groups_z: geometry.groups_z,
+        });
+        Ok(())
+    }
+
+    pub fn end(&mut self) -> Result<(), &'static str> {
+        if !self.begun || self.ended {
+            return Err("Vulkan command buffer is not recording");
+        }
+        if self.dispatch_count == 0 {
+            return Err("Vulkan command buffer recorded no dispatch");
+        }
+        self.ended = true;
+        Ok(())
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.begun && !self.ended
+    }
+
+    /// `true` only after a successful `end()`.
+    pub fn is_recorded(&self) -> bool {
+        self.begun && self.ended
+    }
+
+    pub fn dispatch_count(&self) -> u64 {
+        self.dispatch_count
+    }
+
+    pub fn commands(&self) -> &[VulkanCommand] {
+        &self.commands
+    }
+}
+
+/// Result of `vkWaitForFences(VK_TRUE, timeout)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VulkanFenceWait {
+    Signaled,
+    TimedOut,
+    DeviceLost,
+}
+
+/// `vkQueueSubmit` + `vkWaitForFences` bookkeeping.
+///
+/// A fence only counts once the platform reports it signaled; a timeout or a
+/// device-loss result is an error, never a silent success.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VulkanFenceCycle {
+    submitted: u64,
+    submit_failures: u64,
+    waits: u64,
+    timeouts: u64,
+    signals: u64,
+}
+
+impl VulkanFenceCycle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `vkQueueSubmit` returned `VK_SUCCESS`.
+    pub fn on_submit(&mut self, vk_success: bool) -> Result<(), &'static str> {
+        if !vk_success {
+            self.submit_failures = self.submit_failures.saturating_add(1);
+            return Err("vkQueueSubmit returned a failure");
+        }
+        self.submitted = self.submitted.saturating_add(1);
+        Ok(())
+    }
+
+    /// `vkWaitForFences` result.
+    pub fn on_wait(&mut self, wait: VulkanFenceWait) -> Result<(), &'static str> {
+        self.waits = self.waits.saturating_add(1);
+        match wait {
+            VulkanFenceWait::Signaled => {
+                self.signals = self.signals.saturating_add(1);
+                Ok(())
+            }
+            VulkanFenceWait::TimedOut => {
+                self.timeouts = self.timeouts.saturating_add(1);
+                Err("vkWaitForFences timed out")
+            }
+            VulkanFenceWait::DeviceLost => Err("vkWaitForFences reported device loss"),
+        }
+    }
+
+    pub fn submitted(&self) -> u64 {
+        self.submitted
+    }
+
+    pub fn submit_failures(&self) -> u64 {
+        self.submit_failures
+    }
+
+    pub fn waits(&self) -> u64 {
+        self.waits
+    }
+
+    pub fn timeouts(&self) -> u64 {
+        self.timeouts
+    }
+
+    pub fn signals(&self) -> u64 {
+        self.signals
+    }
+
+    /// Every submit was observed signaling exactly once and nothing timed out.
+    pub fn is_balanced(&self) -> bool {
+        self.submitted > 0 && self.submitted == self.signals && self.timeouts == 0
+    }
+}
+
+/// Pipeline identity the driver caches on (shader bytes + specialisation +
+/// driver). A cache hit never proves execution; it only avoids a recompile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VulkanPipelineCacheKey {
+    pub shader_digest: [u8; 32],
+    pub driver_version: u32,
+    pub api_version: u32,
+    pub local_size_x: u32,
+    /// `0` when the program does not read a subgroup width.
+    pub subgroup_size: u32,
+    pub fp16_lut_tables: bool,
+}
+
+impl VulkanPipelineCacheKey {
+    pub fn new(program: &AndroidShaderProgram, features: &VulkanDeviceFeatures) -> Self {
+        let mut buffer = Vec::with_capacity(program.source.len() + 32);
+        buffer.extend_from_slice(b"aurora.vk.pipeline.v1");
+        buffer.push(0);
+        buffer.push(match program.variant {
+            AndroidShaderVariant::AdrenoSubgroup64 => 0,
+            AndroidShaderVariant::Wave32Fp32 => 1,
+        });
+        buffer.push(u8::from(program.uses_fp16_lut_tables));
+        buffer.extend_from_slice(&program.local_size_x.to_le_bytes());
+        buffer.extend_from_slice(program.source.as_bytes());
+        Self {
+            shader_digest: crate::model_sha256::sha256(&buffer),
+            driver_version: features.driver_version,
+            api_version: features.api_version,
+            local_size_x: program.local_size_x,
+            subgroup_size: if features.supports_subgroup {
+                features.subgroup_size
+            } else {
+                0
+            },
+            fp16_lut_tables: program.uses_fp16_lut_tables,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-architecture legality of the dispatch parameters
+// ---------------------------------------------------------------------------
+
+/// Conservative per-family dispatch facts.
+///
+/// `FUSION_WORKGROUPS` is the set a candidate may carry; the reported device
+/// limits are still checked separately and always win. The profile never
+/// *enables* a candidate: [`validate_vulkan_candidate`] only refuses ones the
+/// family/wavefront combination cannot run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanArchitectureProfile {
+    pub architecture: AndroidGpuArchitecture,
+    /// Subgroup/wavefront width the family reports in practice.
+    pub wave_width: u32,
+    /// Family cap on `workgroup_x`. A candidate wider than this is not built
+    /// even if the API limit allows it, because the family's occupancy drops
+    /// and the shader's per-invocation cost stops amortising.
+    pub max_workgroup_ceiling: u32,
+    /// Whether the family ships FP16 storage on its high-end parts. A hint for
+    /// telemetry only: dispatch always uses the reported feature bits.
+    pub fp16_by_default: bool,
+    /// `tile_rows` must be a multiple of this.
+    pub tile_rows_quantum: u32,
+    /// Whether a 64-wide subgroup pipeline may exist at all.
+    pub supports_wave64: bool,
+}
+
+pub fn vulkan_architecture_profile(
+    architecture: AndroidGpuArchitecture,
+) -> VulkanArchitectureProfile {
+    match architecture {
+        AndroidGpuArchitecture::Adreno => VulkanArchitectureProfile {
+            architecture,
+            wave_width: 64,
+            max_workgroup_ceiling: 1024,
+            fp16_by_default: true,
+            tile_rows_quantum: 4,
+            supports_wave64: true,
+        },
+        AndroidGpuArchitecture::Mali => VulkanArchitectureProfile {
+            architecture,
+            wave_width: 32,
+            max_workgroup_ceiling: 256,
+            fp16_by_default: false,
+            tile_rows_quantum: 4,
+            supports_wave64: false,
+        },
+        AndroidGpuArchitecture::Immortalis => VulkanArchitectureProfile {
+            architecture,
+            wave_width: 32,
+            max_workgroup_ceiling: 256,
+            fp16_by_default: true,
+            tile_rows_quantum: 4,
+            supports_wave64: false,
+        },
+        AndroidGpuArchitecture::Xclipse => VulkanArchitectureProfile {
+            architecture,
+            wave_width: 64,
+            max_workgroup_ceiling: 1024,
+            fp16_by_default: true,
+            tile_rows_quantum: 4,
+            supports_wave64: true,
+        },
+        AndroidGpuArchitecture::Generic => VulkanArchitectureProfile {
+            architecture,
+            wave_width: 32,
+            max_workgroup_ceiling: 256,
+            fp16_by_default: false,
+            tile_rows_quantum: 4,
+            supports_wave64: false,
+        },
+    }
+}
+
+/// Subgroup width the device reports, or the family hint when it reports none.
+pub fn reported_wave_width(features: &VulkanDeviceFeatures) -> u32 {
+    if features.supports_subgroup && features.subgroup_size > 0 {
+        features.subgroup_size
+    } else {
+        features.architecture.preferred_subgroup_hint()
+    }
+}
+
+/// Refuse a candidate the reported device cannot legally dispatch.
+///
+/// This is the gate the native executor must call before it creates a pipeline
+/// or records a command buffer. It is stricter than
+/// [`select_vulkan_candidate`]: it also checks that the width is a declared
+/// fusion width, a multiple of the reported wavefront, and inside the family
+/// ceiling, and that the tile respects the family quantum and the reported
+/// shared-memory size.
+pub fn validate_vulkan_candidate(
+    candidate: &VulkanCandidate,
+    features: &VulkanDeviceFeatures,
+) -> Result<(), &'static str> {
+    if candidate.spec.backend != Backend::Vulkan {
+        return Err("candidate is not a Vulkan candidate");
+    }
+    if !features.driver_ready {
+        return Err("vulkan driver not ready");
+    }
+    if features.max_workgroup_invocations == 0 {
+        return Err("vulkan workgroup limit was not reported");
+    }
+    let profile = vulkan_architecture_profile(features.architecture);
+    if !FUSION_WORKGROUPS.contains(&candidate.workgroup_x) {
+        return Err("workgroup_x is not a declared fusion width");
+    }
+    if candidate.workgroup_x > features.max_workgroup_invocations {
+        return Err("workgroup_x exceeds the reported workgroup limit");
+    }
+    if candidate.workgroup_x > profile.max_workgroup_ceiling {
+        return Err("workgroup_x exceeds the architecture ceiling");
+    }
+    let wave = reported_wave_width(features);
+    if wave == 0 || candidate.workgroup_x % wave != 0 {
+        return Err("workgroup_x is not a multiple of the reported wavefront");
+    }
+    if candidate.tile_rows < 4 || candidate.tile_rows > 64 {
+        return Err("tile_rows is outside the declared range");
+    }
+    let quantum = profile.tile_rows_quantum.max(1);
+    if candidate.tile_rows % quantum != 0 {
+        return Err("tile_rows is not a multiple of the architecture quantum");
+    }
+    let shared_needed = u64::from(candidate.tile_rows) * 64 * 8;
+    if shared_needed > u64::from(features.max_shared_mem_bytes) {
+        return Err("tile_rows exceeds the reported shared memory");
+    }
+    if candidate.precision == Precision::Fp16
+        && !(features.supports_fp16_storage && features.supports_fp16_arithmetic)
+    {
+        return Err("FP16 candidate without reported FP16 storage and arithmetic");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Receipt the native Vulkan executor fills in
+// ---------------------------------------------------------------------------
+//
+// Layout shared with `native/android/aurora_jni.cpp`
+// (`nativeVulkanSelfTest`). The array is `i64` because that is what a JNI
+// `jlongArray` carries; the Rust side parses it back into the typed receipt.
+
+/// Wire ABI of [`VULKAN_NATIVE_RECEIPT_SLOTS`].
+pub const VULKAN_NATIVE_RECEIPT_ABI: i64 = 1;
+/// Slots in the native Vulkan receipt array.
+pub const VULKAN_NATIVE_RECEIPT_SLOTS: usize = 14;
+
+/// Receipt slot indices.
+pub const VULKAN_SLOT_ABI: usize = 0;
+pub const VULKAN_SLOT_STATUS: usize = 1;
+pub const VULKAN_SLOT_STAGE: usize = 2;
+pub const VULKAN_SLOT_VK_RESULT: usize = 3;
+pub const VULKAN_SLOT_ARCHITECTURE: usize = 4;
+pub const VULKAN_SLOT_SUBGROUP_SIZE: usize = 5;
+pub const VULKAN_SLOT_MAX_WORKGROUP: usize = 6;
+pub const VULKAN_SLOT_MAX_SHARED_MEM: usize = 7;
+pub const VULKAN_SLOT_DISPATCH_COUNT: usize = 8;
+pub const VULKAN_SLOT_SUBMIT_OK: usize = 9;
+pub const VULKAN_SLOT_FENCE_SIGNALED: usize = 10;
+pub const VULKAN_SLOT_HW_ACQUIRES: usize = 11;
+pub const VULKAN_SLOT_HW_RELEASES: usize = 12;
+pub const VULKAN_SLOT_FLAGS: usize = 13;
+
+/// Flag bits in [`VULKAN_SLOT_FLAGS`].
+pub const VULKAN_FLAG_SHADER_MODULE: i64 = 1 << 0;
+pub const VULKAN_FLAG_PIPELINE_LAYOUT: i64 = 1 << 1;
+pub const VULKAN_FLAG_PIPELINE: i64 = 1 << 2;
+pub const VULKAN_FLAG_DESCRIPTOR_POOL: i64 = 1 << 3;
+pub const VULKAN_FLAG_DESCRIPTOR_SET: i64 = 1 << 4;
+pub const VULKAN_FLAG_COMMAND_RECORDED: i64 = 1 << 5;
+pub const VULKAN_FLAG_SUBMITTED: i64 = 1 << 6;
+pub const VULKAN_FLAG_FENCE_WAITED: i64 = 1 << 7;
+pub const VULKAN_FLAG_READBACK: i64 = 1 << 8;
+
+/// Architecture codes in [`VULKAN_SLOT_ARCHITECTURE`].
+pub const VULKAN_ARCH_ADRENO: i64 = 0;
+pub const VULKAN_ARCH_MALI: i64 = 1;
+pub const VULKAN_ARCH_IMMORTALIS: i64 = 2;
+pub const VULKAN_ARCH_XCLIPSE: i64 = 3;
+pub const VULKAN_ARCH_GENERIC: i64 = 4;
+
+/// `true` when `slots` can be parsed as the current native Vulkan ABI.
+pub fn vulkan_receipt_abi_supported(slots: &[i64]) -> bool {
+    slots.len() >= VULKAN_NATIVE_RECEIPT_SLOTS
+        && slots[VULKAN_SLOT_ABI] == VULKAN_NATIVE_RECEIPT_ABI
+}
+
+/// Parsed native Vulkan receipt. Parsing proves only that the executor wrote
+/// the fields; [`VulkanNativeDispatchReport::to_receipt`] still verifies the
+/// flag set and the counters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VulkanNativeDispatchReport {
+    pub status: i64,
+    pub stage: i64,
+    pub vk_result: i64,
+    pub architecture_code: i64,
+    pub subgroup_size: u32,
+    pub max_workgroup_invocations: u32,
+    pub max_shared_mem_bytes: u32,
+    pub dispatch_count: u64,
+    pub queue_submit_ok: u64,
+    pub fence_signaled: u64,
+    pub hw_buffer_acquires: u64,
+    pub hw_buffer_releases: u64,
+    pub flags: i64,
+}
+
+fn non_negative(value: i64) -> u64 {
+    if value > 0 {
+        value as u64
+    } else {
+        0
+    }
+}
+
+impl VulkanNativeDispatchReport {
+    pub fn from_slots(slots: &[i64]) -> Result<Self, &'static str> {
+        if slots.len() < VULKAN_NATIVE_RECEIPT_SLOTS {
+            return Err("Vulkan native receipt is shorter than the ABI");
+        }
+        if slots[VULKAN_SLOT_ABI] != VULKAN_NATIVE_RECEIPT_ABI {
+            return Err("Vulkan native receipt ABI version is unsupported");
+        }
+        Ok(Self {
+            status: slots[VULKAN_SLOT_STATUS],
+            stage: slots[VULKAN_SLOT_STAGE],
+            vk_result: slots[VULKAN_SLOT_VK_RESULT],
+            architecture_code: slots[VULKAN_SLOT_ARCHITECTURE],
+            subgroup_size: non_negative(slots[VULKAN_SLOT_SUBGROUP_SIZE]) as u32,
+            max_workgroup_invocations: non_negative(slots[VULKAN_SLOT_MAX_WORKGROUP]) as u32,
+            max_shared_mem_bytes: non_negative(slots[VULKAN_SLOT_MAX_SHARED_MEM]) as u32,
+            dispatch_count: non_negative(slots[VULKAN_SLOT_DISPATCH_COUNT]),
+            queue_submit_ok: non_negative(slots[VULKAN_SLOT_SUBMIT_OK]),
+            fence_signaled: non_negative(slots[VULKAN_SLOT_FENCE_SIGNALED]),
+            hw_buffer_acquires: non_negative(slots[VULKAN_SLOT_HW_ACQUIRES]),
+            hw_buffer_releases: non_negative(slots[VULKAN_SLOT_HW_RELEASES]),
+            flags: slots[VULKAN_SLOT_FLAGS],
+        })
+    }
+
+    pub fn has_flag(&self, flag: i64) -> bool {
+        self.flags & flag == flag
+    }
+
+    pub fn architecture(&self) -> Option<AndroidGpuArchitecture> {
+        match self.architecture_code {
+            VULKAN_ARCH_ADRENO => Some(AndroidGpuArchitecture::Adreno),
+            VULKAN_ARCH_MALI => Some(AndroidGpuArchitecture::Mali),
+            VULKAN_ARCH_IMMORTALIS => Some(AndroidGpuArchitecture::Immortalis),
+            VULKAN_ARCH_XCLIPSE => Some(AndroidGpuArchitecture::Xclipse),
+            VULKAN_ARCH_GENERIC => Some(AndroidGpuArchitecture::Generic),
+            _ => None,
+        }
+    }
+
+    /// Convert into the typed receipt. `device_name` comes from
+    /// `nativeVulkanDeviceName`; the array carries no strings.
+    ///
+    /// Refuses a report that did not reach a real dispatch: a non-zero status, a
+    /// non-zero `VkResult`, or any of the pipeline/descriptor/command/submit/
+    /// fence flags missing.
+    pub fn to_receipt(&self, device_name: &str) -> Result<VulkanDispatchReceipt, &'static str> {
+        if self.status != 0 {
+            return Err("Vulkan native executor reported a non-zero status");
+        }
+        if self.vk_result != 0 {
+            return Err("Vulkan native executor reported a failed VkResult");
+        }
+        if device_name.is_empty() {
+            return Err("Vulkan dispatch receipt has no device name");
+        }
+        for (flag, message) in [
+            (VULKAN_FLAG_SHADER_MODULE, "Vulkan shader module was never created"),
+            (
+                VULKAN_FLAG_PIPELINE_LAYOUT,
+                "Vulkan pipeline layout was never created",
+            ),
+            (
+                VULKAN_FLAG_PIPELINE,
+                "Vulkan compute pipeline was never created",
+            ),
+            (
+                VULKAN_FLAG_DESCRIPTOR_SET,
+                "Vulkan descriptor set was never allocated",
+            ),
+            (
+                VULKAN_FLAG_COMMAND_RECORDED,
+                "Vulkan command buffer was never recorded",
+            ),
+        ] {
+            if !self.has_flag(flag) {
+                return Err(message);
+            }
+        }
+        let receipt = VulkanDispatchReceipt {
+            device_name: device_name.to_string(),
+            shader_module_created: self.has_flag(VULKAN_FLAG_SHADER_MODULE),
+            pipeline_created: self.has_flag(VULKAN_FLAG_PIPELINE),
+            dispatch_count: self.dispatch_count,
+            queue_submit_ok: self.queue_submit_ok,
+            fence_signaled: self.fence_signaled,
+            hw_buffer_acquires: self.hw_buffer_acquires,
+            hw_buffer_releases: self.hw_buffer_releases,
+            pipeline_layout_created: self.has_flag(VULKAN_FLAG_PIPELINE_LAYOUT),
+            descriptor_set_created: self.has_flag(VULKAN_FLAG_DESCRIPTOR_SET),
+            command_buffer_recorded: self.has_flag(VULKAN_FLAG_COMMAND_RECORDED),
+        };
+        receipt.verify()?;
+        Ok(receipt)
     }
 }
 
@@ -3497,6 +4422,775 @@ impl QnnExecutePlan {
 
     pub fn total_output_bytes(&self) -> u64 {
         self.outputs.iter().map(QnnTensorSpec::byte_len).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G03: HTP context construction, quantisation, execution and receipts
+// ---------------------------------------------------------------------------
+
+/// How a tensor's integer values map to real numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QnnQuantEncoding {
+    /// One `(scale, offset)` pair for the whole tensor.
+    PerTensor,
+    /// One pair per slice along `axis`.
+    PerChannel { axis: u32 },
+}
+
+impl QnnQuantEncoding {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PerTensor => "per_tensor",
+            Self::PerChannel { .. } => "per_channel",
+        }
+    }
+}
+
+/// One `Qnn_ScaleOffset_t` mapping. Integer tensors must carry one; float
+/// tensors must not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QnnQuantParams {
+    pub encoding: QnnQuantEncoding,
+    /// Real value represented by one integer step. Strictly positive, finite.
+    pub scale: f32,
+    /// Integer value that represents real zero.
+    pub offset: i32,
+    /// Storage width of the quantised element (4, 8 or 16 bits).
+    pub bits: u8,
+}
+
+impl QnnQuantParams {
+    pub fn per_tensor(scale: f32, offset: i32, bits: u8) -> Self {
+        Self {
+            encoding: QnnQuantEncoding::PerTensor,
+            scale,
+            offset,
+            bits,
+        }
+    }
+
+    pub fn per_channel(scale: f32, offset: i32, bits: u8, axis: u32) -> Self {
+        Self {
+            encoding: QnnQuantEncoding::PerChannel { axis },
+            scale,
+            offset,
+            bits,
+        }
+    }
+
+    /// A tensor with a zero/negative/NaN scale, an out-of-range zero point or an
+    /// unsupported width cannot be delegated to HTP: the graph would either be
+    /// re-quantised by the backend or silently produce wrong values.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_for(QnnDataType::Int8)
+    }
+
+    /// Type-aware form used by [`QnnQuantizedTensor::validate`]: an unsigned
+    /// tensor's zero point must lie in the unsigned range.
+    pub fn validate_for(&self, data_type: QnnDataType) -> Result<(), &'static str> {
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            return Err("QNN quantisation scale must be finite and positive");
+        }
+        if !matches!(self.bits, 4 | 8 | 16) {
+            return Err("QNN quantisation bit width is not 4, 8 or 16");
+        }
+        let (low, high) = match data_type {
+            QnnDataType::UInt8 => (0i32, (1i32 << self.bits.min(15)) - 1),
+            _ => {
+                let half = 1i32 << (self.bits - 1);
+                (-half, half - 1)
+            }
+        };
+        if self.offset < low || self.offset > high {
+            return Err("QNN quantisation offset is outside the tensor range");
+        }
+        match self.encoding {
+            QnnQuantEncoding::PerTensor => Ok(()),
+            QnnQuantEncoding::PerChannel { axis } => {
+                if axis >= 8 {
+                    return Err("QNN per-channel axis is out of range");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Integer step value for `real`, clamped into the signed range implied by
+    /// `bits`. Use [`QnnQuantParams::quantize_for`] for an unsigned tensor.
+    pub fn quantize(&self, real: f32) -> i32 {
+        self.quantize_for(real, QnnDataType::Int8)
+    }
+
+    /// Integer step value for `real`, clamped into `data_type`'s range.
+    pub fn quantize_for(&self, real: f32, data_type: QnnDataType) -> i32 {
+        // `validate` restricts `bits` to 4/8/16; clamp anyway so a caller that
+        // skipped validation cannot shift out of range.
+        let bits = self.bits.clamp(1, 16);
+        let (low, high) = match data_type {
+            QnnDataType::UInt8 => (0i64, (1i64 << bits.min(15)) - 1),
+            _ => {
+                let half = 1i64 << (bits - 1);
+                (-half, half - 1)
+            }
+        };
+        let scaled = (real / self.scale).round();
+        if !scaled.is_finite() {
+            return self.offset;
+        }
+        let value = scaled as i64 + i64::from(self.offset);
+        value.clamp(low, high) as i32
+    }
+}
+
+/// A graph tensor plus its quantisation mapping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QnnQuantizedTensor {
+    pub spec: QnnTensorSpec,
+    /// `None` for float tensors.
+    pub quant: Option<QnnQuantParams>,
+}
+
+impl QnnQuantizedTensor {
+    pub fn float(spec: QnnTensorSpec) -> Self {
+        Self { spec, quant: None }
+    }
+
+    pub fn integer(spec: QnnTensorSpec, quant: QnnQuantParams) -> Self {
+        Self {
+            spec,
+            quant: Some(quant),
+        }
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(self.spec.data_type, QnnDataType::Int8 | QnnDataType::UInt8)
+    }
+
+    /// The tensor and its quantisation must agree: an integer tensor without
+    /// parameters and a float tensor carrying them are both refused.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.spec.validate()?;
+        match (self.is_integer(), &self.quant) {
+            (true, None) => Err("QNN integer tensor has no quantisation parameters"),
+            (false, Some(_)) => Err("QNN float tensor carries integer quantisation parameters"),
+            (_, Some(params)) => {
+                params.validate_for(self.spec.data_type)?;
+                let element_bits = u32::from(params.bits);
+                let type_bits = self.spec.data_type.element_bytes() * 8;
+                if self.is_integer() && element_bits != type_bits {
+                    return Err("QNN quantisation width disagrees with the tensor data type");
+                }
+                Ok(())
+            }
+            (_, None) => Ok(()),
+        }
+    }
+}
+
+/// One converted model graph with its quantisation and calibration state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QnnModelGraph {
+    pub name: String,
+    pub inputs: Vec<QnnQuantizedTensor>,
+    pub outputs: Vec<QnnQuantizedTensor>,
+    pub calibration: QnnCalibration,
+}
+
+impl QnnModelGraph {
+    /// Full structural + quantisation check run before a context is created.
+    ///
+    /// An INT8 graph without `Int8Ready` calibration is refused: an
+    /// uncalibrated quantised graph runs with converter-guessed ranges, which is
+    /// not a verified HTP partition. An FP16 graph needs `Fp16Ready` (or an
+    /// `Int8Ready` graph whose ranges were also checked).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.is_empty() {
+            return Err("QNN model graph has no name");
+        }
+        if self.inputs.is_empty() {
+            return Err("QNN model graph has no inputs");
+        }
+        if self.outputs.is_empty() {
+            return Err("QNN model graph has no outputs");
+        }
+        for tensor in &self.inputs {
+            tensor.validate()?;
+            if tensor.spec.is_output {
+                return Err("QNN model graph marks an input tensor as output");
+            }
+        }
+        for tensor in &self.outputs {
+            tensor.validate()?;
+            if !tensor.spec.is_output {
+                return Err("QNN model graph marks an output tensor as input");
+            }
+        }
+        let mut names: Vec<&str> = Vec::with_capacity(self.inputs.len() + self.outputs.len());
+        for tensor in self.inputs.iter().chain(self.outputs.iter()) {
+            if names.contains(&tensor.spec.name.as_str()) {
+                return Err("QNN model graph binds a duplicate tensor name");
+            }
+            names.push(tensor.spec.name.as_str());
+        }
+        let has_integer = self
+            .inputs
+            .iter()
+            .chain(self.outputs.iter())
+            .any(QnnQuantizedTensor::is_integer);
+        let has_fp16 = self
+            .inputs
+            .iter()
+            .chain(self.outputs.iter())
+            .any(|tensor| tensor.spec.data_type == QnnDataType::Fp16);
+        if has_integer {
+            if self.calibration != QnnCalibration::Int8Ready {
+                return Err("QNN int8 graph is not calibrated");
+            }
+        } else if has_fp16
+            && !matches!(
+                self.calibration,
+                QnnCalibration::Fp16Ready | QnnCalibration::Int8Ready
+            )
+        {
+            return Err("QNN fp16 graph is not calibrated");
+        }
+        Ok(())
+    }
+
+    pub fn input_specs(&self) -> Vec<QnnTensorSpec> {
+        self.inputs.iter().map(|tensor| tensor.spec.clone()).collect()
+    }
+
+    pub fn output_specs(&self) -> Vec<QnnTensorSpec> {
+        self.outputs
+            .iter()
+            .map(|tensor| tensor.spec.clone())
+            .collect()
+    }
+
+    /// Build the tensor binding for `QnnGraph_execute` from this graph.
+    pub fn execute_plan(&self, native_context: usize) -> Result<QnnExecutePlan, &'static str> {
+        self.validate()?;
+        let plan = QnnExecutePlan {
+            graph_name: self.name.clone(),
+            native_context,
+            inputs: self.input_specs(),
+            outputs: self.output_specs(),
+        };
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    pub fn total_input_bytes(&self) -> u64 {
+        self.inputs
+            .iter()
+            .map(|tensor| tensor.spec.byte_len())
+            .sum()
+    }
+
+    pub fn total_output_bytes(&self) -> u64 {
+        self.outputs
+            .iter()
+            .map(|tensor| tensor.spec.byte_len())
+            .sum()
+    }
+}
+
+/// `QnnHtpPerfInfrastructure` performance mode the context is compiled for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QnnHtpPerfMode {
+    Burst,
+    SustainedHighPerformance,
+    HighPerformance,
+    Balanced,
+    LowPower,
+    PowerSaver,
+    SystemDefault,
+}
+
+impl QnnHtpPerfMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Burst => "burst",
+            Self::SustainedHighPerformance => "sustained_high_performance",
+            Self::HighPerformance => "high_performance",
+            Self::Balanced => "balanced",
+            Self::LowPower => "low_power",
+            Self::PowerSaver => "power_saver",
+            Self::SystemDefault => "system_default",
+        }
+    }
+
+    /// Whether the mode pins a high clock and therefore needs a thermal check
+    /// before every dispatch.
+    pub const fn is_aggressive(self) -> bool {
+        matches!(
+            self,
+            Self::Burst | Self::SustainedHighPerformance | Self::HighPerformance
+        )
+    }
+}
+
+/// Everything `QnnContext_createFromBinary` / `QnnContext_create` is configured
+/// with on the HTP backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QnnHtpContextPlan {
+    /// Graph configuration the binary was compiled for (cache identity).
+    pub graph: QnnGraphConfig,
+    /// HTP device id from `QnnDevice_getInfrastructure`.
+    pub device_id: u32,
+    pub perf_mode: QnnHtpPerfMode,
+    /// Reuse one weight-sharing context across graphs.
+    pub weight_sharing: bool,
+    /// Allow the HTP backend to relax fp32 to fp16 internally.
+    pub relaxed_precision: bool,
+}
+
+impl QnnHtpContextPlan {
+    /// A context is only built for a fully pinned configuration: an unknown SoC
+    /// or DSP architecture, an unsupported VTCM reservation or HVX thread count
+    /// would produce a binary that cannot be matched to a device again.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.graph.graph_name.is_empty() {
+            return Err("QNN graph name is empty");
+        }
+        if self.graph.dsp_arch == 0 {
+            return Err("QNN HTP DSP architecture version is unknown");
+        }
+        if self.graph.soc_model == 0 {
+            return Err("QNN HTP SoC model is unknown");
+        }
+        if !matches!(self.graph.vtcm_mb, 0 | 4 | 8 | 16) {
+            return Err("QNN VTCM reservation is not a supported size");
+        }
+        if !matches!(self.graph.num_hvx_threads, 0 | 1 | 2 | 4 | 8) {
+            return Err("QNN HVX thread count is not 0, 1, 2, 4 or 8");
+        }
+        Ok(())
+    }
+
+    /// Cache key for a compiled binary produced by this plan.
+    pub fn cache_key(
+        &self,
+        model_sha256: [u8; 32],
+        binary_size: u64,
+        sdk_version: u32,
+    ) -> QnnContextCacheKey {
+        QnnContextCacheKey::with_graph_config(
+            model_sha256,
+            binary_size,
+            sdk_version,
+            &self.graph,
+        )
+    }
+}
+
+/// Ordered HTP context construction. Each variant wraps exactly one QAIRT call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QnnContextStep {
+    /// `QnnBackend_create` (HTP backend).
+    BackendCreated,
+    /// `QnnBackend_initialize` with the backend extension config.
+    BackendInitialized,
+    /// `QnnDevice_create` with the VTCM/HVX/SoC configuration.
+    DeviceCreated,
+    /// `QnnContext_createFromBinary` (or `QnnContext_create`).
+    ContextCreated,
+    /// `QnnSystemContext` graph retrieval for the context.
+    GraphRetrieved,
+    /// `QnnTensor_createContextTensor` for every input and output.
+    TensorsDeclared,
+    /// `QnnGraph_finalize`.
+    GraphFinalized,
+}
+
+impl QnnContextStep {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BackendCreated => "backend_created",
+            Self::BackendInitialized => "backend_initialized",
+            Self::DeviceCreated => "device_created",
+            Self::ContextCreated => "context_created",
+            Self::GraphRetrieved => "graph_retrieved",
+            Self::TensorsDeclared => "tensors_declared",
+            Self::GraphFinalized => "graph_finalized",
+        }
+    }
+
+    const fn next(self) -> Option<Self> {
+        match self {
+            Self::BackendCreated => Some(Self::BackendInitialized),
+            Self::BackendInitialized => Some(Self::DeviceCreated),
+            Self::DeviceCreated => Some(Self::ContextCreated),
+            Self::ContextCreated => Some(Self::GraphRetrieved),
+            Self::GraphRetrieved => Some(Self::TensorsDeclared),
+            Self::TensorsDeclared => Some(Self::GraphFinalized),
+            Self::GraphFinalized => None,
+        }
+    }
+}
+
+/// Strict recorder for the context construction order.
+///
+/// It refuses a skipped, repeated or reordered step, so a context can never be
+/// reported as built from a partial native sequence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QnnContextBuildLog {
+    steps: Vec<QnnContextStep>,
+}
+
+impl QnnContextBuildLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, step: QnnContextStep) -> Result<(), &'static str> {
+        let expected = match self.steps.last() {
+            None => QnnContextStep::BackendCreated,
+            Some(last) => match last.next() {
+                Some(next) => next,
+                None => return Err("QNN context is already finalized"),
+            },
+        };
+        if step != expected {
+            return Err("QNN context step was recorded out of order");
+        }
+        self.steps.push(step);
+        Ok(())
+    }
+
+    pub fn steps(&self) -> &[QnnContextStep] {
+        &self.steps
+    }
+
+    pub fn is_finalized(&self) -> bool {
+        self.steps.last() == Some(&QnnContextStep::GraphFinalized)
+    }
+
+    /// Evidence for a context whose build reached `QnnGraph_finalize`.
+    pub fn finish(
+        &self,
+        mut evidence: QnnPartitionEvidence,
+        calibration: QnnCalibration,
+    ) -> Result<QnnPartitionEvidence, &'static str> {
+        if !self.is_finalized() {
+            return Err("QNN context build did not reach graph finalize");
+        }
+        evidence.calibration = calibration;
+        Ok(evidence)
+    }
+}
+
+/// One `QnnGraph_execute` outcome as the native executor observed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QnnExecuteOutcome {
+    /// Returned `QNN_SUCCESS` and the native output tensor reported the
+    /// planned byte count.
+    Success,
+    /// Returned a non-zero `Qnn_ErrorHandle_t`.
+    Failed,
+    /// Returned success but the native output tensor reported a byte count
+    /// that differed from the plan.
+    ShapeMismatch,
+}
+
+/// The two byte counts one execute produces, kept apart on purpose.
+///
+/// `declared_bytes` is what the caller's execute wrapper claims. `native_bytes`
+/// is read back from the live QNN output tensor (`Qnn_Tensor_t.dataSize`)
+/// after `QnnGraph_execute`. The plan's count is never taken from either: it
+/// comes from the graph on the Rust side. A wrapper that echoes the planned
+/// size into both fields still has to have a native tensor report that size,
+/// and the receipt only counts the native-observed value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QnnExecuteBytes {
+    /// Count the caller's execute wrapper reported.
+    pub declared_bytes: u64,
+    /// Count read back from the native output tensor after the execute.
+    pub native_bytes: u64,
+}
+
+impl QnnExecuteBytes {
+    pub const fn new(declared_bytes: u64, native_bytes: u64) -> Self {
+        Self {
+            declared_bytes,
+            native_bytes,
+        }
+    }
+}
+
+/// Accumulates real execute results. Only [`QnnExecuteOutcome::Success`]
+/// increments the counters, and an output byte mismatch is an error rather than
+/// a silently accepted run. `output_bytes_verified` counts only bytes the
+/// native output tensor reported, never the planned or caller-declared count.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QnnExecutionLog {
+    attempts: u64,
+    successes: u64,
+    shape_verified: u64,
+    parity_verified: u64,
+    output_bytes_verified: u64,
+    fallback_ops: usize,
+}
+
+impl QnnExecutionLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one execute.
+    ///
+    /// `bytes.native_bytes` must be the count read back from the QNN output
+    /// tensor after the call. `bytes.declared_bytes` is what the caller
+    /// claimed; it must agree with the native value, so a wrapper cannot report
+    /// one number and have the native tensor report another. A missing native
+    /// measurement (0) is refused even when the outcome says `Success`: an
+    /// execute nobody measured is not byte-verified.
+    pub fn record(
+        &mut self,
+        outcome: QnnExecuteOutcome,
+        bytes: QnnExecuteBytes,
+        planned_bytes: u64,
+    ) -> Result<(), &'static str> {
+        self.attempts = self.attempts.saturating_add(1);
+        match outcome {
+            QnnExecuteOutcome::Success => {
+                if planned_bytes == 0 {
+                    return Err("QNN graph has no planned output bytes to verify");
+                }
+                if bytes.native_bytes == 0 {
+                    return Err("QNN execute output byte count was not measured on the native tensor");
+                }
+                if bytes.native_bytes != planned_bytes {
+                    return Err("QNN execute output byte count does not match the plan");
+                }
+                if bytes.declared_bytes != bytes.native_bytes {
+                    return Err("QNN execute reported bytes disagree with the native tensor");
+                }
+                self.successes = self.successes.saturating_add(1);
+                self.shape_verified = self.shape_verified.saturating_add(1);
+                self.output_bytes_verified = self
+                    .output_bytes_verified
+                    .saturating_add(bytes.native_bytes);
+                Ok(())
+            }
+            QnnExecuteOutcome::Failed => Err("QnnGraph_execute returned a failure status"),
+            QnnExecuteOutcome::ShapeMismatch => {
+                Err("QnnGraph_execute output shape does not match the graph")
+            }
+        }
+    }
+
+    /// Record a byte-exact comparison against the CPU reference lane. Requires a
+    /// successful execute first; parity is never implied by execution.
+    pub fn record_parity(&mut self) -> Result<(), &'static str> {
+        if self.successes == 0 {
+            return Err("QNN byte parity needs a successful execute first");
+        }
+        self.parity_verified = self.parity_verified.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn note_fallback_ops(&mut self, count: usize) {
+        self.fallback_ops = self.fallback_ops.saturating_add(count);
+    }
+
+    pub fn attempts(&self) -> u64 {
+        self.attempts
+    }
+
+    pub fn successes(&self) -> u64 {
+        self.successes
+    }
+
+    /// Receipt for the cache. `graph_finalized` must come from the build log,
+    /// not from the caller's optimism.
+    pub fn to_receipt(
+        &self,
+        backend_name: &str,
+        is_dsp_device: bool,
+        graph_finalized: bool,
+    ) -> QnnInferenceReceipt {
+        QnnInferenceReceipt {
+            backend_name: backend_name.to_string(),
+            is_dsp_device,
+            successful_executes: self.successes,
+            shape_verified_executes: self.shape_verified,
+            parity_verified_executes: self.parity_verified,
+            ops_on_fallback: self.fallback_ops,
+            graph_finalized,
+            output_bytes_verified: self.output_bytes_verified,
+        }
+    }
+}
+
+/// One HTP execution session: loader + context plan + graph + build/execute
+/// logs.
+///
+/// Constructing it never claims NPU execution. [`QnnHtpSession::npu_ready`] is
+/// the only predicate that does, and it delegates to the cache's strict check.
+#[derive(Debug)]
+pub struct QnnHtpSession {
+    loader: QnnDynamicLoader,
+    plan: QnnHtpContextPlan,
+    key: QnnContextCacheKey,
+    graph: QnnModelGraph,
+    build: QnnContextBuildLog,
+    executes: QnnExecutionLog,
+}
+
+impl QnnHtpSession {
+    /// Open a session on a real device. Fails when the QAIRT HTP backend is
+    /// absent, so a host without the libraries can never own a session.
+    pub fn open(
+        plan: QnnHtpContextPlan,
+        key: QnnContextCacheKey,
+        graph: QnnModelGraph,
+    ) -> Result<Self, &'static str> {
+        let mut loader = QnnDynamicLoader::new();
+        if !loader.load() {
+            return Err("QAIRT HTP backend is not available on this device");
+        }
+        Self::with_loader(loader, plan, key, graph)
+    }
+
+    /// Dependency-injected form used by tests and by a host that already loaded
+    /// the backend.
+    pub fn with_loader(
+        loader: QnnDynamicLoader,
+        plan: QnnHtpContextPlan,
+        key: QnnContextCacheKey,
+        graph: QnnModelGraph,
+    ) -> Result<Self, &'static str> {
+        plan.validate()?;
+        graph.validate()?;
+        if !key.is_npu_key() {
+            return Err("QNN cache key is not an HTP partition");
+        }
+        Ok(Self {
+            loader,
+            plan,
+            key,
+            graph,
+            build: QnnContextBuildLog::new(),
+            executes: QnnExecutionLog::new(),
+        })
+    }
+
+    pub fn plan(&self) -> &QnnHtpContextPlan {
+        &self.plan
+    }
+
+    pub fn key(&self) -> &QnnContextCacheKey {
+        &self.key
+    }
+
+    pub fn graph(&self) -> &QnnModelGraph {
+        &self.graph
+    }
+
+    pub fn loader(&self) -> &QnnDynamicLoader {
+        &self.loader
+    }
+
+    pub fn build_log(&self) -> &QnnContextBuildLog {
+        &self.build
+    }
+
+    pub fn execution_log(&self) -> &QnnExecutionLog {
+        &self.executes
+    }
+
+    /// Record one construction step. Refuses an out-of-order sequence.
+    pub fn record_step(&mut self, step: QnnContextStep) -> Result<(), &'static str> {
+        self.build.record(step)
+    }
+
+    /// Register the compiled binary and the context created from it.
+    ///
+    /// Refused before the build log reaches `GraphFinalized`: a context handle
+    /// without a finalized graph would still fail at the first execute.
+    pub fn create_context_from_binary(
+        &mut self,
+        binary_path: impl Into<PathBuf>,
+        binary_sha256: [u8; 32],
+        binary_bytes: u64,
+        native_context: usize,
+        evidence: QnnPartitionEvidence,
+        mode: ExecutionMode,
+    ) -> Result<(), &'static str> {
+        if !self.build.is_finalized() {
+            return Err("QNN HTP context build is not finalized");
+        }
+        let evidence = self.build.finish(evidence, self.graph.calibration)?;
+        self.loader.insert_prepared(
+            self.key.clone(),
+            binary_path,
+            binary_sha256,
+            binary_bytes,
+        )?;
+        self.loader
+            .mark_context_created(&self.key, native_context, evidence, mode)
+    }
+
+    /// Bind this graph's tensors to the cached context for an execute.
+    pub fn execute_plan(&self) -> Result<QnnExecutePlan, &'static str> {
+        if !self.build.is_finalized() {
+            return Err("QNN HTP context build is not finalized");
+        }
+        let native_context = self
+            .loader
+            .cached_context(&self.key)
+            .ok_or("no verified HTP context for this cache key")?;
+        let plan = self.graph.execute_plan(native_context)?;
+        self.loader.prepare_execute(
+            &self.key,
+            &plan.graph_name,
+            &plan.inputs,
+            &plan.outputs,
+        )
+    }
+
+    /// Record one real execute result.
+    ///
+    /// The planned output size comes from the graph, never from the caller.
+    /// `bytes.native_bytes` must be read back from the live QNN output tensor
+    /// (`Qnn_Tensor_t.dataSize`) after `QnnGraph_execute`; an execute without
+    /// that native measurement is refused, so `output_bytes_verified` can only
+    /// grow when the device actually reported the planned byte count.
+    pub fn record_execute(
+        &mut self,
+        outcome: QnnExecuteOutcome,
+        bytes: QnnExecuteBytes,
+    ) -> Result<(), &'static str> {
+        let planned = self.graph.total_output_bytes();
+        self.executes.record(outcome, bytes, planned)
+    }
+
+    /// Record a byte-exact comparison with the CPU reference.
+    pub fn record_parity(&mut self) -> Result<(), &'static str> {
+        self.executes.record_parity()
+    }
+
+    /// Publish the accumulated executions into the context cache.
+    pub fn record_inference(&mut self, mode: ExecutionMode) -> Result<(), &'static str> {
+        if !self.build.is_finalized() {
+            return Err("QNN HTP context build is not finalized");
+        }
+        let receipt = self
+            .executes
+            .to_receipt("HTP", true, self.build.is_finalized());
+        self.loader.record_inference(&self.key, receipt, mode)
+    }
+
+    /// The only predicate that may be reported as "NPU inference works".
+    pub fn npu_ready(&self) -> bool {
+        self.loader.npu_ready(&self.key)
+    }
+
+    pub fn state(&self) -> QnnLoadState {
+        self.loader.state()
     }
 }
 
@@ -4314,6 +6008,8 @@ mod tests {
             shape_verified_executes: 3,
             parity_verified_executes: 0,
             ops_on_fallback: 0,
+            graph_finalized: true,
+            output_bytes_verified: 3 * 1024,
         }
     }
 
@@ -4408,6 +6104,20 @@ mod tests {
             cache.record_inference(&key, unchecked, ExecutionMode::Strict),
             Err("QNN graph output shape was never verified")
         );
+        // An execute on a graph that was never finalized is not a run either.
+        let mut unfinalised = inference_receipt();
+        unfinalised.graph_finalized = false;
+        assert_eq!(
+            cache.record_inference(&key, unfinalised, ExecutionMode::Strict),
+            Err("QNN graph was never finalized")
+        );
+        // Nor is one whose output bytes were never counted.
+        let mut uncounted = inference_receipt();
+        uncounted.output_bytes_verified = 0;
+        assert_eq!(
+            cache.record_inference(&key, uncounted, ExecutionMode::Strict),
+            Err("QNN execute output was never byte-verified")
+        );
 
         cache
             .record_inference(&key, inference_receipt(), ExecutionMode::Strict)
@@ -4494,6 +6204,18 @@ mod tests {
         loader.state.system_loaded = true;
         assert_eq!(loader.state(), QnnLoadState::Loaded);
 
+        // A prepared binary is only accepted once the HTP backend is loaded.
+        let mut unloaded = QnnDynamicLoader::new();
+        assert_eq!(
+            unloaded.insert_prepared(
+                QnnContextCacheKey::with_graph_config([9u8; 32], 4096, 2, &graph_config(Precision::Fp16)),
+                "x.bin",
+                [9u8; 32],
+                4096,
+            ),
+            Err("QAIRT HTP backend is not loaded")
+        );
+
         let key = QnnContextCacheKey::with_graph_config(
             [5u8; 32],
             4096,
@@ -4506,6 +6228,24 @@ mod tests {
         assert_eq!(loader.state(), QnnLoadState::ContextCached);
         assert!(!loader.npu_ready(&key));
         assert_eq!(loader.cached_context(&key), Some(9));
+
+        // The binary path through the cache: prepared binary -> created context
+        // -> verified inference, each step gated on the previous one.
+        let prepared = QnnContextCacheKey::with_graph_config(
+            [7u8; 32],
+            2048,
+            2,
+            &graph_config(Precision::Fp16),
+        );
+        loader
+            .insert_prepared(prepared.clone(), "ctx.bin", [8u8; 32], 2048)
+            .unwrap();
+        assert!(loader.cached_context(&prepared).is_none());
+        loader
+            .mark_context_created(&prepared, 21, strict_evidence(), ExecutionMode::Strict)
+            .unwrap();
+        assert_eq!(loader.cached_context(&prepared), Some(21));
+        assert!(!loader.npu_ready(&prepared));
 
         loader
             .record_inference(&key, inference_receipt(), ExecutionMode::Strict)
@@ -4530,7 +6270,7 @@ mod tests {
             loader.insert_context(other, 10, cpu_only, ExecutionMode::Strict),
             Err("QNN backend is not a DSP/NPU device")
         );
-        assert_eq!(loader.context_cache().len(), 1);
+        assert_eq!(loader.context_cache().len(), 2);
     }
 
     // -----------------------------------------------------------------------
@@ -4795,6 +6535,9 @@ mod platform_contract_tests {
             fence_signaled: 1,
             hw_buffer_acquires: 1,
             hw_buffer_releases: 1,
+            pipeline_layout_created: true,
+            descriptor_set_created: true,
+            command_buffer_recorded: true,
         }
     }
 
@@ -4829,6 +6572,8 @@ mod platform_contract_tests {
             shape_verified_executes: 2,
             parity_verified_executes: 0,
             ops_on_fallback: 0,
+            graph_finalized: true,
+            output_bytes_verified: 2 * 1024,
         }
     }
 
@@ -4911,7 +6656,7 @@ mod platform_contract_tests {
     fn dispatch_receipt_requires_a_complete_cycle() {
         assert_eq!(verified_receipt().verify(), Ok(()));
 
-        let cases: [(fn(&mut VulkanDispatchReceipt), &'static str); 6] = [
+        let cases: [(fn(&mut VulkanDispatchReceipt), &'static str); 9] = [
             (
                 |receipt: &mut VulkanDispatchReceipt| receipt.shader_module_created = false,
                 "Vulkan shader module was never created",
@@ -4935,6 +6680,18 @@ mod platform_contract_tests {
             (
                 |receipt: &mut VulkanDispatchReceipt| receipt.hw_buffer_releases = 0,
                 "AHardwareBuffer acquire/release counts differ",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.pipeline_layout_created = false,
+                "Vulkan pipeline layout was never created",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.descriptor_set_created = false,
+                "Vulkan descriptor set was never allocated",
+            ),
+            (
+                |receipt: &mut VulkanDispatchReceipt| receipt.command_buffer_recorded = false,
+                "Vulkan command buffer was never recorded",
             ),
         ];
         for (mutate, expected) in cases {
@@ -5378,5 +7135,861 @@ mod platform_contract_tests {
             .params
             .iter()
             .any(|bound| bound.name() == "num_hvx_threads"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5-6 G02/G03 tests: Vulkan object flow and QNN HTP execution evidence
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod phase56_tests {
+    use super::*;
+
+    // -- Vulkan ------------------------------------------------------------
+
+    fn adreno64() -> VulkanDeviceFeatures {
+        let mut features = VulkanDeviceFeatures::synthetic(AndroidGpuArchitecture::Adreno);
+        features.supports_subgroup = true;
+        features.subgroup_size = 64;
+        features.max_workgroup_invocations = 64;
+        features
+    }
+
+    fn arch_features(arch: AndroidGpuArchitecture) -> VulkanDeviceFeatures {
+        let mut features = VulkanDeviceFeatures::synthetic(arch);
+        features.supports_subgroup = true;
+        features.subgroup_size = arch.preferred_subgroup_hint();
+        features.max_workgroup_invocations = 256;
+        features
+    }
+
+    #[test]
+    fn pipeline_plan_declares_exactly_the_shader_bindings() {
+        let features = adreno64();
+        let fp16 = select_vulkan_shader(&features, true).unwrap();
+        let plan = VulkanPipelinePlan::for_program(&fp16, &features, 1920 * 1080).unwrap();
+        assert_eq!(plan.variant, AndroidShaderVariant::AdrenoSubgroup64);
+        assert_eq!(plan.entry_point, "main");
+        assert_eq!(plan.local_size_x, 64);
+        assert_eq!(plan.set_index, VULKAN_DESCRIPTOR_SET_INDEX);
+        assert_eq!(plan.bindings.len(), 5);
+        assert_eq!(plan.specialization, vec![(VULKAN_SPEC_CONST_SUBGROUP_SIZE, 64)]);
+        assert_eq!(plan.push_constant_bytes, 0);
+        assert!(plan.uses_fp16_lut_tables);
+        assert_eq!(plan.validate(), Ok(()));
+
+        let uniforms = plan.binding(VULKAN_BINDING_UNIFORMS).unwrap();
+        assert_eq!(uniforms.min_bytes, PIXEL_FUSION_UNIFORMS_BYTES as u64);
+        assert_eq!(
+            uniforms.class,
+            VulkanDescriptorClass::StorageBufferReadOnly
+        );
+        let dst = plan.binding(VULKAN_BINDING_DST).unwrap();
+        assert_eq!(dst.class, VulkanDescriptorClass::StorageBufferWriteOnly);
+        assert_eq!(dst.min_bytes, 1920 * 1080 * 4);
+        assert_eq!(
+            plan.binding(VULKAN_BINDING_LUT3D_F16).unwrap().class,
+            VulkanDescriptorClass::StorageBufferReadOnly
+        );
+
+        // The wave32 source has no binding 4 and no specialisation constant.
+        let mali = arch_features(AndroidGpuArchitecture::Mali);
+        let wave32 = select_vulkan_shader(&mali, false).unwrap();
+        let plan = VulkanPipelinePlan::for_program(&wave32, &mali, 64).unwrap();
+        assert_eq!(plan.bindings.len(), 4);
+        assert!(plan.specialization.is_empty());
+        assert!(plan.binding(VULKAN_BINDING_LUT3D_F16).is_none());
+        assert_eq!(plan.validate(), Ok(()));
+    }
+
+    #[test]
+    fn pipeline_plan_refuses_what_the_device_cannot_run() {
+        let features = adreno64();
+        let program = select_vulkan_shader(&features, false).unwrap();
+        assert_eq!(
+            VulkanPipelinePlan::for_program(&program, &features, 0),
+            Err("Vulkan dispatch extent is empty")
+        );
+
+        let mut tiny = features.clone();
+        tiny.max_workgroup_invocations = 16;
+        assert_eq!(
+            VulkanPipelinePlan::for_program(&program, &tiny, 64),
+            Err("Vulkan shader local_size_x exceeds the reported workgroup limit")
+        );
+
+        // The Adreno module cannot be built without a reported 64-wide
+        // subgroup, even if someone hands the host that program.
+        let mut half_wave = features.clone();
+        half_wave.subgroup_size = 32;
+        assert_eq!(
+            VulkanPipelinePlan::for_program(&program, &half_wave, 64),
+            Err("Adreno subgroup-64 pipeline needs a reported 64-wide subgroup")
+        );
+
+        // A descriptor layout that disagrees with the FP16 variant is refused.
+        let plan = VulkanPipelinePlan::for_program(&program, &features, 64).unwrap();
+        let mut inconsistent = plan.clone();
+        inconsistent.uses_fp16_lut_tables = true;
+        assert_eq!(
+            inconsistent.validate(),
+            Err("Vulkan descriptor layout disagrees with the FP16 LUT variant")
+        );
+        let mut duplicate = plan.clone();
+        duplicate.bindings.push(VulkanDescriptorBinding {
+            binding: VULKAN_BINDING_SRC,
+            class: VulkanDescriptorClass::StorageBufferReadOnly,
+            min_bytes: 4,
+        });
+        assert_eq!(
+            duplicate.validate(),
+            Err("Vulkan descriptor layout declares a duplicate binding")
+        );
+        let mut bad_push = plan.clone();
+        bad_push.push_constant_bytes = 130;
+        assert_eq!(
+            bad_push.validate(),
+            Err("Vulkan push-constant range is invalid")
+        );
+    }
+
+    #[test]
+    fn command_recording_refuses_every_out_of_order_call() {
+        let features = adreno64();
+        let program = select_vulkan_shader(&features, false).unwrap();
+        let candidate = select_vulkan_candidate(&features).unwrap();
+        let geometry = VulkanLaunchGeometry::new(1920, 1080, &candidate, &program, 16, 1).unwrap();
+
+        let mut recorder = VulkanCommandRecorder::new();
+        assert_eq!(
+            recorder.dispatch(&geometry),
+            Err("Vulkan command buffer is not recording")
+        );
+        recorder.begin().unwrap();
+        assert!(recorder.is_recording());
+        assert_eq!(
+            recorder.bind_descriptor_set(0),
+            Err("Vulkan pipeline must be bound before its descriptor set")
+        );
+        assert_eq!(
+            recorder.dispatch(&geometry),
+            Err("Vulkan pipeline must be bound before vkCmdDispatch")
+        );
+        recorder.bind_pipeline().unwrap();
+        assert_eq!(
+            recorder.bind_pipeline(),
+            Err("Vulkan compute pipeline is already bound")
+        );
+        assert_eq!(
+            recorder.dispatch(&geometry),
+            Err("Vulkan descriptor set must be bound before vkCmdDispatch")
+        );
+        recorder.bind_descriptor_set(0).unwrap();
+        recorder.push_constants(4).unwrap();
+        assert_eq!(
+            recorder.push_constants(0),
+            Err("Vulkan push-constant range is invalid")
+        );
+        recorder.dispatch(&geometry).unwrap();
+        assert_eq!(recorder.dispatch_count(), 1);
+        // bind pipeline, bind descriptor set, push constants, dispatch.
+        assert_eq!(recorder.commands().len(), 4);
+        recorder.end().unwrap();
+        assert!(recorder.is_recorded());
+        assert!(!recorder.is_recording());
+        assert_eq!(
+            recorder.end(),
+            Err("Vulkan command buffer is not recording")
+        );
+
+        // A recording without a dispatch cannot be ended.
+        let mut empty = VulkanCommandRecorder::new();
+        empty.begin().unwrap();
+        empty.bind_pipeline().unwrap();
+        empty.bind_descriptor_set(0).unwrap();
+        assert_eq!(
+            empty.end(),
+            Err("Vulkan command buffer recorded no dispatch")
+        );
+
+        // An empty grid never reaches vkCmdDispatch.
+        let mut zero = VulkanCommandRecorder::new();
+        zero.begin().unwrap();
+        zero.bind_pipeline().unwrap();
+        zero.bind_descriptor_set(0).unwrap();
+        let mut degenerate = geometry;
+        degenerate.groups_x = 0;
+        assert_eq!(
+            zero.dispatch(&degenerate),
+            Err("Vulkan dispatch grid is empty")
+        );
+    }
+
+    #[test]
+    fn fence_cycle_counts_only_real_signals() {
+        let mut cycle = VulkanFenceCycle::new();
+        assert!(!cycle.is_balanced());
+        assert_eq!(
+            cycle.on_submit(false),
+            Err("vkQueueSubmit returned a failure")
+        );
+        assert_eq!(cycle.submit_failures(), 1);
+        assert_eq!(cycle.submitted(), 0);
+        cycle.on_submit(true).unwrap();
+        assert_eq!(cycle.submitted(), 1);
+        assert_eq!(
+            cycle.on_wait(VulkanFenceWait::TimedOut),
+            Err("vkWaitForFences timed out")
+        );
+        assert_eq!(cycle.timeouts(), 1);
+        assert!(!cycle.is_balanced());
+        cycle.on_wait(VulkanFenceWait::Signaled).unwrap();
+        assert_eq!(cycle.signals(), 1);
+        // A timeout anywhere keeps the cycle unbalanced.
+        assert!(!cycle.is_balanced());
+
+        let mut clean = VulkanFenceCycle::new();
+        clean.on_submit(true).unwrap();
+        clean.on_wait(VulkanFenceWait::Signaled).unwrap();
+        assert!(clean.is_balanced());
+
+        let mut lost = VulkanFenceCycle::new();
+        lost.on_submit(true).unwrap();
+        assert_eq!(
+            lost.on_wait(VulkanFenceWait::DeviceLost),
+            Err("vkWaitForFences reported device loss")
+        );
+        assert!(!lost.is_balanced());
+    }
+
+    #[test]
+    fn architecture_profile_refuses_illegal_dispatch_shapes() {
+        for arch in [
+            AndroidGpuArchitecture::Adreno,
+            AndroidGpuArchitecture::Mali,
+            AndroidGpuArchitecture::Immortalis,
+        ] {
+            let features = arch_features(arch);
+            let profile = vulkan_architecture_profile(arch);
+            assert_eq!(profile.architecture, arch);
+            assert!(!FUSION_WORKGROUPS.is_empty());
+            assert_eq!(
+                reported_wave_width(&features),
+                arch.preferred_subgroup_hint()
+            );
+
+            // `preferred_subgroup_hint` is the family default, not what the
+            // device reported: without a report the hint is used.
+            let mut no_report = features.clone();
+            no_report.supports_subgroup = false;
+            no_report.subgroup_size = 0;
+            assert_eq!(
+                reported_wave_width(&no_report),
+                arch.preferred_subgroup_hint()
+            );
+
+            let candidate = select_vulkan_candidate(&features).unwrap();
+            assert_eq!(validate_vulkan_candidate(&candidate, &features), Ok(()));
+
+            // A width that is not a declared fusion width is refused before
+            // anything else.
+            let mut undeclared = candidate.clone();
+            undeclared.workgroup_x = 48;
+            assert_eq!(
+                validate_vulkan_candidate(&undeclared, &features),
+                Err("workgroup_x is not a declared fusion width")
+            );
+
+            // Tile rows must respect the family quantum and range.
+            let mut odd_tile = candidate.clone();
+            odd_tile.tile_rows = 6;
+            assert_eq!(
+                validate_vulkan_candidate(&odd_tile, &features),
+                Err("tile_rows is not a multiple of the architecture quantum")
+            );
+
+            // FP16 is a reported-feature claim, not a family default.
+            let mut no_fp16 = features.clone();
+            no_fp16.supports_fp16_storage = false;
+            let fp16_candidate = select_vulkan_candidate(&features).unwrap();
+            assert_eq!(fp16_candidate.precision, Precision::Fp16);
+            assert_eq!(
+                validate_vulkan_candidate(&fp16_candidate, &no_fp16),
+                Err("FP16 candidate without reported FP16 storage and arithmetic")
+            );
+
+            // A width above the reported limit is refused. (The selector may
+            // itself pick 256 on a strong device, so shrink the limit below the
+            // chosen width rather than assuming a fixed value.)
+            let mut small = features.clone();
+            small.max_workgroup_invocations = candidate.workgroup_x / 2;
+            assert_eq!(
+                validate_vulkan_candidate(&candidate, &small),
+                Err("workgroup_x exceeds the reported workgroup limit")
+            );
+        }
+
+        // On a 64-wide Adreno wave, a declared 32-wide workgroup is not
+        // dispatchable: the wavefront check is what catches it.
+        let adreno = arch_features(AndroidGpuArchitecture::Adreno);
+        let mut half = select_vulkan_candidate(&adreno).unwrap();
+        half.workgroup_x = 32;
+        assert_eq!(
+            validate_vulkan_candidate(&half, &adreno),
+            Err("workgroup_x is not a multiple of the reported wavefront")
+        );
+
+        // Mali and Immortalis never advertise a 64-wide subgroup pipeline.
+        assert!(!vulkan_architecture_profile(AndroidGpuArchitecture::Mali).supports_wave64);
+        assert!(
+            !vulkan_architecture_profile(AndroidGpuArchitecture::Immortalis).supports_wave64
+        );
+        assert!(vulkan_architecture_profile(AndroidGpuArchitecture::Adreno).supports_wave64);
+        assert!(vulkan_architecture_profile(AndroidGpuArchitecture::Immortalis).fp16_by_default);
+        assert!(!vulkan_architecture_profile(AndroidGpuArchitecture::Mali).fp16_by_default);
+    }
+
+    #[test]
+    fn pipeline_cache_key_tracks_module_and_specialisation() {
+        let features = adreno64();
+        let plain = select_vulkan_shader(&features, false).unwrap();
+        let fp16 = select_vulkan_shader(&features, true).unwrap();
+        let plain_key = VulkanPipelineCacheKey::new(&plain, &features);
+        let fp16_key = VulkanPipelineCacheKey::new(&fp16, &features);
+        assert_ne!(plain_key.shader_digest, fp16_key.shader_digest);
+        assert_ne!(plain_key, fp16_key);
+        assert_eq!(plain_key.local_size_x, 64);
+        assert_eq!(plain_key.subgroup_size, 64);
+        assert!(!plain_key.fp16_lut_tables);
+        assert!(fp16_key.fp16_lut_tables);
+
+        // Same module on a newer driver is a different pipeline cache entry.
+        let mut newer = features.clone();
+        newer.driver_version = newer.driver_version.wrapping_add(1);
+        assert_ne!(plain_key, VulkanPipelineCacheKey::new(&plain, &newer));
+
+        // The wave32 module has a distinct digest and no subgroup constant.
+        let mali = arch_features(AndroidGpuArchitecture::Mali);
+        let wave32 = select_vulkan_shader(&mali, false).unwrap();
+        let wave32_key = VulkanPipelineCacheKey::new(&wave32, &mali);
+        assert_ne!(wave32_key.shader_digest, plain_key.shader_digest);
+        assert_eq!(wave32_key.local_size_x, 32);
+        assert!(!wave32_key.fp16_lut_tables);
+    }
+
+    fn native_slots() -> [i64; VULKAN_NATIVE_RECEIPT_SLOTS] {
+        let mut slots = [0i64; VULKAN_NATIVE_RECEIPT_SLOTS];
+        slots[VULKAN_SLOT_ABI] = VULKAN_NATIVE_RECEIPT_ABI;
+        slots[VULKAN_SLOT_STATUS] = 0;
+        slots[VULKAN_SLOT_ARCHITECTURE] = VULKAN_ARCH_ADRENO;
+        slots[VULKAN_SLOT_SUBGROUP_SIZE] = 64;
+        slots[VULKAN_SLOT_MAX_WORKGROUP] = 64;
+        slots[VULKAN_SLOT_MAX_SHARED_MEM] = 32 * 1024;
+        slots[VULKAN_SLOT_DISPATCH_COUNT] = 1;
+        slots[VULKAN_SLOT_SUBMIT_OK] = 1;
+        slots[VULKAN_SLOT_FENCE_SIGNALED] = 1;
+        slots[VULKAN_SLOT_HW_ACQUIRES] = 1;
+        slots[VULKAN_SLOT_HW_RELEASES] = 1;
+        slots[VULKAN_SLOT_FLAGS] = VULKAN_FLAG_SHADER_MODULE
+            | VULKAN_FLAG_PIPELINE_LAYOUT
+            | VULKAN_FLAG_PIPELINE
+            | VULKAN_FLAG_DESCRIPTOR_POOL
+            | VULKAN_FLAG_DESCRIPTOR_SET
+            | VULKAN_FLAG_COMMAND_RECORDED
+            | VULKAN_FLAG_SUBMITTED
+            | VULKAN_FLAG_FENCE_WAITED;
+        slots
+    }
+
+    #[test]
+    fn native_vulkan_receipt_only_converts_a_complete_dispatch() {
+        let slots = native_slots();
+        assert!(vulkan_receipt_abi_supported(&slots));
+        let report = VulkanNativeDispatchReport::from_slots(&slots).unwrap();
+        assert_eq!(report.architecture(), Some(AndroidGpuArchitecture::Adreno));
+        assert_eq!(report.subgroup_size, 64);
+        assert_eq!(report.max_workgroup_invocations, 64);
+        assert!(report.has_flag(VULKAN_FLAG_DESCRIPTOR_SET));
+
+        let receipt = report.to_receipt("Adreno (TM) 740").unwrap();
+        assert_eq!(receipt.verify(), Ok(()));
+        assert!(receipt.descriptor_set_created);
+        assert!(receipt.command_buffer_recorded);
+
+        // A shortened array or a future ABI is refused, not guessed.
+        assert_eq!(
+            VulkanNativeDispatchReport::from_slots(&slots[..4]),
+            Err("Vulkan native receipt is shorter than the ABI")
+        );
+        let mut future = slots;
+        future[VULKAN_SLOT_ABI] = VULKAN_NATIVE_RECEIPT_ABI + 1;
+        assert_eq!(
+            VulkanNativeDispatchReport::from_slots(&future),
+            Err("Vulkan native receipt ABI version is unsupported")
+        );
+
+        // Any missing object flag keeps the receipt at "not a dispatch".
+        for (flag, message) in [
+            (
+                VULKAN_FLAG_SHADER_MODULE,
+                "Vulkan shader module was never created",
+            ),
+            (
+                VULKAN_FLAG_PIPELINE_LAYOUT,
+                "Vulkan pipeline layout was never created",
+            ),
+            (
+                VULKAN_FLAG_PIPELINE,
+                "Vulkan compute pipeline was never created",
+            ),
+            (
+                VULKAN_FLAG_DESCRIPTOR_SET,
+                "Vulkan descriptor set was never allocated",
+            ),
+            (
+                VULKAN_FLAG_COMMAND_RECORDED,
+                "Vulkan command buffer was never recorded",
+            ),
+        ] {
+            let mut slots = native_slots();
+            slots[VULKAN_SLOT_FLAGS] &= !flag;
+            let report = VulkanNativeDispatchReport::from_slots(&slots).unwrap();
+            assert_eq!(report.to_receipt("Adreno (TM) 740"), Err(message));
+        }
+
+        let mut failed = native_slots();
+        failed[VULKAN_SLOT_VK_RESULT] = -3;
+        let report = VulkanNativeDispatchReport::from_slots(&failed).unwrap();
+        assert_eq!(
+            report.to_receipt("Adreno (TM) 740"),
+            Err("Vulkan native executor reported a failed VkResult")
+        );
+        let mut unbalanced = native_slots();
+        unbalanced[VULKAN_SLOT_HW_RELEASES] = 0;
+        let report = VulkanNativeDispatchReport::from_slots(&unbalanced).unwrap();
+        assert_eq!(
+            report.to_receipt("Adreno (TM) 740"),
+            Err("AHardwareBuffer acquire/release counts differ")
+        );
+    }
+
+    // -- QNN ---------------------------------------------------------------
+
+    fn uint8_tensor(name: &str, output: bool) -> QnnTensorSpec {
+        QnnTensorSpec {
+            name: name.to_string(),
+            dimensions: vec![1, 2, 2, 4],
+            data_type: QnnDataType::UInt8,
+            is_output: output,
+        }
+    }
+
+    fn int8_model() -> QnnModelGraph {
+        // RGBA8 payloads are unsigned, so the zero point is 0, not -128.
+        let quant = QnnQuantParams::per_tensor(1.0 / 255.0, 0, 8);
+        QnnModelGraph {
+            name: "pixel_stage_fusion".to_string(),
+            inputs: vec![QnnQuantizedTensor::integer(
+                uint8_tensor("input_rgba8", false),
+                quant,
+            )],
+            outputs: vec![QnnQuantizedTensor::integer(
+                uint8_tensor("output_rgba8", true),
+                quant,
+            )],
+            calibration: QnnCalibration::Int8Ready,
+        }
+    }
+
+    fn htp_plan() -> QnnHtpContextPlan {
+        QnnHtpContextPlan {
+            graph: QnnGraphConfig {
+                graph_name: "pixel_stage_fusion".to_string(),
+                precision: Precision::Fp16,
+                soc_model: 0x213,
+                dsp_arch: 75,
+                vtcm_mb: 8,
+                num_hvx_threads: 4,
+                graph_sha256: [9u8; 32],
+            },
+            device_id: 0,
+            perf_mode: QnnHtpPerfMode::Balanced,
+            weight_sharing: true,
+            relaxed_precision: false,
+        }
+    }
+
+    fn htp_evidence() -> QnnPartitionEvidence {
+        QnnPartitionEvidence {
+            backend_name: "HTP".to_string(),
+            device_id: 1,
+            is_dsp_device: true,
+            ops_on_htp: 24,
+            ops_on_fallback: 0,
+            calibration: QnnCalibration::Int8Ready,
+        }
+    }
+
+    fn primed_loader() -> QnnDynamicLoader {
+        let mut loader = QnnDynamicLoader::new();
+        loader.state.htp_loaded = true;
+        loader.state.system_loaded = true;
+        loader.state.symbols = QnnSymbolTable::from_pairs(
+            QNN_EXECUTION_SYMBOLS
+                .iter()
+                .enumerate()
+                .map(|(index, name)| (*name, index + 1)),
+        );
+        loader
+    }
+
+    #[test]
+    fn quantisation_is_validated_per_tensor_and_per_graph() {
+        let good = QnnQuantParams::per_tensor(1.0 / 255.0, 0, 8);
+        assert_eq!(good.validate(), Ok(()));
+        assert_eq!(good.quantize_for(0.0, QnnDataType::UInt8), 0);
+        assert_eq!(good.quantize_for(1.0, QnnDataType::UInt8), 255);
+        let signed = QnnQuantParams::per_tensor(1.0 / 255.0, -128, 8);
+        assert_eq!(signed.validate(), Ok(()));
+        assert_eq!(signed.quantize(0.0), -128);
+        assert_eq!(signed.quantize(1.0), 127);
+
+        assert_eq!(
+            QnnQuantParams::per_tensor(0.0, 0, 8).validate(),
+            Err("QNN quantisation scale must be finite and positive")
+        );
+        assert_eq!(
+            QnnQuantParams::per_tensor(f32::NAN, 0, 8).validate(),
+            Err("QNN quantisation scale must be finite and positive")
+        );
+        assert_eq!(
+            QnnQuantParams::per_tensor(1.0, 0, 12).validate(),
+            Err("QNN quantisation bit width is not 4, 8 or 16")
+        );
+        assert_eq!(
+            QnnQuantParams::per_tensor(1.0, 128, 8).validate(),
+            Err("QNN quantisation offset is outside the tensor range")
+        );
+        assert_eq!(
+            QnnQuantParams::per_tensor(1.0, 255, 8).validate_for(QnnDataType::UInt8),
+            Ok(())
+        );
+        assert_eq!(
+            QnnQuantParams::per_tensor(1.0, -1, 8).validate_for(QnnDataType::UInt8),
+            Err("QNN quantisation offset is outside the tensor range")
+        );
+        assert_eq!(
+            QnnQuantParams::per_channel(1.0, 0, 8, 9).validate(),
+            Err("QNN per-channel axis is out of range")
+        );
+        assert_eq!(
+            QnnQuantParams::per_channel(1.0, 0, 8, 3).validate(),
+            Ok(())
+        );
+
+        // An integer tensor without parameters, and a float tensor with them,
+        // are both refused.
+        let bare = QnnQuantizedTensor::float(uint8_tensor("input_rgba8", false));
+        assert_eq!(
+            bare.validate(),
+            Err("QNN integer tensor has no quantisation parameters")
+        );
+        let mut fp16 = uint8_tensor("input_fp16", false);
+        fp16.data_type = QnnDataType::Fp16;
+        let dressed = QnnQuantizedTensor::integer(fp16, good);
+        assert_eq!(
+            dressed.validate(),
+            Err("QNN float tensor carries integer quantisation parameters")
+        );        // The quantisation width must match the element width.
+        let mut narrow = QnnQuantizedTensor::integer(
+            uint8_tensor("input_rgba8", false),
+            QnnQuantParams::per_tensor(1.0, 0, 16),
+        );
+        assert_eq!(
+            narrow.validate(),
+            Err("QNN quantisation width disagrees with the tensor data type")
+        );
+        narrow.quant = Some(QnnQuantParams::per_tensor(1.0, 0, 8));
+        assert_eq!(narrow.validate(), Ok(()));
+        // An unsigned tensor rejects a signed zero point.
+        let mut unsigned = QnnQuantizedTensor::integer(
+            uint8_tensor("input_rgba8", false),
+            QnnQuantParams::per_tensor(1.0 / 255.0, -128, 8),
+        );
+        assert_eq!(
+            unsigned.validate(),
+            Err("QNN quantisation offset is outside the tensor range")
+        );
+        unsigned.quant = Some(QnnQuantParams::per_tensor(1.0 / 255.0, 0, 8));
+        assert_eq!(unsigned.validate(), Ok(()));
+
+        let model = int8_model();
+        assert_eq!(model.validate(), Ok(()));
+        assert_eq!(model.total_input_bytes(), 16);
+        assert_eq!(model.total_output_bytes(), 16);
+
+        let mut uncalibrated = int8_model();
+        uncalibrated.calibration = QnnCalibration::Pending;
+        assert_eq!(
+            uncalibrated.validate(),
+            Err("QNN int8 graph is not calibrated")
+        );
+
+        let mut duplicate = int8_model();
+        duplicate.outputs[0].spec.name = "input_rgba8".to_string();
+        assert_eq!(
+            duplicate.validate(),
+            Err("QNN model graph binds a duplicate tensor name")
+        );
+    }
+
+    #[test]
+    fn htp_context_build_must_follow_the_real_call_order() {
+        let mut log = QnnContextBuildLog::new();
+        assert_eq!(
+            log.record(QnnContextStep::DeviceCreated),
+            Err("QNN context step was recorded out of order")
+        );
+        assert_eq!(
+            log.finish(htp_evidence(), QnnCalibration::Int8Ready),
+            Err("QNN context build did not reach graph finalize")
+        );
+        for step in [
+            QnnContextStep::BackendCreated,
+            QnnContextStep::BackendInitialized,
+            QnnContextStep::DeviceCreated,
+            QnnContextStep::ContextCreated,
+            QnnContextStep::GraphRetrieved,
+            QnnContextStep::TensorsDeclared,
+            QnnContextStep::GraphFinalized,
+        ] {
+            log.record(step).unwrap();
+        }
+        assert!(log.is_finalized());
+        assert_eq!(log.steps().len(), 7);
+        assert_eq!(
+            log.record(QnnContextStep::GraphFinalized),
+            Err("QNN context is already finalized")
+        );
+        let evidence = log
+            .finish(htp_evidence(), QnnCalibration::Int8Ready)
+            .unwrap();
+        assert_eq!(evidence.calibration, QnnCalibration::Int8Ready);
+        assert_eq!(evidence.verify_strict(), Ok(()));
+
+        // A pending calibration still fails strict verification downstream.
+        let pending = log
+            .finish(htp_evidence(), QnnCalibration::Pending)
+            .unwrap();
+        assert_eq!(
+            pending.verify_strict(),
+            Err("QNN graph calibration is still pending")
+        );
+
+        assert_eq!(QnnContextStep::GraphFinalized.as_str(), "graph_finalized");
+        assert!(QnnContextStep::BackendCreated < QnnContextStep::GraphFinalized);
+    }
+
+    #[test]
+    fn execution_log_never_turns_a_failure_into_a_receipt() {
+        let mut log = QnnExecutionLog::new();
+        assert_eq!(
+            log.record(QnnExecuteOutcome::Failed, QnnExecuteBytes::new(0, 0), 16),
+            Err("QnnGraph_execute returned a failure status")
+        );
+        assert_eq!(
+            log.record(
+                QnnExecuteOutcome::ShapeMismatch,
+                QnnExecuteBytes::new(8, 8),
+                16
+            ),
+            Err("QnnGraph_execute output shape does not match the graph")
+        );
+        assert_eq!(
+            log.record(QnnExecuteOutcome::Success, QnnExecuteBytes::new(8, 8), 16),
+            Err("QNN execute output byte count does not match the plan")
+        );
+        // A success with no native measurement, or with a declared count that
+        // disagrees with the native tensor, is never byte-verified.
+        assert_eq!(
+            log.record(QnnExecuteOutcome::Success, QnnExecuteBytes::new(16, 0), 16),
+            Err("QNN execute output byte count was not measured on the native tensor")
+        );
+        assert_eq!(
+            log.record(QnnExecuteOutcome::Success, QnnExecuteBytes::new(8, 16), 16),
+            Err("QNN execute reported bytes disagree with the native tensor")
+        );
+        assert_eq!(log.successes(), 0);
+        assert_eq!(
+            log.record_parity(),
+            Err("QNN byte parity needs a successful execute first")
+        );
+        assert_eq!(log.attempts(), 5);
+
+        log.record(QnnExecuteOutcome::Success, QnnExecuteBytes::new(16, 16), 16)
+            .unwrap();
+        log.record_parity().unwrap();
+        assert_eq!(log.successes(), 1);
+        assert_eq!(log.to_receipt("HTP", true, true).output_bytes_verified, 16);
+        assert_eq!(log.to_receipt("HTP", true, true).parity_verified_executes, 1);
+
+        // A receipt built without the build log's finalize verdict fails.
+        let unfinalised = log.to_receipt("HTP", true, false);
+        assert_eq!(
+            unfinalised.verify_npu_inference(),
+            Err("QNN graph was never finalized")
+        );
+        // A CPU backend can never produce a passing receipt either.
+        let cpu = log.to_receipt("CPU", false, true);
+        assert_eq!(
+            cpu.verify_npu_inference(),
+            Err("QNN inference did not run on a DSP device")
+        );
+        assert_eq!(log.to_receipt("HTP", true, true).verify_npu_inference(), Ok(()));
+    }
+
+    #[test]
+    fn htp_session_requires_a_finalized_build_and_a_real_execute() {
+        let plan = htp_plan();
+        assert_eq!(plan.validate(), Ok(()));
+        let key = plan.cache_key([5u8; 32], 4096, 7);
+        assert!(key.is_npu_key());
+        let graph = int8_model();
+
+        // Off-device, `open` cannot own a session.
+        assert!(QnnHtpSession::open(plan.clone(), key.clone(), graph.clone()).is_err());
+
+        let mut session =
+            QnnHtpSession::with_loader(primed_loader(), plan, key.clone(), graph).unwrap();
+        assert_eq!(session.state(), QnnLoadState::Loaded);
+        assert!(!session.npu_ready());
+        assert_eq!(
+            session.execute_plan(),
+            Err("QNN HTP context build is not finalized")
+        );
+        assert_eq!(
+            session.create_context_from_binary("ctx.bin", [6u8; 32], 4096, 0x9000, htp_evidence(), ExecutionMode::Strict),
+            Err("QNN HTP context build is not finalized")
+        );
+
+        for step in [
+            QnnContextStep::BackendCreated,
+            QnnContextStep::BackendInitialized,
+            QnnContextStep::DeviceCreated,
+            QnnContextStep::ContextCreated,
+            QnnContextStep::GraphRetrieved,
+            QnnContextStep::TensorsDeclared,
+            QnnContextStep::GraphFinalized,
+        ] {
+            session.record_step(step).unwrap();
+        }
+        // The graph is not bound to a context yet.
+        assert_eq!(
+            session.execute_plan(),
+            Err("no verified HTP context for this cache key")
+        );
+        session
+            .create_context_from_binary(
+                "ctx.bin",
+                [6u8; 32],
+                4096,
+                0x9000,
+                htp_evidence(),
+                ExecutionMode::Strict,
+            )
+            .unwrap();
+        assert_eq!(session.state(), QnnLoadState::ContextCached);
+        let built = session.execute_plan().unwrap();
+        assert_eq!(built.native_context, 0x9000);
+        assert_eq!(built.total_output_bytes(), 16);
+
+        // A created context is still not an inference.
+        assert!(!session.npu_ready());
+        assert_eq!(
+            session.record_inference(ExecutionMode::Strict),
+            Err("QNN graph never executed successfully")
+        );
+        assert_eq!(
+            session.record_execute(QnnExecuteOutcome::Failed, QnnExecuteBytes::new(0, 0)),
+            Err("QnnGraph_execute returned a failure status")
+        );
+        // A success with the wrong byte count is refused, and the receipt keeps
+        // the previous (still zero) success count.
+        assert_eq!(
+            session.record_execute(QnnExecuteOutcome::Success, QnnExecuteBytes::new(8, 8)),
+            Err("QNN execute output byte count does not match the plan")
+        );
+        // No native measurement is not a verified execute either.
+        assert_eq!(
+            session.record_execute(QnnExecuteOutcome::Success, QnnExecuteBytes::new(16, 0)),
+            Err("QNN execute output byte count was not measured on the native tensor")
+        );
+        assert_eq!(
+            session.record_inference(ExecutionMode::Strict),
+            Err("QNN graph never executed successfully")
+        );
+        session
+            .record_execute(QnnExecuteOutcome::Success, QnnExecuteBytes::new(16, 16))
+            .unwrap();
+        session.record_parity().unwrap();
+        session.record_inference(ExecutionMode::Strict).unwrap();
+        assert!(session.npu_ready());
+        assert_eq!(session.state(), QnnLoadState::InferenceVerified);
+        assert_eq!(session.execution_log().successes(), 1);
+        assert_eq!(session.execution_log().attempts(), 4);
+    }
+
+    #[test]
+    fn htp_plan_refuses_unpinned_configurations() {
+        let mut plan = htp_plan();
+        plan.graph.dsp_arch = 0;
+        assert_eq!(
+            plan.validate(),
+            Err("QNN HTP DSP architecture version is unknown")
+        );
+        let mut plan = htp_plan();
+        plan.graph.soc_model = 0;
+        assert_eq!(plan.validate(), Err("QNN HTP SoC model is unknown"));
+        let mut plan = htp_plan();
+        plan.graph.vtcm_mb = 12;
+        assert_eq!(
+            plan.validate(),
+            Err("QNN VTCM reservation is not a supported size")
+        );
+        let mut plan = htp_plan();
+        plan.graph.num_hvx_threads = 3;
+        assert_eq!(
+            plan.validate(),
+            Err("QNN HVX thread count is not 0, 1, 2, 4 or 8")
+        );
+        assert_eq!(
+            QnnHtpPerfMode::Burst.as_str(),
+            "burst"
+        );
+        assert!(QnnHtpPerfMode::SustainedHighPerformance.is_aggressive());
+        assert!(!QnnHtpPerfMode::PowerSaver.is_aggressive());
+    }
+
+    #[test]
+    fn cached_context_binary_digest_is_rechecked_on_load() {
+        let mut cache = QnnContextCache::new(2, 1 << 20);
+        let key = QnnContextCacheKey::with_graph_config([1u8; 32], 1024, 3, &htp_plan().graph);
+        assert_eq!(
+            cache.verify_binary_digest(&key, [7u8; 32]),
+            Err("QNN context cache has no entry for this key")
+        );
+        cache
+            .insert_prepared(key.clone(), "ctx.bin", [7u8; 32], 1024)
+            .unwrap();
+        assert_eq!(cache.verify_binary_digest(&key, [7u8; 32]), Ok(()));
+        assert_eq!(
+            cache.verify_binary_digest(&key, [0u8; 32]),
+            Err("observed QNN context binary digest is unknown")
+        );
+        assert_eq!(
+            cache.verify_binary_digest(&key, [8u8; 32]),
+            Err("QNN context binary digest does not match the cache entry")
+        );
     }
 }

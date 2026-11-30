@@ -18,19 +18,37 @@
 //! 3. **Tensors are stored in 32-bit slots.** FP16 weights are widened on upload,
 //!    `Cast(to=Float16)` still rounds through IEEE half, and integer/bool tensors
 //!    are carried as exactly-representable 32-bit floats. `Int64` values above
-//!    2^24 are therefore not exact, which is why the integer-only operators
-//!    (`Gather`, `ScatterND`, `Shape`, `Size`, `Split`, `If`, …) are rejected
-//!    rather than approximated. `Pad` and `Slice` are planned only when their
-//!    parameter tensors are static and exact as integers: they are read back
-//!    through [`TensorProto::to_i64_vec`], never through the 32-bit slot
-//!    representation, and a graph whose pads/starts are computed at run time is
-//!    refused instead of being approximated.
+//!    2^24 are therefore not exact, so every operator whose *parameters* are
+//!    integers is planned only from exact integers decoded outside the slot
+//!    representation ([`TensorProto::to_i64_vec`] or the equivalent attribute
+//!    payload) and is refused — never approximated — when a parameter is only
+//!    known at run time. That covers `Pad` pads, `Slice` starts/ends/steps,
+//!    `ReduceMean` axes, `Gather` indices, `ScatterND` coordinates and
+//!    `ConstantOfShape` fill values. `Split`, `If` and the integer-quantisation
+//!    operators stay rejected because they need run-time integer arithmetic or
+//!    data-dependent control flow.
+//!
+//! 4. **Shape metadata is not inference data.** `Shape` and `Size` are resolved
+//!    from the same static shape table every other plan already depends on and
+//!    materialised into their output buffers; they compute no tensor values, so
+//!    they add no dispatch and claim no GPU work. A graph whose `Shape` feeds a
+//!    `Reshape` is already static in this backend, so those nodes fold away;
+//!    one that feeds a genuine tensor consumer is planned with this backend's
+//!    static shapes, and [`NativeDx12Session::open`] refuses the graph when any
+//!    live tensor is unresolved. `Gather` and `ScatterND` move real tensor data
+//!    and always run as dispatches; `ConstantOfShape` is a dispatch for a
+//!    `Float32` fill and shape metadata for an `Int32`/`Int64` fill (see
+//!    [`constant_of_shape_fill`]). A tensor that an
+//!    index operator needs as exact integers is resolved through
+//!    [`metadata_i64`], which folds pure shape subgraphs
+//!    (`Shape`/`Gather`/`Concat`/`Slice`/`Constant`/…) at plan time; a value
+//!    that would only exist at run time is refused before the device opens.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::backend::{BackendKind, NamedInputs, NamedOutputs, NativeInferBackend, ShapeOverrides};
-use super::graph::{GemmAttrs, IrGraph, Op, ReduceAttrs, TensorId};
+use super::graph::{GemmAttrs, IrGraph, IrNode, Op, ReduceAttrs, TensorId};
 use super::load_and_plan_portable as load_and_plan;
 use super::onnx_proto::DataType;
 use crate::dx12::{
@@ -72,11 +90,24 @@ const GEMM_TILE: u32 = 16;
 
 /// Operators this backend has an HLSL kernel (or a view-only mapping) for.
 ///
-/// `Shape`/`Size`/`Gather`/`ScatterND`/`Split`/`ConvInteger`/
-/// `MatMulInteger`/`DynamicQuantizeLinear`/`If`/`ConstantOfShape` are
-/// deliberately absent: they need exact 64-bit integer arithmetic or
+/// `Split`/`ConvInteger`/`MatMulInteger`/`DynamicQuantizeLinear`/`If` are
+/// deliberately absent: they need exact run-time integer arithmetic or
 /// data-dependent control flow, and approximating them on a different device
 /// would be a silent correctness regression.
+///
+/// `Shape` and `Size` are listed but emit no dispatch: their values are graph
+/// metadata resolved from the static shape table (see [`metadata_i64`]) and
+/// materialised into their output buffers. They are not a CPU evaluation of
+/// tensor data, and a program whose only operators are metadata still fails the
+/// "at least one real dispatch" check in [`NativeDx12Session::open`].
+///
+/// `Gather`, `ScatterND` and `ConstantOfShape` are listed because their HLSL
+/// kernels exist (`cs_gather`, `cs_scatter_nd`, `cs_fill`). [`op_supported`]
+/// accepts them and the pre-device [`preflight_metadata_nodes`] pass refuses a
+/// graph whose indices/coordinates are not static exact integers, or whose fill
+/// value has no exact 32-bit slot. `ConstantOfShape` with an `Int32`/`Int64`
+/// fill is shape metadata (a mask or index) and is materialised rather than
+/// dispatched; only a `Float32` fill reaches `cs_fill`.
 ///
 /// `Resize` and `ConvTranspose` are listed because their deterministic HLSL
 /// kernels exist, but they are only *planned* with static scales/sizes and
@@ -130,8 +161,13 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Concat",
     "Expand",
     "Tile",
+    "Gather",
+    "ScatterND",
+    "Shape",
+    "Size",
     "Cast",
     "Constant",
+    "ConstantOfShape",
     "Pad",
     "Slice",
     "Conv",
@@ -169,6 +205,12 @@ fn op_supported(op: &Op) -> bool {
         // View-only operators: no dispatch, the output reuses the input buffer.
         Op::Identity | Op::Reshape { .. } | Op::Squeeze { .. } | Op::Unsqueeze { .. } => true,
         Op::Constant { .. } => true,
+        // Metadata operators: exact values from the static shape table, uploaded
+        // into their own buffer; see the support-table docs above.
+        Op::Shape { .. } | Op::Size => true,
+        // Index operators: real dispatches, parameterised by exact static
+        // integers validated in `preflight_metadata_nodes` / `plan_node`.
+        Op::Gather { .. } | Op::ScatterND | Op::ConstantOfShape { .. } => true,
         // Only `constant` padding has a kernel; `edge`/`reflect` would need a
         // different index walk and are refused before any dispatch.
         Op::Pad { mode } => mode == "constant",
@@ -367,20 +409,44 @@ impl NativeDx12Session {
             }
         }
 
-        // 3. Open the real device.
+        // 3. Validate the operators whose parameters must be exact integers before
+        //    a device exists, so a bad index/coordinate/fill is refused here and
+        //    never discovered after a dispatch was recorded.
+        //    `ScatterND`'s `reduction` attribute is not part of the IR node, so it
+        //    is recovered from the source model (an extra decode only when the
+        //    graph actually contains ScatterND).
+        let scatter = if graph.nodes.iter().any(|n| matches!(n.op, Op::ScatterND)) {
+            ScatterReductions::from_bytes(onnx_bytes)?
+        } else {
+            ScatterReductions::default()
+        };
+        preflight_metadata_nodes(&graph, &scatter)
+            .map_err(|e| format!("{e}; refusing before any dispatch"))?;
+
+        // 4. Open the real device.
         let (mut device, adapter) = Dx12Device::open(request).map_err(|e| e.to_string())?;
 
         let mut buffers: Vec<GpuBuffer> = Vec::new();
         let mut placements: HashMap<TensorId, Placement> = HashMap::new();
         let mut uploads: Vec<(usize, Vec<f32>)> = Vec::new();
 
-        // 4. Static weights.
+        // 5. Static weights. Integer initializers are stored as their numeric
+        //    f32 values: they are only read by `Gather`/`ScatterND` plans (which
+        //    decode them exactly, outside the slots) and by a `Cast` kernel, which
+        //    reads numeric values, never bit patterns.
         for (&tid, proto) in &graph.weights {
             let shape = graph.tensors[tid.0].static_shape().unwrap_or_default();
+            let numel = shape.iter().product::<usize>().max(1);
             let values = proto
                 .to_f32_vec()
                 .map_err(|e| format!("weight `{}` decode error: {e}", graph.tensors[tid.0].name))?;
-            let numel = shape.iter().product::<usize>().max(1);
+            if shape.iter().product::<usize>() > 0 && values.len() != numel {
+                return Err(format!(
+                    "weight `{}` has {} values but shape {shape:?} needs {numel}",
+                    graph.tensors[tid.0].name,
+                    values.len()
+                ));
+            }
             let buffer = buffers.len();
             buffers.push(
                 device
@@ -391,7 +457,7 @@ impl NativeDx12Session {
             placements.insert(tid, Placement { buffer, numel, shape, dtype: DataType::Float });
         }
 
-        // 5. Graph inputs get their own buffers, filled on every run.
+        // 6. Graph inputs get their own buffers, filled on every run.
         let mut inputs: Vec<(String, TensorId, Placement)> = Vec::new();
         for &tid in &graph.inputs {
             let info = &graph.tensors[tid.0];
@@ -411,9 +477,9 @@ impl NativeDx12Session {
         let mut activation_bytes = 0usize;
         let mut scratch: HashMap<String, usize> = HashMap::new();
 
-        // 6. Walk the graph: allocate each node output, emit its dispatch steps.
+        // 7. Walk the graph: allocate each node output, emit its dispatch steps.
         for node in &graph.nodes {
-            let mut ctx = NodeCtx { graph: &graph, placements: &mut placements };
+            let mut ctx = NodeCtx { graph: &graph, placements: &mut placements, scatter: &scatter };
             let emitted = plan_node(
                 node,
                 &mut ctx,
@@ -428,7 +494,7 @@ impl NativeDx12Session {
 
         if steps.is_empty(){return Err("DX12 plan has no GPU dispatch; no DX12 execution will be claimed".into());}
 
-        // 7. Graph outputs must exist.
+        // 8. Graph outputs must exist.
         let mut outputs = Vec::new();
         for &tid in &graph.outputs {
             let info = &graph.tensors[tid.0];
@@ -438,7 +504,7 @@ impl NativeDx12Session {
             outputs.push((info.name.clone(), tid, placement));
         }
 
-        // 8. Upload weights once; the queue is drained before returning.
+        // 9. Upload weights and plan-time metadata; the queue is drained before returning.
         for (buffer, values) in &uploads {
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             device
@@ -447,7 +513,7 @@ impl NativeDx12Session {
         }
         device.submit().map_err(|e| e.to_string())?;
 
-        // 9. Compile every kernel the program needs.
+        // 10. Compile every kernel the program needs.
         let mut kernels = HashMap::new();
         for step in &steps {
             if kernels.contains_key(step.entry) {
@@ -652,6 +718,8 @@ impl NativeInferBackend for NativeDx12Session {
 struct NodeCtx<'a> {
     graph: &'a IrGraph,
     placements: &'a mut HashMap<TensorId, Placement>,
+    /// `ScatterND` reduction modes recovered from the source model.
+    scatter: &'a ScatterReductions,
 }
 
 impl NodeCtx<'_> {
@@ -869,6 +937,40 @@ fn plan_node(
                     .map_err(|e| e.to_string())?,
             );
             uploads.push((buffer, values));
+            ctx.set(
+                out_id,
+                Placement { buffer, numel: out_numel, shape: out_shape, dtype: DataType::Float },
+            );
+            return Ok(steps);
+        }
+        // `Shape`/`Size` produce graph metadata, not inference data: the values
+        // come from the static shape table and are materialised exactly. No
+        // dispatch is recorded, because no tensor data is computed.
+        Op::Shape { .. } | Op::Size => {
+            let values = shape_metadata_plan(ctx.graph, node, &label)?;
+            // The true element count: `Shape` of a scalar is an empty tensor, so
+            // this is not the `.max(1)` slot count used for allocation.
+            let declared: usize = out_shape.iter().product();
+            if values.len() != declared {
+                return Err(format!(
+                    "{label}: {} metadata values cannot fill {declared} slots of {out_shape:?}",
+                    values.len()
+                ));
+            }
+            let mut upload = Vec::with_capacity(values.len());
+            for (position, &value) in values.iter().enumerate() {
+                upload.push(exact_slot(value, &format!("{label}: element {position}"))?);
+            }
+            let buffer = buffers.len();
+            buffers.push(
+                device
+                    .alloc(
+                        format!("shape_meta:{}", ctx.graph.tensors[out_id.0].name),
+                        ((declared * 4) as u64).max(4),
+                    )
+                    .map_err(|e| e.to_string())?,
+            );
+            uploads.push((buffer, upload));
             ctx.set(
                 out_id,
                 Placement { buffer, numel: out_numel, shape: out_shape, dtype: DataType::Float },
@@ -1435,6 +1537,160 @@ fn plan_node(
         _ => {}
     }
 
+    // ---- indexing / fill ---------------------------------------------------
+    match &node.op {
+        Op::Gather { .. } => {
+            let plan = gather_plan(ctx.graph, node, &label)?;
+            let data = ctx.input(node, 0)?;
+            // The index tensor is the plan-time-normalised table (non-negative and
+            // inside the axis), so the kernel never clamps or rounds an index.
+            // No entry can reach MAX_EXACT_SLOT, which `exact_slot` guarantees.
+            let mut normalised = Vec::with_capacity(plan.index_values.len());
+            for (position, &value) in plan.index_values.iter().enumerate() {
+                normalised.push(exact_slot(value, &format!("{label}: index {position}"))?);
+            }
+            let index_buffer = buffers.len();
+            buffers.push(
+                device
+                    .alloc(
+                        format!("gather_indices:{}", node.name),
+                        ((normalised.len() * 4) as u64).max(4),
+                    )
+                    .map_err(|e| e.to_string())?,
+            );
+            uploads.push((index_buffer, normalised));
+            let out_buffer = ctx.place_output(
+                device, buffers, activation_bytes, out_id, out_shape.clone(), out_numel,
+            )?;
+            let count = plan.outer * plan.indices * plan.inner;
+            let declared: usize = out_shape.iter().product();
+            if count != declared {
+                return Err(format!(
+                    "{label}: Gather writes {count} elements but the planned output {out_shape:?} \
+                     has {declared}"
+                ));
+            }
+            let p = params_from(&[
+                count as u32,
+                plan.indices as u32,
+                plan.inner as u32,
+                plan.axis_len as u32,
+                plan.outer as u32,
+            ]);
+            steps.push(Step {
+                entry: "cs_gather",
+                params: p,
+                srvs: vec![(0, ctx.placement(data)?.buffer), (1, index_buffer)],
+                uavs: vec![(0, out_buffer)],
+                groups: (ceil_div(count, GROUP as usize), 1, 1),
+                label: label.clone(),
+            });
+            return Ok(steps);
+        }
+        Op::ScatterND => {
+            // The reduction attribute is not carried by the IR node; it is
+            // recovered from the model, and a missing/ambiguous mode is refused
+            // rather than executed as an overwrite.
+            let reduction = ctx.scatter.lookup(ctx.graph, node)?;
+            let plan = scatter_nd_plan(ctx.graph, node, reduction, &label)?;
+            let declared: usize = out_shape.iter().product();
+            if plan.out_numel != declared {
+                return Err(format!(
+                    "{label}: ScatterND plan covers {} elements but the planned output {out_shape:?} \
+                     has {declared}",
+                    plan.out_numel
+                ));
+            }
+            let data = ctx.input(node, 0)?;
+            let updates = ctx.input(node, 2)?;
+            let table_buffer = buffers.len();
+            buffers.push(
+                device
+                    .alloc(
+                        format!("scatter_table:{}", node.name),
+                        ((plan.table.len() * 4) as u64).max(4),
+                    )
+                    .map_err(|e| e.to_string())?,
+            );
+            uploads.push((table_buffer, plan.table.clone()));
+            let out_buffer = ctx.place_output(
+                device, buffers, activation_bytes, out_id, out_shape.clone(), out_numel,
+            )?;
+            let p = params_from(&[plan.out_numel as u32, plan.reduction, plan.source_base as u32, plan.sources as u32]);
+            steps.push(Step {
+                entry: "cs_scatter_nd",
+                params: p,
+                srvs: vec![
+                    (0, ctx.placement(updates)?.buffer),
+                    (1, table_buffer),
+                    (2, ctx.placement(data)?.buffer),
+                ],
+                uavs: vec![(0, out_buffer)],
+                groups: (ceil_div(plan.out_numel, GROUP as usize), 1, 1),
+                label: label.clone(),
+            });
+            return Ok(steps);
+        }
+        Op::ConstantOfShape { .. } => {
+            let fill = constant_of_shape_fill(node, &label)?;
+            // The fill count must be the true element count, not the `.max(1)`
+            // slot count: a zero-element output has nothing to fill.
+            let declared: usize = out_shape.iter().product();
+            if declared == 0 {
+                return Err(format!("{label}: ConstantOfShape output {out_shape:?} is empty"));
+            }
+            // A statically resolvable shape input must agree with the planned
+            // output: a disagreement would fill a different tensor than the graph
+            // describes. A run-time shape input is governed by the static plan,
+            // which is the same contract every other operator in this backend has.
+            if let Some(shape_input) = node.inputs.first().copied().flatten() {
+                if let Ok(dims) = metadata_i64(ctx.graph, shape_input) {
+                    let planned: Vec<i64> = out_shape.iter().map(|&d| d as i64).collect();
+                    if dims != planned {
+                        return Err(format!(
+                            "{label}: ConstantOfShape shape {dims:?} disagrees with the planned \
+                             output {planned:?}"
+                        ));
+                    }
+                }
+            }
+            // Integer fills are shape metadata (masks/indices): materialise them
+            // exactly, with no dispatch. Float fills are model data and are
+            // written by `cs_fill` on the device.
+            if fill.integer {
+                let buffer = buffers.len();
+                buffers.push(
+                    device
+                        .alloc(
+                            format!("const_shape:{}", ctx.graph.tensors[out_id.0].name),
+                            (declared * 4) as u64,
+                        )
+                        .map_err(|e| e.to_string())?,
+                );
+                uploads.push((buffer, vec![fill.value; declared]));
+                ctx.set(
+                    out_id,
+                    Placement { buffer, numel: out_numel, shape: out_shape, dtype: DataType::Float },
+                );
+                return Ok(steps);
+            }
+            let out_buffer = ctx.place_output(
+                device, buffers, activation_bytes, out_id, out_shape.clone(), out_numel,
+            )?;
+            let p = params_from(&[declared as u32, f32_bits(fill.value)]);
+            steps.push(Step {
+                entry: "cs_fill",
+                params: p,
+                srvs: Vec::new(),
+                uavs: vec![(0, out_buffer)],
+                groups: (ceil_div(declared, GROUP as usize), 1, 1),
+                label: label.clone(),
+            });
+            return Ok(steps);
+        }
+        _ => {}
+    }
+
     // ---- spatial resize ----------------------------------------------------
     if let Op::Resize(attrs) = &node.op {
         let src = ctx.input(node, 0)?;
@@ -1883,6 +2139,865 @@ fn graph_static_i64_values(graph: &IrGraph, tid: TensorId) -> Result<Vec<i64>, S
 
 fn static_i64_values(ctx: &NodeCtx<'_>, tid: TensorId) -> Result<Vec<i64>, String> {
     graph_static_i64_values(ctx.graph, tid)
+}
+
+// ---------------------------------------------------------------------------
+// Shape metadata, indexing and fill (Shape / Size / Gather / ScatterND /
+// ConstantOfShape)
+// ---------------------------------------------------------------------------
+//
+// Every value in this section is an exact integer produced at plan time from
+// the static shape table or from exact `Int64`/`Int32` payloads. Nothing here
+// evaluates tensor data on the CPU: `Shape`/`Size` read graph metadata, and the
+// index/coordinate tables are *parameters* that the HLSL kernels consume. The
+// tensor elements themselves are moved by `cs_gather`, `cs_scatter_nd` and
+// `cs_fill` on the device; an integer `ConstantOfShape` fill is metadata and is
+// materialised instead.
+
+/// `ScatterND` reduction modes, numbered exactly as `cs_scatter_nd` reads `P(1)`.
+const REDUCTION_NONE: u32 = 0;
+const REDUCTION_ADD: u32 = 1;
+const REDUCTION_MUL: u32 = 2;
+const REDUCTION_MAX: u32 = 3;
+const REDUCTION_MIN: u32 = 4;
+
+/// Largest integer a 32-bit tensor slot (`f32`) represents exactly. Mirrored as
+/// `MAX_EXACT_SLOT` in the HLSL, which documents the same bound and uses it as
+/// the `reduction=none` sentinel ("keep the base value") in `cs_scatter_nd`.
+const MAX_EXACT_SLOT: i64 = 1 << 24;
+
+/// Stores one exact integer in a 32-bit tensor slot, or refuses.
+///
+/// The slot is an `f32`, so only integers in `[-2^24, 2^24]` are exactly
+/// representable. The range is checked before the cast: a bare `value as f32`
+/// followed by `as i64` would saturate and accept a value that never fit.
+fn exact_slot(value: i64, what: &str) -> Result<f32, String> {
+    if !(-MAX_EXACT_SLOT..=MAX_EXACT_SLOT).contains(&value) {
+        return Err(format!(
+            "{what}: {value} cannot be stored exactly in a 32-bit tensor slot"
+        ));
+    }
+    Ok(value as f32)
+}
+
+/// Exact values of `Shape` / `Size`, taken from the static shape of input #0.
+fn shape_metadata_plan(graph: &IrGraph, node: &IrNode, label: &str) -> Result<Vec<i64>, String> {
+    let source = node
+        .inputs
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("{label} is missing required input #0"))?;
+    let shape = graph.tensors[source.0]
+        .static_shape()
+        .ok_or_else(|| format!("{label}: input `{}` has no static shape", graph.tensors[source.0].name))?;
+    match &node.op {
+        Op::Shape { start, end } => {
+            let rank = shape.len() as i64;
+            let start = start.unwrap_or(0);
+            let end = end.unwrap_or(rank);
+            let start = (if start < 0 { start + rank } else { start }).clamp(0, rank);
+            let end = (if end < 0 { end + rank } else { end }).clamp(0, rank);
+            if start > end {
+                return Err(format!(
+                    "{label}: Shape window {start}..{end} is empty for rank {rank}"
+                ));
+            }
+            Ok(shape[start as usize..end as usize].iter().map(|&d| d as i64).collect())
+        }
+        // `Size` is the product of the dims; the empty product of a scalar is 1.
+        Op::Size => Ok(vec![shape.iter().map(|&d| d as i64).product::<i64>()]),
+        other => Err(format!("{label}: {} is not a shape-metadata operator", other.name())),
+    }
+}
+
+/// A resolved `Gather`: the normalised index table plus the kernel geometry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GatherPlan {
+    /// Number of index entries (`prod(indices.shape)`).
+    indices: usize,
+    /// `prod(data.shape[..axis])`: the leading block each index tensor repeats.
+    outer: usize,
+    /// Length of the gathered axis in `data`.
+    axis_len: usize,
+    /// `prod(data.shape[axis + 1..])`, the contiguous run each index selects.
+    inner: usize,
+    /// Indices shifted to `0..axis_len`; the kernel never clamps or rounds.
+    index_values: Vec<i64>,
+}
+
+/// Resolves `Gather(data, indices, axis)` for any rank, any `axis` and negative
+/// indices, and validates every index against the axis length.
+///
+/// The flattened output is `outer * indices * inner` elements and
+///
+/// ```text
+/// out[(o * I + i) * inner + j] = data[(o * axis_len + index[i]) * inner + j]
+/// ```
+///
+/// with `o` the leading block, `i` the index position and `j` the inner
+/// position. The HLSL walks exactly this mapping.
+fn gather_plan(graph: &IrGraph, node: &IrNode, label: &str) -> Result<GatherPlan, String> {
+    let Op::Gather { axis } = &node.op else {
+        return Err(format!("{label}: not a Gather node"));
+    };
+    let data = node
+        .inputs
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("{label} is missing required input #0"))?;
+    let indices = node
+        .inputs
+        .get(1)
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("{label} is missing required input #1"))?;
+    let data_shape = graph.tensors[data.0]
+        .static_shape()
+        .ok_or_else(|| format!("{label}: data `{}` has no static shape", graph.tensors[data.0].name))?;
+    let index_shape = graph.tensors[indices.0]
+        .static_shape()
+        .ok_or_else(|| format!("{label}: indices `{}` have no static shape", graph.tensors[indices.0].name))?;
+    if data_shape.contains(&0) || index_shape.contains(&0) {
+        return Err(format!(
+            "{label}: Gather needs non-empty data and indices (data {data_shape:?}, indices {index_shape:?})"
+        ));
+    }
+    let axis = normalize_axis(*axis, data_shape.len())?;
+    let axis_len = data_shape[axis];
+    let mut index_values = metadata_i64(graph, indices)
+        .map_err(|e| format!("{label}: Gather indices must be exact static integers ({e})"))?;
+    let expected = index_shape.iter().product::<usize>();
+    if index_values.len() != expected {
+        return Err(format!(
+            "{label}: {} index values cannot fill indices shape {index_shape:?}",
+            index_values.len()
+        ));
+    }
+    for (position, value) in index_values.iter_mut().enumerate() {
+        let normalised = if *value < 0 { *value + axis_len as i64 } else { *value };
+        if normalised < 0 || normalised >= axis_len as i64 {
+            return Err(format!(
+                "{label}: index {value} at position {position} is outside axis {axis} of length {axis_len}"
+            ));
+        }
+        *value = normalised;
+    }
+    Ok(GatherPlan {
+        indices: index_values.len(),
+        outer: data_shape[..axis].iter().product(),
+        axis_len,
+        inner: data_shape[axis + 1..].iter().product(),
+        index_values,
+    })
+}
+
+/// A resolved `ScatterND`: the per-output-element source table the kernel walks.
+#[derive(Debug)]
+struct ScatterNdPlan {
+    out_numel: usize,
+    /// For `reduction=none`: one entry per output element (source update index).
+    /// For the other reductions: `[identity; out_numel] ++ [target; source]`,
+    /// i.e. a per-output-element CSR list that every output element scans for
+    /// its own slot. The identity is 0 for add, 1 for mul, -inf for max and
+    /// +inf for min.
+    /// `table[source_base..source_base + sources]` are the target
+    /// element ids and `table[source_base + sources..]` the update indices.
+    /// Element ids and identities share the 32-bit slot as exact `f32` values.
+    table: Vec<f32>,
+    reduction: u32,
+    /// Offset in `table` where the target list starts (0 for `none`).
+    source_base: usize,
+    /// Number of scattered update elements (`prod(indices.shape[..-1]) *
+    /// prod(data.shape[K..])`); also the sentinel that means "keep the base
+    /// data" in the `reduction=none` table.
+    sources: usize,
+}
+
+/// Resolves `ScatterND(data, indices, updates)` with exact integer coordinates.
+///
+/// Shape rules follow the operator spec: `indices` is `[..., K]`, `updates` is
+/// `indices.shape[..-1] ++ data.shape[K..]`. `reduction=none` refuses duplicate
+/// targets because D3D12 UAV writes to one element are unordered; the other
+/// modes are executed by the kernel in a fixed order.
+fn scatter_nd_plan(
+    graph: &IrGraph,
+    node: &IrNode,
+    reduction: u32,
+    label: &str,
+) -> Result<ScatterNdPlan, String> {
+    let data = node
+        .inputs
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("{label} is missing required input #0 (data)"))?;
+    let indices = node
+        .inputs
+        .get(1)
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("{label} is missing required input #1 (indices)"))?;
+    let updates = node
+        .inputs
+        .get(2)
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("{label} is missing required input #2 (updates)"))?;
+    let data_shape = graph.tensors[data.0]
+        .static_shape()
+        .ok_or_else(|| format!("{label}: data `{}` has no static shape", graph.tensors[data.0].name))?;
+    let index_shape = graph.tensors[indices.0]
+        .static_shape()
+        .ok_or_else(|| format!("{label}: indices `{}` have no static shape", graph.tensors[indices.0].name))?;
+    let update_shape = graph.tensors[updates.0]
+        .static_shape()
+        .ok_or_else(|| format!("{label}: updates `{}` have no static shape", graph.tensors[updates.0].name))?;
+    let rank = data_shape.len();
+    if rank == 0 {
+        return Err(format!("{label}: ScatterND needs a data tensor of rank >= 1"));
+    }
+    let Some(last) = index_shape.len().checked_sub(1) else {
+        return Err(format!("{label}: ScatterND indices must have shape [..., K], got {index_shape:?}"));
+    };
+    let k = index_shape[last];
+    if k == 0 || k > rank {
+        return Err(format!(
+            "{label}: ScatterND indices carry K={k} coordinates but data has rank {rank}"
+        ));
+    }
+    if update_shape.len() < last {
+        return Err(format!(
+            "{label}: ScatterND updates shape {update_shape:?} is shorter than the indices prefix {index_shape:?}"
+        ));
+    }
+    if update_shape[..last] != index_shape[..last] {
+        return Err(format!(
+            "{label}: ScatterND updates prefix {update_shape:?} does not match indices {index_shape:?}"
+        ));
+    }
+    if update_shape[last..] != data_shape[k..] {
+        return Err(format!(
+            "{label}: ScatterND updates tail {:?} does not match data tail {:?}",
+            &update_shape[last..],
+            &data_shape[k..]
+        ));
+    }
+    let out_numel = data_shape.iter().product::<usize>();
+    if out_numel == 0 {
+        return Err(format!("{label}: ScatterND data tensor {data_shape:?} is empty"));
+    }
+    let data_strides = contiguous_strides(&data_shape);
+    let prefix: usize = index_shape[..last].iter().product();
+    let update_tail: usize = update_shape[last..].iter().product();
+    let coordinates = metadata_i64(graph, indices)
+        .map_err(|e| format!("{label}: ScatterND indices must be exact static integers ({e})"))?;
+    let expected = index_shape.iter().product::<usize>().max(1);
+    if coordinates.len() != expected || expected != prefix * k {
+        return Err(format!(
+            "{label}: {} coordinate values cannot fill indices shape {index_shape:?}",
+            coordinates.len()
+        ));
+    }
+    let sources = prefix.saturating_mul(update_tail);
+    // Element ids, the sentinel and the identities all travel through 32-bit
+    // float slots, so every one of them must be exactly representable.
+    if out_numel as i64 > MAX_EXACT_SLOT || sources as i64 > MAX_EXACT_SLOT {
+        return Err(format!(
+            "{label}: ScatterND needs {out_numel} elements / {sources} updates, beyond the \
+             exactly-representable 32-bit slot range ({MAX_EXACT_SLOT})"
+        ));
+    }
+    if reduction != REDUCTION_NONE && sources == 0 {
+        return Err(format!("{label}: ScatterND has no update elements to reduce"));
+    }
+    let mut none_table: Vec<u32> = vec![0; out_numel];
+    let mut written = vec![false; out_numel];
+    let mut targets: Vec<u32> = Vec::new();
+    let mut source_ids: Vec<u32> = Vec::new();
+    for t in 0..prefix {
+        let mut base = 0usize;
+        for d in 0..k {
+            let raw = coordinates[t * k + d];
+            let dim = data_shape[d] as i64;
+            let position = if raw < 0 { raw + dim } else { raw };
+            if position < 0 || position >= dim {
+                return Err(format!(
+                    "{label}: coordinate {raw} on axis {d} is outside 0..{dim}"
+                ));
+            }
+            base += position as usize * data_strides[d];
+        }
+        for j in 0..update_tail {
+            let slot = base + j;
+            let source = t * update_tail + j;
+            match reduction {
+                REDUCTION_NONE => {
+                    if written[slot] {
+                        return Err(format!(
+                            "{label}: ScatterND writes element {slot} twice; duplicate indices need \
+                             reduction=add|mul|max|min, and reduction=none cannot be executed \
+                             deterministically"
+                        ));
+                    }
+                    written[slot] = true;
+                    none_table[slot] = source as u32;
+                }
+                REDUCTION_ADD | REDUCTION_MUL | REDUCTION_MAX | REDUCTION_MIN => {
+                    targets.push(slot as u32);
+                    source_ids.push(source as u32);
+                }
+                other => {
+                    return Err(format!("{label}: ScatterND reduction {other} has no DX12 path"))
+                }
+            }
+        }
+    }
+    // Build the kernel table. `reduction=none` stores the source update index
+    // per written element, with the sentinel `MAX_EXACT_SLOT` (never a real
+    // update index, see the bound above) meaning "keep the base data". The
+    // reducing modes store the identity followed by the target/source CSR list.
+    // Everything becomes an exact f32 slot here, so the HLSL never reinterprets
+    // an integer bit pattern as a float.
+    let sentinel = exact_slot(MAX_EXACT_SLOT, &format!("{label}: table sentinel"))?;
+    // Each reducing mode starts every output element from its own identity:
+    // `max` needs -inf and `min` +inf, otherwise an all-negative (max) or
+    // all-positive (min) update set would be polluted by a 0.0 seed.
+    let identity = match reduction {
+        REDUCTION_MUL => 1.0f32,
+        REDUCTION_MAX => f32::NEG_INFINITY,
+        REDUCTION_MIN => f32::INFINITY,
+        _ => 0.0f32,
+    };
+    let mut kernel_table: Vec<f32> = Vec::with_capacity(out_numel + 2 * sources);
+    if reduction == REDUCTION_NONE {
+        for (element, &source) in none_table.iter().enumerate() {
+            kernel_table.push(if written[element] {
+                exact_slot(source as i64, &format!("{label}: source index"))?
+            } else {
+                sentinel
+            });
+        }
+    } else {
+        kernel_table.resize(out_numel, identity);
+    }
+    let source_base = kernel_table.len();
+    for &target in &targets {
+        kernel_table.push(exact_slot(target as i64, &format!("{label}: target element"))?);
+    }
+    for &source in &source_ids {
+        kernel_table.push(exact_slot(source as i64, &format!("{label}: update element"))?);
+    }
+    Ok(ScatterNdPlan {
+        out_numel,
+        table: kernel_table,
+        reduction,
+        source_base,
+        sources,
+    })
+}
+
+/// The single fill value of `ConstantOfShape` plus whether the tensor is
+/// integer-typed.
+///
+/// `Float32` fills are device data and run as `cs_fill`. `Int32`/`Int64` fills
+/// are masks/indices, which [`IrGraph::execution_partition`] classifies as shape
+/// metadata, so they are materialised from the exact integer instead of being
+/// dispatched. `Float16`/`Double`/`Bool` are refused: their payloads are not a
+/// 32-bit float slot, and reinterpreting them would write different numbers.
+#[derive(Debug)]
+struct ConstantFill {
+    value: f32,
+    integer: bool,
+}
+
+fn constant_of_shape_fill(node: &IrNode, label: &str) -> Result<ConstantFill, String> {
+    let Op::ConstantOfShape { value } = &node.op else {
+        return Err(format!("{label}: not a ConstantOfShape node"));
+    };
+    if value.elem_count() != 1 {
+        return Err(format!(
+            "{label}: ConstantOfShape `value` must be one element, got {}",
+            value.elem_count()
+        ));
+    }
+    match value.data_type {
+        DataType::Float => {
+            if value.raw_data.len() != 4 {
+                return Err(format!(
+                    "{label}: ConstantOfShape Float32 `value` has {} bytes, expected 4",
+                    value.raw_data.len()
+                ));
+            }
+            let fill = f32::from_le_bytes([
+                value.raw_data[0],
+                value.raw_data[1],
+                value.raw_data[2],
+                value.raw_data[3],
+            ]);
+            if !fill.is_finite() {
+                return Err(format!("{label}: ConstantOfShape fill {fill} is not finite"));
+            }
+            Ok(ConstantFill { value: fill, integer: false })
+        }
+        DataType::Int32 | DataType::Int64 => {
+            let integers = value
+                .to_i64_vec()
+                .map_err(|e| format!("{label}: ConstantOfShape integer fill decode error {e}"))?;
+            let [single] = integers.as_slice() else {
+                return Err(format!(
+                    "{label}: ConstantOfShape integer `value` has {} elements, expected 1",
+                    integers.len()
+                ));
+            };
+            let fill = exact_slot(*single, &format!("{label}: fill"))?;
+            Ok(ConstantFill { value: fill, integer: true })
+        }
+        other => Err(format!(
+            "{label}: ConstantOfShape fill type {other:?} has no exact 32-bit slot \
+             (Float32, Int32 or Int64 only)"
+        )),
+    }
+}
+
+/// `ScatterND.reduction` per node, recovered from the source model.
+///
+/// The IR node has no field for the attribute. Batchnorm folding removes nodes
+/// and re-indexes `NodeId`s even on the portable path, so an IR node's index is
+/// *not* its index in the source model and must never be compared with one.
+/// The mode is therefore keyed by the node's ordinal among `ScatterND` nodes
+/// (that order is preserved, Batchnorm folding only drops `BatchNormalization`
+/// nodes) and the node name is cross-checked, so a model whose `ScatterND`
+/// order ever diverged is refused instead of being planned with another node's
+/// reduction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ScatterReductions {
+    /// The model was not decoded; any `ScatterND` is refused.
+    #[default]
+    Absent,
+    /// `(node name, ordinal among ScatterND nodes, mode)`, in source order.
+    /// The mode is `None` when the attribute exists but is not a string.
+    ByNode(Vec<(String, usize, Option<u32>)>),
+}
+
+impl ScatterReductions {
+    fn from_bytes(onnx_bytes: &[u8]) -> Result<Self, String> {
+        let model = super::onnx_proto::decode_model(onnx_bytes)
+            .map_err(|e| format!("ScatterND reduction could not be read from the model: {e}"))?;
+        let mut modes = Vec::new();
+        for node in &model.graph.nodes {
+            if node.op_type == "ScatterND" {
+                // `modes.len()` is this node's ordinal among ScatterND nodes,
+                // which is the key `lookup` matches against (never the source
+                // graph's absolute node index).
+                modes.push((
+                    node.name.clone(),
+                    modes.len(),
+                    scatter_reduction_mode(node)?,
+                ));
+            }
+        }
+        Ok(Self::ByNode(modes))
+    }
+
+    /// Resolves the reduction mode of `node`.
+    ///
+    /// `node.id` is the node's index in the *planned* graph, which Batchnorm
+    /// folding has already re-indexed, so it is never compared with the source
+    /// model's node order. The lookup uses the node's ordinal among the planned
+    /// graph's `ScatterND` nodes instead, and refuses the node when that ordinal
+    /// or the name does not match the source model.
+    fn lookup(&self, graph: &IrGraph, node: &IrNode) -> Result<u32, String> {
+        let label = format!("{}:ScatterND", node.name);
+        match self {
+            Self::Absent => Err(format!(
+                "{label}: reduction attribute was not read from the model, so no ScatterND \
+                 execution is claimed"
+            )),
+            Self::ByNode(modes) => {
+                let ordinal = graph
+                    .nodes
+                    .iter()
+                    .filter(|candidate| matches!(candidate.op, Op::ScatterND))
+                    .position(|candidate| candidate.id == node.id)
+                    .ok_or_else(|| {
+                        format!(
+                            "{label}: node #{} is not a ScatterND of the planned graph",
+                            node.id.0
+                        )
+                    })?;
+                let (name, _, mode) = modes
+                    .iter()
+                    .find(|(_, recorded, _)| *recorded == ordinal)
+                    .ok_or_else(|| {
+                        format!(
+                            "{label}: the source model has no ScatterND at ordinal {ordinal} \
+                             (this node's place among the planned graph's ScatterND nodes)"
+                        )
+                    })?;
+                if name != &node.name {
+                    return Err(format!(
+                        "{label}: the source model's ScatterND at ordinal {ordinal} is named \
+                         `{name}`, so its reduction does not belong to this node"
+                    ));
+                }
+                mode.ok_or_else(|| {
+                    format!("{label}: reduction attribute is not a string, so the mode is unknown")
+                })
+            }
+        }
+    }
+}
+
+fn scatter_reduction_mode(node: &super::onnx_proto::NodeProto) -> Result<Option<u32>, String> {
+    let Some(attribute) = node.attr("reduction") else {
+        return Ok(Some(REDUCTION_NONE));
+    };
+    let mode = match &attribute.value {
+        super::onnx_proto::AttributeValue::String(text) => text.as_str(),
+        _ => return Ok(None),
+    };
+    match mode {
+        "" | "none" => Ok(Some(REDUCTION_NONE)),
+        "add" => Ok(Some(REDUCTION_ADD)),
+        "mul" => Ok(Some(REDUCTION_MUL)),
+        "max" => Ok(Some(REDUCTION_MAX)),
+        "min" => Ok(Some(REDUCTION_MIN)),
+        other => Err(format!(
+            "{}:ScatterND: reduction `{other}` has no DX12 kernel (supported: none, add, mul, max, min)",
+            node.name
+        )),
+    }
+}
+
+/// Refuses every metadata/index/fill node that cannot be planned exactly.
+///
+/// Runs in [`NativeDx12Session::open`] before the device is opened, so a bad
+/// index, coordinate or fill is reported as a planning failure instead of a
+/// dispatch that ran with a silently rounded parameter.
+fn preflight_metadata_nodes(graph: &IrGraph, scatter: &ScatterReductions) -> Result<(), String> {
+    for node in &graph.nodes {
+        let label = format!("{}:{}", node.name, node.op.name());
+        match &node.op {
+            Op::Shape { .. } | Op::Size => {
+                shape_metadata_plan(graph, node, &label)?;
+            }
+            Op::Gather { .. } => {
+                gather_plan(graph, node, &label)?;
+            }
+            Op::ScatterND => {
+                let reduction = scatter.lookup(graph, node)?;
+                scatter_nd_plan(graph, node, reduction, &label)?;
+            }
+            Op::ConstantOfShape { .. } => {
+                constant_of_shape_fill(node, &label)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Exact integer values of a tensor, folding pure shape/index subgraphs at plan
+/// time: initializers, `Constant`, `Shape`, `Size`, `Gather`, `Concat`, `Slice`,
+/// `Cast` between integer types, and the element-preserving reshapes.
+///
+/// This is metadata resolution, not inference: a tensor that depends on any
+/// graph input or on computed tensor data fails here, and the caller refuses
+/// the graph instead of approximating it.
+fn metadata_i64(graph: &IrGraph, tid: TensorId) -> Result<Vec<i64>, String> {
+    let mut memo: HashMap<TensorId, Vec<i64>> = HashMap::new();
+    metadata_values(graph, tid, &mut memo)
+}
+
+fn metadata_values(
+    graph: &IrGraph,
+    tid: TensorId,
+    memo: &mut HashMap<TensorId, Vec<i64>>,
+) -> Result<Vec<i64>, String> {
+    if let Some(values) = memo.get(&tid) {
+        return Ok(values.clone());
+    }
+    let values = if let Some(proto) = graph.weights.get(&tid) {
+        proto.to_i64_vec().map_err(|e| {
+            format!(
+                "`{}` is not an exact integer tensor: {e}",
+                graph.tensors[tid.0].name
+            )
+        })?
+    } else {
+        let producer = graph
+            .nodes
+            .iter()
+            .find(|n| n.outputs.iter().flatten().any(|&o| o == tid));
+        let Some(producer) = producer else {
+            return Err(format!(
+                "`{}` has no producer and is not an initializer, so its integer value is unknown",
+                graph.tensors[tid.0].name
+            ));
+        };
+        let label = format!("{}:{}", producer.name, producer.op.name());
+        metadata_node(graph, producer, tid, memo).map_err(|e| format!("{label}: {e}"))?
+    };
+    memo.insert(tid, values.clone());
+    Ok(values)
+}
+
+fn metadata_input(
+    graph: &IrGraph,
+    node: &IrNode,
+    index: usize,
+    memo: &mut HashMap<TensorId, Vec<i64>>,
+) -> Result<Vec<i64>, String> {
+    let tid = node
+        .inputs
+        .get(index)
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("missing required input #{index}"))?;
+    metadata_values(graph, tid, memo)
+}
+
+fn metadata_node(
+    graph: &IrGraph,
+    node: &IrNode,
+    wanted: TensorId,
+    memo: &mut HashMap<TensorId, Vec<i64>>,
+) -> Result<Vec<i64>, String> {
+    match &node.op {
+        Op::Constant { value } => value.to_i64_vec().map_err(|e| e.to_string()),
+        Op::Shape { .. } | Op::Size => {
+            let label = format!("{}:{}", node.name, node.op.name());
+            shape_metadata_plan(graph, node, &label)
+        }
+        Op::Gather { .. } => {
+            let label = format!("{}:Gather", node.name);
+            let plan = gather_plan(graph, node, &label)?;
+            let data = metadata_input(graph, node, 0, memo)?;
+            let data_numel = plan
+                .outer
+                .checked_mul(plan.axis_len)
+                .and_then(|n| n.checked_mul(plan.inner))
+                .ok_or_else(|| format!("{label}: data element count overflows"))?;
+            if data.len() != data_numel {
+                return Err(format!(
+                    "{label}: data has {} values but the index plan needs {data_numel}",
+                    data.len()
+                ));
+            }
+            // Same mapping as `cs_gather`:
+            // out[(o * I + i) * inner + j] = data[(o * axis_len + index[i]) * inner + j]
+            let mut gathered = Vec::with_capacity(plan.outer * plan.indices * plan.inner);
+            for o in 0..plan.outer {
+                for i in 0..plan.indices {
+                    let index = plan.index_values[i] as usize;
+                    for inner in 0..plan.inner {
+                        gathered.push(data[(o * plan.axis_len + index) * plan.inner + inner]);
+                    }
+                }
+            }
+            Ok(gathered)
+        }
+        Op::Concat { axis } => {
+            let label = format!("{}:Concat", node.name);
+            let out_shape = graph.tensors[wanted.0]
+                .static_shape()
+                .ok_or_else(|| format!("{label}: output has no static shape"))?;
+            let axis = normalize_axis(*axis, out_shape.len())?;
+            let out_numel: usize = out_shape.iter().product();
+            let out_strides = contiguous_strides(&out_shape);
+            let mut out = vec![0i64; out_numel];
+            let mut axis_start = 0usize;
+            for (index, opt) in node.inputs.iter().enumerate() {
+                let Some(tid) = *opt else { continue };
+                let shape = graph.tensors[tid.0]
+                    .static_shape()
+                    .ok_or_else(|| format!("{label}: input #{index} has no static shape"))?;
+                if shape.len() != out_shape.len() {
+                    return Err(format!(
+                        "{label}: input #{index} rank {} disagrees with output rank {}",
+                        shape.len(),
+                        out_shape.len()
+                    ));
+                }
+                let values = metadata_values(graph, tid, memo)?;
+                let in_numel: usize = shape.iter().product();
+                if values.len() != in_numel {
+                    return Err(format!(
+                        "{label}: input #{index} has {} values for shape {shape:?}",
+                        values.len()
+                    ));
+                }
+                // Element-wise scatter: a rank-2 axis-1 concat interleaves rows,
+                // so a contiguous block copy would be wrong.
+                for (element, &value) in values.iter().enumerate() {
+                    let mut rem = element;
+                    let mut dst = 0usize;
+                    for d in (0..shape.len()).rev() {
+                        let coord = rem % shape[d];
+                        rem /= shape[d];
+                        let out_coord = if d == axis { coord + axis_start } else { coord };
+                        dst += out_coord * out_strides[d];
+                    }
+                    out[dst] = value;
+                }
+                axis_start += shape[axis];
+            }
+            if axis_start != out_shape[axis] {
+                return Err(format!(
+                    "{label}: concat axis {axis} totals {axis_start}, output is {}",
+                    out_shape[axis]
+                ));
+            }
+            Ok(out)
+        }
+        Op::Slice => metadata_slice(graph, node, wanted, memo),
+        Op::Cast { to } => {
+            let values = metadata_input(graph, node, 0, memo)?;
+            match to {
+                // Widening keeps every value; narrowing must stay inside the
+                // target range or the "exact" claim is false.
+                DataType::Int64 => Ok(values),
+                DataType::Int32 => {
+                    for (position, &value) in values.iter().enumerate() {
+                        if value < i32::MIN as i64 || value > i32::MAX as i64 {
+                            return Err(format!(
+                                "Cast to Int32 at position {position}: {value} does not fit"
+                            ));
+                        }
+                    }
+                    Ok(values)
+                }
+                other => Err(format!("Cast to {other:?} is not an integer metadata cast")),
+            }
+        }
+        // Element-preserving views: the value list is unchanged, but the declared
+        // output must hold exactly those elements.
+        Op::Identity | Op::Unsqueeze { .. } | Op::Squeeze { .. } | Op::Reshape { .. } => {
+            let values = metadata_input(graph, node, 0, memo)?;
+            if let Some(shape) = graph.tensors[wanted.0].static_shape() {
+                if shape.iter().product::<usize>() != values.len() {
+                    return Err(format!(
+                        "{} would reshape {} metadata values into {shape:?}",
+                        node.op.name(),
+                        values.len()
+                    ));
+                }
+            }
+            Ok(values)
+        }
+        other => Err(format!(
+            "{} has no plan-time integer fold for metadata (a run-time value cannot parameterise \
+             an index operator)",
+            other.name()
+        )),
+    }
+}
+
+fn metadata_slice(
+    graph: &IrGraph,
+    node: &IrNode,
+    wanted: TensorId,
+    memo: &mut HashMap<TensorId, Vec<i64>>,
+) -> Result<Vec<i64>, String> {
+    let data_id = node
+        .inputs
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| "Slice is missing input #0".to_string())?;
+    let data = metadata_values(graph, data_id, memo)?;
+    let data_shape = graph.tensors[data_id.0]
+        .static_shape()
+        .ok_or_else(|| "Slice input has no static shape".to_string())?;
+    let starts = metadata_input(graph, node, 1, memo)?;
+    let ends = metadata_input(graph, node, 2, memo)?;
+    if starts.is_empty() || starts.len() != ends.len() {
+        return Err(format!(
+            "Slice needs one end per start ({} starts, {} ends)",
+            starts.len(),
+            ends.len()
+        ));
+    }
+    let axes = match node.inputs.get(3).copied().flatten() {
+        Some(tid) => metadata_values(graph, tid, memo)?,
+        None => (0..starts.len() as i64).collect(),
+    };
+    let steps = match node.inputs.get(4).copied().flatten() {
+        Some(tid) => metadata_values(graph, tid, memo)?,
+        None => vec![1i64; starts.len()],
+    };
+    if axes.len() < starts.len() || steps.len() < starts.len() {
+        return Err(format!(
+            "Slice has {} starts but {} axes and {} steps",
+            starts.len(),
+            axes.len(),
+            steps.len()
+        ));
+    }
+    let out_shape = graph.tensors[wanted.0]
+        .static_shape()
+        .ok_or_else(|| "Slice output has no static shape".to_string())?;
+    let rank = out_shape.len();
+    if data_shape.len() != rank {
+        return Err(format!(
+            "Slice input rank {} disagrees with output rank {rank}",
+            data_shape.len()
+        ));
+    }
+    let data_strides = contiguous_strides(&data_shape);
+    if data.len() != data_shape.iter().product::<usize>() {
+        return Err(format!(
+            "Slice input has {} metadata values for shape {data_shape:?}",
+            data.len()
+        ));
+    }
+    let mut start_full = vec![0i64; rank];
+    let mut step_full = vec![1i64; rank];
+    let mut sliced = vec![false; rank];
+    for i in 0..starts.len() {
+        let axis = normalize_axis(axes[i], rank)?;
+        if steps[i] == 0 {
+            return Err("Slice step 0 is not a valid slice".to_string());
+        }
+        sliced[axis] = true;
+        let dim = data_shape[axis] as i64;
+        start_full[axis] = clamp_slice_index(starts[i], dim, steps[i] > 0);
+        step_full[axis] = steps[i];
+    }
+    // Unlisted axes are kept whole; the declared output must say so, otherwise
+    // the fold would silently produce a different shape than the graph states.
+    for axis in 0..rank {
+        if !sliced[axis] && out_shape[axis] != data_shape[axis] {
+            return Err(format!(
+                "Slice keeps axis {axis} whole but the output changes {} -> {}",
+                data_shape[axis], out_shape[axis]
+            ));
+        }
+    }
+    let out_numel = out_shape.iter().product::<usize>();
+    if out_numel == 0 {
+        return Err("Slice produces an empty metadata tensor".to_string());
+    }
+    let mut out = Vec::with_capacity(out_numel);
+    for index in 0..out_numel {
+        let mut rem = index;
+        let mut source = 0i64;
+        for axis in (0..rank).rev() {
+            let coord = rem % out_shape[axis];
+            rem /= out_shape[axis];
+            source += (start_full[axis] + coord as i64 * step_full[axis]) * data_strides[axis] as i64;
+        }
+        if source < 0 || source as usize >= data.len() {
+            return Err(format!(
+                "Slice reads element {source}, outside the {} metadata values",
+                data.len()
+            ));
+        }
+        out.push(data[source as usize]);
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2392,6 +3507,17 @@ mod tests {
         a
     }
 
+    /// `AttributeProto` with an `Int64` payload in the typed `i` field, as
+    /// `Shape`'s `start`/`end` use.
+    fn attr_int_i(name: &str, value: i64) -> Vec<u8> {
+        attr_int(name, value)
+    }
+
+    /// `TensorProto` with an exact `Float` payload of one element.
+    fn tensor_f32_one(name: &str, value: f32) -> Vec<u8> {
+        tensor_f32(name, &[1], &[value])
+    }
+
     /// `TensorProto` with an exact `Int64` payload: pads, starts, ends, steps.
     fn tensor_i64(name: &str, dims: &[i64], values: &[i64]) -> Vec<u8> {
         let mut t = Vec::new();
@@ -2865,18 +3991,47 @@ mod tests {
     /// rejected at construction time, before any dispatch happens.
     #[test]
     fn unsupported_operator_is_rejected_before_any_dispatch() {
+        // `ReduceSum` decodes and shape-infers, but this backend only plans the
+        // mean reduction; it must be refused rather than run on the CPU.
+        let model = Model::new()
+            .input("x", &[2, 3])
+            .node(
+                "ReduceSum",
+                "sum0",
+                &["x"],
+                &["y"],
+                &[attr_ints("axes", &[1]), attr_int("keepdims", 1)],
+            )
+            .output("y", &[2, 1])
+            .encode();
+        let err = match NativeDx12Session::open(&model, &ShapeOverrides::default(), &amd_request()) {
+            Ok(_) => panic!("ReduceSum has no DX12 program and must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("ReduceSum"), "error should name the operator: {err}");
+        assert!(err.contains("before any dispatch"), "error should state the refusal point: {err}");
+        eprintln!("[reject] {err}");
+    }
+
+    /// An index operator with a parameter that only exists at run time is a
+    /// planning failure, reported before the device is opened.
+    #[test]
+    fn run_time_gather_indices_are_refused_before_any_dispatch() {
         let model = Model::new()
             .input("x", &[1, 4])
-            .init("idx", &[2], &[0.0, 1.0])
+            .input("idx", &[2])
             .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 1)])
             .output("y", &[1, 2])
             .encode();
         let err = match NativeDx12Session::open(&model, &ShapeOverrides::default(), &amd_request()) {
-            Ok(_) => panic!("Gather has no DX12 kernel and must be refused"),
+            Ok(_) => panic!("run-time Gather indices must not be planned"),
             Err(e) => e,
         };
         assert!(err.contains("Gather"), "error should name the operator: {err}");
-        assert!(err.contains("before any dispatch"), "error should state the refusal point: {err}");
+        assert!(
+            err.contains("before any dispatch"),
+            "error should state the refusal point: {err}"
+        );
         eprintln!("[reject] {err}");
     }
 
@@ -3367,9 +4522,12 @@ mod tests {
     /// The published support table must not list operators that have no kernel.
     #[test]
     fn supported_operator_table_is_honest() {
-        assert!(SUPPORTED_OPS.len() >= 47, "table lists {}", SUPPORTED_OPS.len());
+        assert!(SUPPORTED_OPS.len() >= 50, "table lists {}", SUPPORTED_OPS.len());
         assert!(SUPPORTED_OPS.contains(&"Pad") && SUPPORTED_OPS.contains(&"Slice"));
         assert!(SUPPORTED_OPS.contains(&"Resize") && SUPPORTED_OPS.contains(&"ConvTranspose"));
+        assert!(SUPPORTED_OPS.contains(&"Shape") && SUPPORTED_OPS.contains(&"Size"));
+        assert!(SUPPORTED_OPS.contains(&"Gather") && SUPPORTED_OPS.contains(&"ScatterND"));
+        assert!(SUPPORTED_OPS.contains(&"ConstantOfShape"));
         assert!(op_supported(&Op::Pad { mode: "constant".into() }));
         assert!(!op_supported(&Op::Pad { mode: "reflect".into() }));
         assert!(op_supported(&Op::Slice));
@@ -3383,14 +4541,9 @@ mod tests {
             "GroupNormalization",
             "ConvInteger",
             "MatMulInteger",
-            "Gather",
-            "ScatterND",
             "Split",
-            "Shape",
-            "Size",
             "DynamicQuantizeLinear",
             "If",
-            "ConstantOfShape",
             "ExpandAll",
         ] {
             assert!(
@@ -3472,19 +4625,29 @@ mod tests {
     }
 
     /// HLSL source contract: every new kernel is present and stays within the
-    /// root-signature's 32 parameter DWORDs; ConvTranspose is gather-based, so
-    /// no atomic accumulation is hidden in the shader.
+    /// root-signature's 32 parameter DWORDs; ConvTranspose and ScatterND are
+    /// gather/scatter-based, so no atomic accumulation is hidden in the shader.
     #[test]
     fn hlsl_new_kernel_contract() {
         for entry in [
             "void cs_resize_nchw(",
             "void cs_layer_norm_group(",
             "void cs_conv_transpose2d(",
+            "void cs_gather(",
+            "void cs_scatter_nd(",
+            "void cs_fill(",
         ] {
             assert!(HLSL_SOURCE.contains(entry), "missing HLSL entry: {entry}");
         }
-        assert!(!HLSL_SOURCE.contains("InterlockedAdd"), "ConvTranspose must not use atomics");
-        for entry in ["cs_resize_nchw", "cs_layer_norm_group", "cs_conv_transpose2d"] {
+        assert!(!HLSL_SOURCE.contains("InterlockedAdd"), "ConvTranspose/ScatterND must not use atomics");
+        for entry in [
+            "cs_resize_nchw",
+            "cs_layer_norm_group",
+            "cs_conv_transpose2d",
+            "cs_gather",
+            "cs_scatter_nd",
+            "cs_fill",
+        ] {
             let start = HLSL_SOURCE.find(&format!("void {entry}(")).expect("entry");
             let body = &HLSL_SOURCE[start..];
             let end = body.find("\n}").expect("function end");
@@ -3501,6 +4664,175 @@ mod tests {
                 );
             }
         }
+        // The sentinel the ScatterND table relies on is defined once and matches
+        // the host bound.
+        assert!(
+            HLSL_SOURCE.contains("#define MAX_EXACT_SLOT 16777216"),
+            "MAX_EXACT_SLOT must be defined for cs_scatter_nd"
+        );
+        assert_eq!(MAX_EXACT_SLOT, 16_777_216);
+        // The Gather kernel needs the leading-block count; a plan that omits it
+        // would flatten the output incorrectly.
+        let gather = HLSL_SOURCE.find("void cs_gather(").expect("cs_gather");
+        let gather = &HLSL_SOURCE[gather..];
+        assert!(
+            gather[..gather.find("\n}").expect("end")].contains("P(4)"),
+            "cs_gather must read the outer block count from P(4)"
+        );
+    }
+
+    /// `Gather`, `ScatterND` and `ConstantOfShape` on a real device, compared to
+    /// a CPU reference written straight from the operator definitions.
+    #[test]
+    #[ignore = "needs a Windows host with an AMD or Intel D3D12 adapter"]
+    fn gather_scatter_nd_and_constant_of_shape_match_cpu_reference() {
+        let request = amd_request();
+
+        // --- Gather, axis 1 on [1, 3, 4] with a 2-element index tensor.
+        let (rows, cols, picked) = (3usize, 4usize, 2usize);
+        let x = seeded(rows * cols, 0x61, 1.0);
+        let model = Model::new()
+            .input("x", &[1, rows as i64, cols as i64])
+            .init_i64("idx", &[picked as i64], &[2, 0])
+            .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 1)])
+            .output("y", &[1, picked as i64, cols as i64])
+            .encode();
+        let session = NativeDx12Session::open(&model, &ShapeOverrides::default(), &request)
+            .expect("open Gather");
+        assert_eq!(session.kernel_entries(), vec!["cs_gather"]);
+        assert_eq!(session.dispatch_count(), 1);
+        let outs = session
+            .run_f32(&NamedInputs::from([("x".into(), (x.as_slice(), vec![1, rows, cols]))]))
+            .expect("run Gather");
+        // out[0, i, j] = x[0, idx[i], j] for the [1, 3, 4] graph above.
+        let mut reference = Vec::new();
+        for &index in &[2usize, 0] {
+            reference.extend_from_slice(&x[index * cols..(index + 1) * cols]);
+        }
+        assert_eq!(outs["y"].0, reference, "Gather axis 1");
+
+        // --- Gather with a real leading block: data [2, 3, 4], axis 1.
+        let batched = seeded(2 * rows * cols, 0x64, 1.0);
+        let model = Model::new()
+            .input("x", &[2, rows as i64, cols as i64])
+            .init_i64("idx", &[picked as i64], &[2, 0])
+            .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 1)])
+            .output("y", &[2, picked as i64, cols as i64])
+            .encode();
+        let session = NativeDx12Session::open(&model, &ShapeOverrides::default(), &request)
+            .expect("open batched Gather");
+        let outs = session
+            .run_f32(&NamedInputs::from([("x".into(), (batched.as_slice(), vec![2, rows, cols]))]))
+            .expect("run batched Gather");
+        let mut reference = Vec::new();
+        for batch in 0..2 {
+            for &index in &[2usize, 0] {
+                let plane = (batch * rows + index) * cols;
+                reference.extend_from_slice(&batched[plane..plane + cols]);
+            }
+        }
+        assert_eq!(outs["y"].0, reference, "Gather axis 1 with outer=2");
+
+        // --- ScatterND, reduction none: two disjoint rows of [4, 2].
+        let base = seeded(8, 0x62, 1.0);
+        let updates = seeded(4, 0x63, 2.0);
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[2, 1], &[3, 1])
+            .input("updates", &[2, 2])
+            .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &[])
+            .output("y", &[4, 2])
+            .encode();
+        let session = NativeDx12Session::open(&model, &ShapeOverrides::default(), &request)
+            .expect("open ScatterND");
+        assert_eq!(session.kernel_entries(), vec!["cs_scatter_nd"]);
+        let outs = session
+            .run_f32(&NamedInputs::from([
+                ("data".into(), (base.as_slice(), vec![4, 2])),
+                ("updates".into(), (updates.as_slice(), vec![2, 2])),
+            ]))
+            .expect("run ScatterND");
+        let mut reference = base.clone();
+        reference[6..8].copy_from_slice(&updates[0..2]);
+        reference[2..4].copy_from_slice(&updates[2..4]);
+        assert_eq!(outs["y"].0, reference, "ScatterND reduction=none");
+
+        // --- ScatterND, reduction=add with duplicate targets.
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[2, 1], &[1, 1])
+            .input("updates", &[2, 2])
+            .node(
+                "ScatterND",
+                "scatter0",
+                &["data", "indices", "updates"],
+                &["y"],
+                &[attr_string("reduction", "add")],
+            )
+            .output("y", &[4, 2])
+            .encode();
+        let session = NativeDx12Session::open(&model, &ShapeOverrides::default(), &request)
+            .expect("open ScatterND add");
+        let outs = session
+            .run_f32(&NamedInputs::from([
+                ("data".into(), (base.as_slice(), vec![4, 2])),
+                ("updates".into(), (updates.as_slice(), vec![2, 2])),
+            ]))
+            .expect("run ScatterND add");
+        let mut reference = base.clone();
+        for element in 0..2 {
+            reference[2 + element] += updates[element] + updates[2 + element];
+        }
+        let diff = max_abs_diff(&outs["y"].0, &reference);
+        assert_eq!(diff, 0.0, "ScatterND reduction=add diff {diff:.3e}");
+
+        // --- ConstantOfShape with a non-trivial float fill: dispatched by cs_fill.
+        let fill = -2.5f32;
+        let model = Model::new()
+            .init_i64("shape", &[3], &[2, 3, 4])
+            .node(
+                "ConstantOfShape",
+                "cos0",
+                &["shape"],
+                &["y"],
+                &[attr_tensor("value", &tensor_f32_one("v", fill))],
+            )
+            .output("y", &[2, 3, 4])
+            .encode();
+        let session = NativeDx12Session::open(&model, &ShapeOverrides::default(), &request)
+            .expect("open ConstantOfShape");
+        assert_eq!(session.kernel_entries(), vec!["cs_fill"]);
+        assert_eq!(session.dispatch_count(), 1);
+        let outs = session.run_f32(&NamedInputs::new()).expect("run ConstantOfShape");
+        assert_eq!(outs["y"].1, vec![2, 3, 4]);
+        assert_eq!(outs["y"].0, vec![fill; 24], "ConstantOfShape fill");
+
+        // --- ConstantOfShape with an integer fill is metadata, so it must plan
+        //     without a dispatch; the graph is refused instead of claiming GPU
+        //     work it did not do.
+        let mut int_value = Vec::new();
+        tag(&mut int_value, 1, 0);
+        varint(&mut int_value, 1);
+        tag(&mut int_value, 2, 0);
+        varint(&mut int_value, DataType::Int64 as u64);
+        str_field(&mut int_value, 8, "v");
+        bytes_field(&mut int_value, 9, &1i64.to_le_bytes());
+        let int_model = Model::new()
+            .init_i64("shape", &[3], &[2, 3, 4])
+            .node(
+                "ConstantOfShape",
+                "cos0",
+                &["shape"],
+                &["y"],
+                &[attr_tensor("value", &int_value)],
+            )
+            .output("y", &[2, 3, 4])
+            .encode();
+        let err = match NativeDx12Session::open(&int_model, &ShapeOverrides::default(), &request) {
+            Ok(_) => panic!("an integer ConstantOfShape alone records no dispatch"),
+            Err(e) => e,
+        };
+        assert!(err.contains("no GPU dispatch"), "unexpected error: {err}");
     }
 
     #[test]
@@ -3709,6 +5041,863 @@ mod tests {
             &outs["y"].0[..8], &reference[..8]
         );
         assert!(diff < 1e-4, "ConvTranspose diff {diff:.3e}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Shape metadata, indexing and fill: pure-Rust contract tests.
+    //
+    // These build the same IR the session plans and assert on the plan itself.
+    // No adapter is opened and no dispatch is recorded, so they run everywhere.
+    // -----------------------------------------------------------------------
+
+    /// Plans a synthetic model and returns its IR graph.
+    fn planned_graph(model_bytes: &[u8]) -> IrGraph {
+        load_and_plan(model_bytes, &ShapeOverrides::default())
+            .expect("synthetic model should plan")
+            .graph
+    }
+
+    fn first_node<'a>(graph: &'a IrGraph, name: &str) -> &'a IrNode {
+        graph
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("node `{name}` is missing"))
+    }
+
+    /// Every operator that now has a plan-time path must also be listed in the
+    /// support table and accepted by `op_supported`; the two must not drift.
+    #[test]
+    fn metadata_and_index_operators_are_in_the_support_table() {
+        for op in ["Shape", "Size", "Gather", "ScatterND", "ConstantOfShape"] {
+            assert!(
+                SUPPORTED_OPS.contains(&op),
+                "{op} has a kernel/plan and must be listed as supported"
+            );
+        }
+        assert!(op_supported(&Op::Shape { start: None, end: None }));
+        assert!(op_supported(&Op::Size));
+        assert!(op_supported(&Op::Gather { axis: 0 }));
+        assert!(op_supported(&Op::ScatterND));
+        assert!(op_supported(&Op::ConstantOfShape {
+            value: super::super::onnx_proto::TensorProto::from_f32("v", vec![1], &[0.0])
+        }));
+    }
+
+    // ---- C01: Shape / Size ------------------------------------------------
+
+    #[test]
+    fn shape_and_size_resolve_every_dimension_exactly() {
+        let model = Model::new()
+            .input("x", &[2, 3, 5, 7])
+            .node("Shape", "shape0", &["x"], &["shape"], &[])
+            .node("Size", "size0", &["x"], &["size"], &[])
+            .output("shape", &[4])
+            .output("size", &[1])
+            .encode();
+        let graph = planned_graph(&model);
+
+        let shape = first_node(&graph, "shape0");
+        assert_eq!(
+            shape_metadata_plan(&graph, shape, "shape0:Shape"),
+            Ok(vec![2, 3, 5, 7])
+        );
+        let size = first_node(&graph, "size0");
+        assert_eq!(
+            shape_metadata_plan(&graph, size, "size0:Size"),
+            Ok(vec![2 * 3 * 5 * 7])
+        );
+    }
+
+    #[test]
+    fn shape_honours_negative_and_clamped_start_end() {
+        // rank 4: start/end are ONNX opset-15 attributes, negative counts from the end.
+        let model = Model::new()
+            .input("x", &[2, 3, 5, 7])
+            .node(
+                "Shape",
+                "shape0",
+                &["x"],
+                &["shape"],
+                &[attr_int_i("start", -2), attr_int_i("end", 4)],
+            )
+            .output("shape", &[2])
+            .encode();
+        let graph = planned_graph(&model);
+        let shape = first_node(&graph, "shape0");
+        assert_eq!(
+            shape_metadata_plan(&graph, shape, "shape0:Shape"),
+            Ok(vec![5, 7])
+        );
+    }
+
+    #[test]
+    fn shape_with_an_empty_window_yields_no_dims_and_size_is_the_full_product() {
+        // start == end is a legal empty window; `Size` is still the whole product.
+        let model = Model::new()
+            .input("x", &[2, 3, 5, 7])
+            .node(
+                "Shape",
+                "shape0",
+                &["x"],
+                &["shape"],
+                &[attr_int("start", 2), attr_int("end", 2)],
+            )
+            .node("Size", "size0", &["x"], &["size"], &[])
+            .output("shape", &[0])
+            .output("size", &[1])
+            .encode();
+        let graph = planned_graph(&model);
+        assert_eq!(
+            shape_metadata_plan(&graph, first_node(&graph, "shape0"), "shape0:Shape"),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            shape_metadata_plan(&graph, first_node(&graph, "size0"), "size0:Size"),
+            Ok(vec![2 * 3 * 5 * 7])
+        );
+    }
+
+    // ---- C02: Gather ------------------------------------------------------
+
+    #[test]
+    fn gather_axis_zero_selects_whole_rows() {
+        let model = Model::new()
+            .input("x", &[4, 3])
+            .init_i64("idx", &[2], &[3, 0])
+            .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 0)])
+            .output("y", &[2, 3])
+            .encode();
+        let graph = planned_graph(&model);
+        let plan = gather_plan(&graph, first_node(&graph, "gather0"), "gather0:Gather")
+            .expect("axis 0 gather should plan");
+        assert_eq!(
+            plan,
+            GatherPlan {
+                indices: 2,
+                outer: 1,
+                axis_len: 4,
+                inner: 3,
+                index_values: vec![3, 0],
+            }
+        );
+    }
+
+    #[test]
+    fn gather_axis_one_selects_a_slice_of_each_outer_row() {
+        // data [2, 4, 3], axis 1, indices [2] -> outer = 2, inner = 3, axis_len = 4.
+        let model = Model::new()
+            .input("x", &[2, 4, 3])
+            .init_i64("idx", &[2], &[1, 2])
+            .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 1)])
+            .output("y", &[2, 2, 3])
+            .encode();
+        let graph = planned_graph(&model);
+        let plan = gather_plan(&graph, first_node(&graph, "gather0"), "gather0:Gather")
+            .expect("axis 1 gather should plan");
+        assert_eq!(plan.outer, 2);
+        assert_eq!(plan.axis_len, 4);
+        assert_eq!(plan.inner, 3);
+        assert_eq!(plan.index_values, vec![1, 2]);
+    }
+
+    /// The leading block is not optional: with `outer > 1` the flattening is
+    /// `(o * I + i) * inner + j`, not `i * (axis_len * inner) + j`. This checks
+    /// the exact element mapping the HLSL kernel implements.
+    #[test]
+    fn gather_element_mapping_matches_the_kernel_for_outer_blocks() {
+        let (outer, axis_len, indices, inner) = (2usize, 4usize, 2usize, 3usize);
+        let data: Vec<i64> = (0..outer * axis_len * inner).map(|v| v as i64).collect();
+        let index_values = vec![3i64, 0];
+        let mut expected = Vec::new();
+        for o in 0..outer {
+            for &index in &index_values {
+                for j in 0..inner {
+                    expected.push(data[(o * axis_len + index as usize) * inner + j]);
+                }
+            }
+        }
+        assert_eq!(expected, vec![9, 10, 11, 0, 1, 2, 21, 22, 23, 12, 13, 14]);
+        assert_eq!(indices * inner * outer, expected.len());
+    }
+
+    #[test]
+    fn gather_last_axis_and_negative_axis_normalise_to_the_same_plan() {
+        let build = |axis: i64| {
+            Model::new()
+                .input("x", &[2, 3, 5])
+                .init_i64("idx", &[4], &[0, -1, 2, -3])
+                .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", axis)])
+                .output("y", &[2, 3, 4])
+                .encode()
+        };
+        let positive = planned_graph(&build(2));
+        let negative = planned_graph(&build(-1));
+        let plan = |graph: &IrGraph| {
+            gather_plan(graph, first_node(graph, "gather0"), "gather0:Gather").expect("plan")
+        };
+        let positive_plan = plan(&positive);
+        let negative_plan = plan(&negative);
+        // -1 -> 4, -3 -> 2: negative indices count from the end of the axis.
+        assert_eq!(positive_plan.index_values, vec![0, 4, 2, 2]);
+        assert_eq!(positive_plan, negative_plan);
+        assert_eq!(positive_plan.axis_len, 5);
+        assert_eq!(positive_plan.outer, 6); // data [2, 3, 5], axis 2 -> 2*3 leading blocks
+        assert_eq!(positive_plan.inner, 1);
+    }
+
+    #[test]
+    fn gather_multidimensional_index_tensor_flattens_to_its_product() {
+        // data [3, 2], axis 0, indices [2, 2]: outer = 1, axis_len = 3, inner = 2.
+        let model = Model::new()
+            .input("x", &[3, 2])
+            .init_i64("idx", &[2, 2], &[0, 1, 2, 0])
+            .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 0)])
+            .output("y", &[2, 2, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let plan = gather_plan(&graph, first_node(&graph, "gather0"), "gather0:Gather")
+            .expect("rank-2 indices should plan");
+        assert_eq!(plan.indices, 4);
+        assert_eq!(plan.index_values, vec![0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn gather_rejects_out_of_range_indices_including_negative_ones() {
+        for bad in [3i64, -4, 100] {
+            let model = Model::new()
+                .input("x", &[3, 2])
+                .init_i64("idx", &[1], &[bad])
+                .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 0)])
+                .output("y", &[1, 2])
+                .encode();
+            let graph = planned_graph(&model);
+            let err = gather_plan(&graph, first_node(&graph, "gather0"), "gather0:Gather")
+                .expect_err("an out-of-range index must be refused");
+            assert!(
+                err.contains("outside axis") || err.contains("static"),
+                "index {bad}: unexpected error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn gather_rejects_run_time_indices_instead_of_rounding_them() {
+        let model = Model::new()
+            .input("x", &[3, 2])
+            .input("idx", &[2])
+            .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 0)])
+            .output("y", &[2, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let err = gather_plan(&graph, first_node(&graph, "gather0"), "gather0:Gather")
+            .expect_err("run-time indices must be refused");
+        assert!(err.contains("static"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn gather_rejects_an_axis_outside_the_data_rank() {
+        let model = Model::new()
+            .input("x", &[3, 2])
+            .init_i64("idx", &[1], &[0])
+            .node("Gather", "gather0", &["x", "idx"], &["y"], &[attr_int("axis", 2)])
+            .output("y", &[3, 1])
+            .encode();
+        let graph = planned_graph(&model);
+        let err = gather_plan(&graph, first_node(&graph, "gather0"), "gather0:Gather")
+            .expect_err("axis 2 is out of range for rank 2");
+        assert!(err.contains("out of range"), "unexpected error: {err}");
+    }
+
+    // ---- C03: ScatterND ---------------------------------------------------
+
+    /// `data[4,2]`, `indices[2,1]`, `updates[2,2]`: two whole rows replaced.
+    fn scatter_model(reduction: Option<&str>) -> Vec<u8> {
+        let attrs: Vec<Vec<u8>> = reduction
+            .map(|mode| vec![attr_string("reduction", mode)])
+            .unwrap_or_default();
+        Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[2, 1], &[3, 1])
+            .input("updates", &[2, 2])
+            .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &attrs)
+            .output("y", &[4, 2])
+            .encode()
+    }
+
+    #[test]
+    fn scatter_nd_none_marks_only_the_written_rows() {
+        let graph = planned_graph(&scatter_model(None));
+        let plan = scatter_nd_plan(
+            &graph,
+            first_node(&graph, "scatter0"),
+            REDUCTION_NONE,
+            "scatter0:ScatterND",
+        )
+        .expect("disjoint row writes should plan");
+        assert_eq!(plan.out_numel, 8);
+        assert_eq!(plan.reduction, REDUCTION_NONE);
+        // indices [3, 1] replace rows 3 and 1: elements 6,7 read updates 0,1 and
+        // elements 2,3 read updates 2,3. Every other element keeps its base data
+        // via the MAX_EXACT_SLOT sentinel.
+        assert_eq!(plan.sources, 4);
+        let sentinel = MAX_EXACT_SLOT as f32;
+        assert_eq!(plan.table.len(), 8);
+        assert_eq!(plan.table[6], 0.0);
+        assert_eq!(plan.table[7], 1.0);
+        assert_eq!(plan.table[2], 2.0);
+        assert_eq!(plan.table[3], 3.0);
+        for element in [0usize, 1, 4, 5] {
+            assert_eq!(
+                plan.table[element], sentinel,
+                "element {element} must keep its base value"
+            );
+        }
+    }
+
+    #[test]
+    fn scatter_nd_negative_coordinates_count_from_the_end() {
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[2, 1], &[-1, -2])
+            .input("updates", &[2, 2])
+            .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &[])
+            .output("y", &[4, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let plan = scatter_nd_plan(&graph, first_node(&graph, "scatter0"), REDUCTION_NONE, "t")
+            .expect("-1/-2 are valid negative coordinates");
+        // Row 3 (index -1) again: elements 6,7.
+        assert_eq!(plan.table[6], 0.0);
+        assert_eq!(plan.table[7], 1.0);
+    }
+
+    #[test]
+    fn scatter_nd_reduction_modes_build_the_identity_and_csr_list() {
+        for (mode, identity) in [
+            (REDUCTION_ADD, 0.0f32),
+            (REDUCTION_MUL, 1.0),
+            (REDUCTION_MAX, f32::NEG_INFINITY),
+            (REDUCTION_MIN, f32::INFINITY),
+        ] {
+            let graph = planned_graph(&scatter_model(Some(match mode {
+                REDUCTION_ADD => "add",
+                REDUCTION_MUL => "mul",
+                REDUCTION_MAX => "max",
+                _ => "min",
+            })));
+            let plan = scatter_nd_plan(&graph, first_node(&graph, "scatter0"), mode, "t")
+                .expect("reducing modes should plan");
+            assert_eq!(plan.reduction, mode);
+            assert_eq!(plan.source_base, plan.out_numel);
+            assert_eq!(plan.sources, 4);
+            // Identity over every output element, then the target/source list.
+            for &entry in &plan.table[..plan.out_numel] {
+                assert_eq!(entry, identity, "reduction {mode}: identity slot");
+            }
+            assert_eq!(plan.table.len(), plan.out_numel + 2 * plan.sources);
+            // Row 3 (slots 6,7) from updates 0,1, then row 1 (slots 2,3) from
+            // updates 2,3: the CSR list is in coordinate order.
+            assert_eq!(
+                &plan.table[plan.out_numel..plan.out_numel + 4],
+                &[6.0, 7.0, 2.0, 3.0]
+            );
+            assert_eq!(
+                &plan.table[plan.out_numel + 4..],
+                &[0.0, 1.0, 2.0, 3.0]
+            );
+        }
+    }
+
+    /// `cs_scatter_nd` reads the update index at `P(2) + S + i`, where `S` is
+    /// `P(3)`. The host table must therefore be
+    /// `[identity; N] ++ [targets; S] ++ [sources; S]`, with the target list and
+    /// the source list both `S` long and starting at `source_base`.
+    #[test]
+    fn scatter_nd_reduction_table_layout_matches_the_kernel_offsets() {
+        let graph = planned_graph(&scatter_model(Some("add")));
+        let plan = scatter_nd_plan(&graph, first_node(&graph, "scatter0"), REDUCTION_ADD, "t")
+            .expect("reduction=add should plan");
+        let n = plan.out_numel;
+        let s = plan.sources;
+        assert_eq!(plan.source_base, n);
+        assert_eq!(plan.table.len(), n + 2 * s);
+        // The two halves are exactly `s` long each, which is what the kernel's
+        // `base + sources + i` indexing assumes.
+        assert_eq!(plan.table.len() - plan.source_base, 2 * s);
+        for i in 0..s {
+            let target = plan.table[plan.source_base + i];
+            let source = plan.table[plan.source_base + s + i];
+            assert!(target >= 0.0 && (target as usize) < n, "target {target} outside 0..{n}");
+            assert!(source >= 0.0 && (source as usize) < s, "source {source} outside 0..{s}");
+        }
+    }
+
+    #[test]
+    fn scatter_nd_none_refuses_duplicate_targets() {
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[2, 1], &[1, 1])
+            .input("updates", &[2, 2])
+            .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &[])
+            .output("y", &[4, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let err = scatter_nd_plan(&graph, first_node(&graph, "scatter0"), REDUCTION_NONE, "t")
+            .expect_err("two writes to one element cannot be ordered");
+        assert!(err.contains("twice"), "unexpected error: {err}");
+        // A reduction makes the same graph deterministic.
+        assert!(
+            scatter_nd_plan(&graph, first_node(&graph, "scatter0"), REDUCTION_ADD, "t").is_ok()
+        );
+    }
+
+    #[test]
+    fn scatter_nd_rejects_out_of_range_coordinates() {
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[1, 2], &[0, 5])
+            .input("updates", &[1])
+            .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &[])
+            .output("y", &[4, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let err = scatter_nd_plan(&graph, first_node(&graph, "scatter0"), REDUCTION_NONE, "t")
+            .expect_err("axis 1 has length 2, so coordinate 5 is invalid");
+        assert!(err.contains("outside 0..2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn scatter_nd_rejects_a_mismatched_updates_shape() {
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[2, 1], &[0, 1])
+            .input("updates", &[2, 3])
+            .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &[])
+            .output("y", &[4, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let err = scatter_nd_plan(&graph, first_node(&graph, "scatter0"), REDUCTION_NONE, "t")
+            .expect_err("updates tail [3] cannot fill data tail [2]");
+        assert!(err.contains("updates tail"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn scatter_nd_reduction_is_read_from_the_model_and_unknown_modes_refused() {
+        let scatter_node = |bytes: &[u8]| {
+            super::super::onnx_proto::decode_model(bytes)
+                .expect("decode")
+                .graph
+                .nodes
+                .into_iter()
+                .find(|n| n.op_type == "ScatterND")
+                .expect("ScatterND node")
+        };
+        // No attribute -> "none".
+        assert_eq!(
+            scatter_reduction_mode(&scatter_node(&scatter_model(None))),
+            Ok(Some(REDUCTION_NONE))
+        );
+        // Explicit modes map to their kernel ids.
+        for (text, mode) in [
+            ("none", REDUCTION_NONE),
+            ("add", REDUCTION_ADD),
+            ("mul", REDUCTION_MUL),
+            ("max", REDUCTION_MAX),
+            ("min", REDUCTION_MIN),
+        ] {
+            assert_eq!(
+                scatter_reduction_mode(&scatter_node(&scatter_model(Some(text)))),
+                Ok(Some(mode)),
+                "reduction `{text}`"
+            );
+        }
+        // An unknown reduction has no kernel.
+        let err = scatter_reduction_mode(&scatter_node(&scatter_model(Some("median"))))
+            .expect_err("an unknown reduction must be refused");
+        assert!(err.contains("no DX12 kernel"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn scatter_nd_reduction_lookup_refuses_an_undecoded_model() {
+        let graph = planned_graph(&scatter_model(Some("add")));
+        let err = ScatterReductions::Absent
+            .lookup(&graph, first_node(&graph, "scatter0"))
+            .expect_err("without the model the mode is unknown");
+        assert!(err.contains("not read from the model"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn scatter_nd_reduction_lookup_cross_checks_name_and_ordinal() {
+        let bytes = scatter_model(Some("add"));
+        let graph = planned_graph(&bytes);
+        let scatter = ScatterReductions::from_bytes(&bytes).expect("decode");
+        let node = first_node(&graph, "scatter0");
+        assert_eq!(scatter.lookup(&graph, node), Ok(REDUCTION_ADD));
+        // A record that claims a different ScatterND ordinal for the same name
+        // must not be used: the mode belongs to a different node.
+        let mismatched =
+            ScatterReductions::ByNode(vec![("scatter0".to_string(), 7, Some(REDUCTION_ADD))]);
+        let err = mismatched
+            .lookup(&graph, node)
+            .expect_err("a missing ordinal must be refused");
+        assert!(err.contains("no ScatterND"), "unexpected error: {err}");
+        // The name at the matched ordinal has to agree as well.
+        let renamed =
+            ScatterReductions::ByNode(vec![("other".to_string(), 0, Some(REDUCTION_ADD))]);
+        let err = renamed
+            .lookup(&graph, node)
+            .expect_err("another node's reduction must be refused");
+        assert!(err.contains("does not belong"), "unexpected error: {err}");
+    }
+
+    /// The lookup must key on the ScatterND ordinal, never on the node's index
+    /// in the planned graph: a non-ScatterND node in front makes `node.id.0 == 1`.
+    #[test]
+    fn scatter_nd_reduction_lookup_survives_a_nonzero_graph_index() {
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .input("bias", &[4, 2])
+            .init_i64("indices", &[2, 1], &[3, 1])
+            .input("updates", &[2, 2])
+            .node("Add", "add0", &["data", "bias"], &["shifted"], &[])
+            .node(
+                "ScatterND",
+                "scatter0",
+                &["shifted", "indices", "updates"],
+                &["y"],
+                &[attr_string("reduction", "add")],
+            )
+            .output("y", &[4, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let node = first_node(&graph, "scatter0");
+        assert_ne!(node.id.0, 0, "the ScatterND must not be the first graph node");
+        let scatter = ScatterReductions::from_bytes(&model).expect("decode");
+        assert_eq!(scatter.lookup(&graph, node), Ok(REDUCTION_ADD));
+        // Preflight is what runs before the device opens, so it must accept the
+        // whole graph rather than mis-key every offset ScatterND.
+        preflight_metadata_nodes(&graph, &scatter)
+            .expect("preflight accepts a ScatterND that is not the first node");
+    }
+
+    /// Two ScatterND nodes with different reductions are told apart by their
+    /// ordinal among ScatterND nodes, with unrelated nodes in between.
+    #[test]
+    fn scatter_nd_reduction_lookup_keys_each_of_two_nodes_by_ordinal() {
+        let model = Model::new()
+            .input("a", &[4, 2])
+            .input("b", &[4, 2])
+            .init_i64("idx_a", &[2, 1], &[0, 2])
+            .init_i64("idx_b", &[2, 1], &[1, 3])
+            .input("upd_a", &[2, 2])
+            .input("upd_b", &[2, 2])
+            .node("Add", "add0", &["a", "b"], &["sum"], &[])
+            .node(
+                "ScatterND",
+                "scatter_a",
+                &["sum", "idx_a", "upd_a"],
+                &["ya"],
+                &[attr_string("reduction", "max")],
+            )
+            .node(
+                "ScatterND",
+                "scatter_b",
+                &["ya", "idx_b", "upd_b"],
+                &["yb"],
+                &[attr_string("reduction", "min")],
+            )
+            .output("yb", &[4, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let scatter = ScatterReductions::from_bytes(&model).expect("decode");
+        assert_eq!(
+            scatter.lookup(&graph, first_node(&graph, "scatter_a")),
+            Ok(REDUCTION_MAX),
+            "the first ScatterND keeps its own mode"
+        );
+        assert_eq!(
+            scatter.lookup(&graph, first_node(&graph, "scatter_b")),
+            Ok(REDUCTION_MIN),
+            "the second ScatterND keeps its own mode"
+        );
+    }
+
+    /// Host-side emulation of the reducing branch of `cs_scatter_nd`, used to
+    /// pin the identity semantics without a device.
+    fn scatter_nd_reduce_on_host(plan: &ScatterNdPlan, updates: &[f32]) -> Vec<f32> {
+        let mut out = plan.table[..plan.out_numel].to_vec();
+        for i in 0..plan.sources {
+            let target = plan.table[plan.source_base + i] as usize;
+            let source = plan.table[plan.source_base + plan.sources + i] as usize;
+            let update = updates[source];
+            out[target] = match plan.reduction {
+                REDUCTION_ADD => out[target] + update,
+                REDUCTION_MUL => out[target] * update,
+                REDUCTION_MAX => out[target].max(update),
+                REDUCTION_MIN => out[target].min(update),
+                other => panic!("not a reducing mode: {other}"),
+            };
+        }
+        out
+    }
+
+    /// Every output element is targeted, so the identity seed is the only
+    /// initial value. A 0.0 identity would clamp all-negative max updates and
+    /// all-positive min updates to 0.
+    #[test]
+    fn scatter_nd_max_min_identities_do_not_pollute_extreme_updates() {
+        for (mode_text, mode, updates, expected) in [
+            ("max", REDUCTION_MAX, vec![-5.0f32, -7.5], vec![-5.0f32, -7.5]),
+            ("min", REDUCTION_MIN, vec![4.0f32, 9.0], vec![4.0f32, 9.0]),
+        ] {
+            let model = Model::new()
+                .input("data", &[1, 2])
+                .init_i64("indices", &[1, 1], &[0])
+                .input("updates", &[1, 2])
+                .node(
+                    "ScatterND",
+                    "scatter0",
+                    &["data", "indices", "updates"],
+                    &["y"],
+                    &[attr_string("reduction", mode_text)],
+                )
+                .output("y", &[1, 2])
+                .encode();
+            let graph = planned_graph(&model);
+            let plan = scatter_nd_plan(&graph, first_node(&graph, "scatter0"), mode, "t")
+                .expect("reducing mode should plan");
+            // Both output elements are written, so nothing but the identity seed
+            // can influence the result.
+            assert_eq!(plan.sources, 2);
+            let out = scatter_nd_reduce_on_host(&plan, &updates);
+            assert_eq!(
+                out, expected,
+                "reduction={mode_text} must keep its extreme updates, not clamp to 0"
+            );
+        }
+    }
+
+    #[test]
+    fn scatter_nd_preflight_runs_before_any_device_exists() {
+        let model = Model::new()
+            .input("data", &[4, 2])
+            .init_i64("indices", &[1, 1], &[9])
+            .input("updates", &[1, 2])
+            .node("ScatterND", "scatter0", &["data", "indices", "updates"], &["y"], &[])
+            .output("y", &[4, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let scatter = ScatterReductions::from_bytes(&model).expect("decode");
+        let err = preflight_metadata_nodes(&graph, &scatter)
+            .expect_err("coordinate 9 is outside a 4-row tensor");
+        assert!(err.contains("outside 0..4"), "unexpected error: {err}");
+    }
+
+    // ---- C04: ConstantOfShape ---------------------------------------------
+
+    #[test]
+    fn constant_of_shape_reads_the_fill_value_exactly() {
+        for fill in [0.0f32, 1.0, -2.5, 1234.5] {
+            let model = Model::new()
+                .init_i64("shape", &[3], &[2, 3, 4])
+                .node(
+                    "ConstantOfShape",
+                    "cos0",
+                    &["shape"],
+                    &["y"],
+                    &[attr_tensor("value", &tensor_f32_one("v", fill))],
+                )
+                .output("y", &[2, 3, 4])
+                .encode();
+            let graph = planned_graph(&model);
+            let resolved =
+                constant_of_shape_fill(first_node(&graph, "cos0"), "cos0:ConstantOfShape")
+                    .expect("float fill");
+            assert_eq!(resolved.value, fill);
+            assert!(!resolved.integer, "a Float32 fill is device data");
+        }
+    }
+
+    #[test]
+    fn constant_of_shape_defaults_to_zero_when_value_is_absent() {
+        let model = Model::new()
+            .init_i64("shape", &[2], &[3, 2])
+            .node("ConstantOfShape", "cos0", &["shape"], &["y"], &[])
+            .output("y", &[3, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let resolved = constant_of_shape_fill(first_node(&graph, "cos0"), "cos0:ConstantOfShape")
+            .expect("default fill");
+        assert_eq!(resolved.value, 0.0);
+        assert!(!resolved.integer, "the default fill is Float32 zero");
+    }
+
+    #[test]
+    fn constant_of_shape_accepts_an_exact_integer_fill_as_metadata() {
+        // An Int64 fill is a mask/index: it is materialised, never dispatched.
+        let mut value = Vec::new();
+        tag(&mut value, 1, 0);
+        varint(&mut value, 1);
+        tag(&mut value, 2, 0);
+        varint(&mut value, DataType::Int64 as u64);
+        str_field(&mut value, 8, "v");
+        bytes_field(&mut value, 9, &7i64.to_le_bytes());
+        let model = Model::new()
+            .init_i64("shape", &[2], &[2, 2])
+            .node(
+                "ConstantOfShape",
+                "cos0",
+                &["shape"],
+                &["y"],
+                &[attr_tensor("value", &value)],
+            )
+            .output("y", &[2, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let resolved = constant_of_shape_fill(first_node(&graph, "cos0"), "cos0:ConstantOfShape")
+            .expect("integer fill");
+        assert_eq!(resolved.value, 7.0);
+        assert!(resolved.integer, "an Int64 fill is shape metadata");
+    }
+
+    #[test]
+    fn constant_of_shape_refuses_fill_types_without_an_exact_slot() {
+        // A Float16 payload is not a 32-bit float slot, so it is refused rather
+        // than reinterpreted.
+        let mut value = Vec::new();
+        tag(&mut value, 1, 0);
+        varint(&mut value, 1);
+        tag(&mut value, 2, 0);
+        varint(&mut value, DataType::Float16 as u64);
+        str_field(&mut value, 8, "v");
+        bytes_field(&mut value, 9, &0x3C00u16.to_le_bytes());
+        let model = Model::new()
+            .init_i64("shape", &[2], &[2, 2])
+            .node(
+                "ConstantOfShape",
+                "cos0",
+                &["shape"],
+                &["y"],
+                &[attr_tensor("value", &value)],
+            )
+            .output("y", &[2, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let err = constant_of_shape_fill(first_node(&graph, "cos0"), "cos0:ConstantOfShape")
+            .expect_err("Float16 fill has no exact 32-bit slot");
+        assert!(err.contains("no exact 32-bit slot"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn constant_of_shape_rejects_a_multi_element_value() {
+        let model = Model::new()
+            .init_i64("shape", &[2], &[2, 2])
+            .node(
+                "ConstantOfShape",
+                "cos0",
+                &["shape"],
+                &["y"],
+                &[attr_tensor("value", &tensor_f32("v", &[2], &[1.0, 2.0]))],
+            )
+            .output("y", &[2, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let err = constant_of_shape_fill(first_node(&graph, "cos0"), "cos0:ConstantOfShape")
+            .expect_err("the fill value must be a single element");
+        assert!(err.contains("one element"), "unexpected error: {err}");
+    }
+
+    // ---- metadata folding -------------------------------------------------
+
+    #[test]
+    fn metadata_i64_folds_shape_gather_concat_and_slice() {
+        // Shape(x) -> [2,3,4]; Gather(shape, [0,2]) -> [2,4]; Concat -> [2,4,5].
+        let model = Model::new()
+            .input("x", &[2, 3, 4])
+            .init_i64("pick", &[2], &[0, 2])
+            .constant("c_five", "five", &tensor_i64("five", &[1], &[5]))
+            .node("Shape", "shape0", &["x"], &["shape"], &[])
+            .node("Gather", "gather0", &["shape", "pick"], &["picked"], &[attr_int("axis", 0)])
+            .node("Concat", "concat0", &["picked", "five"], &["meta"], &[attr_int("axis", 0)])
+            .output("meta", &[3])
+            .encode();
+        let graph = planned_graph(&model);
+        let meta = graph.name_to_id["meta"];
+        assert_eq!(metadata_i64(&graph, meta), Ok(vec![2, 4, 5]));
+
+        // Slice(shape, starts=[1], ends=[3]) -> [3, 4].
+        let sliced = Model::new()
+            .input("x", &[2, 3, 4])
+            .node("Shape", "shape0", &["x"], &["shape"], &[])
+            .init_i64("starts", &[1], &[1])
+            .init_i64("ends", &[1], &[3])
+            .node("Slice", "slice0", &["shape", "starts", "ends"], &["meta"], &[])
+            .output("meta", &[2])
+            .encode();
+        let graph = planned_graph(&sliced);
+        let meta = graph.name_to_id["meta"];
+        assert_eq!(metadata_i64(&graph, meta), Ok(vec![3, 4]));
+    }
+
+    /// `Gather` of an exact `Int64` constant tensor folds at plan time through
+    /// the same mapping the HLSL kernel implements, including the leading block.
+    #[test]
+    fn metadata_i64_folds_gather_of_an_integer_constant() {
+        // Constant [2, 3] gathered on axis 1 with indices [1, 0]:
+        // outer = 2, axis_len = 3, inner = 1 -> row 0 -> 3, 2; row 1 -> 5, 4.
+        let model = Model::new()
+            .input("x", &[2, 3])
+            .constant("c_table", "table", &tensor_i64("table", &[2, 3], &[0, 1, 2, 3, 4, 5]))
+            .init_i64("pick", &[2], &[1, 0])
+            .node("Gather", "gather0", &["table", "pick"], &["meta"], &[attr_int("axis", 1)])
+            .output("meta", &[2, 2])
+            .encode();
+        let graph = planned_graph(&model);
+        let meta = graph.name_to_id["meta"];
+        assert_eq!(metadata_i64(&graph, meta), Ok(vec![1, 0, 4, 3]));
+    }
+
+    /// A rank-2 axis-1 concat interleaves rows; the metadata fold must place
+    /// elements by coordinate, not copy contiguous blocks.
+    #[test]
+    fn metadata_i64_concat_places_axis_one_elements_by_coordinate() {
+        // [2,2] ++ [2,1] on axis 1 -> [2,3]:
+        //   row 0: 1 2 | 5   row 1: 3 4 | 6
+        let model = Model::new()
+            .input("x", &[2, 2])
+            .constant("c_a", "a", &tensor_i64("a", &[2, 2], &[1, 2, 3, 4]))
+            .constant("c_b", "b", &tensor_i64("b", &[2, 1], &[5, 6]))
+            .node("Concat", "concat0", &["a", "b"], &["meta"], &[attr_int("axis", 1)])
+            .output("meta", &[2, 3])
+            .encode();
+        let graph = planned_graph(&model);
+        let meta = graph.name_to_id["meta"];
+        assert_eq!(metadata_i64(&graph, meta), Ok(vec![1, 2, 5, 3, 4, 6]));
+    }
+
+    #[test]
+    fn metadata_i64_refuses_a_run_time_value() {
+        // `Gather` from a graph input is not metadata: it only exists at run time.
+        let model = Model::new()
+            .input("dims", &[3])
+            .init_i64("pick", &[1], &[0])
+            .node("Gather", "gather0", &["dims", "pick"], &["meta"], &[attr_int("axis", 0)])
+            .output("meta", &[1])
+            .encode();
+        let graph = planned_graph(&model);
+        let meta = graph.name_to_id["meta"];
+        let err = metadata_i64(&graph, meta).expect_err("a graph input is not metadata");
+        assert!(err.contains("no producer"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn exact_slot_accepts_the_boundary_and_refuses_beyond_it() {
+        assert_eq!(exact_slot(0, "t"), Ok(0.0));
+        assert_eq!(exact_slot(MAX_EXACT_SLOT, "t"), Ok(16_777_216.0));
+        assert_eq!(exact_slot(-MAX_EXACT_SLOT, "t"), Ok(-16_777_216.0));
+        assert!(exact_slot(MAX_EXACT_SLOT + 1, "t").is_err());
+        assert!(exact_slot(MAX_EXACT_SLOT + 2, "t").is_err());
     }
 
     #[test]

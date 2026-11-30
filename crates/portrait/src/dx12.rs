@@ -18,6 +18,21 @@
 //! it, and returns bytes only after the fence has passed — so a value read here
 //! is a value the GPU actually produced.
 //!
+//! Resource lifetime is generation-scoped. Every [`GpuBuffer`] is stamped with
+//! the [`Dx12Device::generation`] that created it, and `upload`, `read`,
+//! `dispatch` and `release` refuse a buffer from any other generation with
+//! [`Dx12Error::StaleResource`]. `release` is the deterministic free path: it
+//! drops the COM resource and subtracts the bytes from
+//! [`Dx12Device::allocated_bytes`], so a long preview session does not report
+//! memory it already gave back.
+//!
+//! Device loss (`DXGI_ERROR_DEVICE_REMOVED` / `RESET` / `HUNG`) is a typed
+//! condition, not a generic HRESULT: [`Dx12Device::device_lost_reason`] reports
+//! it and [`Dx12Device::recover`] opens a replacement device on the same adapter
+//! *before* releasing the old queue, allocator, list and fence. Recovery bumps
+//! the generation, so every buffer handed out by the dead device is rejected
+//! instead of being replayed against unrelated memory.
+//!
 //! Nothing in this module claims a dispatch happened. [`Dx12Device::info`]
 //! reports the adapter that was opened, and every kernel carries the entry point
 //! name it was compiled from, so a caller can state exactly what ran.
@@ -29,7 +44,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::core::Interface;
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::{
@@ -84,6 +98,12 @@ pub enum Dx12Error {
     Shader { entry: String, log: String },
     /// The recorded work failed to execute or produced an unexpected state.
     Runtime(String),
+    /// The logical device was removed, reset or hung. Every resource this
+    /// device issued is invalid; call [`Dx12Device::recover`].
+    DeviceLost(String),
+    /// The resource belongs to an earlier [`Dx12Device::generation`], i.e. it
+    /// was allocated before a device-loss recovery and must be reallocated.
+    StaleResource(String),
 }
 
 impl fmt::Display for Dx12Error {
@@ -93,8 +113,40 @@ impl fmt::Display for Dx12Error {
             Self::Call(what, err) => write!(f, "dx12 {what} failed: {err}"),
             Self::Shader { entry, log } => write!(f, "dx12 shader `{entry}` failed to compile: {log}"),
             Self::Runtime(why) => write!(f, "dx12 runtime error: {why}"),
+            Self::DeviceLost(why) => write!(f, "dx12 device lost: {why}"),
+            Self::StaleResource(why) => write!(f, "dx12 stale resource: {why}"),
         }
     }
+}
+
+impl Dx12Error {
+    /// Whether this failure requires [`Dx12Device::recover`] before any further
+    /// submission. A `Call` error is inspected for the DXGI device-loss codes.
+    pub fn requires_recovery(&self) -> bool {
+        match self {
+            Self::DeviceLost(_) => true,
+            Self::Call(_, err) => is_device_loss_hresult(err.code().0),
+            _ => false,
+        }
+    }
+}
+
+/// `DXGI_ERROR_DEVICE_REMOVED`, `_RESET`, `_HUNG` and `_DRIVER_INTERNAL_ERROR`.
+const DXGI_DEVICE_LOSS_CODES: [i32; 4] = [
+    0x887A_0005u32 as i32, // DXGI_ERROR_DEVICE_REMOVED
+    0x887A_0006u32 as i32, // DXGI_ERROR_DEVICE_HUNG
+    0x887A_0007u32 as i32, // DXGI_ERROR_DEVICE_RESET
+    0x887A_0020u32 as i32, // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+];
+
+fn is_device_loss_hresult(code: i32) -> bool {
+    DXGI_DEVICE_LOSS_CODES.contains(&code)
+}
+
+/// Rounds a byte count up to the 4-byte minimum and the 256-byte D3D12
+/// placement alignment. Root descriptors and texture copies both need it.
+fn aligned_size(bytes: u64) -> u64 {
+    bytes.max(4).next_multiple_of(256)
 }
 
 impl std::error::Error for Dx12Error {}
@@ -250,10 +302,15 @@ pub fn enumerate_adapters() -> Result<Vec<AdapterInfo>, Dx12Error> {
 }
 
 /// A GPU buffer this backend owns.
+///
+/// `generation` is the [`Dx12Device::generation`] that created it; a buffer
+/// from an earlier generation belongs to a device that no longer exists and is
+/// refused by every [`Dx12Device`] operation instead of being replayed.
 pub struct GpuBuffer {
     pub name: String,
     pub size: u64,
     pub id: u64,
+    generation: u64,
     resource: ID3D12Resource,
 }
 
@@ -261,6 +318,11 @@ impl GpuBuffer {
     /// GPU virtual address for a root descriptor.
     pub fn gpu_va(&self) -> u64 {
         unsafe { self.resource.GetGPUVirtualAddress() }
+    }
+
+    /// Device generation that owns this buffer.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -317,10 +379,30 @@ pub struct Dx12Device {
     param_cursor: usize,
     /// UPLOAD staging resources kept alive until the next submit completes.
     staging: Vec<ID3D12Resource>,
-    /// Total bytes of DEFAULT-heap buffers allocated by this device.
+    /// Total bytes of DEFAULT-heap buffers allocated by this device right now.
     allocated_bytes: u64,
+    /// Peak value `allocated_bytes` ever reached on this device.
+    peak_allocated_bytes: u64,
+    /// Monotonic device generation, bumped by every successful recovery. Every
+    /// [`GpuBuffer`] carries the generation it was allocated under.
+    generation: u64,
     next_id: u64,
     dispatches: u64,
+}
+
+/// Receipt for a successful [`Dx12Device::recover`].
+#[derive(Clone, Debug)]
+pub struct Dx12RecoveryReceipt {
+    /// Whether the replaced device had actually been reported lost.
+    pub was_lost: bool,
+    /// Generation of the replacement device; one greater than the lost one.
+    pub generation: u64,
+    /// DEFAULT-heap bytes held by buffers of the lost device.
+    pub released_bytes: u64,
+    /// Adapter live buffers that became stale; the caller must reallocate them.
+    pub stale_buffers: usize,
+    /// Real adapter the replacement device was opened on.
+    pub adapter: AdapterInfo,
 }
 
 // SAFETY: all access is `&mut self`, and the session serializes it behind a Mutex.
@@ -374,7 +456,7 @@ impl Dx12Device {
         let cache=cache::for_device(&device)?;
         let root=cache.root.clone();
 
-        let mut me = Self {
+        let me = Self {
             device,
             queue,
             allocator,
@@ -390,11 +472,13 @@ impl Dx12Device {
             param_pages:Vec::new(), param_cursor:0,
             staging: Vec::new(),
             allocated_bytes: 0,
+            peak_allocated_bytes: 0,
+            generation: 1,
             next_id: NEXT.fetch_add(1, Ordering::Relaxed) << 32,
             dispatches: 0,
         };
         // Reject an unexpected device-removal before the first dispatch.
-        let _ = me.device_removed_reason()?;
+        me.device_removed_reason()?;
         Ok((me, info))
     }
 
@@ -402,9 +486,20 @@ impl Dx12Device {
         &self.info
     }
 
-    /// Bytes of DEFAULT-heap GPU memory this device has allocated.
+    /// Bytes of DEFAULT-heap GPU memory this device currently holds.
     pub fn allocated_bytes(&self) -> u64 {
         self.allocated_bytes
+    }
+
+    /// Largest value [`Self::allocated_bytes`] has reported on this device.
+    pub fn peak_allocated_bytes(&self) -> u64 {
+        self.peak_allocated_bytes
+    }
+
+    /// Monotonic device generation: every [`GpuBuffer`] records the generation
+    /// that created it, and recovery bumps this value.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Number of compute dispatches recorded by this device.
@@ -412,9 +507,45 @@ impl Dx12Device {
         self.dispatches
     }
 
+    /// The real device-removal reason, or `None` while the device is healthy.
+    pub fn device_lost_reason(&self) -> Option<String> {
+        unsafe { self.device.GetDeviceRemovedReason() }.err().map(|e| e.message())
+    }
+
+    /// Whether DXGI reports this logical device as removed, reset or hung.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost_reason().is_some()
+    }
+
+    /// Reports device loss as a typed error; `Ok(())` while the device lives.
+    fn ensure_device_live(&self, what: &'static str) -> Result<(), Dx12Error> {
+        match unsafe { self.device.GetDeviceRemovedReason() } {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let message = e.message();
+                if is_device_loss_hresult(e.code().0) {
+                    Err(Dx12Error::DeviceLost(format!("{what}: {message}")))
+                } else {
+                    Err(Dx12Error::Call("ID3D12Device::GetDeviceRemovedReason", e))
+                }
+            }
+        }
+    }
+
     fn device_removed_reason(&self) -> Result<(), Dx12Error> {
-        unsafe { self.device.GetDeviceRemovedReason() }
-            .map_err(|e| Dx12Error::Call("ID3D12Device::GetDeviceRemovedReason", e))
+        self.ensure_device_live("ID3D12Device::GetDeviceRemovedReason")
+    }
+
+    /// Rejects a buffer allocated by an earlier device generation.
+    fn ensure_current(&self, buffer: &GpuBuffer) -> Result<(), Dx12Error> {
+        if buffer.generation == self.generation {
+            Ok(())
+        } else {
+            Err(Dx12Error::StaleResource(format!(
+                "buffer `{}` belongs to device generation {}, current generation is {}",
+                buffer.name, buffer.generation, self.generation
+            )))
+        }
     }
 
     fn ensure_open(&mut self) -> Result<(), Dx12Error> {
@@ -488,8 +619,12 @@ impl Dx12Device {
     }
 
     /// Allocates a DEFAULT-heap UAV buffer of at least `bytes`.
+    ///
+    /// The buffer is stamped with the current [`Self::generation`]; after a
+    /// recovery every earlier buffer is rejected by [`Self::ensure_current`].
     pub fn alloc(&mut self, name: impl Into<String>, bytes: u64) -> Result<GpuBuffer, Dx12Error> {
-        let size = bytes.max(4).next_multiple_of(256);
+        self.ensure_device_live("ID3D12Device::CreateCommittedResource(default)")?;
+        let size = aligned_size(bytes);
         let resource = self.new_resource(
             D3D12_HEAP_TYPE_DEFAULT,
             size,
@@ -498,9 +633,91 @@ impl Dx12Device {
             "ID3D12Device::CreateCommittedResource(default)",
         )?;
         self.allocated_bytes += size;
+        self.peak_allocated_bytes = self.peak_allocated_bytes.max(self.allocated_bytes);
         let id = self.next_id;
         self.next_id += 1;
-        Ok(GpuBuffer { name: name.into(), size, id, resource })
+        Ok(GpuBuffer {
+            name: name.into(),
+            size,
+            id,
+            generation: self.generation,
+            resource,
+        })
+    }
+
+    /// Deterministically frees `buffer`.
+    ///
+    /// Any recorded work that could still read or write it is executed first, so
+    /// the COM resource is never released while the GPU may touch it. The bytes
+    /// leave [`Self::allocated_bytes`] here, which is what makes the accounting
+    /// reflect live memory rather than every allocation ever made.
+    pub fn release(&mut self, buffer: GpuBuffer) -> Result<(), Dx12Error> {
+        self.ensure_current(&buffer)?;
+        // Recorded commands may still reference the resource: drain them first.
+        // After device loss the memory is already gone, so the buffer is simply
+        // dropped and the caller's reallocation path owns the failure.
+        if self.submit().is_err() && !self.is_device_lost() {
+            self.states.remove(&buffer.id);
+            self.written.remove(&buffer.id);
+            return Err(Dx12Error::Runtime(format!(
+                "release of `{}` could not drain recorded work",
+                buffer.name
+            )));
+        }
+        self.states.remove(&buffer.id);
+        self.written.remove(&buffer.id);
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(buffer.size);
+        drop(buffer);
+        Ok(())
+    }
+
+    /// Opens a replacement device on the same adapter and invalidates every
+    /// buffer the old device issued.
+    ///
+    /// The replacement is opened *before* anything is released, so a host that
+    /// cannot open a new device keeps a coherent (if unusable) device and gets
+    /// the real error instead of a half-destroyed one. The returned receipt
+    /// names the adapter, the new generation and the bytes/buffers that are now
+    /// stale; the caller must reallocate them and re-upload their contents.
+    pub fn recover(&mut self, request: &AdapterRequest) -> Result<Dx12RecoveryReceipt, Dx12Error> {
+        let was_lost = self.is_device_lost();
+        let released_bytes = self.allocated_bytes;
+        let stale_buffers = self.states.len();
+        // Prefer the adapter this device already runs on unless the caller
+        // explicitly asked for a different one.
+        let target = if request.index.is_some() || request.vendor.is_some() {
+            request.clone()
+        } else {
+            AdapterRequest { index: Some(self.info.index), vendor: None }
+        };
+        let (mut replacement, adapter) = Self::open(&target)?;
+        replacement.generation = self.generation.saturating_add(1);
+        replacement.peak_allocated_bytes = self.peak_allocated_bytes;
+
+        // Unmap and forget every driver-side object tied to the old device.
+        for (page, _) in &self.param_pages {
+            unsafe { page.Unmap(0, None); }
+        }
+        self.param_pages.clear();
+        self.staging.clear();
+        self.states.clear();
+        self.written.clear();
+        self.param_cursor = 0;
+        self.allocated_bytes = 0;
+        self.dispatches = 0;
+
+        // `Drop` for the swapped-out value is guarded by `is_device_lost`, so a
+        // removed device is never submitted to again.
+        std::mem::swap(self, &mut replacement);
+        drop(replacement);
+
+        Ok(Dx12RecoveryReceipt {
+            was_lost,
+            generation: self.generation,
+            released_bytes,
+            stale_buffers,
+            adapter,
+        })
     }
 
     fn new_resource(
@@ -593,7 +810,7 @@ impl Dx12Device {
         Ok(())
     }
 
-    /// Copies `data` into `buf` through a UPLOAD staging buffer.
+    /// Copies `data` into `buf` through an UPLOAD staging buffer.
     pub fn upload(&mut self, buf: &GpuBuffer, data: &[u8]) -> Result<(), Dx12Error> {
         if data.len() as u64 > buf.size {
             return Err(Dx12Error::Runtime(format!(
@@ -606,9 +823,11 @@ impl Dx12Device {
         if data.is_empty() {
             return Ok(());
         }
+        self.ensure_current(buf)?;
+        self.ensure_device_live("ID3D12Device::CreateCommittedResource(upload)")?;
         self.ensure_open()?;
         self.transition(buf, D3D12_RESOURCE_STATE_COPY_DEST);
-        let size = (data.len() as u64).next_multiple_of(256);
+        let size = aligned_size(data.len() as u64);
         let staging = self.new_resource(
             D3D12_HEAP_TYPE_UPLOAD,
             size,
@@ -636,9 +855,22 @@ impl Dx12Device {
     }
 
     /// Runs every recorded command and blocks until the fence passes.
+    ///
+    /// A device removed between recording and signalling surfaces as
+    /// [`Dx12Error::DeviceLost`]; the recorded list is abandoned rather than
+    /// replayed against the dead device.
     pub fn submit(&mut self) -> Result<(), Dx12Error> {
         if !self.list_open {
             return Ok(());
+        }
+        if let Err(err) = self.ensure_device_live("ID3D12CommandQueue::ExecuteCommandLists") {
+            if err.requires_recovery() {
+                // The list cannot be executed on a dead device; it is abandoned
+                // so a later `ensure_open` resets the allocator instead of
+                // re-closing a list whose device is gone.
+                self.list_open = false;
+            }
+            return Err(err);
         }
         call("ID3D12GraphicsCommandList::Close", unsafe { self.list.Close() })?;
         self.list_open = false;
@@ -684,9 +916,11 @@ impl Dx12Device {
                 buf.name, buf.size
             )));
         }
+        self.ensure_current(buf)?;
+        self.ensure_device_live("ID3D12Device::CreateCommittedResource(readback)")?;
         self.ensure_open()?;
         self.transition(buf, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_SOURCE);
-        let size = (len as u64).max(4).next_multiple_of(256);
+        let size = aligned_size(len as u64);
         let staging = self.new_resource(
             D3D12_HEAP_TYPE_READBACK,
             size,
@@ -725,6 +959,12 @@ impl Dx12Device {
     ) -> Result<(), Dx12Error> {
         if [groups.0,groups.1,groups.2].into_iter().any(|n|n>65535) {
             return Err(Dx12Error::Runtime(format!("D3D12 dispatch {groups:?} exceeds the per-axis limit")));
+        }
+        self.ensure_device_live("ID3D12GraphicsCommandList::Dispatch")?;
+        // A buffer from a previous device generation describes memory that no
+        // longer exists on this device.
+        for (_, bound) in bindings.srvs.iter().chain(bindings.uavs.iter()) {
+            self.ensure_current(bound.buffer)?;
         }
         self.ensure_open()?;
         use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
@@ -768,8 +1008,16 @@ impl Dx12Device {
 
 impl Drop for Dx12Device {
     fn drop(&mut self) {
-        let _ = self.submit();
-        for (p,_) in &self.param_pages {unsafe{p.Unmap(0,None);}}
+        // Submitting to a removed device would only stall on a fence that can
+        // never advance; the recorded work is unrecoverable anyway.
+        if !self.is_device_lost() {
+            let _ = self.submit();
+        }
+        for (p, _) in &self.param_pages {
+            unsafe { p.Unmap(0, None); }
+        }
+        self.param_pages.clear();
+        self.staging.clear();
     }
 }
 
@@ -911,6 +1159,116 @@ mod tests {
         assert_eq!(AdapterRequest::parse(""), AdapterRequest { index: None, vendor: None });
         // A vendor name that is not AMD/Intel can only fail later, never select.
         assert_eq!(AdapterRequest::parse("nvidia").vendor.as_deref(), Some("nvidia"));
+    }
+
+    fn adapter(index: u32, vendor_id: u32, vram: u64, eligible: bool) -> AdapterInfo {
+        AdapterInfo {
+            index,
+            name: format!("synthetic-{index}"),
+            vendor_id,
+            device_id: 0x1234,
+            dedicated_video_memory: vram,
+            shared_system_memory: 0,
+            uma: false,
+            cache_coherent_uma: false,
+            hardware: eligible,
+            eligible,
+            excluded_reason: if eligible { None } else { Some("test") },
+        }
+    }
+
+    #[test]
+    fn adapter_selection_never_returns_an_ineligible_adapter() {
+        let nvidia = adapter(0, VENDOR_NVIDIA, 24 << 30, false);
+        let amd = adapter(1, VENDOR_AMD, 8 << 30, true);
+        let intel = adapter(2, VENDOR_INTEL, 4 << 30, true);
+        let adapters = vec![nvidia, amd, intel];
+
+        // Default policy: most dedicated video memory among eligible adapters.
+        let chosen = select_adapter(&adapters, &AdapterRequest::default()).unwrap();
+        assert_eq!(chosen.index, 1);
+        assert_eq!(chosen.vendor_id, VENDOR_AMD);
+
+        // Explicit index must still be eligible.
+        let chosen = select_adapter(&adapters, &AdapterRequest { index: Some(2), vendor: None })
+            .unwrap();
+        assert_eq!(chosen.index, 2);
+        let err = select_adapter(&adapters, &AdapterRequest { index: Some(0), vendor: None })
+            .unwrap_err();
+        assert!(matches!(err, Dx12Error::Unavailable(_)), "{err}");
+
+        // Vendor request never falls back to a different vendor.
+        let chosen = select_adapter(&adapters, &AdapterRequest::parse("intel")).unwrap();
+        assert_eq!(chosen.index, 2);
+        let err = select_adapter(&adapters, &AdapterRequest::parse("nvidia")).unwrap_err();
+        assert!(matches!(err, Dx12Error::Unavailable(_)), "{err}");
+    }
+
+    #[test]
+    fn adapter_selection_refuses_a_host_without_eligible_hardware() {
+        let adapters = vec![
+            adapter(0, VENDOR_NVIDIA, 24 << 30, false),
+            adapter(1, VENDOR_MICROSOFT_WARP, 0, false),
+        ];
+        let err = select_adapter(&adapters, &AdapterRequest::default()).unwrap_err();
+        match err {
+            Dx12Error::Unavailable(message) => {
+                assert!(message.contains("no AMD/Intel D3D12 adapter"), "{message}");
+                assert!(message.contains("NVIDIA"), "the refusal must list what it saw: {message}");
+            }
+            other => panic!("expected Unavailable, got {other}"),
+        }
+    }
+
+    #[test]
+    fn buffer_alignment_matches_d3d12_placement_rules() {
+        assert_eq!(aligned_size(0), 256);
+        assert_eq!(aligned_size(1), 256);
+        assert_eq!(aligned_size(4), 256);
+        assert_eq!(aligned_size(255), 256);
+        assert_eq!(aligned_size(256), 256);
+        assert_eq!(aligned_size(257), 512);
+        for bytes in [1u64, 7, 256, 4096, 100_003] {
+            let aligned = aligned_size(bytes);
+            assert!(aligned >= bytes);
+            assert_eq!(aligned % 256, 0);
+        }
+    }
+
+    #[test]
+    fn device_loss_hresults_are_classified_and_other_calls_are_not() {
+        for code in DXGI_DEVICE_LOSS_CODES {
+            assert!(is_device_loss_hresult(code), "0x{code:08X} must be device loss");
+        }
+        // E_INVALIDARG and S_OK are not device loss.
+        assert!(!is_device_loss_hresult(0x8007_0057u32 as i32));
+        assert!(!is_device_loss_hresult(0));
+        assert!(Dx12Error::DeviceLost("removed".into()).requires_recovery());
+        assert!(!Dx12Error::Runtime("bad shape".into()).requires_recovery());
+        assert!(!Dx12Error::StaleResource("old".into()).requires_recovery());
+    }
+
+    #[test]
+    fn error_display_names_the_failure_class() {
+        assert_eq!(
+            Dx12Error::DeviceLost("0x887A0005".into()).to_string(),
+            "dx12 device lost: 0x887A0005"
+        );
+        assert_eq!(
+            Dx12Error::StaleResource("generation 1".into()).to_string(),
+            "dx12 stale resource: generation 1"
+        );
+    }
+
+    #[test]
+    fn root_signature_slot_layout_matches_the_kernel_abi() {
+        // b0 plus t0..t7 plus u0..u7; every kernel indexes exactly that way.
+        assert_eq!(SRV_SLOTS + UAV_SLOTS + 1, 17);
+        assert_eq!(PARAM_SLOTS, 32);
+        assert_eq!(std::mem::size_of::<Params>(), PARAM_SLOTS * 4);
+        // Root constants are 1 CBV + SRV/UAV descriptors; all 17 fit the
+        // 64-DWORD root signature limit at two DWORDs each.
+        assert!(2 * (SRV_SLOTS + UAV_SLOTS + 1) <= 64);
     }
 
     const PROBE_HLSL: &str = r#"

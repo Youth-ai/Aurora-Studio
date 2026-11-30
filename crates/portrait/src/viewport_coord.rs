@@ -7,7 +7,10 @@
 //!   detections, landmarks, body keypoints and normalized ROIs live in;
 //! * **normalized full-image coordinates** (`norm_x`, `norm_y` in `0..=1`);
 //! * **destination canvas pixel indices** (`dst_x`, `dst_y`) of a rendered
-//!   frame that shows only `region` of the full image.
+//!   frame that shows only `region` of the full image;
+//! * **normalized destination coordinates** (`dst_norm_x`, `dst_norm_y` in
+//!   `0..=1`) — the preview's own `0..=1` space, independent of the canvas
+//!   pixel size. A mask or a UI hit box stored for a preview lives here.
 //!
 //! The renderer samples with pixel-center semantics:
 //!
@@ -31,6 +34,10 @@
 //! * `region` is the viewport in normalized full-image coordinates: the
 //!   `dst_w x dst_h` canvas displays exactly that rectangle.
 //! * A 1:1 crop has `region.w == dst_w / full_w` (and likewise for `h`).
+//! * Rotation, crop and lens correction are not modelled here. A caller that
+//!   needs them applies its geometry map to the full-image coordinate first
+//!   (that is what the engine's `FaceStageTransform` does), then uses these
+//!   transforms unchanged — so every stage shares one pixel-center rule.
 //!
 //! # Precision
 //!
@@ -38,8 +45,9 @@
 //! That single rounding is the only reason a result is not exact:
 //!
 //! * The `*_f64` variants have no such rounding and are strictly inverse:
-//!   `dst -> norm -> dst`, `dst -> full -> dst` and `norm -> dst -> norm`
-//!   all agree to better than `1e-12` for every region, including odd sizes.
+//!   `dst -> norm -> dst`, `dst -> full -> dst`, `norm -> dst -> norm` and
+//!   `full -> dst_norm -> full` all agree to better than `1e-12` for every
+//!   region, including odd sizes.
 //! * Normalized `f32` results carry at most `6e-8` absolute error (the `f32`
 //!   ULP below 1). Round-tripping a destination index through them costs
 //!   `dst_w / region.w` times that, e.g. ~`4e-5 px` on a 1365-wide 1:1
@@ -344,6 +352,92 @@ pub fn dst_pixel_to_full_pixel(
     let (fx, fy) =
         dst_pixel_to_full_pixel_f64(dx as f64, dy as f64, full_w, full_h, dst_w, dst_h, region);
     (fx as f32, fy as f32)
+}
+
+// ── Normalized preview space (mask / hit-box projection) ───────────────────
+//
+// A preview mask is usually stored normalized to the *canvas*, not to the
+// full image: `0` is the first row/column of the rendered frame and `1` the
+// last. Converting between that space and full-image normalized coordinates
+// is pure region arithmetic and never touches the canvas pixel size:
+//
+// ```text
+// dst_norm = (full_norm - region.origin) / region.extent
+// ```
+//
+// It is the composition of [`full_norm_to_dst_pixel_f64`] and
+// `(dst_pixel + 0.5) / dst_len`, with the two `0.5` terms cancelling, so the
+// result carries no pixel-center phase error. Because `dst_norm` does not
+// depend on `dst_w`/`dst_h`, the same mask is valid at every zoom level and
+// the only thing a resize changes is the canvas pixel count.
+
+/// `f64` core of [`full_norm_to_dst_norm`]; no result rounding.
+pub fn full_norm_to_dst_norm_f64(nx: f64, ny: f64, region: NormRect) -> (f64, f64) {
+    if !point_finite_f64(nx, ny) || !region.is_valid() {
+        return INVALID_POINT_F64;
+    }
+    (
+        (nx - region.x as f64) / region.w as f64,
+        (ny - region.y as f64) / region.h as f64,
+    )
+}
+
+/// `f64` core of [`dst_norm_to_full_norm`]; no result rounding.
+pub fn dst_norm_to_full_norm_f64(
+    dst_norm_x: f64,
+    dst_norm_y: f64,
+    region: NormRect,
+) -> (f64, f64) {
+    if !point_finite_f64(dst_norm_x, dst_norm_y) || !region.is_valid() {
+        return INVALID_POINT_F64;
+    }
+    (
+        region.x as f64 + dst_norm_x * region.w as f64,
+        region.y as f64 + dst_norm_y * region.h as f64,
+    )
+}
+
+/// Full-image normalized coordinate -> normalized preview coordinate.
+///
+/// The preview space is `0..=1` across the rendered canvas regardless of its
+/// pixel size. `(0, 0)` is the canvas top-left corner; a destination pixel
+/// `i` spans `i / dst_len ..= (i + 1) / dst_len`.
+pub fn full_norm_to_dst_norm(nx: f32, ny: f32, region: NormRect) -> (f32, f32) {
+    if !point_finite_f32(nx, ny) {
+        return INVALID_POINT;
+    }
+    let (dx, dy) = full_norm_to_dst_norm_f64(nx as f64, ny as f64, region);
+    (dx as f32, dy as f32)
+}
+
+/// Normalized preview coordinate -> full-image normalized coordinate.
+///
+/// Exact inverse of [`full_norm_to_dst_norm`] in `f64`; the `f32` wrapper is
+/// within the usual normalized `f32` ULP.
+pub fn dst_norm_to_full_norm(dst_norm_x: f32, dst_norm_y: f32, region: NormRect) -> (f32, f32) {
+    if !point_finite_f32(dst_norm_x, dst_norm_y) {
+        return INVALID_POINT;
+    }
+    let (nx, ny) = dst_norm_to_full_norm_f64(dst_norm_x as f64, dst_norm_y as f64, region);
+    (nx as f32, ny as f32)
+}
+
+/// Maps a normalized full-image rectangle (a crop or an ROI) into normalized
+/// preview coordinates without clipping it to the canvas.
+///
+/// A rectangle that extends past the viewport keeps its true extent, so a
+/// caller can decide between clipping with [`intersect_roi_with_viewport`]
+/// and drawing the off-canvas part. `None` means an invalid rectangle.
+pub fn full_norm_rect_to_dst_norm(rect: NormRect, region: NormRect) -> Option<NormRect> {
+    if !rect.is_valid() || !region.is_valid() {
+        return None;
+    }
+    Some(NormRect::new(
+        (rect.x - region.x) / region.w,
+        (rect.y - region.y) / region.h,
+        rect.w / region.w,
+        rect.h / region.h,
+    ))
 }
 
 /// Intersects a normalized ROI with the viewport and returns the integer
@@ -824,6 +918,142 @@ mod tests {
         assert!((rx - (x0 + w) as f32).abs() < 1.0);
         assert!((ry - (y0 + h) as f32).abs() < 1.0);
         assert_eq!((w, h), (137, 92));
+    }
+
+    /// Preview normalized coordinates are the exact region-relative form of
+    /// the pixel transform: `(dst_pixel + 0.5) / dst_len` must agree with
+    /// `full_norm_to_dst_norm` for every region and canvas size.
+    #[test]
+    fn preview_norm_matches_pixel_centers_across_canvases() {
+        for &(region, _, _, dst_w, dst_h) in CASES {
+            let (step_x, step_y) = (sample_step(dst_w), sample_step(dst_h));
+            let mut max = 0.0f64;
+            for y in (0..dst_h).step_by(step_y as usize) {
+                for x in (0..dst_w).step_by(step_x as usize) {
+                    let (nx, ny) = dst_pixel_to_full_norm_f64(x as f64, y as f64, dst_w, dst_h, region);
+                    let (px, py) = full_norm_to_dst_norm_f64(nx, ny, region);
+                    let cx = (x as f64 + 0.5) / dst_w as f64;
+                    let cy = (y as f64 + 0.5) / dst_h as f64;
+                    max = max.max((px - cx).abs()).max((py - cy).abs());
+                }
+            }
+            assert!(
+                max < 1e-12,
+                "preview norm {region:?} {dst_w}x{dst_h}: {max:e}"
+            );
+        }
+    }
+
+    /// `full -> preview -> full` closes to `1e-12` in `f64`, including
+    /// rectangles and points outside the viewport.
+    #[test]
+    fn preview_norm_round_trips_exactly_in_f64() {
+        let regions = [
+            NormRect::FULL,
+            NormRect::new(0.25, 0.33, 0.25, 0.25),
+            NormRect::new(0.0, 0.0, 0.1, 0.1),
+            NormRect::new(0.5, 0.5, 0.5, 0.5),
+        ];
+        for region in regions {
+            for (nx, ny) in [
+                (0.0f64, 0.0f64),
+                (0.1, 0.9),
+                (0.25, 0.33),
+                (0.5, 0.5),
+                (1.0, 1.0),
+                // Outside the viewport: preview space must extrapolate, not
+                // clamp, so a mask that is partly off-canvas keeps its shape.
+                (region.x as f64 - 0.2, region.y as f64 + region.h as f64 + 0.2),
+            ] {
+                let (px, py) = full_norm_to_dst_norm_f64(nx, ny, region);
+                let (bx, by) = dst_norm_to_full_norm_f64(px, py, region);
+                assert!(
+                    (bx - nx).abs() < 1e-12 && (by - ny).abs() < 1e-12,
+                    "{region:?} ({nx}, {ny}) -> ({px}, {py}) -> ({bx}, {by})"
+                );
+            }
+        }
+    }
+
+    /// Scale consistency: a preview-normalized delta is region-relative, so
+    /// the canvas pixel delta it produces is exact, and the same full-image
+    /// point is recovered from the preview at any zoom. This is what lets a
+    /// portrait mask computed on the source frame be reused while the user
+    /// pans and zooms.
+    #[test]
+    fn preview_norm_is_region_relative_and_pixel_scale_is_exact() {
+        let full = NormRect::FULL;
+        let zoom = NormRect::new(0.25, 0.25, 0.5, 0.5);
+        let (full_w, full_h) = (1365u32, 911u32);
+
+        for (ax, ay, bx, by) in [
+            (0.1f64, 0.2f64, 0.7f64, 0.8f64),
+            (0.3, 0.4, 0.35, 0.45),
+            (0.0, 0.0, 1.0, 1.0),
+        ] {
+            // The full-image point is recovered exactly from either preview.
+            for region in [full, zoom] {
+                let (px, py) = full_norm_to_dst_norm_f64(ax, ay, region);
+                let (bx_n, by_n) = dst_norm_to_full_norm_f64(px, py, region);
+                assert!((bx_n - ax).abs() < 1e-12 && (by_n - ay).abs() < 1e-12);
+            }
+
+            // 1:1 full view and a 2x zoom shown on the same canvas: the zoomed
+            // pixel delta must be exactly twice the full-view delta. The
+            // preview normalized delta is the canvas-relative delta, and the
+            // canvas pixel delta is that times the canvas length.
+            let preview_full = full_norm_to_dst_norm_f64(bx, by, full).0
+                - full_norm_to_dst_norm_f64(ax, ay, full).0;
+            let preview_zoom = full_norm_to_dst_norm_f64(bx, by, zoom).0
+                - full_norm_to_dst_norm_f64(ax, ay, zoom).0;
+            assert!((preview_zoom - 2.0 * preview_full).abs() < 1e-12);
+            let pixel_full = preview_full * full_w as f64;
+            let pixel_zoom = preview_zoom * full_w as f64;
+            assert!((pixel_zoom - 2.0 * pixel_full).abs() < 1e-9);
+
+            let preview_full_y = full_norm_to_dst_norm_f64(bx, by, full).1
+                - full_norm_to_dst_norm_f64(ax, ay, full).1;
+            let preview_zoom_y = full_norm_to_dst_norm_f64(bx, by, zoom).1
+                - full_norm_to_dst_norm_f64(ax, ay, zoom).1;
+            assert!((preview_zoom_y - 2.0 * preview_full_y).abs() < 1e-12);
+            let pixel_full_y = preview_full_y * full_h as f64;
+            let pixel_zoom_y = preview_zoom_y * full_h as f64;
+            assert!((pixel_zoom_y - 2.0 * pixel_full_y).abs() < 1e-9);
+        }
+    }
+
+    /// A crop/ROI rectangle maps into preview space without being clipped;
+    /// only [`intersect_roi_with_viewport`] clips.
+    #[test]
+    fn crop_rect_maps_to_preview_without_clipping() {
+        let region = NormRect::new(0.25, 0.25, 0.5, 0.5);
+        let roi = NormRect::new(0.0, 0.0, 0.5, 0.5);
+        let mapped = full_norm_rect_to_dst_norm(roi, region).unwrap();
+        assert!((mapped.x + 0.5).abs() < 1e-6, "left edge is half a viewport out");
+        assert!((mapped.y + 0.5).abs() < 1e-6);
+        assert!((mapped.w - 1.0).abs() < 1e-6);
+        assert!((mapped.h - 1.0).abs() < 1e-6);
+
+        // The same doc-space crop at a different zoom keeps its normalized
+        // preview extent relation: a rect twice as wide as the viewport is 2.0.
+        let wide = NormRect::new(0.0, 0.0, 1.0, 1.0);
+        let zoomed = NormRect::new(0.0, 0.0, 0.25, 0.25);
+        let mapped = full_norm_rect_to_dst_norm(wide, zoomed).unwrap();
+        assert!((mapped.w - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preview_norm_rejects_invalid_inputs() {
+        let bad = NormRect::new(0.0, 0.0, 0.0, 1.0);
+        assert!(full_norm_to_dst_norm_f64(0.5, 0.5, bad).0.is_nan());
+        assert!(dst_norm_to_full_norm_f64(0.5, 0.5, bad).0.is_nan());
+        assert!(full_norm_to_dst_norm(f32::NAN, 0.5, NormRect::FULL).0.is_nan());
+        assert!(dst_norm_to_full_norm(0.5, f32::INFINITY, NormRect::FULL).0.is_nan());
+        assert_eq!(full_norm_rect_to_dst_norm(bad, NormRect::FULL), None);
+        assert_eq!(
+            full_norm_rect_to_dst_norm(NormRect::FULL, NormRect::new(0.0, 0.0, 1.0, 0.0)),
+            None
+        );
     }
 
     #[test]

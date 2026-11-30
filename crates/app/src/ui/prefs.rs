@@ -30,7 +30,10 @@ use aurora_engine::perf_report::{
     sanitize_perf_report, validate_perf_report,
 };
 use aurora_engine::platform_dispatch::{PlatformCapabilityReport, probe_host_platform};
-use aurora_engine::registry_client::{RegistryClient, RegistryClientConfig};
+use aurora_engine::registry_client::{
+    RegistryClient, RegistryClientConfig, REPORT_SCHEMA_VERSION, generate_report_id,
+};
+use serde_json::{Value, json};
 
 use crate::actions::{self, display_keys, keys_for, shortcuts};
 use crate::i18n::{self, Locale, t};
@@ -51,6 +54,62 @@ const PAGES: [(IconName, &str, &str); 8] = [
 ];
 
 const NAV_ROW: f32 = 34.0;
+
+/// Remote reporting is opt-in. This constant is the only default the
+/// performance page uses, and it is off: opening Preferences must never turn
+/// the hardware registry or report upload on.
+const UPLOAD_CONSENT_DEFAULT: bool = false;
+
+/// Device model/driver identity is not needed to compare measurements, so it
+/// is excluded unless the user explicitly opts in to sharing it.
+const SHARE_DEVICE_IDENTITY_DEFAULT: bool = false;
+
+/// Why the manual upload button is unavailable right now. Pure data so the
+/// rules can be unit-tested without a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadGate {
+    /// Consent is on, a validated report exists, and the endpoint is usable.
+    Open,
+    /// The (default-off) consent switch is not enabled.
+    ConsentOff,
+    /// No report has been produced in this session.
+    NoReport,
+    /// No registry endpoint is configured.
+    NoEndpoint,
+    /// The configured endpoint is not a usable `http://` URL.
+    InvalidEndpoint,
+    /// An upload is already in flight.
+    Uploading,
+}
+
+impl UploadGate {
+    fn blocked(self) -> bool {
+        !matches!(self, Self::Open)
+    }
+}
+
+/// The single gate both the button and the upload path consult.
+fn upload_gate(
+    consent: bool,
+    has_report: bool,
+    endpoint: Option<&str>,
+    uploading: bool,
+) -> UploadGate {
+    if uploading {
+        return UploadGate::Uploading;
+    }
+    if !consent {
+        return UploadGate::ConsentOff;
+    }
+    if !has_report {
+        return UploadGate::NoReport;
+    }
+    match endpoint {
+        None => UploadGate::NoEndpoint,
+        Some(url) if !endpoint_looks_valid(url) => UploadGate::InvalidEndpoint,
+        Some(_) => UploadGate::Open,
+    }
+}
 
 /// Local, view-owned state machine for the performance center. No heavy test
 /// ever starts implicitly; the user must explicitly request one.
@@ -115,6 +174,9 @@ pub struct PrefsView {
     perf_progress: f32,
     /// 0 = off (default). Reports are never sent without explicit consent.
     perf_upload_allowed: bool,
+    /// 0 = off (default). GPU/NPU model and driver version are cleared from the
+    /// uploaded copy unless the user explicitly opts in to sharing them.
+    perf_share_device_identity: bool,
     perf_report: Option<PerfTestReport>,
     /// Placeholder notice for the AutoTune tuning entry.
     perf_autotune_notice: bool,
@@ -301,10 +363,185 @@ fn note(text: &'static str, cx: &App) -> AnyElement {
 /// Registry endpoint for an explicit upload. Read from the same variable the
 /// engine client documents; consent is never derived from the environment.
 fn registry_endpoint() -> Option<String> {
-    std::env::var("AURORA_REGISTRY_ENDPOINT")
-        .ok()
-        .map(|value| value.trim().to_string())
+    parse_registry_endpoint(std::env::var("AURORA_REGISTRY_ENDPOINT").ok().as_deref())
+}
+
+/// Trim the configured endpoint and drop an empty value. Setting the variable
+/// alone never enables anything: upload still needs the opt-in switch.
+fn parse_registry_endpoint(raw: Option<&str>) -> Option<String> {
+    raw.map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// Strip device identity that a measurement comparison does not need.
+///
+/// `gpu_model`, `npu_model` and `driver_version` can fingerprint one machine.
+/// They stay in the local report (the JSON export is a local file) but are
+/// cleared from the uploaded copy unless the user opted in. CPU model, arch and
+/// OS family remain because they are required to interpret the measurements.
+fn minimize_report_for_upload(report: &mut PerfReport, share_device_identity: bool) {
+    if share_device_identity {
+        return;
+    }
+    report.device_info.gpu_model.clear();
+    report.device_info.npu_model.clear();
+    report.device_info.driver_version.clear();
+}
+
+/// Convert the local `aurora.perf_report.v1` document into the registry
+/// client's `schema_version: 1` envelope.
+///
+/// `RegistryClient` accepts only a JSON object whose top-level
+/// `schema_version` is the *integer* `1` and whose fields match its whitelist
+/// (`app`/`device`/`acceleration`/`timings`/...). `PerfReport` carries a string
+/// schema id (`aurora.perf_report.v1`) and `build_identity`/`device_info`/
+/// `records`, so serializing it straight into the client always failed with
+/// `InvalidReport("schema_version (integer) is required ...")`. This function
+/// is the one explicit conversion point between the two schemas.
+///
+/// It copies only what the report already contains: it never invents a
+/// measurement, never adds identity data, and leaves a timing out entirely
+/// rather than fabricating a zero. The client still runs its own whitelist and
+/// redaction on the result, so a sensitive string that survived sanitization
+/// is still dropped there.
+///
+/// `device_id` is deliberately omitted. The registry accepts only a
+/// pseudonymous hex token there; this build has no stable pseudonym to send,
+/// and sending a raw machine identifier would defeat the point.
+fn registry_upload_payload(report: &PerfReport) -> Value {
+    let device = &report.device_info;
+    let build = &report.build_identity;
+
+    // `build_perf_report` records the OS string as "<os> <arch>"; the registry
+    // wants the family alone. An empty value stays absent rather than guessed.
+    let os_family = device
+        .os_version
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // -- app ---------------------------------------------------------------
+    let mut app = serde_json::Map::new();
+    insert_non_empty(&mut app, "version", &build.aurora_version);
+    insert_non_empty(&mut app, "build", &build.build_number);
+    insert_non_empty(&mut app, "platform", &os_family);
+
+    // -- device ------------------------------------------------------------
+    let mut registry_device = serde_json::Map::new();
+    let model = if device.gpu_model.trim().is_empty() {
+        &device.cpu_model
+    } else {
+        &device.gpu_model
+    };
+    insert_non_empty(&mut registry_device, "model", model);
+    insert_non_empty(&mut registry_device, "os", &os_family);
+    insert_non_empty(&mut registry_device, "arch", &device.arch);
+    insert_non_empty(&mut registry_device, "cpu_model", &device.cpu_model);
+    insert_non_empty(&mut registry_device, "gpu_model", &device.gpu_model);
+    insert_non_empty(&mut registry_device, "npu_model", &device.npu_model);
+    insert_non_empty(&mut registry_device, "gpu_driver", &device.driver_version);
+    // The registry takes whole GiB and rejects 0, so a sub-GiB figure is left
+    // out rather than rounded up into a number the machine never reported.
+    let gib = 1024 * 1024 * 1024;
+    let ram_gb = (device.ram_bytes / gib).min(4096);
+    if ram_gb > 0 {
+        registry_device.insert("ram_gb".into(), json!(ram_gb));
+    }
+
+    // -- backend / acceleration -------------------------------------------
+    let primary = report.records.first();
+    let requested = primary
+        .map(|record| record.requested_backend.as_str())
+        .unwrap_or("unknown");
+    let executed = primary
+        .map(|record| record.actual_backend.as_str())
+        .unwrap_or("unknown");
+
+    let mut acceleration = serde_json::Map::new();
+    insert_non_empty(&mut acceleration, "requested_backend", requested);
+    insert_non_empty(&mut acceleration, "executed_backend", executed);
+    if let Some(reason) = primary.and_then(|record| record.fallback_reason.as_deref()) {
+        insert_non_empty(&mut acceleration, "fallback_reason", reason);
+    }
+    // State this explicitly: the client otherwise infers `fallback` from
+    // `requested != executed`, which would mislabel a resolved `auto` policy.
+    acceleration.insert(
+        "fallback".into(),
+        json!(primary.is_some_and(|record| record.fallback_reason.is_some())),
+    );
+
+    // -- timings -----------------------------------------------------------
+    // One row per record that actually measured a latency. The boundary names
+    // the number's real scope; nothing is synthesized from a missing value.
+    let mut timings = Vec::new();
+    for record in &report.records {
+        let measured = if let Some(p50) = record.p50_ms {
+            Some(("stage_wall", p50, record.p95_ms.unwrap_or(p50)))
+        } else if let Some(warm) = record.warm_latency_ms {
+            Some(("warm", warm, record.p95_ms.unwrap_or(warm)))
+        } else if let Some(kernel) = record.kernel_execution_ms {
+            Some(("kernel_only", kernel, kernel))
+        } else if let Some(ready) = record.output_ready_ms {
+            Some(("output_ready", ready, ready))
+        } else {
+            record
+                .interaction_latency_ms
+                .map(|interaction| ("interaction", interaction, interaction))
+        };
+        let Some((boundary, p50, p95)) = measured else { continue };
+        if !p50.is_finite() || p50 < 0.0 {
+            continue;
+        }
+        timings.push(json!({
+            "stage": record.algorithm_id,
+            "boundary": boundary,
+            "backend": record.actual_backend,
+            "p50_ms": p50,
+            "p95_ms": if p95.is_finite() { p95.max(p50) } else { p50 },
+            "samples": record.sample_count.clamp(1, 1_000_000),
+        }));
+    }
+
+    // -- correctness -------------------------------------------------------
+    let mut failures = Vec::new();
+    for record in &report.records {
+        if record.execution_status != ExecutionStatus::Succeeded {
+            failures.push(json!({
+                "stage": record.algorithm_id,
+                "kind": record.failure_kind.map(|kind| kind.as_str()).unwrap_or("unspecified"),
+            }));
+        } else if record.parity_passed == Some(false) {
+            failures.push(json!({
+                "stage": record.algorithm_id,
+                "kind": "correctness_failed",
+            }));
+        }
+    }
+    let ok = failures.is_empty();
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("schema_version".into(), json!(REPORT_SCHEMA_VERSION));
+    payload.insert("report_id".into(), json!(generate_report_id()));
+    payload.insert("created_at_unix_ms".into(), json!(unix_ms()));
+    payload.insert("app".into(), Value::Object(app));
+    payload.insert("device".into(), Value::Object(registry_device));
+    insert_non_empty(&mut payload, "backend", executed);
+    payload.insert("acceleration".into(), Value::Object(acceleration));
+    if !timings.is_empty() {
+        payload.insert("timings".into(), Value::Array(timings));
+    }
+    payload.insert("correctness".into(), json!({ "ok": ok, "failures": failures }));
+    if !os_family.is_empty() {
+        payload.insert("environment".into(), json!({ "os_family": os_family }));
+    }
+    Value::Object(payload)
+}
+
+fn insert_non_empty(map: &mut serde_json::Map<String, Value>, key: &str, value: &str) {
+    if !value.trim().is_empty() {
+        map.insert(key.to_string(), Value::String(value.to_string()));
+    }
 }
 
 /// A cheap syntactic gate mirroring the client's rules (plain `http://`, a
@@ -716,7 +953,8 @@ impl PrefsView {
         self.perf_report = None;
         self.perf_probe = None;
         self.perf_auto_selection = None;
-        self.perf_upload_allowed = false;
+        self.perf_upload_allowed = UPLOAD_CONSENT_DEFAULT;
+        self.perf_share_device_identity = SHARE_DEVICE_IDENTITY_DEFAULT;
         self.perf_autotune_notice = false;
         self.perf_validation.clear();
         self.perf_export_path = None;
@@ -732,8 +970,8 @@ impl PrefsView {
         }
         let p = pal(cx).clone();
         let this = cx.entity();
-        let (refresh, quick, full, cancel, upload, reset) =
-            (this.clone(), this.clone(), this.clone(), this.clone(), this.clone(), this.clone());
+        let (refresh, quick, full, cancel, upload, share, reset) =
+            (this.clone(), this.clone(), this.clone(), this.clone(), this.clone(), this.clone(), this.clone());
         let running = self.perf_phase.running();
 
         // Device info + the actual backend in use, derived from the live probe.
@@ -873,7 +1111,13 @@ impl PrefsView {
         // --- Privacy ----------------------------------------------------------
         let endpoint = registry_endpoint();
         let endpoint_valid = endpoint.as_deref().is_some_and(endpoint_looks_valid);
-        let can_upload = self.perf_upload_allowed && self.perf_report.is_some() && endpoint_valid && !self.perf_uploading;
+        let gate = upload_gate(
+            self.perf_upload_allowed,
+            self.perf_report.is_some(),
+            endpoint.as_deref(),
+            self.perf_uploading,
+        );
+        let can_upload = !gate.blocked();
         let endpoint_line = match &endpoint {
             Some(url) if endpoint_valid => format!("{}: {url}", t("Registry endpoint", "回传地址")),
             Some(u) => format!("{}: {u} ({})", t("Registry endpoint", "回传地址"), t("invalid, upload disabled", "地址无效，已禁用上传")),
@@ -885,6 +1129,11 @@ impl PrefsView {
                 self.perf_upload_allowed, move |v, _, cx| upload.update(cx, |view, cx| {
                     view.perf_upload_allowed = v;
                     if !v { view.perf_upload_result = None; }
+                    cx.notify();
+                }), cx))
+            .child(switch_row("pref-perf-share-identity", t("Include GPU/NPU model and driver version (off by default)", "包含 GPU/NPU 型号与驱动版本（默认关闭）"),
+                self.perf_share_device_identity, move |v, _, cx| share.update(cx, |view, cx| {
+                    view.perf_share_device_identity = v;
                     cx.notify();
                 }), cx))
             .child(h_flex().px_3().gap_2().child(
@@ -901,8 +1150,8 @@ impl PrefsView {
                 d.child(div().px_3().text_xs().text_color(p.text_muted).child(result))
             })
             .child(note(t(
-                "Off by default. Reports are sanitized and validated locally before export; they contain only backend/capability metadata — no photo data, file names, accounts or model paths. Upload requires this switch and one explicit press of “Upload once”; nothing is sent automatically. RAW editing and export are never affected.",
-                "默认关闭。报告在导出前会在本地脱敏并校验，仅含后端/能力元数据，不含照片内容、文件名、账户或模型路径。上传需要开启此开关并明确点击“手动上传一次”，不会自动发送。RAW 编辑与导出不受任何影响。",
+                "Off by default, and the hardware registry stays on this machine while it is off. Reports are sanitized and validated locally before export; they contain only backend/capability metadata — no photo pixels, file names, local paths, account or serial numbers. GPU/NPU model and driver version are left out unless the second switch is on. Upload needs the consent switch and one explicit press of “Upload once”; nothing is sent automatically. RAW editing and export are never affected.",
+                "默认关闭；关闭时硬件登记只保存在本机。报告在导出前会在本地脱敏并校验，仅含后端/能力元数据，不含照片像素、文件名、本地路径、账户或序列号。GPU/NPU 型号与驱动版本需开启第二个开关才会包含。上传需要开启同意开关并明确点击“手动上传一次”，不会自动发送。RAW 编辑与导出不受任何影响。",
             ), cx))
             .child(caption(t("Reset", "复位"), cx))
             .child(h_flex().px_3().gap_2().child(
@@ -952,23 +1201,52 @@ impl PrefsView {
     /// switch, a sanitized+validated report, and a syntactically valid endpoint.
     /// Nothing else in this view ever transmits.
     fn upload_perf_report(&mut self, cx: &mut Context<Self>) {
-        if self.perf_uploading || !self.perf_upload_allowed {
+        let endpoint = registry_endpoint();
+        let gate = upload_gate(
+            self.perf_upload_allowed,
+            self.perf_report.is_some(),
+            endpoint.as_deref(),
+            self.perf_uploading,
+        );
+        if gate.blocked() {
+            if gate != UploadGate::Uploading {
+                self.perf_upload_result = Some(
+                    match gate {
+                        UploadGate::ConsentOff => {
+                            t("Upload blocked: consent is off.", "上传已阻止：未开启同意。")
+                        }
+                        UploadGate::NoReport => {
+                            t("Upload blocked: no report yet.", "上传已阻止：尚无报告。")
+                        }
+                        UploadGate::NoEndpoint => t(
+                            "Upload blocked: no registry endpoint.",
+                            "上传已阻止：未配置回传地址。",
+                        ),
+                        UploadGate::InvalidEndpoint => {
+                            t("Upload blocked: invalid endpoint.", "上传已阻止：地址无效。")
+                        }
+                        UploadGate::Uploading | UploadGate::Open => "",
+                    }
+                    .to_string(),
+                );
+                cx.notify();
+            }
             return;
         }
         let Some(report) = &self.perf_report else { return };
-        let Some(endpoint) = registry_endpoint().filter(|url| endpoint_looks_valid(url)) else {
-            self.perf_upload_result = Some(t("Upload blocked: no valid endpoint.", "上传已阻止：地址无效。").to_string());
-            cx.notify();
-            return;
-        };
+        let Some(endpoint) = endpoint else { return };
         let mut perf = report.perf.clone();
         sanitize_perf_report(&mut perf);
+        minimize_report_for_upload(&mut perf, self.perf_share_device_identity);
         self.perf_validation = validate_perf_report(&perf).err().unwrap_or_default();
         if !self.perf_validation.is_empty() {
             self.perf_upload_result = Some(t("Upload blocked: report failed validation.", "上传已阻止：报告未通过校验。").to_string());
             cx.notify();
             return;
         }
+        // The registry speaks its own `schema_version: 1` envelope, not
+        // `aurora.perf_report.v1`. Convert once, explicitly, here.
+        let payload = registry_upload_payload(&perf);
         self.perf_uploading = true;
         self.perf_upload_result = None;
         cx.notify();
@@ -982,7 +1260,9 @@ impl PrefsView {
                     config.consent_enabled = true;
                     config.auto_upload_after_consent = false;
                     let client = RegistryClient::new(config);
-                    client.upload_from_serializable(&perf)
+                    // `upload_report` runs the whitelist/redaction pass before
+                    // it opens a socket, so a schema problem surfaces locally.
+                    client.upload_report(&payload)
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
@@ -1567,7 +1847,9 @@ pub fn open(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {
         query: String::new(), focus: cx.focus_handle(),
         perf_probe: None, perf_auto_selection: None, perf_refreshing: false,
         perf_phase: PerfTestPhase::Idle, perf_progress: 0.0,
-        perf_upload_allowed: false, perf_report: None,
+        perf_upload_allowed: UPLOAD_CONSENT_DEFAULT,
+        perf_share_device_identity: SHARE_DEVICE_IDENTITY_DEFAULT,
+        perf_report: None,
         perf_autotune_notice: false, perf_run_token: 0,
         perf_cancel: None, perf_validation: Vec::new(), perf_export_path: None,
         perf_uploading: false, perf_upload_result: None,
@@ -1584,10 +1866,229 @@ pub fn open_shortcuts(state: &Entity<AppState>, window: &mut Window, cx: &mut Ap
         query: String::new(), focus: cx.focus_handle(),
         perf_probe: None, perf_auto_selection: None, perf_refreshing: false,
         perf_phase: PerfTestPhase::Idle, perf_progress: 0.0,
-        perf_upload_allowed: false, perf_report: None,
+        perf_upload_allowed: UPLOAD_CONSENT_DEFAULT,
+        perf_share_device_identity: SHARE_DEVICE_IDENTITY_DEFAULT,
+        perf_report: None,
         perf_autotune_notice: false, perf_run_token: 0,
         perf_cancel: None, perf_validation: Vec::new(), perf_export_path: None,
         perf_uploading: false, perf_upload_result: None,
     });
     window.open_dialog(cx, move |dialog, _, _| dialog.title(t("Preferences", "首选项")).w(px(820.0)).child(view.clone()));
+}
+
+/// Privacy tests for the Performance page: remote reporting is opt-in, the
+/// upload gate is deterministic, and sanitization removes private material
+/// before anything can be sent.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report() -> PerfReport {
+        let mut hashes = BTreeMap::new();
+        hashes.insert("pixel_stage_fusion".to_string(), "cpu:avx2".to_string());
+        let build = BuildIdentity {
+            aurora_version: env!("CARGO_PKG_VERSION").to_string(),
+            git_sha: "unknown".to_string(),
+            autotune_version: "hardware_diag.v1".to_string(),
+            build_number: "1".to_string(),
+            test_suite_version: "perf-center.v1".to_string(),
+            algorithm_kernel_hashes: hashes,
+        };
+        let device = DeviceInfo {
+            cpu_model: "x86_64 (avx2)".to_string(),
+            // A misbehaving probe can put a path or a serial into these.
+            gpu_model: r"C:\Users\alice\Pictures\gpu.txt".to_string(),
+            npu_model: "serial_number=ABC123".to_string(),
+            arch: "x86_64".to_string(),
+            os_version: "windows x86_64".to_string(),
+            driver_version: "551.00".to_string(),
+            instruction_sets: vec!["avx2".to_string()],
+            ram_bytes: 8 * 1024 * 1024 * 1024,
+            vram_bytes: None,
+            shared_mem_bytes: None,
+            supported_apis: vec!["cpu".to_string()],
+        };
+        let mut record = PerfExecutionRecord::new("hardware_self_check", "auto", "cpu");
+        record.sample_count = 1;
+        record.warm_latency_ms = Some(12.5);
+        record.mark_measured("warm_latency_ms");
+        record.effective_params.insert(
+            "raw_source_path".to_string(),
+            r"C:\Users\alice\DCIM\DSC_0001.NEF".to_string(),
+        );
+        record
+            .effective_params
+            .insert("device_serial".to_string(), "ABC123".to_string());
+        record
+            .effective_params
+            .insert("tile_rows".to_string(), "64".to_string());
+        PerfReport::new(build, device, vec![record])
+    }
+
+    #[test]
+    fn remote_reporting_defaults_to_off() {
+        assert!(!UPLOAD_CONSENT_DEFAULT);
+        assert!(!SHARE_DEVICE_IDENTITY_DEFAULT);
+        assert!(upload_gate(false, true, Some("http://127.0.0.1:8787/api"), false).blocked());
+        assert_eq!(
+            upload_gate(false, true, Some("http://127.0.0.1:8787/api"), false),
+            UploadGate::ConsentOff
+        );
+    }
+
+    #[test]
+    fn upload_gate_requires_every_condition() {
+        let endpoint = "http://127.0.0.1:8787/api/v1/reports";
+        assert_eq!(upload_gate(true, true, Some(endpoint), false), UploadGate::Open);
+        assert_eq!(upload_gate(true, false, Some(endpoint), false), UploadGate::NoReport);
+        assert_eq!(upload_gate(true, true, None, false), UploadGate::NoEndpoint);
+        assert_eq!(
+            upload_gate(true, true, Some("https://example.com/api"), false),
+            UploadGate::InvalidEndpoint
+        );
+        assert_eq!(
+            upload_gate(true, true, Some(endpoint), true),
+            UploadGate::Uploading
+        );
+        // Uploading blocks even when every other condition holds.
+        assert_eq!(
+            upload_gate(false, false, None, true),
+            UploadGate::Uploading
+        );
+    }
+
+    #[test]
+    fn endpoint_parser_trims_and_rejects_empty_values() {
+        assert_eq!(parse_registry_endpoint(None), None);
+        assert_eq!(parse_registry_endpoint(Some("   ")), None);
+        assert_eq!(
+            parse_registry_endpoint(Some("  http://127.0.0.1:8787/api  ")),
+            Some("http://127.0.0.1:8787/api".to_string())
+        );
+    }
+
+    #[test]
+    fn endpoint_syntax_gate_mirrors_the_client() {
+        assert!(endpoint_looks_valid("http://127.0.0.1:8787/api/v1/reports"));
+        assert!(!endpoint_looks_valid("https://example.com/api"));
+        assert!(!endpoint_looks_valid("ftp://127.0.0.1/api"));
+        assert!(!endpoint_looks_valid("http://user:pass@example.com/api"));
+        assert!(!endpoint_looks_valid("http://exa mple.com/api"));
+        assert!(!endpoint_looks_valid("http://:8787/api"));
+        assert!(!endpoint_looks_valid(""));
+    }
+
+    #[test]
+    fn sanitizer_removes_private_material_before_upload() {
+        let mut report = sample_report();
+        // The local report is allowed to hold raw probe text; validation is
+        // what refuses to publish it.
+        assert!(validate_perf_report(&report).is_err());
+
+        sanitize_perf_report(&mut report);
+        validate_perf_report(&report).expect("sanitized report must validate");
+        let json = report.to_json_compact().unwrap();
+        assert!(!json.contains("alice"));
+        assert!(!json.contains("ABC123"));
+        assert!(!json.contains("DSC_0001"));
+        assert!(!json.contains("raw_source_path"));
+        assert!(json.contains("tile_rows"));
+    }
+
+    #[test]
+    fn device_identity_is_dropped_unless_opted_in() {
+        let mut local = sample_report();
+        sanitize_perf_report(&mut local);
+
+        let mut shared = local.clone();
+        minimize_report_for_upload(&mut shared, false);
+        validate_perf_report(&shared).expect("minimized report must validate");
+        assert!(shared.device_info.gpu_model.is_empty());
+        assert!(shared.device_info.npu_model.is_empty());
+        assert!(shared.device_info.driver_version.is_empty());
+        // Capability data needed to interpret the numbers stays.
+        assert!(!shared.device_info.cpu_model.is_empty());
+        assert!(!shared.device_info.os_version.is_empty());
+        assert!(!shared.device_info.instruction_sets.is_empty());
+
+        let mut opted_in = local;
+        minimize_report_for_upload(&mut opted_in, true);
+        assert_eq!(opted_in.device_info.driver_version, "551.00");
+        assert!(!opted_in.device_info.gpu_model.is_empty());
+        validate_perf_report(&opted_in).expect("opted-in report must validate");
+    }
+
+    #[test]
+    fn upload_payload_matches_the_registry_schema() {
+        let mut report = sample_report();
+        sanitize_perf_report(&mut report);
+        minimize_report_for_upload(&mut report, false);
+
+        let payload = registry_upload_payload(&report);
+        let object = payload.as_object().expect("payload must be an object");
+
+        // The client's first check is an *integer* schema_version at the top
+        // level; the report's own string id must not be forwarded.
+        assert_eq!(
+            object.get("schema_version").and_then(Value::as_u64),
+            Some(REPORT_SCHEMA_VERSION)
+        );
+        // Required envelopes the client whitelists.
+        for key in ["report_id", "created_at_unix_ms", "app", "device", "backend"] {
+            assert!(object.contains_key(key), "payload is missing {key}");
+        }
+        assert!(!object.get("app").unwrap().as_object().unwrap().is_empty());
+        assert!(!object.get("device").unwrap().as_object().unwrap().is_empty());
+        // Timings exist because the record measured `warm_latency_ms`.
+        let timings = object
+            .get("timings")
+            .and_then(Value::as_array)
+            .expect("a measured latency must produce one timing row");
+        assert_eq!(timings.len(), 1);
+        assert_eq!(timings[0]["stage"], "hardware_self_check");
+        assert_eq!(timings[0]["boundary"], "warm");
+        assert_eq!(timings[0]["p50_ms"].as_f64(), Some(12.5));
+        assert_eq!(timings[0]["samples"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn upload_payload_carries_no_private_material() {
+        let mut report = sample_report();
+        sanitize_perf_report(&mut report);
+        minimize_report_for_upload(&mut report, false);
+
+        let payload = registry_upload_payload(&report);
+        let text = serde_json::to_string(&payload).unwrap();
+        assert!(!text.contains("alice"));
+        assert!(!text.contains("ABC123"));
+        assert!(!text.contains("DSC_0001"));
+        assert!(!text.contains("raw_source_path"));
+        assert!(!text.contains("device_serial"));
+        // Identity stays out unless the second switch is on.
+        assert!(!text.contains("551.00"));
+    }
+
+    #[test]
+    fn upload_payload_survives_client_redaction() {
+        let mut report = sample_report();
+        sanitize_perf_report(&mut report);
+        minimize_report_for_upload(&mut report, false);
+        let payload = registry_upload_payload(&report);
+
+        // Run the real client pipeline, offline: no socket is opened because
+        // `prepare_report` only validates and redacts.
+        let client = RegistryClient::new(RegistryClientConfig::default());
+        let prepared = client
+            .prepare_report(&payload)
+            .expect("the adapted payload must pass the client's schema check");
+        assert_eq!(
+            prepared.payload.get("schema_version").and_then(Value::as_u64),
+            Some(REPORT_SCHEMA_VERSION)
+        );
+        assert!(prepared.payload.get("device").is_some());
+        let text = serde_json::to_string(&prepared.payload).unwrap();
+        assert!(!text.contains("alice"));
+        assert!(!text.contains("ABC123"));
+        assert!(!text.contains("DSC_0001"));
+    }
 }

@@ -71,6 +71,12 @@ pub enum ContractError {
         /// What overflowed, stable for diagnostics.
         field: &'static str,
     },
+    /// A value needed to derive a contract record was not measured. The
+    /// producer refuses instead of substituting a plausible default.
+    MissingInput {
+        /// Which input was not measured.
+        field: &'static str,
+    },
 }
 
 impl fmt::Display for ContractError {
@@ -82,6 +88,9 @@ impl fmt::Display for ContractError {
             ),
             Self::InvalidField { field, detail } => write!(f, "invalid field {field}: {detail}"),
             Self::Overflow { field } => write!(f, "overflow while computing {field}"),
+            Self::MissingInput { field } => {
+                write!(f, "required input {field} was not measured")
+            }
         }
     }
 }
@@ -234,8 +243,10 @@ pub enum Precision {
     /// Brain float 16.
     Bf16,
     /// 8-bit float, E4M3.
+    #[serde(rename = "fp8_e4m3")]
     Fp8E4M3,
     /// 8-bit float, E5M2.
+    #[serde(rename = "fp8_e5m2")]
     Fp8E5M2,
     /// Signed 8-bit integer.
     I8,
@@ -256,6 +267,61 @@ impl Precision {
             self,
             Self::F64 | Self::F32 | Self::F16 | Self::Bf16 | Self::Fp8E4M3 | Self::Fp8E5M2
         )
+    }
+
+    /// Stable wire identifier. This is exactly the serde name, so a JSON
+    /// consumer and a Rust caller never disagree about one precision.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F64 => "f64",
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Bf16 => "bf16",
+            Self::Fp8E4M3 => "fp8_e4m3",
+            Self::Fp8E5M2 => "fp8_e5m2",
+            Self::I8 => "i8",
+            Self::U8 => "u8",
+            Self::I4 => "i4",
+            Self::Mixed => "mixed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a stable identifier, accepting the portrait vocabulary aliases
+    /// `fp32`/`fp16` so a producer that names precision from the kernel side
+    /// does not need a translation table of its own. Case-insensitive.
+    pub fn from_stable_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "f64" | "fp64" => Some(Self::F64),
+            "f32" | "fp32" | "float32" => Some(Self::F32),
+            "f16" | "fp16" | "float16" | "half" => Some(Self::F16),
+            "bf16" | "bfloat16" => Some(Self::Bf16),
+            "fp8_e4m3" | "e4m3" => Some(Self::Fp8E4M3),
+            "fp8_e5m2" | "e5m2" => Some(Self::Fp8E5M2),
+            "i8" | "int8" => Some(Self::I8),
+            "u8" | "uint8" => Some(Self::U8),
+            "i4" | "int4" => Some(Self::I4),
+            "mixed" => Some(Self::Mixed),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Precision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Precision {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::from_stable_str(value).ok_or_else(|| ContractError::InvalidField {
+            field: "precision",
+            detail: format!("unknown precision identifier {value:?}"),
+        })
     }
 }
 
@@ -279,11 +345,101 @@ pub enum BackendId {
     /// Intel oneAPI SYCL / Level Zero.
     Sycl,
     /// OpenCL.
+    #[serde(rename = "opencl")]
     OpenCl,
     /// NPU / vendor AI accelerator.
     Npu,
     /// Backend not reported.
     Unknown,
+}
+
+impl BackendId {
+    /// Every concrete backend, in the order used by the portrait/engine
+    /// priority lists. `Unknown` is deliberately excluded: it is a diagnostic
+    /// value, never a selectable backend.
+    pub const ALL: [BackendId; 9] = [
+        Self::Cpu,
+        Self::Cuda,
+        Self::Metal,
+        Self::Vulkan,
+        Self::Dx12,
+        Self::Hip,
+        Self::Sycl,
+        Self::OpenCl,
+        Self::Npu,
+    ];
+
+    /// Stable wire identifier. This is the same lowercase spelling as
+    /// `aurora_portrait::device::Backend::as_str`, which is the bridge key
+    /// between the portrait ABI and these contracts.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+            Self::Dx12 => "dx12",
+            Self::Hip => "hip",
+            Self::Sycl => "sycl",
+            Self::OpenCl => "opencl",
+            Self::Npu => "npu",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a stable identifier. Case-insensitive; the legacy serde spelling
+    /// `open_cl` is accepted so older rows still decode.
+    pub fn from_stable_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cpu" => Some(Self::Cpu),
+            "cuda" => Some(Self::Cuda),
+            "metal" => Some(Self::Metal),
+            "vulkan" | "wgpu" => Some(Self::Vulkan),
+            "dx12" | "d3d12" | "directx12" => Some(Self::Dx12),
+            "hip" | "rocm" => Some(Self::Hip),
+            "sycl" | "oneapi" | "level_zero" | "levelzero" => Some(Self::Sycl),
+            "opencl" | "open_cl" => Some(Self::OpenCl),
+            "npu" => Some(Self::Npu),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    /// Whether this backend runs on the CPU reference implementation.
+    pub const fn is_cpu(self) -> bool {
+        matches!(self, Self::Cpu)
+    }
+
+    /// Whether this backend is a GPU compute API.
+    pub const fn is_gpu(self) -> bool {
+        matches!(
+            self,
+            Self::Cuda
+                | Self::Metal
+                | Self::Vulkan
+                | Self::Dx12
+                | Self::Hip
+                | Self::Sycl
+                | Self::OpenCl
+        )
+    }
+}
+
+impl fmt::Display for BackendId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BackendId {
+    type Err = ContractError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::from_stable_str(value).ok_or_else(|| ContractError::InvalidField {
+            field: "backend",
+            detail: format!("unknown backend identifier {value:?}"),
+        })
+    }
 }
 
 /// How much trust to place in a telemetry or capability record.
@@ -382,6 +538,27 @@ pub enum FallbackMode {
     AutoFallback,
 }
 
+impl FallbackMode {
+    /// Stable identifier (the serde name).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::AutoFallback => "auto_fallback",
+        }
+    }
+
+    /// Bridge from `aurora_portrait::autotune::ExecutionMode`'s Rust spelling.
+    /// `None` for anything else; an unrecognised mode is never treated as
+    /// strict.
+    pub fn from_execution_mode(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "autofallback" | "auto_fallback" | "auto" => Some(Self::AutoFallback),
+            _ => None,
+        }
+    }
+}
+
 /// Terminal (or pending) state of one dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -412,11 +589,16 @@ impl ExecutionStatus {
 
 /// Evidence level attached to a correctness claim.
 ///
-/// These mirror the repository's capability ladder. A lower level never
-/// implies a higher one, and `Unverified` is never a pass.
+/// These mirror the repository's capability ladder
+/// (`aurora_portrait::autotune::VerificationStatus` and the engine's
+/// `VerificationStatus`) one level per level, including `Unsupported` and
+/// `ProductionWired`. A lower level never implies a higher one, and neither
+/// `Unsupported` nor `Unverified` is ever a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceStatus {
+    /// The device or kernel cannot run this workload at all.
+    Unsupported,
     /// No correctness evidence was collected.
     Unverified,
     /// Interface designed only.
@@ -433,8 +615,49 @@ pub enum EvidenceStatus {
     ParityOk,
     /// Accepted on real photographs.
     PhotoOk,
+    /// Wired into the production pipeline.
+    ProductionWired,
     /// Wired into production and measured.
     PerfOk,
+}
+
+impl EvidenceStatus {
+    /// Stable lowercase identifier (the serde name).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Unverified => "unverified",
+            Self::Designed => "designed",
+            Self::Implemented => "implemented",
+            Self::Compiled => "compiled",
+            Self::SyntheticOk => "synthetic_ok",
+            Self::DeviceOk => "device_ok",
+            Self::ParityOk => "parity_ok",
+            Self::PhotoOk => "photo_ok",
+            Self::ProductionWired => "production_wired",
+            Self::PerfOk => "perf_ok",
+        }
+    }
+
+    /// Map an `aurora_portrait::autotune::VerificationStatus::as_str()` value
+    /// onto this ladder. The two vocabularies are one-to-one here, so no
+    /// level is silently promoted or downgraded.
+    pub fn from_verification_status(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "UNSUPPORTED" => Some(Self::Unsupported),
+            "UNVERIFIED" => Some(Self::Unverified),
+            "DESIGNED" => Some(Self::Designed),
+            "IMPLEMENTED" => Some(Self::Implemented),
+            "COMPILED" => Some(Self::Compiled),
+            "SYNTHETIC_OK" => Some(Self::SyntheticOk),
+            "DEVICE_OK" => Some(Self::DeviceOk),
+            "PARITY_OK" => Some(Self::ParityOk),
+            "PHOTO_OK" => Some(Self::PhotoOk),
+            "PRODUCTION_WIRED" => Some(Self::ProductionWired),
+            "PERF_OK" => Some(Self::PerfOk),
+            _ => None,
+        }
+    }
 }
 
 /// Why an execution policy did not use its first choice.
@@ -585,6 +808,42 @@ pub struct DeviceLimits {
     pub max_cpu_workers: MeasuredValue<u32>,
 }
 
+impl DeviceLimits {
+    /// Reject a limit that was reported as zero; a device that reports a
+    /// zero limit cannot execute anything and must not be registered.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        for (field, value) in [
+            ("max_threadgroup_threads", &self.max_threadgroup_threads),
+            ("max_in_flight_dispatches", &self.max_in_flight_dispatches),
+            ("max_cpu_workers", &self.max_cpu_workers),
+        ] {
+            if value.value().copied() == Some(0) {
+                return Err(invalid(field, "reported as zero"));
+            }
+        }
+        if self.max_buffer_bytes.value().copied() == Some(0) {
+            return Err(invalid("max_buffer_bytes", "reported as zero"));
+        }
+        for (axis, value) in self.max_threadgroup_dim.iter().enumerate() {
+            if value.value().copied() == Some(0) {
+                return Err(invalid(
+                    "max_threadgroup_dim",
+                    format!("axis {axis} reported as zero"),
+                ));
+            }
+        }
+        for (axis, value) in self.max_texture_dimension.iter().enumerate() {
+            if value.value().copied() == Some(0) {
+                return Err(invalid(
+                    "max_texture_dimension",
+                    format!("axis {axis} reported as zero"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl_current_version!(DeviceLimits);
 
 /// GPU capability record for one device index.
@@ -733,7 +992,84 @@ impl HardwareCapabilities {
     /// Validate version plus the knowable CPU topology invariants.
     pub fn validate(&self) -> Result<(), ContractError> {
         self.validate_version()?;
-        self.cpu.topology.validate()
+        self.cpu.topology.validate()?;
+        self.limits.validate()?;
+        for (index, gpu) in self.gpus.iter().enumerate() {
+            gpu.limits.validate()?;
+            if self.gpus[..index]
+                .iter()
+                .any(|earlier| earlier.device_index == gpu.device_index)
+            {
+                return Err(invalid(
+                    "gpus",
+                    format!("device index {} is enumerated twice", gpu.device_index),
+                ));
+            }
+        }
+        for (index, npu) in self.npus.iter().enumerate() {
+            if self.npus[..index]
+                .iter()
+                .any(|earlier| earlier.device_index == npu.device_index)
+            {
+                return Err(invalid(
+                    "npus",
+                    format!("device index {} is enumerated twice", npu.device_index),
+                ));
+            }
+            if let Some(tops) = npu.tops.value() {
+                if !tops.is_finite() || *tops < 0.0 {
+                    return Err(invalid("tops", "must be a finite non-negative value"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Backends this record says are reachable. The CPU reference is always
+    /// available; a GPU or NPU is listed only when a device advertises it.
+    /// No backend is inferred from the operating system or a device name.
+    pub fn available_backends(&self) -> Vec<BackendId> {
+        let mut backends = vec![BackendId::Cpu];
+        for gpu in &self.gpus {
+            for backend in &gpu.backend_hints {
+                if !backends.contains(backend) {
+                    backends.push(*backend);
+                }
+            }
+        }
+        for npu in &self.npus {
+            for backend in &npu.backend_hints {
+                if !backends.contains(backend) {
+                    backends.push(*backend);
+                }
+            }
+        }
+        backends
+    }
+
+    /// Whether any device in this record advertises `precision`.
+    pub fn supports_precision(&self, precision: Precision) -> bool {
+        if precision == Precision::Unknown {
+            return false;
+        }
+        self.supported_precisions.contains(&precision)
+            || self.cpu.supported_precisions.contains(&precision)
+            || self
+                .gpus
+                .iter()
+                .any(|gpu| gpu.supported_precisions.contains(&precision))
+            || self
+                .npus
+                .iter()
+                .any(|npu| npu.supported_precisions.contains(&precision))
+    }
+
+    /// Limits reported by the first GPU reachable through `backend`.
+    pub fn device_limits_for(&self, backend: BackendId) -> Option<&DeviceLimits> {
+        self.gpus
+            .iter()
+            .find(|gpu| gpu.backend_hints.contains(&backend))
+            .map(|gpu| &gpu.limits)
     }
 
     /// Whether any enumerated GPU or NPU has a unified memory pool.
@@ -1095,6 +1431,18 @@ impl InputSize {
                 detail: "must be greater than zero".to_owned(),
             });
         }
+        if self.channels == 0 {
+            return Err(ContractError::InvalidField {
+                field: "channels",
+                detail: "must be greater than zero".to_owned(),
+            });
+        }
+        if self.bytes_per_sample == 0 {
+            return Err(ContractError::InvalidField {
+                field: "bytes_per_sample",
+                detail: "must be greater than zero".to_owned(),
+            });
+        }
         let samples = self
             .pixel_count()?
             .checked_mul(u64::from(self.channels))
@@ -1116,6 +1464,13 @@ pub struct QualityRequirement {
     pub min_psnr_db: MeasuredValue<f32>,
     /// Whether a temporary draft result may be presented first.
     pub allow_draft: bool,
+}
+
+impl QualityRequirement {
+    /// Reject a non-finite or negative PSNR floor.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        check_finite_non_negative("min_psnr_db", &self.min_psnr_db)
+    }
 }
 
 impl_current_version!(QualityRequirement);
@@ -1188,6 +1543,10 @@ impl WorkloadDescriptor {
             });
         }
         self.input.total_bytes()?;
+        self.quality.validate()?;
+        // Unknown demand components count as zero here: this is a lower bound
+        // on what the producer declared, not a guess about what it needs.
+        self.declared_demand_total_bytes()?;
         Ok(())
     }
 
@@ -1373,11 +1732,251 @@ impl ExecutionPolicy {
                 detail: "must be greater than zero".to_owned(),
             });
         }
+        if self.fallback == FallbackMode::Strict && !self.backend.candidates.is_empty() {
+            return Err(ContractError::InvalidField {
+                field: "candidates",
+                detail: "a Strict policy must not carry fallback candidates".to_owned(),
+            });
+        }
         Ok(())
+    }
+
+    /// Whether this policy forbids substitution.
+    pub const fn is_strict(&self) -> bool {
+        matches!(self.fallback, FallbackMode::Strict)
+    }
+
+    /// Refuse a policy that is not Strict. This is the gate the strict entry
+    /// point calls before it considers a dispatch.
+    pub fn require_strict(&self) -> Result<(), ContractError> {
+        if self.is_strict() {
+            Ok(())
+        } else {
+            Err(ContractError::InvalidField {
+                field: "fallback",
+                detail: "strict execution requires FallbackMode::Strict".to_owned(),
+            })
+        }
+    }
+
+    /// Project the policy's requested geometry into a dispatch request.
+    pub fn dispatch_request(&self, algorithm_id: impl Into<String>) -> DispatchRequest {
+        DispatchRequest {
+            policy_version: self.policy_version.clone(),
+            algorithm_id: algorithm_id.into(),
+            requested_backend: self.backend.requested,
+            parameters: RequestedParameters {
+                workgroup: self.workgroup,
+                block: self.block,
+                tile: self.tile,
+                vector_width: self.vector_width,
+                thread_count: self.thread_count,
+            },
+        }
+    }
+
+    /// Check the requested geometry against the limits a device actually
+    /// reported. Unknown limits do not participate; they are never guessed.
+    pub fn validate_against_limits(&self, limits: &DeviceLimits) -> Result<(), ContractError> {
+        self.validate()?;
+        if let Some(threads) = limits.max_threadgroup_threads.value().copied() {
+            if self.workgroup.total_invocations()? > u64::from(threads) {
+                return Err(invalid(
+                    "workgroup",
+                    format!("requested invocations exceed device limit {threads}"),
+                ));
+            }
+        }
+        for (axis, (requested, limit)) in [
+            (self.workgroup.x, &limits.max_threadgroup_dim[0]),
+            (self.workgroup.y, &limits.max_threadgroup_dim[1]),
+            (self.workgroup.z, &limits.max_threadgroup_dim[2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(limit) = limit.value().copied() {
+                if requested > limit {
+                    return Err(invalid(
+                        "workgroup",
+                        format!("axis {axis} requests {requested}, device allows {limit}"),
+                    ));
+                }
+            }
+        }
+        if let Some(workers) = limits.max_cpu_workers.value().copied() {
+            if self.thread_count > workers {
+                return Err(invalid(
+                    "thread_count",
+                    format!("requests {workers} workers or fewer"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-execution legality gate for one workload against this policy and
+    /// the hardware record.
+    ///
+    /// This answers exactly one question — "may this policy run this workload
+    /// as written on this machine?" — and, when the answer is yes, reports
+    /// which of the policy's *already ordered* backends that check landed on.
+    ///
+    /// It is **not** an AutoTune search and does not replace Dot's decision
+    /// policy. It never scores, benchmarks, ranks or explores candidates, never
+    /// changes the requested geometry or precision, and never builds a
+    /// different policy. Which backends to try, in which order, and when to
+    /// re-tune stays entirely with Dot's AutoTune; this method only refuses
+    /// what is already known to be illegal (an unsupported precision, a Strict
+    /// policy that would have to substitute, or declared demand above the
+    /// budget).
+    pub fn admit(
+        &self,
+        workload: &WorkloadDescriptor,
+        hardware: &HardwareCapabilities,
+    ) -> Result<AdmissionDecision, FallbackReason> {
+        self.validate().map_err(|error| FallbackReason::Other {
+            detail: format!("invalid policy: {error}"),
+        })?;
+        workload.validate().map_err(|error| FallbackReason::Other {
+            detail: format!("invalid workload: {error}"),
+        })?;
+
+        if !hardware.supports_precision(workload.precision) {
+            return Err(FallbackReason::Unsupported {
+                detail: format!(
+                    "no device reports the requested precision {}",
+                    workload.precision
+                ),
+            });
+        }
+
+        let available = hardware.available_backends();
+        let admitted = self
+            .candidate_order()
+            .into_iter()
+            .find(|backend| available.contains(backend));
+        let Some(admitted) = admitted else {
+            if self.is_strict() {
+                return Err(FallbackReason::StrictRefused {
+                    detail: format!(
+                        "requested {} is unavailable and Strict forbids substituting another backend",
+                        self.backend.requested
+                    ),
+                });
+            }
+            return Err(FallbackReason::Unavailable {
+                detail: "no requested backend is reachable on this device".to_owned(),
+            });
+        };
+        if admitted != self.backend.requested && self.is_strict() {
+            return Err(FallbackReason::StrictRefused {
+                detail: format!(
+                    "requested {} is unavailable and Strict forbids falling back to {}",
+                    self.backend.requested, admitted
+                ),
+            });
+        }
+
+        let declared = workload.declared_demand_total_bytes().map_err(|error| {
+            FallbackReason::Other {
+                detail: format!("invalid demand: {error}"),
+            }
+        })?;
+        let ram = workload
+            .estimated
+            .ram_bytes
+            .value()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(
+                workload
+                    .estimated
+                    .tensor_arena_bytes
+                    .value()
+                    .copied()
+                    .unwrap_or(0),
+            )
+            .ok_or(FallbackReason::Other {
+                detail: "declared RAM demand overflows".to_owned(),
+            })?;
+        let vram = workload
+            .estimated
+            .vram_bytes
+            .value()
+            .copied()
+            .unwrap_or(0);
+        let budget = &self.budget;
+        let cache_bytes = budget.cache_total_bytes().map_err(|error| {
+            FallbackReason::Other {
+                detail: format!("budget overflow: {error}"),
+            }
+        })?;
+        let gpu_pool_bytes = budget.gpu_pool_total_bytes().map_err(|error| {
+            FallbackReason::Other {
+                detail: format!("budget overflow: {error}"),
+            }
+        })?;
+        if budget.uma_shared_pool {
+            let capacity = cache_bytes
+                .checked_add(gpu_pool_bytes)
+                .ok_or(FallbackReason::Other {
+                    detail: "budget overflow: shared pool".to_owned(),
+                })?;
+            if ram.checked_add(vram).unwrap_or(u64::MAX) > capacity {
+                return Err(FallbackReason::BudgetExceeded {
+                    detail: format!("declared {declared} bytes exceed the shared pool {capacity}"),
+                });
+            }
+        } else {
+            if ram > cache_bytes {
+                return Err(FallbackReason::BudgetExceeded {
+                    detail: "declared RAM demand exceeds the cache accounts".to_owned(),
+                });
+            }
+            if vram > gpu_pool_bytes {
+                return Err(FallbackReason::BudgetExceeded {
+                    detail: "declared VRAM demand exceeds the GPU pool accounts".to_owned(),
+                });
+            }
+        }
+        if let Some(workers) = workload.estimated.cpu_workers.value().copied() {
+            if workers > budget.cpu_workers {
+                return Err(FallbackReason::BudgetExceeded {
+                    detail: format!("demand asks {workers} workers, budget allows {}", budget.cpu_workers),
+                });
+            }
+        }
+        if let Some(in_flight) = workload.estimated.gpu_in_flight.value().copied() {
+            if in_flight > budget.gpu_in_flight {
+                return Err(FallbackReason::BudgetExceeded {
+                    detail: format!(
+                        "demand asks {in_flight} in-flight dispatches, budget allows {}",
+                        budget.gpu_in_flight
+                    ),
+                });
+            }
+        }
+
+        let fallback = (admitted != self.backend.requested).then(|| FallbackReason::Unavailable {
+            detail: format!(
+                "requested {} unavailable; admitted {}",
+                self.backend.requested, admitted
+            ),
+        });
+        Ok(AdmissionDecision {
+            backend: admitted,
+            fallback,
+            declared_demand_bytes: declared,
+        })
     }
 
     /// Ordered execution candidates: the requested backend first, then the
     /// explicit candidates, deduplicated, and never empty.
+    ///
+    /// This mirrors the order the policy already declares; it does not produce
+    /// a preference of its own. Choosing or reordering candidates is Dot's
+    /// AutoTune decision, not a contract-level one.
     pub fn candidate_order(&self) -> Vec<BackendId> {
         let mut order = Vec::with_capacity(self.backend.candidates.len() + 1);
         order.push(self.backend.requested);
@@ -1395,6 +1994,21 @@ impl ContractVersioned for ExecutionPolicy {
         &self.contract_version
     }
 }
+
+/// What [`ExecutionPolicy::admit`] decided.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdmissionDecision {
+    /// Backend the policy order lands on.
+    pub backend: BackendId,
+    /// Why that is not the requested backend, when it is not. A Strict policy
+    /// never produces this: it refuses instead.
+    pub fallback: Option<FallbackReason>,
+    /// Declared demand the decision was checked against (unknown components
+    /// count as zero, so this is a lower bound).
+    pub declared_demand_bytes: u64,
+}
+
+impl_current_version!(AdmissionDecision);
 
 // ---------------------------------------------------------------------------
 // DispatchReceipt
@@ -1581,9 +2195,26 @@ impl DispatchReceipt {
     /// Validate version, transfer arithmetic and the fallback invariant: a
     /// successful dispatch that used a backend other than the requested one
     /// must say why. A refused or failed dispatch may have no fallback.
+    ///
+    /// A `Refused` receipt is additionally held to the zero-cost invariant:
+    /// no transferred bytes, no `total_output_us`, and no measured
+    /// `kernel_us`/`transfer_us`. `Unknown` timing is allowed there because
+    /// nothing ran to measure.
     pub fn validate(&self) -> Result<(), ContractError> {
         self.validate_version()?;
         self.transfers.total_bytes()?;
+        if self.request.requested_backend != self.requested_backend {
+            return Err(invalid(
+                "requested_backend",
+                "disagrees with request.requested_backend",
+            ));
+        }
+        if self.status.is_success() && self.effective.backend != self.actual_backend {
+            return Err(invalid(
+                "effective.backend",
+                "a successful dispatch must report the backend that ran",
+            ));
+        }
         if self.status.is_success()
             && self.actual_backend != self.requested_backend
             && self.fallback_reason.is_none()
@@ -1593,6 +2224,133 @@ impl DispatchReceipt {
                 detail: "a successful dispatch on a non-requested backend must record why"
                     .to_owned(),
             });
+        }
+        if self.status == ExecutionStatus::Refused {
+            if self.transfers.total_bytes()? != 0 {
+                return Err(invalid(
+                    "transfers",
+                    "a refused dispatch must not report data movement",
+                ));
+            }
+            if self.elapsed.total_output_us != 0 {
+                return Err(invalid(
+                    "elapsed.total_output_us",
+                    "a refused dispatch must not report output time",
+                ));
+            }
+            // Zero cost is an invariant of a refusal, not merely a convention
+            // of `refused()`. `Unknown` is accepted (nothing ran, so there may
+            // be nothing to report); a measured non-zero value is not.
+            for (field, value) in [
+                ("elapsed.kernel_us", &self.elapsed.kernel_us),
+                ("elapsed.transfer_us", &self.elapsed.transfer_us),
+            ] {
+                if value.value().copied().is_some_and(|micros| micros != 0) {
+                    return Err(invalid(
+                        field,
+                        "a refused dispatch must not report elapsed device or transfer time",
+                    ));
+                }
+            }
+            if self.fallback_reason.is_none() {
+                return Err(invalid(
+                    "fallback_reason",
+                    "a refused dispatch must record why it was refused",
+                ));
+            }
+            if self.has_parity_evidence() {
+                return Err(invalid(
+                    "correctness.status",
+                    "a refused dispatch cannot carry parity evidence",
+                ));
+            }
+        }
+        check_finite_non_negative("correctness.psnr_db", &self.correctness.psnr_db)?;
+        check_finite_non_negative("correctness.max_abs_error", &self.correctness.max_abs_error)?;
+        Ok(())
+    }
+
+    /// Build the receipt for a dispatch refused before anything ran.
+    ///
+    /// Zeros here are facts, not placeholders: nothing was transferred and no
+    /// output was produced. Correctness is explicitly `Unverified`.
+    pub fn refused(
+        request: DispatchRequest,
+        device: DeviceIdentity,
+        reason: FallbackReason,
+        effective: EffectiveParameters,
+    ) -> Self {
+        let requested_backend = request.requested_backend;
+        let actual_backend = device.backend;
+        Self {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            request,
+            effective,
+            requested_backend,
+            actual_backend,
+            device,
+            status: ExecutionStatus::Refused,
+            transfers: TransferVolume {
+                host_to_device_bytes: 0,
+                device_to_host_bytes: 0,
+            },
+            elapsed: ElapsedTime {
+                total_output_us: 0,
+                kernel_us: MeasuredValue::Unknown,
+                transfer_us: MeasuredValue::Unknown,
+            },
+            resources: ResourceUsage {
+                peak_ram_bytes: MeasuredValue::Unknown,
+                peak_vram_bytes: MeasuredValue::Unknown,
+                peak_tensor_arena_bytes: MeasuredValue::Unknown,
+                cpu_workers: MeasuredValue::Unknown,
+                gpu_in_flight: MeasuredValue::Unknown,
+            },
+            fallback_reason: Some(reason),
+            correctness: CorrectnessEvidence {
+                status: EvidenceStatus::Unverified,
+                reference: MeasuredValue::Unknown,
+                max_abs_error: MeasuredValue::Unknown,
+                psnr_db: MeasuredValue::Unknown,
+                compared_samples: MeasuredValue::Unknown,
+            },
+        }
+    }
+
+    /// Whether the receipt is internally consistent with a strict request:
+    /// the algorithm and backend agree and a successful run used exactly the
+    /// requested backend with no fallback record.
+    pub fn validate_against_request(
+        &self,
+        request: &StrictExecutionRequest,
+    ) -> Result<(), ContractError> {
+        self.validate()?;
+        request.validate()?;
+        if self.request.algorithm_id != request.algorithm_id {
+            return Err(invalid(
+                "algorithm_id",
+                "receipt and strict request disagree",
+            ));
+        }
+        if self.requested_backend != request.backend {
+            return Err(invalid("requested_backend", "receipt and strict request disagree"));
+        }
+        if self.status.is_success() {
+            if self.actual_backend != request.backend || self.fallback_reason.is_some() {
+                return Err(invalid(
+                    "status",
+                    "a strict run that fell back is a refusal, not a success",
+                ));
+            }
+            if self.effective.precision != request.precision
+                && request.precision != Precision::Mixed
+                && self.effective.precision != Precision::Mixed
+            {
+                return Err(invalid(
+                    "effective.precision",
+                    "receipt reports a precision the request did not ask for",
+                ));
+            }
         }
         Ok(())
     }
@@ -1609,6 +2367,1274 @@ impl DispatchReceipt {
 }
 
 impl ContractVersioned for DispatchReceipt {
+    fn contract_version(&self) -> &str {
+        &self.contract_version
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Numeric validation helpers
+// ---------------------------------------------------------------------------
+
+/// Reject a non-finite or negative scalar. `Unknown` is accepted: not knowing
+/// a value is not the same as measuring an impossible one.
+pub fn check_finite_non_negative(
+    field: &'static str,
+    value: &MeasuredValue<f32>,
+) -> Result<(), ContractError> {
+    let Some(value) = value.value().copied() else {
+        return Ok(());
+    };
+    if !value.is_finite() {
+        return Err(ContractError::InvalidField {
+            field,
+            detail: format!("must be finite, got {value}"),
+        });
+    }
+    if value < 0.0 {
+        return Err(ContractError::InvalidField {
+            field,
+            detail: format!("must be non-negative, got {value}"),
+        });
+    }
+    Ok(())
+}
+
+/// Reject a fraction outside `0.0 ..= 1.0` (including NaN).
+pub fn check_fraction(
+    field: &'static str,
+    value: &MeasuredValue<f32>,
+) -> Result<(), ContractError> {
+    let Some(value) = value.value().copied() else {
+        return Ok(());
+    };
+    if !(0.0..=1.0).contains(&value) {
+        return Err(ContractError::InvalidField {
+            field,
+            detail: format!("fraction {value} outside 0.0..=1.0"),
+        });
+    }
+    Ok(())
+}
+
+/// Reject a zero count where a positive one is required.
+pub fn check_positive(field: &'static str, value: u32) -> Result<(), ContractError> {
+    if value == 0 {
+        return Err(ContractError::InvalidField {
+            field,
+            detail: "must be greater than zero".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn invalid(field: &'static str, detail: impl Into<String>) -> ContractError {
+    ContractError::InvalidField {
+        field,
+        detail: detail.into(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ResourceBudget (candidate-side limits)
+// ---------------------------------------------------------------------------
+
+/// Per-dispatch limits handed to a kernel candidate.
+///
+/// This is the contract-side mirror of `aurora_portrait::autotune::ResourceBudget`
+/// so Dot can reason about a candidate without linking the portrait crate. It
+/// is deliberately separate from [`ResourceBudgetSnapshot`]: that one is the
+/// engine's cache/queue ledger, this one is the ceiling for one launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceBudget {
+    /// Device-local bytes one dispatch may allocate.
+    pub max_vram_bytes: u64,
+    /// Host staging bytes one dispatch may allocate.
+    pub max_staging_bytes: u64,
+    /// Workgroup/threadgroup local bytes one dispatch may use.
+    pub max_shared_memory_bytes: u32,
+    /// Threads per workgroup/threadgroup.
+    pub max_threads_per_group: u32,
+    /// Dispatches admitted concurrently.
+    pub max_concurrent_dispatches: u32,
+}
+
+impl ResourceBudget {
+    /// Conservative mobile preset. Matches the portrait crate's numbers so the
+    /// two vocabularies cannot drift apart silently.
+    pub const fn conservative_mobile() -> Self {
+        Self {
+            max_vram_bytes: 512 * 1024 * 1024,
+            max_staging_bytes: 64 * 1024 * 1024,
+            max_shared_memory_bytes: 16 * 1024,
+            max_threads_per_group: 256,
+            max_concurrent_dispatches: 2,
+        }
+    }
+
+    /// Desktop preset. Matches the portrait crate's numbers.
+    pub const fn desktop_default() -> Self {
+        Self {
+            max_vram_bytes: 2048 * 1024 * 1024,
+            max_staging_bytes: 256 * 1024 * 1024,
+            max_shared_memory_bytes: 48 * 1024,
+            max_threads_per_group: 1024,
+            max_concurrent_dispatches: 8,
+        }
+    }
+
+    /// Reject a budget that cannot admit anything.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        check_positive("max_threads_per_group", self.max_threads_per_group)?;
+        check_positive("max_concurrent_dispatches", self.max_concurrent_dispatches)?;
+        if self.max_shared_memory_bytes == 0 {
+            return Err(invalid(
+                "max_shared_memory_bytes",
+                "must be greater than zero",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Derive a per-dispatch budget from the engine's snapshot plus the device
+    /// limits. Limits the device did not report are refused, never guessed.
+    pub fn from_snapshot(
+        snapshot: &ResourceBudgetSnapshot,
+        limits: &DeviceLimits,
+    ) -> Result<Self, ContractError> {
+        let shared = limits
+            .max_threadgroup_memory_bytes
+            .value()
+            .copied()
+            .ok_or(ContractError::MissingInput {
+                field: "max_threadgroup_memory_bytes",
+            })?;
+        let max_shared_memory_bytes =
+            u32::try_from(shared).map_err(|_| ContractError::Overflow {
+                field: "max_threadgroup_memory_bytes",
+            })?;
+        let max_threads_per_group = limits
+            .max_threadgroup_threads
+            .value()
+            .copied()
+            .ok_or(ContractError::MissingInput {
+                field: "max_threadgroup_threads",
+            })?;
+        if snapshot.gpu_in_flight == 0 {
+            return Err(invalid("gpu_in_flight", "snapshot admits no dispatches"));
+        }
+        Ok(Self {
+            max_vram_bytes: snapshot.gpu_pool_total_bytes()?,
+            max_staging_bytes: snapshot.tensor_arena_bytes,
+            max_shared_memory_bytes,
+            max_threads_per_group,
+            max_concurrent_dispatches: snapshot.gpu_in_flight,
+        })
+    }
+
+    /// Check this budget against the limits a device actually reports.
+    /// A limit the device did not report does not participate; it is never
+    /// replaced by a guess.
+    pub fn within_device_limits(&self, limits: &DeviceLimits) -> Result<(), ContractError> {
+        if let Some(threads) = limits.max_threadgroup_threads.value().copied() {
+            if self.max_threads_per_group > threads {
+                return Err(invalid(
+                    "max_threads_per_group",
+                    format!("budget {threads} below device limit"),
+                ));
+            }
+        }
+        if let Some(bytes) = limits.max_threadgroup_memory_bytes.value().copied() {
+            if u64::from(self.max_shared_memory_bytes) > bytes {
+                return Err(invalid(
+                    "max_shared_memory_bytes",
+                    format!("budget exceeds device shared memory {bytes}"),
+                ));
+            }
+        }
+        if let Some(in_flight) = limits.max_in_flight_dispatches.value().copied() {
+            if self.max_concurrent_dispatches > in_flight {
+                return Err(invalid(
+                    "max_concurrent_dispatches",
+                    format!("budget exceeds device in-flight limit {in_flight}"),
+                ));
+            }
+        }
+        if let Some(buffer) = limits.max_buffer_bytes.value().copied() {
+            if self.max_staging_bytes > buffer {
+                return Err(invalid(
+                    "max_staging_bytes",
+                    format!("budget exceeds device buffer limit {buffer}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that the snapshot's byte accounts can fund this budget. Only the
+    /// accounts the snapshot models are compared; concurrency is a device
+    /// limit, not a cache capacity.
+    pub fn fits_within(&self, snapshot: &ResourceBudgetSnapshot) -> Result<(), ContractError> {
+        if self.max_vram_bytes > snapshot.gpu_pool_total_bytes()? {
+            return Err(invalid(
+                "max_vram_bytes",
+                "budget exceeds the snapshot's GPU pool accounts",
+            ));
+        }
+        if self.max_staging_bytes > snapshot.tensor_arena_bytes {
+            return Err(invalid(
+                "max_staging_bytes",
+                "budget exceeds the snapshot's tensor arena account",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ContractVersioned for ResourceBudget {
+    fn contract_version(&self) -> &str {
+        CONTRACT_VERSION
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Candidate registry and parameter ranges
+// ---------------------------------------------------------------------------
+
+/// Legal range of one tunable candidate parameter.
+///
+/// Mirrors `aurora_portrait::autotune::ParamBound`; the serde `kind` strings
+/// (`u32_range`, `discrete_u32`, `bool_flag`, `enum_choice`) are the bridge
+/// vocabulary the portrait crate emits. `step == 0` means "any step" exactly
+/// as on the portrait side.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParamRange {
+    /// Inclusive `min ..= max`, stepping from `min`.
+    U32Range {
+        /// Parameter name.
+        name: String,
+        /// Smallest accepted value.
+        min: u32,
+        /// Largest accepted value.
+        max: u32,
+        /// Step from `min`; `0` means any value in range.
+        step: u32,
+    },
+    /// An explicit set of accepted values.
+    DiscreteU32 {
+        /// Parameter name.
+        name: String,
+        /// Accepted values.
+        values: Vec<u32>,
+    },
+    /// A boolean flag encoded as `0` or `1`.
+    BoolFlag {
+        /// Parameter name.
+        name: String,
+    },
+    /// An index into `choices`.
+    EnumChoice {
+        /// Parameter name.
+        name: String,
+        /// Accepted choice names, index = value.
+        choices: Vec<String>,
+    },
+}
+
+impl ParamRange {
+    /// Parameter name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::U32Range { name, .. }
+            | Self::DiscreteU32 { name, .. }
+            | Self::BoolFlag { name }
+            | Self::EnumChoice { name, .. } => name,
+        }
+    }
+
+    /// Stable serde `kind` identifier.
+    pub const fn kind_id(&self) -> &'static str {
+        match self {
+            Self::U32Range { .. } => "u32_range",
+            Self::DiscreteU32 { .. } => "discrete_u32",
+            Self::BoolFlag { .. } => "bool_flag",
+            Self::EnumChoice { .. } => "enum_choice",
+        }
+    }
+
+    /// Whether `value` is legal for this range.
+    pub fn accepts_u32(&self, value: u32) -> bool {
+        match self {
+            Self::U32Range {
+                min, max, step, ..
+            } => {
+                value >= *min
+                    && value <= *max
+                    && (*step == 0 || (value - *min) % *step == 0)
+            }
+            Self::DiscreteU32 { values, .. } => values.contains(&value),
+            Self::BoolFlag { .. } => value <= 1,
+            Self::EnumChoice { choices, .. } => (value as usize) < choices.len(),
+        }
+    }
+
+    /// Nearest value this range's hardware step allows, or `None` when the
+    /// range declares no values.
+    ///
+    /// This is step alignment only: it clamps into `min ..= max` and rounds
+    /// onto the declared `step`/discrete grid so a value cannot be dispatched
+    /// in a shape the device cannot execute. It is **not** a tuning decision
+    /// and does not replace Dot's AutoTune search — it has no notion of speed,
+    /// quality, budget or candidate ranking, and the caller still owns the
+    /// choice of which legal value to try. Use [`ParamRange::accepts_u32`] to
+    /// test legality without changing the value.
+    pub fn snap_u32(&self, value: u32) -> Option<u32> {
+        match self {
+            Self::U32Range {
+                min, max, step, ..
+            } => {
+                if min > max {
+                    return None;
+                }
+                let clamped = value.clamp(*min, *max);
+                if *step == 0 {
+                    return Some(clamped);
+                }
+                let offset = clamped - *min;
+                let snapped = min + (offset / *step) * *step;
+                Some(snapped.min(*max))
+            }
+            Self::DiscreteU32 { values, .. } => values
+                .iter()
+                .copied()
+                .min_by_key(|candidate| candidate.abs_diff(value)),
+            Self::BoolFlag { .. } => Some(value.min(1)),
+            Self::EnumChoice { choices, .. } => {
+                if choices.is_empty() {
+                    None
+                } else {
+                    Some(value.min((choices.len() - 1) as u32))
+                }
+            }
+        }
+    }
+
+    /// Self-consistency of the declared range.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.name().trim().is_empty() {
+            return Err(invalid("parameter", "parameter name must not be empty"));
+        }
+        match self {
+            Self::U32Range { min, max, step, .. } => {
+                if min > max {
+                    return Err(invalid(
+                        "parameter",
+                        format!("{} declares min {min} above max {max}", self.name()),
+                    ));
+                }
+                if *step > 0 && *max - *min < *step {
+                    return Err(invalid(
+                        "parameter",
+                        format!("{} declares a step above its span", self.name()),
+                    ));
+                }
+            }
+            Self::DiscreteU32 { values, .. } => {
+                if values.is_empty() {
+                    return Err(invalid(
+                        "parameter",
+                        format!("{} declares no accepted values", self.name()),
+                    ));
+                }
+            }
+            Self::EnumChoice { choices, .. } => {
+                if choices.is_empty() {
+                    return Err(invalid(
+                        "parameter",
+                        format!("{} declares no choices", self.name()),
+                    ));
+                }
+                for (index, choice) in choices.iter().enumerate() {
+                    if choice.trim().is_empty() {
+                        return Err(invalid(
+                            "parameter",
+                            format!("{} choice {index} is empty", self.name()),
+                        ));
+                    }
+                    if choices[..index].contains(choice) {
+                        return Err(invalid(
+                            "parameter",
+                            format!("{} repeats choice {choice:?}", self.name()),
+                        ));
+                    }
+                }
+            }
+            Self::BoolFlag { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl_current_version!(ParamRange);
+
+/// One registered kernel candidate.
+///
+/// Mirrors `aurora_portrait::autotune::CandidateSpec`. Registration says the
+/// candidate *can* run; it says nothing about which candidate Dot should pick.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateRegistration {
+    /// Stable candidate id.
+    pub id: String,
+    /// Stable algorithm identity.
+    pub algorithm_id: String,
+    /// Backend that hosts the kernel.
+    pub backend: BackendId,
+    /// Kernel entry point name (an identifier, never a filesystem path).
+    pub kernel_entry: String,
+    /// Precision the kernel executes.
+    pub precision: Precision,
+    /// Declared legal parameter ranges.
+    pub params: Vec<ParamRange>,
+    /// Shared memory the kernel needs per workgroup.
+    pub max_shared_memory_bytes: u32,
+    /// Threads per workgroup the kernel requires at most.
+    pub max_threads_per_group: u32,
+    /// Strongest evidence collected for this candidate.
+    pub evidence: EvidenceStatus,
+}
+
+impl CandidateRegistration {
+    /// Validate identity, geometry and the declared parameter space.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.id.trim().is_empty() {
+            return Err(invalid("candidate_id", "must not be empty"));
+        }
+        if self.algorithm_id.trim().is_empty() {
+            return Err(invalid("algorithm_id", "must not be empty"));
+        }
+        if self.kernel_entry.trim().is_empty() {
+            return Err(invalid("kernel_entry", "must not be empty"));
+        }
+        if self.kernel_entry.contains('/') || self.kernel_entry.contains('\\') {
+            return Err(invalid(
+                "kernel_entry",
+                "must be an identifier, not a filesystem path",
+            ));
+        }
+        if self.backend == BackendId::Unknown {
+            return Err(invalid("backend", "a candidate must name its backend"));
+        }
+        if self.precision == Precision::Unknown {
+            return Err(invalid(
+                "precision",
+                "a candidate must name the precision it executes",
+            ));
+        }
+        check_positive("max_threads_per_group", self.max_threads_per_group)?;
+        for (index, param) in self.params.iter().enumerate() {
+            param.validate()?;
+            if self.params[..index]
+                .iter()
+                .any(|earlier| earlier.name() == param.name())
+            {
+                return Err(invalid(
+                    "parameter",
+                    format!("{} is declared twice", param.name()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up one declared parameter.
+    pub fn param(&self, name: &str) -> Option<&ParamRange> {
+        self.params.iter().find(|param| param.name() == name)
+    }
+
+    /// Reject a tuning that leaves the declared ranges or the geometry the
+    /// candidate requires. Parameters this contract does not know are ignored:
+    /// the candidate's own entry point decides what they mean.
+    pub fn accepts_tuning(&self, tuning: &TuningParameters) -> Result<(), ContractError> {
+        tuning.validate()?;
+        for param in &self.params {
+            if let Some(value) = tuning.named_u32(param.name()) {
+                if !param.accepts_u32(value) {
+                    return Err(invalid(
+                        "tuning",
+                        format!(
+                            "candidate {} rejects {}={value} (kind {})",
+                            self.id,
+                            param.name(),
+                            param.kind_id()
+                        ),
+                    ));
+                }
+            }
+        }
+        if tuning.threads_per_workgroup()? > self.max_threads_per_group {
+            return Err(invalid(
+                "tuning",
+                format!(
+                    "candidate {} allows {} threads per workgroup",
+                    self.id, self.max_threads_per_group
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this candidate fits inside a dispatch budget.
+    pub fn fits_budget(&self, budget: &ResourceBudget) -> bool {
+        self.max_shared_memory_bytes <= budget.max_shared_memory_bytes
+            && self.max_threads_per_group <= budget.max_threads_per_group
+    }
+
+    /// Whether the candidate carries at least the requested evidence level.
+    /// `Unsupported` never passes, whatever the threshold.
+    pub fn meets_evidence(&self, minimum: EvidenceStatus) -> bool {
+        self.evidence != EvidenceStatus::Unsupported && self.evidence >= minimum
+    }
+}
+
+impl_current_version!(CandidateRegistration);
+
+/// One concrete tunable configuration for a strict run.
+///
+/// Mirrors the tuning fields of `aurora_engine::hardware_diag::AutoTuneCandidateInvocation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TuningParameters {
+    /// Workgroup X dimension.
+    pub workgroup_x: u32,
+    /// Workgroup Y dimension.
+    pub workgroup_y: u32,
+    /// Elements loaded per thread (vector width of the launch).
+    pub block_size: u32,
+    /// Rows processed per tile.
+    pub tile_rows: u32,
+    /// CPU threads or backend thread count.
+    pub thread_count: u32,
+}
+
+impl TuningParameters {
+    /// Largest accepted workgroup dimension on this bridge.
+    pub const MAX_WORKGROUP_DIM: u32 = 4096;
+    /// Largest accepted CPU/backend thread count on this bridge.
+    pub const MAX_THREAD_COUNT: u32 = 256;
+    /// Largest accepted tile height on this bridge.
+    pub const MAX_TILE_ROWS: u32 = 65_536;
+
+    /// Reject zero or out-of-range geometry before any work is submitted.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        for (field, value) in [
+            ("workgroup_x", self.workgroup_x),
+            ("workgroup_y", self.workgroup_y),
+            ("block_size", self.block_size),
+            ("tile_rows", self.tile_rows),
+            ("thread_count", self.thread_count),
+        ] {
+            check_positive(field, value)?;
+        }
+        if self.workgroup_x > Self::MAX_WORKGROUP_DIM || self.workgroup_y > Self::MAX_WORKGROUP_DIM
+        {
+            return Err(invalid(
+                "workgroup",
+                format!(
+                    "dimensions must not exceed {}",
+                    Self::MAX_WORKGROUP_DIM
+                ),
+            ));
+        }
+        if self.thread_count > Self::MAX_THREAD_COUNT {
+            return Err(invalid(
+                "thread_count",
+                format!("must not exceed {}", Self::MAX_THREAD_COUNT),
+            ));
+        }
+        if self.tile_rows > Self::MAX_TILE_ROWS {
+            return Err(invalid(
+                "tile_rows",
+                format!("must not exceed {}", Self::MAX_TILE_ROWS),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Threads launched per workgroup (`workgroup_x * workgroup_y`).
+    pub fn threads_per_workgroup(&self) -> Result<u32, ContractError> {
+        self.workgroup_x
+            .checked_mul(self.workgroup_y)
+            .ok_or(ContractError::Overflow {
+                field: "threads_per_workgroup",
+            })
+    }
+
+    /// Value of `name` if this tuning carries one. Uses the same names as the
+    /// portrait candidate bounds; `workgroup` is the thread product.
+    pub fn named_u32(&self, name: &str) -> Option<u32> {
+        match name {
+            "workgroup_x" | "block_x" => Some(self.workgroup_x),
+            "workgroup_y" | "block_y" => Some(self.workgroup_y),
+            "block_size" | "vector_load" => Some(self.block_size),
+            "tile_rows" => Some(self.tile_rows),
+            "thread_count" => Some(self.thread_count),
+            "workgroup" | "threads_per_workgroup" => {
+                Some(self.workgroup_x.saturating_mul(self.workgroup_y))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl_current_version!(TuningParameters);
+
+/// Ordered set of candidates registered by the backends.
+///
+/// This is a lookup table, not a ranking: insertion order is preserved, no
+/// candidate is scored and no candidate is chosen. Selection is Dot's job.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateRegistry {
+    /// Registered candidates, in registration order.
+    pub candidates: Vec<CandidateRegistration>,
+}
+
+impl CandidateRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validate and reject duplicate ids.
+    pub fn from_candidates(
+        candidates: Vec<CandidateRegistration>,
+    ) -> Result<Self, ContractError> {
+        let registry = Self { candidates };
+        registry.validate()?;
+        Ok(registry)
+    }
+
+    /// Add one candidate. Duplicate ids are refused rather than replaced.
+    pub fn register(&mut self, candidate: CandidateRegistration) -> Result<(), ContractError> {
+        candidate.validate()?;
+        if self.get(&candidate.id).is_some() {
+            return Err(invalid(
+                "candidate_id",
+                format!("{} is already registered", candidate.id),
+            ));
+        }
+        self.candidates.push(candidate);
+        Ok(())
+    }
+
+    /// Validate every entry and the uniqueness of ids.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            candidate.validate()?;
+            if self.candidates[..index]
+                .iter()
+                .any(|earlier| earlier.id == candidate.id)
+            {
+                return Err(invalid(
+                    "candidate_id",
+                    format!("{} is registered twice", candidate.id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Look up one candidate by id.
+    pub fn get(&self, id: &str) -> Option<&CandidateRegistration> {
+        self.candidates.iter().find(|candidate| candidate.id == id)
+    }
+
+    /// Number of registered candidates.
+    pub fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Whether the registry is empty.
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    /// Candidates registered for one algorithm, in registration order.
+    pub fn for_algorithm(&self, algorithm_id: &str) -> Vec<&CandidateRegistration> {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.algorithm_id == algorithm_id)
+            .collect()
+    }
+
+    /// Candidates hosted by one backend, in registration order.
+    pub fn for_backend(&self, backend: BackendId) -> Vec<&CandidateRegistration> {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.backend == backend)
+            .collect()
+    }
+
+    /// Candidates at or above an evidence level. `Unsupported` is excluded.
+    pub fn executable(&self, minimum: EvidenceStatus) -> Vec<&CandidateRegistration> {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.meets_evidence(minimum))
+            .collect()
+    }
+}
+
+impl ContractVersioned for CandidateRegistry {
+    fn contract_version(&self) -> &str {
+        CONTRACT_VERSION
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict execution entry
+// ---------------------------------------------------------------------------
+
+/// One request to execute exactly one registered candidate, without fallback.
+///
+/// This is the contract the strict entry point consumes: it names the candidate
+/// and tuning and nothing else. There is no candidate list and no policy
+/// choice inside it, because the strict entry must never substitute another
+/// backend, precision or geometry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrictExecutionRequest {
+    /// Contract wire version.
+    pub contract_version: String,
+    /// Policy version the request was formed under.
+    pub policy_version: String,
+    /// Registered candidate to execute.
+    pub candidate_id: String,
+    /// Algorithm the candidate implements.
+    pub algorithm_id: String,
+    /// Backend the caller expects the candidate to run on.
+    pub backend: BackendId,
+    /// Zero-based device index.
+    pub device_index: u32,
+    /// Requested precision.
+    pub precision: Precision,
+    /// Concrete tuning.
+    pub tuning: TuningParameters,
+    /// Input geometry.
+    pub input: InputSize,
+    /// Wall-clock ceiling, when the caller sets one.
+    pub timeout_ms: MeasuredValue<u64>,
+}
+
+impl StrictExecutionRequest {
+    /// Validate version, identity, geometry and timeout.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        self.validate_version()?;
+        if self.policy_version.trim().is_empty() {
+            return Err(invalid("policy_version", "must not be empty"));
+        }
+        if self.candidate_id.trim().is_empty() {
+            return Err(invalid("candidate_id", "must not be empty"));
+        }
+        if self.algorithm_id.trim().is_empty() {
+            return Err(invalid("algorithm_id", "must not be empty"));
+        }
+        if self.backend == BackendId::Unknown {
+            return Err(invalid("backend", "a strict request must name its backend"));
+        }
+        self.tuning.validate()?;
+        self.input.total_bytes()?;
+        if let Some(timeout) = self.timeout_ms.value().copied() {
+            if timeout == 0 {
+                return Err(invalid("timeout_ms", "must be greater than zero"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate this request against the candidate it names. A request that
+    /// disagrees with the registration is refused, never silently corrected.
+    pub fn validate_against(
+        &self,
+        candidate: &CandidateRegistration,
+    ) -> Result<(), ContractError> {
+        self.validate()?;
+        candidate.validate()?;
+        if candidate.algorithm_id != self.algorithm_id {
+            return Err(invalid(
+                "algorithm_id",
+                format!(
+                    "candidate {} implements {}, not {}",
+                    candidate.id, candidate.algorithm_id, self.algorithm_id
+                ),
+            ));
+        }
+        if candidate.backend != self.backend {
+            return Err(invalid(
+                "backend",
+                format!(
+                    "candidate {} is registered for {}, request names {}",
+                    candidate.id, candidate.backend, self.backend
+                ),
+            ));
+        }
+        if candidate.evidence == EvidenceStatus::Unsupported {
+            return Err(invalid(
+                "candidate_id",
+                format!("candidate {} is not executable on this device", candidate.id),
+            ));
+        }
+        if self.precision != Precision::Mixed
+            && candidate.precision != Precision::Mixed
+            && self.precision != candidate.precision
+        {
+            return Err(invalid(
+                "precision",
+                format!(
+                    "candidate {} executes {}, request asks {}",
+                    candidate.id, candidate.precision, self.precision
+                ),
+            ));
+        }
+        candidate.accepts_tuning(&self.tuning)
+    }
+}
+
+impl ContractVersioned for StrictExecutionRequest {
+    fn contract_version(&self) -> &str {
+        &self.contract_version
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware registry sharing policy (privacy)
+// ---------------------------------------------------------------------------
+
+/// Text written in place of a value that looked private.
+pub const REDACTED_TEXT: &str = "[redacted]";
+
+/// Explicit opt-in state for sharing anything with a remote registry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharingConsent {
+    /// The user has not been asked. Nothing may be shared.
+    #[default]
+    NotAsked,
+    /// The user declined. Nothing may be shared.
+    Denied,
+    /// The user explicitly opted in.
+    Granted,
+}
+
+impl SharingConsent {
+    /// Stable identifier (the serde name).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAsked => "not_asked",
+            Self::Denied => "denied",
+            Self::Granted => "granted",
+        }
+    }
+
+    /// Whether anything may leave the machine.
+    pub const fn is_granted(self) -> bool {
+        matches!(self, Self::Granted)
+    }
+}
+
+/// One class of data that could appear in a hardware registry row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareableField {
+    /// Backend family (`cuda`, `metal`, ...).
+    BackendFamily,
+    /// Precision and limits.
+    CapabilityLimits,
+    /// Memory totals.
+    MemoryTotals,
+    /// Evidence level.
+    EvidenceLevel,
+    /// Adapter model string.
+    DeviceModel,
+    /// Driver version string.
+    DriverVersion,
+    /// Operating-system version string.
+    OsVersion,
+    /// Device serial number.
+    DeviceSerial,
+    /// Machine id / UUID.
+    MachineIdentifier,
+    /// Local filesystem path.
+    LocalPath,
+    /// User/account name.
+    AccountIdentifier,
+    /// Photo pixels or thumbnails.
+    PhotoContent,
+    /// Source file name.
+    FileName,
+}
+
+impl ShareableField {
+    /// Stable identifier (the serde name).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BackendFamily => "backend_family",
+            Self::CapabilityLimits => "capability_limits",
+            Self::MemoryTotals => "memory_totals",
+            Self::EvidenceLevel => "evidence_level",
+            Self::DeviceModel => "device_model",
+            Self::DriverVersion => "driver_version",
+            Self::OsVersion => "os_version",
+            Self::DeviceSerial => "device_serial",
+            Self::MachineIdentifier => "machine_identifier",
+            Self::LocalPath => "local_path",
+            Self::AccountIdentifier => "account_identifier",
+            Self::PhotoContent => "photo_content",
+            Self::FileName => "file_name",
+        }
+    }
+
+    /// Classes that may never be uploaded, whatever the consent says. Photo
+    /// pixels, private paths, serials, machine ids, accounts and file names
+    /// are never necessary to rank a kernel.
+    pub const fn is_never_shareable(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceSerial
+                | Self::MachineIdentifier
+                | Self::LocalPath
+                | Self::AccountIdentifier
+                | Self::PhotoContent
+                | Self::FileName
+        )
+    }
+
+    /// Classes that are capability metadata: necessary for tuning and never
+    /// identifying by themselves.
+    pub const fn is_capability_metadata(self) -> bool {
+        matches!(
+            self,
+            Self::BackendFamily
+                | Self::CapabilityLimits
+                | Self::MemoryTotals
+                | Self::EvidenceLevel
+        )
+    }
+}
+
+/// What may be shared, and only after an explicit opt-in.
+///
+/// Every flag defaults to off and consent defaults to [`SharingConsent::NotAsked`],
+/// so a default-constructed policy authorises nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareSharingPolicy {
+    /// Explicit opt-in state. Uploads require [`SharingConsent::Granted`].
+    pub consent: SharingConsent,
+    /// Include the adapter model string.
+    pub include_device_model: bool,
+    /// Include the driver version string.
+    pub include_driver_version: bool,
+    /// Include the operating-system version string.
+    pub include_os_version: bool,
+}
+
+impl HardwareSharingPolicy {
+    /// A policy that shares nothing. This is the default and the safe floor.
+    pub const fn local_only() -> Self {
+        Self {
+            consent: SharingConsent::NotAsked,
+            include_device_model: false,
+            include_driver_version: false,
+            include_os_version: false,
+        }
+    }
+
+    /// Whether any upload is authorised at all.
+    pub const fn authorizes_upload(&self) -> bool {
+        self.consent.is_granted()
+    }
+
+    /// Whether one class of data may be included. Never-shareable classes are
+    /// refused regardless of consent or the include flags.
+    pub const fn permits(&self, field: ShareableField) -> bool {
+        if field.is_never_shareable() || !self.consent.is_granted() {
+            return false;
+        }
+        match field {
+            ShareableField::BackendFamily
+            | ShareableField::CapabilityLimits
+            | ShareableField::MemoryTotals
+            | ShareableField::EvidenceLevel => true,
+            ShareableField::DeviceModel => self.include_device_model,
+            ShareableField::DriverVersion => self.include_driver_version,
+            ShareableField::OsVersion => self.include_os_version,
+            ShareableField::DeviceSerial
+            | ShareableField::MachineIdentifier
+            | ShareableField::LocalPath
+            | ShareableField::AccountIdentifier
+            | ShareableField::PhotoContent
+            | ShareableField::FileName => false,
+        }
+    }
+}
+
+/// Why a free-form string is not safe to publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivateTextKind {
+    /// A local absolute path.
+    LocalPath,
+    /// A device serial / machine id marker.
+    DeviceSerial,
+    /// A user or account marker.
+    AccountIdentifier,
+    /// An environment variable reference.
+    EnvironmentReference,
+}
+
+impl PrivateTextKind {
+    /// Stable identifier (the serde name).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalPath => "local_path",
+            Self::DeviceSerial => "device_serial",
+            Self::AccountIdentifier => "account_identifier",
+            Self::EnvironmentReference => "environment_reference",
+        }
+    }
+}
+
+/// Classify a free-form string that is about to be shared.
+///
+/// This is the contract-level guard used by the registry path. The engine's
+/// `sanitize_perf_report` remains the authoritative scrubber; this check only
+/// makes the contract refuse obviously private text.
+pub fn looks_private_text(text: &str) -> Option<PrivateTextKind> {
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if contains_local_path(&lower) {
+        Some(PrivateTextKind::LocalPath)
+    } else if contains_serial_marker(&lower) {
+        Some(PrivateTextKind::DeviceSerial)
+    } else if contains_env_reference(text) {
+        Some(PrivateTextKind::EnvironmentReference)
+    } else if contains_account_marker(&lower) {
+        Some(PrivateTextKind::AccountIdentifier)
+    } else {
+        None
+    }
+}
+
+/// Replace a string that looks private; keep a safe one unchanged.
+pub fn redact_private_text(text: &str) -> String {
+    if looks_private_text(text).is_some() {
+        REDACTED_TEXT.to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn contains_local_path(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    for index in 0..bytes.len().saturating_sub(2) {
+        let drive = bytes[index];
+        if drive.is_ascii_alphabetic()
+            && bytes[index + 1] == b':'
+            && (bytes[index + 2] == b'\\' || bytes[index + 2] == b'/')
+        {
+            let previous_is_word = index > 0
+                && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+            if !previous_is_word {
+                return true;
+            }
+        }
+    }
+    if lower.starts_with("\\\\") {
+        return true;
+    }
+    const MARKERS: &[&str] = &[
+        "/users/",
+        "/home/",
+        "/root/",
+        "/private/",
+        "/volumes/",
+        "~/",
+        "\\users\\",
+        "\\home\\",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn contains_serial_marker(lower: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "serial_number",
+        "serialnumber",
+        "serial_no",
+        "serial no",
+        "serial=",
+        "serial:",
+        "s/n",
+        "sn=",
+        "sn:",
+        "device_serial",
+        "device serial",
+        "device_uuid",
+        "udid",
+        "machine_id",
+        "machine-id",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn contains_account_marker(lower: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "username",
+        "user_name",
+        "userprofile",
+        "user_profile",
+        "home_dir",
+        "homedir",
+        "account_name",
+        "accountname",
+        "user=",
+        "user:",
+        "user id",
+        "user_id",
+        "uid=",
+        "login=",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn contains_env_reference(text: &str) -> bool {
+    if let Some(open) = text.find('%') {
+        if let Some(close) = text[open + 1..].find('%') {
+            if is_env_name(&text[open + 1..open + 1 + close]) {
+                return true;
+            }
+        }
+    }
+    if let Some(open) = text.find("${") {
+        if let Some(close) = text[open + 2..].find('}') {
+            if is_env_name(&text[open + 2..open + 2 + close]) {
+                return true;
+            }
+        }
+    }
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] == b'$' {
+            let name: String = text[index + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                .collect();
+            if is_env_name(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_env_name(name: &str) -> bool {
+    let len = name.len();
+    if !(2..=64).contains(&len) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or('_');
+    (first.is_ascii_uppercase() || first == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// One hardware registry row that a user may opt in to sharing.
+///
+/// It carries capability metadata only. Model/driver/OS strings are present
+/// but [`HardwareRegistryEntry::redacted_for`] clears them unless the policy
+/// explicitly permits each one, and always clears anything that looks like a
+/// path, serial, account or environment reference.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HardwareRegistryEntry {
+    /// Contract wire version.
+    pub contract_version: String,
+    /// Backend family.
+    pub backend: BackendId,
+    /// Precision the row was measured with.
+    pub precision: Precision,
+    /// Zero-based device index local to this machine.
+    pub device_index: u32,
+    /// Adapter model string, when the policy allows it.
+    pub device_model: MeasuredValue<String>,
+    /// Driver version, when the policy allows it.
+    pub driver_version: MeasuredValue<String>,
+    /// Operating-system version, when the policy allows it.
+    pub os_version: MeasuredValue<String>,
+    /// Device limits.
+    pub limits: DeviceLimits,
+    /// Memory topology.
+    pub memory: MemoryCapabilities,
+    /// Evidence level of the measurements.
+    pub evidence: EvidenceStatus,
+}
+
+impl HardwareRegistryEntry {
+    /// Validate version, limits and the privacy of every free-form string.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        self.validate_version()?;
+        self.limits.validate()?;
+        self.validate_privacy()
+    }
+
+    /// Refuse any string that looks like a path, serial, account or
+    /// environment reference. Run this before serializing for upload.
+    pub fn validate_privacy(&self) -> Result<(), ContractError> {
+        for (field, value) in [
+            ("device_model", &self.device_model),
+            ("driver_version", &self.driver_version),
+            ("os_version", &self.os_version),
+        ] {
+            if let Some(text) = value.value() {
+                if let Some(kind) = looks_private_text(text) {
+                    return Err(invalid(
+                        field,
+                        format!("contains a private {}; redact before sharing", kind.as_str()),
+                    ));
+                }
+            }
+        }
+        if self.evidence == EvidenceStatus::Unsupported {
+            return Err(invalid(
+                "evidence",
+                "an unsupported candidate must not be published as a registry row",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply a sharing policy: clear every string the policy does not permit,
+    /// and clear anything that looks private even when it is permitted.
+    pub fn redacted_for(&self, policy: &HardwareSharingPolicy) -> Self {
+        let keep = |field: ShareableField,
+                    value: &MeasuredValue<String>|
+         -> MeasuredValue<String> {
+            if !policy.permits(field) {
+                return MeasuredValue::Unknown;
+            }
+            match value.value() {
+                Some(text) if looks_private_text(text).is_none() => {
+                    MeasuredValue::Known(text.clone())
+                }
+                _ => MeasuredValue::Unknown,
+            }
+        };
+        let mut redacted = self.clone();
+        redacted.device_model = keep(ShareableField::DeviceModel, &self.device_model);
+        redacted.driver_version = keep(ShareableField::DriverVersion, &self.driver_version);
+        redacted.os_version = keep(ShareableField::OsVersion, &self.os_version);
+        redacted
+    }
+}
+
+impl ContractVersioned for HardwareRegistryEntry {
     fn contract_version(&self) -> &str {
         &self.contract_version
     }
@@ -1960,6 +3986,7 @@ mod tests {
     fn mismatched_backend_requires_fallback_reason() {
         let mut receipt = sample_receipt();
         receipt.actual_backend = BackendId::Vulkan;
+        receipt.effective.backend = BackendId::Vulkan;
         assert!(receipt.validate().is_err());
         receipt.fallback_reason = Some(FallbackReason::Unavailable {
             detail: "no CUDA device".to_owned(),
@@ -2015,5 +4042,692 @@ mod tests {
         assert!(hardware.has_uma_device());
         hardware.memory.uma_shared_pool = false;
         assert!(!hardware.has_uma_device());
+    }
+}
+
+/// Tests for the Dot-facing contract surface: stable identifiers, the
+/// candidate registry, strict execution entry, numeric validation and the
+/// hardware-registry privacy policy.
+#[cfg(test)]
+mod dot_contract_tests {
+    use super::*;
+
+    fn limits() -> DeviceLimits {
+        DeviceLimits {
+            max_threadgroup_threads: MeasuredValue::Known(1024),
+            max_threadgroup_dim: [
+                MeasuredValue::Known(1024),
+                MeasuredValue::Known(1024),
+                MeasuredValue::Known(64),
+            ],
+            max_threadgroup_memory_bytes: MeasuredValue::Known(48 * 1024),
+            max_buffer_bytes: MeasuredValue::Known(2 * 1024 * 1024 * 1024),
+            max_texture_dimension: [MeasuredValue::Known(16384), MeasuredValue::Known(16384)],
+            max_registers_per_thread: MeasuredValue::Unknown,
+            max_in_flight_dispatches: MeasuredValue::Known(8),
+            max_cpu_workers: MeasuredValue::Known(16),
+        }
+    }
+
+    fn sample_budget() -> ResourceBudgetSnapshot {
+        ResourceBudgetSnapshot {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            uma_shared_pool: false,
+            source_cache_bytes: 512 * 1024 * 1024,
+            preview_cache_bytes: 256 * 1024 * 1024,
+            tile_cache_bytes: 256 * 1024 * 1024,
+            portrait_cache_bytes: 64 * 1024 * 1024,
+            model_cache_bytes: 64 * 1024 * 1024,
+            tensor_arena_bytes: 256 * 1024 * 1024,
+            gpu_buffer_pool_bytes: 512 * 1024 * 1024,
+            gpu_texture_pool_bytes: 128 * 1024 * 1024,
+            cpu_workers: 8,
+            gpu_in_flight: 2,
+            decode_admission: 1,
+            export_admission: 1,
+            background_prefetch: BackgroundPrefetchBudget {
+                enabled: false,
+                max_bytes: 0,
+                max_concurrent: 0,
+            },
+        }
+    }
+
+    fn sample_workload() -> WorkloadDescriptor {
+        WorkloadDescriptor {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            algorithm_id: "pixel_stage_fusion".to_owned(),
+            input: InputSize {
+                width: 1024,
+                height: 768,
+                channels: 3,
+                bytes_per_sample: 4,
+            },
+            precision: Precision::F16,
+            quality: QualityRequirement {
+                tier: QualityTier::Preview,
+                min_psnr_db: MeasuredValue::Known(40.0),
+                allow_draft: false,
+            },
+            residency: ResidencyRequirement {
+                input: DataResidency::CpuRam,
+                working_set: DataResidency::GpuVram,
+                output: DataResidency::CpuRam,
+            },
+            priority: TaskPriority::Interactive,
+            estimated: EstimatedDemand {
+                ram_bytes: MeasuredValue::Known(64 * 1024 * 1024),
+                vram_bytes: MeasuredValue::Known(128 * 1024 * 1024),
+                tensor_arena_bytes: MeasuredValue::Known(32 * 1024 * 1024),
+                cpu_workers: MeasuredValue::Known(2),
+                gpu_in_flight: MeasuredValue::Unknown,
+            },
+        }
+    }
+
+    fn sample_hardware(backends: &[BackendId]) -> HardwareCapabilities {
+        let gpus = if backends.is_empty() {
+            Vec::new()
+        } else {
+            vec![GpuCapabilities {
+                device_index: 0,
+                name: MeasuredValue::Known("test adapter".to_owned()),
+                vendor: MeasuredValue::Known("test".to_owned()),
+                architecture: MeasuredValue::Known("test".to_owned()),
+                driver_version: MeasuredValue::Known("1.0".to_owned()),
+                vram_bytes: MeasuredValue::Known(2 * 1024 * 1024 * 1024),
+                unified_memory: false,
+                compute_units: MeasuredValue::Unknown,
+                supported_precisions: vec![Precision::F16, Precision::F32],
+                limits: limits(),
+                backend_hints: backends.to_vec(),
+            }]
+        };
+        HardwareCapabilities {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            cpu: CpuCapabilities {
+                vendor: MeasuredValue::Known("test".to_owned()),
+                model: MeasuredValue::Known("test".to_owned()),
+                topology: CpuTopology {
+                    physical_cores: MeasuredValue::Known(8),
+                    logical_cores: MeasuredValue::Known(16),
+                    performance_cores: MeasuredValue::Unknown,
+                    efficiency_cores: MeasuredValue::Unknown,
+                },
+                supported_precisions: vec![Precision::F32],
+                features: vec!["avx2".to_owned()],
+            },
+            gpus,
+            npus: Vec::new(),
+            memory: MemoryCapabilities {
+                ram_bytes: MeasuredValue::Known(32 * 1024 * 1024 * 1024),
+                vram_bytes: MeasuredValue::Known(2 * 1024 * 1024 * 1024),
+                uma_shared_pool: false,
+                total_addressable_bytes: MeasuredValue::Unknown,
+            },
+            drivers: DriverVersions {
+                os: MeasuredValue::Known("test-os".to_owned()),
+                gpu_driver: MeasuredValue::Known("1.0".to_owned()),
+                compute_sdk: MeasuredValue::Unknown,
+                npu_runtime: MeasuredValue::Unknown,
+            },
+            supported_precisions: vec![Precision::F16, Precision::F32],
+            limits: limits(),
+            confidence: Confidence::Measured,
+        }
+    }
+
+    fn sample_candidate() -> CandidateRegistration {
+        CandidateRegistration {
+            id: "test.candidate".to_owned(),
+            algorithm_id: "pixel_stage_fusion".to_owned(),
+            backend: BackendId::Cuda,
+            kernel_entry: "pixel_fusion".to_owned(),
+            precision: Precision::F16,
+            params: vec![
+                ParamRange::U32Range {
+                    name: "workgroup_x".to_owned(),
+                    min: 8,
+                    max: 64,
+                    step: 8,
+                },
+                ParamRange::U32Range {
+                    name: "workgroup_y".to_owned(),
+                    min: 1,
+                    max: 16,
+                    step: 1,
+                },
+                ParamRange::DiscreteU32 {
+                    name: "tile_rows".to_owned(),
+                    values: vec![16, 32, 64],
+                },
+                ParamRange::BoolFlag {
+                    name: "use_shared".to_owned(),
+                },
+                ParamRange::EnumChoice {
+                    name: "memory_strategy".to_owned(),
+                    choices: vec!["usm_shared".to_owned(), "usm_device".to_owned()],
+                },
+            ],
+            max_shared_memory_bytes: 48 * 1024,
+            max_threads_per_group: 1024,
+            evidence: EvidenceStatus::ParityOk,
+        }
+    }
+
+    fn sample_strict_request() -> StrictExecutionRequest {
+        StrictExecutionRequest {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            policy_version: "dot.policy.1".to_owned(),
+            candidate_id: "test.candidate".to_owned(),
+            algorithm_id: "pixel_stage_fusion".to_owned(),
+            backend: BackendId::Cuda,
+            device_index: 0,
+            precision: Precision::F16,
+            tuning: TuningParameters {
+                workgroup_x: 16,
+                workgroup_y: 16,
+                block_size: 1,
+                tile_rows: 32,
+                thread_count: 2,
+            },
+            input: InputSize {
+                width: 1024,
+                height: 768,
+                channels: 3,
+                bytes_per_sample: 4,
+            },
+            timeout_ms: MeasuredValue::Known(5_000),
+        }
+    }
+
+    fn strict_policy(requested: BackendId) -> ExecutionPolicy {
+        ExecutionPolicy {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            policy_version: "dot.policy.strict.1".to_owned(),
+            backend: BackendPreference {
+                requested,
+                candidates: Vec::new(),
+            },
+            workgroup: WorkgroupSize { x: 16, y: 16, z: 1 },
+            block: WorkgroupSize { x: 16, y: 16, z: 1 },
+            tile: TileGeometry {
+                width: 512,
+                height: 512,
+                overlap_px: 0,
+            },
+            vector_width: 1,
+            thread_count: 2,
+            draft_quality: QualityTier::Preview,
+            concurrency: ConcurrencyPolicy {
+                max_parallel_tasks: 1,
+                max_queued_tasks: 4,
+            },
+            budget: sample_budget(),
+            fallback: FallbackMode::Strict,
+        }
+    }
+
+    #[test]
+    fn stable_ids_round_trip_and_match_serde_names() {
+        for backend in BackendId::ALL {
+            assert_eq!(BackendId::from_stable_str(backend.as_str()), Some(backend));
+            assert_eq!(
+                to_json(&backend).unwrap(),
+                format!("\"{}\"", backend.as_str())
+            );
+        }
+        assert_eq!(BackendId::from_stable_str("opencl"), Some(BackendId::OpenCl));
+        assert_eq!(BackendId::from_stable_str("open_cl"), Some(BackendId::OpenCl));
+        assert_eq!(to_json(&BackendId::OpenCl).unwrap(), "\"opencl\"");
+        assert_eq!(BackendId::from_stable_str("nonsense"), None);
+
+        for precision in [
+            Precision::F64,
+            Precision::F32,
+            Precision::F16,
+            Precision::Bf16,
+            Precision::Fp8E4M3,
+            Precision::Fp8E5M2,
+            Precision::I8,
+            Precision::U8,
+            Precision::I4,
+            Precision::Mixed,
+            Precision::Unknown,
+        ] {
+            assert_eq!(
+                Precision::from_stable_str(precision.as_str()),
+                Some(precision)
+            );
+            assert_eq!(
+                to_json(&precision).unwrap(),
+                format!("\"{}\"", precision.as_str())
+            );
+        }
+        assert_eq!(Precision::from_stable_str("fp32"), Some(Precision::F32));
+        assert_eq!(Precision::from_stable_str("FP16"), Some(Precision::F16));
+
+        assert_eq!(
+            FallbackMode::from_execution_mode("Strict"),
+            Some(FallbackMode::Strict)
+        );
+        assert_eq!(
+            FallbackMode::from_execution_mode("AutoFallback"),
+            Some(FallbackMode::AutoFallback)
+        );
+        assert_eq!(FallbackMode::from_execution_mode("bogus"), None);
+    }
+
+    #[test]
+    fn evidence_ladder_mirrors_the_portrait_statuses() {
+        let pairs = [
+            ("UNSUPPORTED", EvidenceStatus::Unsupported),
+            ("UNVERIFIED", EvidenceStatus::Unverified),
+            ("DESIGNED", EvidenceStatus::Designed),
+            ("IMPLEMENTED", EvidenceStatus::Implemented),
+            ("COMPILED", EvidenceStatus::Compiled),
+            ("SYNTHETIC_OK", EvidenceStatus::SyntheticOk),
+            ("DEVICE_OK", EvidenceStatus::DeviceOk),
+            ("PARITY_OK", EvidenceStatus::ParityOk),
+            ("PHOTO_OK", EvidenceStatus::PhotoOk),
+            ("PRODUCTION_WIRED", EvidenceStatus::ProductionWired),
+            ("PERF_OK", EvidenceStatus::PerfOk),
+        ];
+        for (raw, expected) in pairs {
+            assert_eq!(
+                EvidenceStatus::from_verification_status(raw),
+                Some(expected)
+            );
+            assert_eq!(
+                to_json(&expected).unwrap(),
+                format!("\"{}\"", expected.as_str())
+            );
+        }
+        assert_eq!(EvidenceStatus::from_verification_status("nonsense"), None);
+        assert!(EvidenceStatus::Unsupported < EvidenceStatus::Unverified);
+        assert!(EvidenceStatus::ProductionWired < EvidenceStatus::PerfOk);
+    }
+
+    #[test]
+    fn parameter_ranges_enforce_legal_values() {
+        let range = ParamRange::U32Range {
+            name: "workgroup_x".to_owned(),
+            min: 8,
+            max: 64,
+            step: 8,
+        };
+        assert!(range.accepts_u32(8));
+        assert!(range.accepts_u32(16));
+        assert!(!range.accepts_u32(20));
+        assert!(!range.accepts_u32(72));
+        assert_eq!(range.snap_u32(20), Some(16));
+        assert_eq!(range.snap_u32(100), Some(64));
+        range.validate().unwrap();
+
+        let discrete = ParamRange::DiscreteU32 {
+            name: "tile_rows".to_owned(),
+            values: vec![16, 32, 64],
+        };
+        assert!(discrete.accepts_u32(32));
+        assert!(!discrete.accepts_u32(48));
+        assert_eq!(discrete.snap_u32(40), Some(32));
+
+        let empty = ParamRange::DiscreteU32 {
+            name: "x".to_owned(),
+            values: Vec::new(),
+        };
+        assert!(empty.validate().is_err());
+        assert_eq!(empty.snap_u32(1), None);
+
+        let inverted = ParamRange::U32Range {
+            name: "x".to_owned(),
+            min: 10,
+            max: 1,
+            step: 1,
+        };
+        assert!(inverted.validate().is_err());
+    }
+
+    #[test]
+    fn candidate_registry_rejects_duplicates_and_bad_rows() {
+        let mut registry = CandidateRegistry::new();
+        registry.register(sample_candidate()).unwrap();
+
+        let mut duplicate = sample_candidate();
+        duplicate.kernel_entry = "other_fusion".to_owned();
+        assert!(registry.register(duplicate).is_err());
+
+        assert_eq!(registry.for_algorithm("pixel_stage_fusion").len(), 1);
+        assert_eq!(registry.for_backend(BackendId::Cuda).len(), 1);
+        assert_eq!(registry.executable(EvidenceStatus::ParityOk).len(), 1);
+        assert!(registry.executable(EvidenceStatus::PerfOk).is_empty());
+        registry.validate().unwrap();
+
+        let mut dark = sample_candidate();
+        dark.id = "dark.candidate".to_owned();
+        dark.evidence = EvidenceStatus::Unsupported;
+        assert!(!dark.meets_evidence(EvidenceStatus::Unsupported));
+
+        let mut path_entry = sample_candidate();
+        path_entry.kernel_entry = "C:\\kernels\\pixel.spv".to_owned();
+        assert!(path_entry.validate().is_err());
+
+        let mut duplicate_param = sample_candidate();
+        duplicate_param.params.push(ParamRange::BoolFlag {
+            name: "workgroup_x".to_owned(),
+        });
+        assert!(duplicate_param.validate().is_err());
+
+        let from_list = CandidateRegistry::from_candidates(vec![sample_candidate()]).unwrap();
+        assert_eq!(from_list.len(), 1);
+        assert!(!from_list.is_empty());
+    }
+
+    #[test]
+    fn strict_request_refuses_mismatches() {
+        let candidate = sample_candidate();
+        let request = sample_strict_request();
+        request.validate_against(&candidate).unwrap();
+
+        let mut wrong_backend = request.clone();
+        wrong_backend.backend = BackendId::Vulkan;
+        assert!(wrong_backend.validate_against(&candidate).is_err());
+
+        let mut wrong_precision = request.clone();
+        wrong_precision.precision = Precision::F32;
+        assert!(wrong_precision.validate_against(&candidate).is_err());
+
+        let mut off_grid = request.clone();
+        off_grid.tuning.workgroup_x = 20;
+        assert!(off_grid.validate_against(&candidate).is_err());
+
+        let mut unsupported = candidate.clone();
+        unsupported.evidence = EvidenceStatus::Unsupported;
+        assert!(request.validate_against(&unsupported).is_err());
+
+        let mut zero_threads = request.clone();
+        zero_threads.tuning.thread_count = 0;
+        assert!(zero_threads.validate().is_err());
+
+        let mut huge = request.clone();
+        huge.tuning.workgroup_x = TuningParameters::MAX_WORKGROUP_DIM + 1;
+        assert!(huge.validate().is_err());
+
+        let mut zero_channels = request;
+        zero_channels.input.channels = 0;
+        assert!(zero_channels.validate().is_err());
+    }
+
+    #[test]
+    fn resource_budget_checks_device_and_snapshot() {
+        let budget = ResourceBudget::conservative_mobile();
+        budget.validate().unwrap();
+        budget.within_device_limits(&limits()).unwrap();
+        budget.fits_within(&sample_budget()).unwrap();
+
+        let too_many_threads = ResourceBudget {
+            max_threads_per_group: 2048,
+            ..budget
+        };
+        assert!(too_many_threads.within_device_limits(&limits()).is_err());
+
+        let too_much_vram = ResourceBudget {
+            max_vram_bytes: 4096 * 1024 * 1024,
+            ..budget
+        };
+        assert!(too_much_vram.fits_within(&sample_budget()).is_err());
+
+        // The desktop preset is legal for the device but larger than this
+        // snapshot's GPU accounts; it must not be silently accepted.
+        let desktop = ResourceBudget::desktop_default();
+        desktop.within_device_limits(&limits()).unwrap();
+        assert!(desktop.fits_within(&sample_budget()).is_err());
+
+        // Snapshot + device limits derive a budget without guessing.
+        let derived = ResourceBudget::from_snapshot(&sample_budget(), &limits()).unwrap();
+        derived.validate().unwrap();
+        derived.within_device_limits(&limits()).unwrap();
+        assert_eq!(derived.max_threads_per_group, 1024);
+        assert_eq!(derived.max_concurrent_dispatches, 2);
+
+        let mut blind = limits();
+        blind.max_threadgroup_memory_bytes = MeasuredValue::Unknown;
+        assert!(matches!(
+            ResourceBudget::from_snapshot(&sample_budget(), &blind),
+            Err(ContractError::MissingInput { .. })
+        ));
+    }
+
+    #[test]
+    fn execution_policy_admits_or_refuses() {
+        let workload = sample_workload();
+        let decision = strict_policy(BackendId::Cuda)
+            .admit(&workload, &sample_hardware(&[BackendId::Cuda]))
+            .unwrap();
+        assert_eq!(decision.backend, BackendId::Cuda);
+        assert!(decision.fallback.is_none());
+        assert!(decision.declared_demand_bytes > 0);
+
+        // Strict refuses rather than substituting a reachable backend.
+        assert!(matches!(
+            strict_policy(BackendId::Cuda).admit(&workload, &sample_hardware(&[BackendId::Vulkan])),
+            Err(FallbackReason::StrictRefused { .. })
+        ));
+
+        // Auto fallback admits Vulkan and records why.
+        let mut auto = strict_policy(BackendId::Cuda);
+        auto.fallback = FallbackMode::AutoFallback;
+        auto.backend.candidates = vec![BackendId::Vulkan];
+        let decision = auto
+            .admit(&workload, &sample_hardware(&[BackendId::Vulkan]))
+            .unwrap();
+        assert_eq!(decision.backend, BackendId::Vulkan);
+        assert!(decision.fallback.is_some());
+
+        // A precision no device reports is refused, not downgraded.
+        let mut i8_workload = workload.clone();
+        i8_workload.precision = Precision::I8;
+        assert!(matches!(
+            strict_policy(BackendId::Cuda).admit(&i8_workload, &sample_hardware(&[BackendId::Cuda])),
+            Err(FallbackReason::Unsupported { .. })
+        ));
+
+        // An empty budget refuses before anything runs.
+        let mut tight = strict_policy(BackendId::Cuda);
+        tight.budget = ResourceBudgetSnapshot::minimal();
+        assert!(matches!(
+            tight.admit(&workload, &sample_hardware(&[BackendId::Cuda])),
+            Err(FallbackReason::BudgetExceeded { .. })
+        ));
+
+        // A Strict policy may not carry fallback candidates.
+        let mut contradictory = strict_policy(BackendId::Cuda);
+        contradictory.backend.candidates = vec![BackendId::Cpu];
+        assert!(contradictory.validate().is_err());
+    }
+
+    #[test]
+    fn refused_receipt_is_consistent() {
+        let policy = strict_policy(BackendId::Cuda);
+        let request = policy.dispatch_request("pixel_stage_fusion");
+        let device = DeviceIdentity {
+            backend: BackendId::Cuda,
+            device_index: 0,
+            name: MeasuredValue::Unknown,
+            architecture: MeasuredValue::Unknown,
+            driver_version: MeasuredValue::Unknown,
+        };
+        let effective = EffectiveParameters {
+            backend: BackendId::Cuda,
+            workgroup: policy.workgroup,
+            block: policy.block,
+            tile: policy.tile,
+            vector_width: policy.vector_width,
+            thread_count: policy.thread_count,
+            precision: Precision::F16,
+            draft_quality: QualityTier::Preview,
+        };
+        let receipt = DispatchReceipt::refused(
+            request,
+            device,
+            FallbackReason::StrictRefused {
+                detail: "no device".to_owned(),
+            },
+            effective,
+        );
+        receipt.validate().unwrap();
+        receipt.validate_against_request(&sample_strict_request()).unwrap();
+
+        let mut lying = receipt.clone();
+        lying.transfers.host_to_device_bytes = 1;
+        assert!(lying.validate().is_err());
+
+        let mut overclaiming = receipt.clone();
+        overclaiming.correctness.status = EvidenceStatus::ParityOk;
+        assert!(overclaiming.validate().is_err());
+
+        // Zero cost is an invariant: a hand-built Refused receipt that claims
+        // device or transfer time must not validate.
+        let mut kernel_time = receipt.clone();
+        kernel_time.elapsed.kernel_us = MeasuredValue::Known(999_999);
+        assert!(kernel_time.validate().is_err());
+
+        let mut transfer_time = receipt.clone();
+        transfer_time.elapsed.transfer_us = MeasuredValue::Known(999);
+        assert!(transfer_time.validate().is_err());
+
+        // An explicitly measured zero is consistent with a refusal.
+        let mut zero_is_known = receipt.clone();
+        zero_is_known.elapsed.kernel_us = MeasuredValue::Known(0);
+        zero_is_known.elapsed.transfer_us = MeasuredValue::Known(0);
+        zero_is_known.validate().unwrap();
+
+        let mut silent = receipt;
+        silent.fallback_reason = None;
+        assert!(silent.validate().is_err());
+    }
+
+    #[test]
+    fn hardware_sharing_is_off_by_default() {
+        let policy = HardwareSharingPolicy::default();
+        assert!(!policy.authorizes_upload());
+        assert!(!policy.permits(ShareableField::BackendFamily));
+        assert!(!policy.permits(ShareableField::CapabilityLimits));
+
+        let granted = HardwareSharingPolicy {
+            consent: SharingConsent::Granted,
+            ..HardwareSharingPolicy::local_only()
+        };
+        assert!(granted.authorizes_upload());
+        assert!(granted.permits(ShareableField::BackendFamily));
+        assert!(granted.permits(ShareableField::CapabilityLimits));
+        assert!(granted.permits(ShareableField::MemoryTotals));
+        assert!(granted.permits(ShareableField::EvidenceLevel));
+        assert!(!granted.permits(ShareableField::DeviceModel));
+        assert!(!granted.permits(ShareableField::DriverVersion));
+        assert!(!granted.permits(ShareableField::OsVersion));
+        assert!(!granted.permits(ShareableField::DeviceSerial));
+        assert!(!granted.permits(ShareableField::MachineIdentifier));
+        assert!(!granted.permits(ShareableField::LocalPath));
+        assert!(!granted.permits(ShareableField::PhotoContent));
+        assert!(!granted.permits(ShareableField::FileName));
+
+        let full = HardwareSharingPolicy {
+            consent: SharingConsent::Granted,
+            include_device_model: true,
+            include_driver_version: true,
+            include_os_version: true,
+        };
+        assert!(full.permits(ShareableField::DeviceModel));
+        assert!(full.permits(ShareableField::DriverVersion));
+        assert!(full.permits(ShareableField::OsVersion));
+        assert!(!full.permits(ShareableField::DeviceSerial));
+
+        let denied = HardwareSharingPolicy {
+            consent: SharingConsent::Denied,
+            ..full
+        };
+        assert!(!denied.authorizes_upload());
+        assert!(!denied.permits(ShareableField::DeviceModel));
+    }
+
+    #[test]
+    fn registry_entry_redacts_identifiers() {
+        let entry = HardwareRegistryEntry {
+            contract_version: CONTRACT_VERSION.to_owned(),
+            backend: BackendId::Cuda,
+            precision: Precision::F16,
+            device_index: 0,
+            device_model: MeasuredValue::Known("NVIDIA GeForce RTX 4090".to_owned()),
+            driver_version: MeasuredValue::Known("551.00".to_owned()),
+            os_version: MeasuredValue::Known("Windows 11".to_owned()),
+            limits: limits(),
+            memory: MemoryCapabilities {
+                ram_bytes: MeasuredValue::Known(64 * 1024 * 1024 * 1024),
+                vram_bytes: MeasuredValue::Known(24 * 1024 * 1024 * 1024),
+                uma_shared_pool: false,
+                total_addressable_bytes: MeasuredValue::Unknown,
+            },
+            evidence: EvidenceStatus::ParityOk,
+        };
+        entry.validate().unwrap();
+
+        let local = entry.redacted_for(&HardwareSharingPolicy::default());
+        assert!(local.device_model.is_unknown());
+        assert!(local.driver_version.is_unknown());
+        assert!(local.os_version.is_unknown());
+        assert_eq!(local.backend, BackendId::Cuda);
+        local.validate().unwrap();
+
+        let full = HardwareSharingPolicy {
+            consent: SharingConsent::Granted,
+            include_device_model: true,
+            include_driver_version: true,
+            include_os_version: true,
+        };
+        let shared = entry.redacted_for(&full);
+        assert_eq!(
+            shared.device_model.value().map(String::as_str),
+            Some("NVIDIA GeForce RTX 4090")
+        );
+
+        let mut poisoned = entry.clone();
+        poisoned.device_model =
+            MeasuredValue::Known("C:\\Program Files\\GPU\\icd.json".to_owned());
+        assert!(poisoned.validate().is_err());
+        let redacted = poisoned.redacted_for(&full);
+        assert!(redacted.device_model.is_unknown());
+
+        let mut serial = entry;
+        serial.driver_version = MeasuredValue::Known("serial_number=ABC123".to_owned());
+        assert!(serial.validate().is_err());
+    }
+
+    #[test]
+    fn private_text_detection_covers_paths_serials_accounts_env() {
+        assert_eq!(
+            looks_private_text("C:\\Users\\alice\\Pictures\\a.NEF"),
+            Some(PrivateTextKind::LocalPath)
+        );
+        assert_eq!(
+            looks_private_text("/home/alice/photo.raw"),
+            Some(PrivateTextKind::LocalPath)
+        );
+        assert_eq!(
+            looks_private_text("device_serial=XYZ"),
+            Some(PrivateTextKind::DeviceSerial)
+        );
+        assert_eq!(
+            looks_private_text("username: alice"),
+            Some(PrivateTextKind::AccountIdentifier)
+        );
+        assert_eq!(
+            looks_private_text("%USERPROFILE%\\x"),
+            Some(PrivateTextKind::EnvironmentReference)
+        );
+        assert_eq!(looks_private_text("NVIDIA GeForce RTX 4090"), None);
+        assert_eq!(looks_private_text("551.00"), None);
+        assert_eq!(redact_private_text("C:\\x"), REDACTED_TEXT);
+        assert_eq!(redact_private_text("Windows 11"), "Windows 11");
     }
 }

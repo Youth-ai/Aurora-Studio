@@ -311,14 +311,94 @@ pub(crate) fn frame_digest(source: &Image) -> [u8; 32] {
     }
 }
 
+/// Orientation applied to the decoded source before portrait analysis.
+///
+/// The portrait analysis caches (face detection, mesh/landmarks, and the
+/// segmentation masks produced by the same session) key on the **source
+/// content identity plus orientation**, never on colour or viewport state:
+/// a grade, a pan or a zoom leaves the source pixels unchanged and therefore
+/// reuses the same inference. Orientation is the one piece of display state
+/// that changes what the same pixels *mean* — mirrored landmarks, a quarter
+/// turn that swaps the axes — so it belongs in the key even though it is not
+/// part of the pixel content.
+///
+/// The order matches [`crate::Geometry`]: flips first, then clockwise quarter
+/// turns. [`Self::new`] normalizes the turns into `0..=3`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SourceOrientation {
+    quarter_turns: u8,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+}
+
+impl SourceOrientation {
+    /// No turn and no mirror: the decoded plane is analyzed as stored.
+    pub const IDENTITY: Self = Self {
+        quarter_turns: 0,
+        flip_horizontal: false,
+        flip_vertical: false,
+    };
+
+    /// Builds an orientation, normalizing the quarter turns modulo 4. The
+    /// normalization keeps `7` and `3` (equal display orientations) in one
+    /// cache slot instead of two.
+    pub const fn new(quarter_turns: u8, flip_horizontal: bool, flip_vertical: bool) -> Self {
+        Self {
+            quarter_turns: quarter_turns % 4,
+            flip_horizontal,
+            flip_vertical,
+        }
+    }
+
+    /// Reads the display orientation from a document's geometry.
+    pub fn from_geometry(geometry: &crate::Geometry) -> Self {
+        Self::new(
+            geometry.orientation,
+            geometry.flip_horizontal,
+            geometry.flip_vertical,
+        )
+    }
+
+    pub const fn quarter_turns(self) -> u8 {
+        self.quarter_turns
+    }
+
+    pub const fn flip_horizontal(self) -> bool {
+        self.flip_horizontal
+    }
+
+    pub const fn flip_vertical(self) -> bool {
+        self.flip_vertical
+    }
+
+    /// True when analysis sees the source exactly as decoded.
+    pub const fn is_identity(self) -> bool {
+        self.quarter_turns == 0 && !self.flip_horizontal && !self.flip_vertical
+    }
+}
+
 /// The session cache uses exact content SHA-256; shared source images compute
 /// it only once per immutable allocation.
+///
+/// This is the *content* half of the analysis key. [`SourceOrientation`] is
+/// the other half and is carried separately by the alias and result keys, so
+/// the same bytes can never serve two orientations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaceInputSourceIdentity {
+    /// A process-local snapshot fingerprint (`Source::fingerprint`) plus the
+    /// plane size. Cheap, but not verifiable against a cached bundle's
+    /// SHA-256 receipt, so the result cache will not serve an entry for it:
+    /// the render path uses `ContentSha256`, which also survives colour,
+    /// pan and zoom because it hashes the decoded plane, not the preview.
     Snapshot {
         fingerprint: u64,
         size: [u32; 2],
     },
+    /// Exact SHA-256 of the analyzed pixels. When the caller passes the
+    /// decoded source plane this is the stable identity: colour grading,
+    /// panning and zooming never change it. A rendered preview frame hashes
+    /// to a different value because its pixels differ, which is correct — the
+    /// preview is a different analysis input.
     ContentSha256 {
         sha256: [u8; 32],
         size: [u32; 2],
@@ -3814,6 +3894,30 @@ fn eye_pair_deg01(quad_count: usize, side_idx: usize, c_left: f32, c_right: f32)
 
 pub const FACE_STAGE_TRANSFORM_REFUSAL: &str = FACE_STAGE_TRANSFORM_ERROR;
 
+/// One transform for every coordinate space the portrait stages touch:
+///
+/// 1. **source pixels** — detections, landmarks, body keypoints and parser
+///    masks are stored here;
+/// 2. **normalized source** — `point / source_size`;
+/// 3. **normalized frame** — the same point after lens distortion, crop,
+///    keystone, rotation, flip and orientation, i.e. the renderer's full
+///    image. `crate::mock::geometry::FrameMap` owns this step;
+/// 4. **stage (preview) pixels** — the visible `region` of the frame drawn on
+///    the `stage_size` canvas.
+///
+/// The frame -> stage step is the renderer's pixel-center identity:
+///
+/// ```text
+/// stage_x = (frame_x - region.x) / region.w * stage_w - 0.5
+/// ```
+///
+/// which is the same convention as `aurora_portrait::viewport_coord`. The
+/// inverse pair ([`Self::stage_point_to_source`]) adds the `0.5` exactly once,
+/// when converting a pixel *index* back to the *center* it samples, so the
+/// transforms round-trip to sub-pixel precision for every region, rotation and
+/// lens curve instead of drifting by half a destination pixel per zoom step.
+///
+/// Colour grading never enters this transform: it is geometry only.
 pub struct FaceStageTransform {
     source_size: [u32; 2],
     stage_size: [u32; 2],
@@ -3849,7 +3953,10 @@ impl FaceStageTransform {
         })
     }
 
-    pub fn source_point_to_stage(&self, point: [f32; 2]) -> Result<[f32; 2], Refusal> {
+    /// Source pixel (continuous, as detection and landmark models emit) to
+    /// normalized frame coordinates: lens distortion, crop, keystone,
+    /// rotation, flip and orientation applied in the renderer's order.
+    pub fn source_point_to_frame_norm(&self, point: [f32; 2]) -> Result<[f32; 2], Refusal> {
         if point.iter().any(|value| !value.is_finite()) {
             return Err(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR));
         }
@@ -3857,22 +3964,85 @@ impl FaceStageTransform {
             point[0] / self.source_size[0] as f32,
             point[1] / self.source_size[1] as f32,
         ];
-        let frame = self
-            .map
+        self.map
             .frame_from_source(normalized)
-            .ok_or(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR))?;
-        let stage = [
-            (frame[0] - self.region[0]) / self.region[2] * self.stage_size[0] as f32 - 0.5,
-            (frame[1] - self.region[1]) / self.region[3] * self.stage_size[1] as f32 - 0.5,
-        ];
+            .ok_or(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR))
+    }
+
+    /// Normalized frame point to continuous stage pixel index (f64, no
+    /// rounding until the caller converts): the renderer samples stage pixel
+    /// `i` at `region.origin + (i + 0.5) / stage_len * region.extent`.
+    pub fn frame_norm_to_stage_pixel(&self, frame: [f32; 2]) -> [f64; 2] {
+        [
+            (frame[0] as f64 - self.region[0] as f64) / self.region[2] as f64
+                * self.stage_size[0] as f64
+                - 0.5,
+            (frame[1] as f64 - self.region[1] as f64) / self.region[3] as f64
+                * self.stage_size[1] as f64
+                - 0.5,
+        ]
+    }
+
+    /// Continuous stage pixel index to normalized frame point. Exact inverse
+    /// of [`Self::frame_norm_to_stage_pixel`] in `f64`.
+    pub fn stage_pixel_to_frame_norm(&self, stage: [f64; 2]) -> [f64; 2] {
+        [
+            self.region[0] as f64
+                + (stage[0] + 0.5) / self.stage_size[0] as f64 * self.region[2] as f64,
+            self.region[1] as f64
+                + (stage[1] + 0.5) / self.stage_size[1] as f64 * self.region[3] as f64,
+        ]
+    }
+
+    /// Normalized frame point back to source pixels through the inverse
+    /// geometry map, lens distortion included.
+    pub fn frame_norm_to_source_point(&self, frame: [f32; 2]) -> [f32; 2] {
+        let (_, source) = self.map.map(frame);
+        [
+            source[0] * self.source_size[0] as f32,
+            source[1] * self.source_size[1] as f32,
+        ]
+    }
+
+    /// Source pixel to stage pixel **without** rejecting points that fall
+    /// outside the visible viewport. Mask projection uses this so a mask that
+    /// is partly off-canvas keeps its true position instead of being clipped
+    /// away.
+    pub fn source_point_to_stage_unclamped(&self, point: [f32; 2]) -> Result<[f32; 2], Refusal> {
+        let frame = self.source_point_to_frame_norm(point)?;
+        let [x, y] = self.frame_norm_to_stage_pixel(frame);
+        if !x.is_finite() || !y.is_finite() {
+            return Err(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR));
+        }
+        Ok([x as f32, y as f32])
+    }
+
+    /// Source pixel to stage pixel, rejecting points beyond one pixel outside
+    /// the canvas. This is the landmark/ROI path: a face that is not visible
+    /// must not be silently clamped onto the viewport edge.
+    pub fn source_point_to_stage(&self, point: [f32; 2]) -> Result<[f32; 2], Refusal> {
+        let stage = self.source_point_to_stage_unclamped(point)?;
         if stage.iter().enumerate().any(|(axis, value)| {
-            !value.is_finite()
-                || *value < -0.5
-                || *value > self.stage_size[axis] as f32 + 0.5
+            *value < -0.5 || *value > self.stage_size[axis] as f32 + 0.5
         }) {
             return Err(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR));
         }
         Ok(stage)
+    }
+
+    /// Exact inverse of [`Self::source_point_to_stage_unclamped`]: stage pixel
+    /// back to source pixels (lens correction and rotation undone).
+    pub fn stage_point_to_source(&self, stage: [f32; 2]) -> Result<[f32; 2], Refusal> {
+        if stage.iter().any(|value| !value.is_finite()) {
+            return Err(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR));
+        }
+        let frame = self.stage_pixel_to_frame_norm([stage[0] as f64, stage[1] as f64]);
+        let point =
+            self.frame_norm_to_source_point([frame[0] as f32, frame[1] as f32]);
+        if point.iter().any(|value| !value.is_finite()) {
+            return Err(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR));
+        }
+        Ok(point)
     }
 
     pub fn source_roi_to_stage(&self, roi: [f32; 4]) -> Result<[f32; 4], Refusal> {
@@ -3889,16 +4059,41 @@ impl FaceStageTransform {
             .iter()
             .map(|point| self.source_point_to_stage(*point))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut low = [f32::INFINITY; 2];
-        let mut high = [f32::NEG_INFINITY; 2];
-        for point in mapped {
-            low[0] = low[0].min(point[0]);
-            low[1] = low[1].min(point[1]);
-            high[0] = high[0].max(point[0]);
-            high[1] = high[1].max(point[1]);
-        }
-        Ok([low[0], low[1], high[0] - low[0], high[1] - low[1]])
+        Ok(aabb_of_points(&mapped))
     }
+
+    /// Inverse of [`Self::source_roi_to_stage`] for hit-testing a preview
+    /// rectangle back onto the source. For a rotated frame this is the
+    /// axis-aligned bounding box of the un-rotated quad, not the quad itself.
+    pub fn stage_roi_to_source(&self, roi: [f32; 4]) -> Result<[f32; 4], Refusal> {
+        if roi.iter().any(|value| !value.is_finite()) || roi[2] <= 0.0 || roi[3] <= 0.0 {
+            return Err(Refusal::ValueOutOfRange(FACE_STAGE_TRANSFORM_ERROR));
+        }
+        let corners = [
+            [roi[0], roi[1]],
+            [roi[0] + roi[2], roi[1]],
+            [roi[0], roi[1] + roi[3]],
+            [roi[0] + roi[2], roi[1] + roi[3]],
+        ];
+        let mapped = corners
+            .iter()
+            .map(|point| self.stage_point_to_source(*point))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(aabb_of_points(&mapped))
+    }
+}
+
+/// Axis-aligned `(x, y, w, h)` box containing every point.
+fn aabb_of_points(points: &[[f32; 2]]) -> [f32; 4] {
+    let mut low = [f32::INFINITY; 2];
+    let mut high = [f32::NEG_INFINITY; 2];
+    for point in points {
+        low[0] = low[0].min(point[0]);
+        low[1] = low[1].min(point[1]);
+        high[0] = high[0].max(point[0]);
+        high[1] = high[1].max(point[1]);
+    }
+    [low[0], low[1], high[0] - low[0], high[1] - low[1]]
 }
 
 /// One producer call's result plus the exact per-call mask-quantization
@@ -4766,10 +4961,22 @@ fn runtime_identity_fingerprint(backend: FaceInputBackend) -> u64 {
     hasher.finish()
 }
 
+/// Complete identity of one cached portrait analysis result.
+///
+/// Every component is an *analysis* dependency:
+///
+/// * `session_fingerprint` — models, provider and runtime revision;
+/// * `source` — the decoded source content (SHA-256) and its size;
+/// * `orientation` — the display orientation the result was produced for;
+/// * `roi_quantized` — the detected face/body ROI, part of the result itself.
+///
+/// Colour, tone, crop, pan and zoom are deliberately absent: they are applied
+/// after inference and must not evict a valid bundle.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FaceInputResultKey {
     pub session_fingerprint: u64,
     pub source: FaceInputSourceIdentity,
+    pub orientation: SourceOrientation,
     pub roi_quantized: [i64; 4],
 }
 
@@ -4778,19 +4985,39 @@ impl FaceInputResultKey {
         session: &FaceInputSessionKey,
         bundle: &FaceInputBundle,
         source: FaceInputSourceIdentity,
+        orientation: SourceOrientation,
     ) -> Result<Self, Refusal> {
         Ok(Self {
             session_fingerprint: session.fingerprint(),
             source,
+            orientation,
             roi_quantized: quantize_roi(bundle.roi_normalized_xywh)?,
         })
     }
 }
 
+/// The lookup half of the analysis key. It carries everything needed to
+/// decide whether a cached bundle may be reused, so an orientation change is
+/// a cache miss even when the pixels are bit-identical.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FaceInputAliasKey {
     session_fingerprint: u64,
     source: FaceInputSourceIdentity,
+    orientation: SourceOrientation,
+}
+
+impl FaceInputAliasKey {
+    fn new(
+        session: &FaceInputSessionKey,
+        source: FaceInputSourceIdentity,
+        orientation: SourceOrientation,
+    ) -> Self {
+        Self {
+            session_fingerprint: session.fingerprint(),
+            source,
+            orientation,
+        }
+    }
 }
 
 struct FaceInputResultEntry {
@@ -5242,6 +5469,11 @@ impl FaceInputSession {
         self.produce_for_render(job_id, source, None, true)
     }
 
+    /// Produces (or reuses) the bundle for a source plane that is analyzed in
+    /// its stored orientation. Callers that analyze an explicitly oriented
+    /// image must use [`Self::produce_for_render_oriented`]: the key then
+    /// carries the orientation, so panning/zooming/grading still hits the
+    /// cache while a rotate or mirror correctly misses it.
     pub(crate) fn produce_for_render(
         &self,
         job_id: u64,
@@ -5249,8 +5481,40 @@ impl FaceInputSession {
         digest: Option<[u8; 32]>,
         include_radiance: bool,
     ) -> Result<FaceInputBundle, Refusal> {
+        self.produce_for_render_oriented(
+            job_id,
+            source,
+            digest,
+            include_radiance,
+            SourceOrientation::IDENTITY,
+        )
+    }
+
+    /// [`Self::produce_for_render`] for an image whose display orientation is
+    /// known to the caller. Colour, pan and zoom are still not part of the
+    /// key; only the source content identity and the orientation are.
+    pub(crate) fn produce_for_render_oriented(
+        &self,
+        job_id: u64,
+        source: &Image,
+        digest: Option<[u8; 32]>,
+        include_radiance: bool,
+        orientation: SourceOrientation,
+    ) -> Result<FaceInputBundle, Refusal> {
         let digest = digest.unwrap_or_else(|| frame_digest(source));
-        let mut bundle = self.produce_with_digest(job_id, source, digest)?;
+        let mut bundle = self.produce_with_digest_oriented(job_id, source, digest, orientation)?;
+        self.attach_render_radiance(source, &mut bundle, include_radiance)?;
+        Ok(bundle)
+    }
+
+    /// Adds the radiance payload to a freshly produced bundle. This runs
+    /// after the analysis cache lookup, so it never changes the key.
+    fn attach_render_radiance(
+        &self,
+        source: &Image,
+        bundle: &mut FaceInputBundle,
+        include_radiance: bool,
+    ) -> Result<(), Refusal> {
         let mask_fallback = bundle
             .model_inputs
             .as_ref()
@@ -5276,27 +5540,30 @@ impl FaceInputSession {
                     }
                 })?);
         }
-        Ok(bundle)
+        Ok(())
     }
 
-    /// Produces a bundle for a caller that already hashed `source`. The digest
-    /// becomes the bundle's exact content receipt, so it must cover the whole
-    /// frame.
-    pub(crate) fn produce_with_digest(
+    /// The keyed analysis entry point for a caller that already hashed
+    /// `source`. The digest becomes the bundle's exact content receipt, so it
+    /// must cover the whole frame.
+    ///
+    /// The alias is `(session, source content, orientation)`; a lookup can
+    /// therefore only return a bundle produced from the same source bytes in
+    /// the same orientation. Everything that happens after inference — colour,
+    /// tone, crop, viewport pan/zoom — is outside the key by construction.
+    pub(crate) fn produce_with_digest_oriented(
         &self,
         job_id: u64,
         source: &Image,
         digest: [u8; 32],
+        orientation: SourceOrientation,
     ) -> Result<FaceInputBundle, Refusal> {
         if job_id == 0 {
             return Err(Refusal::ValueOutOfRange("face input job ticket"));
         }
         let size = [source.width, source.height];
         let identity = FaceInputSourceIdentity::ContentSha256 { sha256: digest, size };
-        let alias = FaceInputAliasKey {
-            session_fingerprint: self.key.fingerprint(),
-            source: identity,
-        };
+        let alias = FaceInputAliasKey::new(&self.key, identity, orientation);
         if let Some(refusal) = cached_refusal(&alias) {
             return Err(refusal);
         }
@@ -5401,7 +5668,12 @@ impl FaceInputSession {
                 degraded: true,
             };
         }
-        let result_key = match FaceInputResultKey::from_bundle(&self.key, &bundle, alias.source) {
+        let result_key = match FaceInputResultKey::from_bundle(
+            &self.key,
+            &bundle,
+            alias.source,
+            alias.orientation,
+        ) {
             Ok(key) => key,
             Err(refusal) => {
                 return FaceInputFlightOutcome {
@@ -6551,6 +6823,7 @@ mod pff_tests {
                 fingerprint: 9,
                 size: [2, 2],
             },
+            orientation: SourceOrientation::IDENTITY,
         };
         let other = FaceInputAliasKey {
             session_fingerprint: 1,
@@ -6558,6 +6831,7 @@ mod pff_tests {
                 fingerprint: 10,
                 size: [2, 2],
             },
+            orientation: SourceOrientation::IDENTITY,
         };
         result_flights()
             .lock()
@@ -6584,6 +6858,142 @@ mod pff_tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+    }
+
+    /// H03: the analysis key is `(content identity, orientation)` and nothing
+    /// else. Two requests for the same source bytes in the same orientation
+    /// share one alias; a rotate/mirror (or a different frame) is a miss.
+    #[test]
+    fn analysis_alias_is_bound_to_content_and_orientation_only() {
+        let source = FaceInputSourceIdentity::ContentSha256 {
+            sha256: [7; 32],
+            size: [4032, 6048],
+        };
+        let alias = FaceInputAliasKey {
+            session_fingerprint: 11,
+            source,
+            orientation: SourceOrientation::IDENTITY,
+        };
+        // A second request for the same source (any colour/viewport state is
+        // not part of the key) is the same analysis.
+        assert_eq!(
+            alias,
+            FaceInputAliasKey {
+                session_fingerprint: 11,
+                source,
+                orientation: SourceOrientation::IDENTITY,
+            }
+        );
+
+        // Orientation is part of the identity, and equivalent turns collapse.
+        let quarter = FaceInputAliasKey {
+            orientation: SourceOrientation::new(1, false, false),
+            ..alias.clone()
+        };
+        assert_ne!(alias, quarter);
+        assert_eq!(
+            quarter,
+            FaceInputAliasKey {
+                orientation: SourceOrientation::new(5, false, false),
+                ..alias.clone()
+            }
+        );
+        assert_ne!(
+            quarter,
+            FaceInputAliasKey {
+                orientation: SourceOrientation::new(1, true, false),
+                ..alias.clone()
+            }
+        );
+
+        // A different frame is a different analysis.
+        assert_ne!(
+            alias,
+            FaceInputAliasKey {
+                source: FaceInputSourceIdentity::ContentSha256 {
+                    sha256: [8; 32],
+                    size: [4032, 6048],
+                },
+                ..alias.clone()
+            }
+        );
+        assert_ne!(
+            alias,
+            FaceInputAliasKey {
+                source: FaceInputSourceIdentity::ContentSha256 {
+                    sha256: [7; 32],
+                    size: [6048, 4032],
+                },
+                ..alias.clone()
+            }
+        );
+    }
+
+    /// The result key keeps the same content+orientation binding and adds the
+    /// detected ROI, so two bundles from the same frame but different
+    /// orientations cannot collide in the result table.
+    #[test]
+    fn result_key_distinguishes_content_orientation_and_roi() {
+        let source = FaceInputSourceIdentity::ContentSha256 {
+            sha256: [9; 32],
+            size: [800, 600],
+        };
+        let key = FaceInputResultKey {
+            session_fingerprint: 5,
+            source,
+            orientation: SourceOrientation::IDENTITY,
+            roi_quantized: [100_000, 200_000, 300_000, 400_000],
+        };
+        assert_ne!(
+            key,
+            FaceInputResultKey {
+                orientation: SourceOrientation::new(3, false, false),
+                ..key.clone()
+            }
+        );
+        assert_ne!(
+            key,
+            FaceInputResultKey {
+                roi_quantized: [100_001, 200_000, 300_000, 400_000],
+                ..key.clone()
+            }
+        );
+        assert_eq!(
+            key,
+            FaceInputResultKey {
+                session_fingerprint: 5,
+                source,
+                orientation: SourceOrientation::IDENTITY,
+                roi_quantized: [100_000, 200_000, 300_000, 400_000],
+            }
+        );
+    }
+
+    #[test]
+    fn source_orientation_reads_geometry_and_normalizes_turns() {
+        assert!(SourceOrientation::default().is_identity());
+        assert!(SourceOrientation::IDENTITY.is_identity());
+        assert_eq!(
+            SourceOrientation::from_geometry(&crate::Geometry::default()),
+            SourceOrientation::IDENTITY
+        );
+
+        let geometry = crate::Geometry {
+            orientation: 6,
+            flip_horizontal: true,
+            ..Default::default()
+        };
+        let orientation = SourceOrientation::from_geometry(&geometry);
+        assert_eq!(orientation.quarter_turns(), 2);
+        assert!(orientation.flip_horizontal());
+        assert!(!orientation.flip_vertical());
+        assert!(!orientation.is_identity());
+        // `new` normalizes so equal display orientations share a cache slot.
+        assert_eq!(orientation, SourceOrientation::new(2, true, false));
+        assert_eq!(
+            SourceOrientation::new(7, false, false),
+            SourceOrientation::new(3, false, false)
+        );
     }
 
     #[test]
@@ -6613,6 +7023,7 @@ mod pff_tests {
                 sha256: [1; 32],
                 size: [2, 2],
             },
+            orientation: SourceOrientation::IDENTITY,
         };
         let refusal = Refusal::MissingInput("C1 face detection score");
         assert!(cacheable_refusal(&refusal));
@@ -6625,6 +7036,7 @@ mod pff_tests {
                 sha256: [2; 32],
                 size: [2, 2],
             },
+            orientation: SourceOrientation::IDENTITY,
         };
         for otherwise in [FACE_PARSING_V2_PRODUCE_ERROR, FACE_LANDMARK_52_MODEL_ERROR] {
             let runtime = anyhow::anyhow!("test run error").context(PortraitInferenceFailure);
@@ -6744,6 +7156,225 @@ mod pff_tests {
     }
 }
 
+
+/// H04: one source/preview/crop/geometry transform, tested for exact inverse
+/// pairs and zoom scale consistency.
+#[cfg(test)]
+mod stage_transform_tests {
+    use super::*;
+    use crate::c1_model::crop_limit::RadialCurve;
+    use crate::{Geometry, NormRect};
+
+    const SOURCE: [u32; 2] = [400, 300];
+
+    fn lens_geometry() -> Geometry {
+        Geometry {
+            distortion: RadialCurve::from_native_table(
+                vec![0.0, 200.0, 400.0, 900.0],
+                vec![0.0, 202.0, 405.0, 918.0],
+                vec![1.0, 1.01, 1.02, 1.03],
+            ),
+            optical_center: [200.0, 150.0],
+            ..Default::default()
+        }
+    }
+
+    fn geometries() -> Vec<(&'static str, Geometry)> {
+        vec![
+            ("identity", Geometry::default()),
+            ("rotate", Geometry { rotation: 12.5, ..Default::default() }),
+            ("quarter_turn", Geometry { orientation: 1, ..Default::default() }),
+            (
+                "flip",
+                Geometry {
+                    flip_horizontal: true,
+                    flip_vertical: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "crop",
+                Geometry {
+                    crop: NormRect { x: 0.1, y: 0.15, width: 0.7, height: 0.6 },
+                    ..Default::default()
+                },
+            ),
+            ("lens", lens_geometry()),
+        ]
+    }
+
+    fn transform(
+        geometry: &Geometry,
+        stage_size: [u32; 2],
+        region: [f32; 4],
+    ) -> FaceStageTransform {
+        FaceStageTransform::new(SOURCE, stage_size, region, geometry).expect("valid transform")
+    }
+
+    /// The pixel-center contract: a landmark on the center of source pixel
+    /// `(i, j)` lands on stage pixel `(i, j)` for a 1:1 full view (within the
+    /// `f32` ULP of the normalized source coordinate), and the inverse
+    /// returns the same center. The old `-0.5`-only forms were off by half a
+    /// destination pixel as soon as `region != FULL`.
+    #[test]
+    fn identity_full_frame_maps_pixel_centers_without_offset() {
+        let t = transform(&Geometry::default(), SOURCE, [0.0, 0.0, 1.0, 1.0]);
+        for i in [0u32, 1, 57, 399] {
+            for j in [0u32, 1, 149, 299] {
+                let center = [i as f32 + 0.5, j as f32 + 0.5];
+                let stage = t.source_point_to_stage(center).unwrap();
+                assert!(
+                    (stage[0] - i as f32).abs() < 1e-3 && (stage[1] - j as f32).abs() < 1e-3,
+                    "pixel ({i}, {j}) -> {stage:?}"
+                );
+                let back = t.stage_point_to_source(stage).unwrap();
+                assert!((back[0] - center[0]).abs() < 1e-3);
+                assert!((back[1] - center[1]).abs() < 1e-3);
+            }
+        }
+    }
+
+    /// The stage inverse pair closes to sub-pixel precision for every
+    /// geometry in the chain: lens distortion, crop, rotation, quarter turn
+    /// and flips, across full view, a 2x zoom and an odd canvas.
+    #[test]
+    fn source_stage_round_trip_across_geometry_crop_and_zoom() {
+        let regions = [
+            ([0.0f32, 0.0, 1.0, 1.0], SOURCE),
+            ([0.25, 0.25, 0.5, 0.5], SOURCE),
+            ([0.1, 0.2, 0.3, 0.3], [800, 600]),
+            ([0.0, 0.0, 1.0, 1.0], [173, 131]),
+        ];
+        let probes = [
+            [0.5f32, 0.5],
+            [40.0, 30.0],
+            [200.0, 150.0],
+            [360.0, 270.0],
+            [399.0, 299.0],
+        ];
+        for (name, geometry) in geometries() {
+            for (region, stage_size) in regions {
+                let t = transform(&geometry, stage_size, region);
+                for point in probes {
+                    let stage = t.source_point_to_stage_unclamped(point).unwrap();
+                    let back = t.stage_point_to_source(stage).unwrap();
+                    assert!(
+                        (back[0] - point[0]).abs() < 2e-2
+                            && (back[1] - point[1]).abs() < 2e-2,
+                        "{name} {region:?} {stage_size:?}: {point:?} -> {stage:?} -> {back:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Zoom consistency: at 2x the same frame distance is exactly twice as
+    /// many stage pixels, and a stage point recovers the same normalized
+    /// frame position at both zoom levels.
+    #[test]
+    fn zoom_scale_is_exact_and_frame_position_is_invariant() {
+        let geometry = Geometry::default();
+        let full = transform(&geometry, SOURCE, [0.0, 0.0, 1.0, 1.0]);
+        let zoom = transform(&geometry, SOURCE, [0.25, 0.25, 0.5, 0.5]);
+
+        let a_full = full.source_point_to_stage_unclamped([100.0, 60.0]).unwrap();
+        let b_full = full.source_point_to_stage_unclamped([140.0, 60.0]).unwrap();
+        let a_zoom = zoom.source_point_to_stage_unclamped([100.0, 60.0]).unwrap();
+        let b_zoom = zoom.source_point_to_stage_unclamped([140.0, 60.0]).unwrap();
+
+        assert!(
+            ((b_zoom[0] - a_zoom[0]) - 2.0 * (b_full[0] - a_full[0])).abs() < 1e-3,
+            "2x stage delta must be twice the 1x delta"
+        );
+        assert!(((b_zoom[1] - a_zoom[1]) - (b_full[1] - a_full[1])).abs() < 1e-3);
+
+        let frame_full = full.stage_pixel_to_frame_norm([a_full[0] as f64, a_full[1] as f64]);
+        let frame_zoom = zoom.stage_pixel_to_frame_norm([a_zoom[0] as f64, a_zoom[1] as f64]);
+        assert!((frame_full[0] - frame_zoom[0]).abs() < 1e-5);
+        assert!((frame_full[1] - frame_zoom[1]).abs() < 1e-5);
+    }
+
+    /// A pan/zoom viewport maps its stage pixels through the renderer's
+    /// pixel-center identity, and the forward transform returns the same
+    /// index. This is the half-pixel phase check for `region != FULL`.
+    #[test]
+    fn stage_pixel_centers_follow_the_renderer_identity() {
+        let region = [0.25f32, 0.33, 0.25, 0.25];
+        let (stage_w, stage_h) = (341u32, 228u32);
+        let t = transform(&Geometry::default(), [stage_w, stage_h], region);
+        for (sx, sy) in [
+            (0.0f64, 0.0f64),
+            (1.0, 1.0),
+            (170.0, 114.0),
+            (340.0, 227.0),
+        ] {
+            let frame = t.stage_pixel_to_frame_norm([sx, sy]);
+            let expected_x = region[0] as f64 + (sx + 0.5) / stage_w as f64 * region[2] as f64;
+            let expected_y = region[1] as f64 + (sy + 0.5) / stage_h as f64 * region[3] as f64;
+            assert!((frame[0] - expected_x).abs() < 1e-12);
+            assert!((frame[1] - expected_y).abs() < 1e-12);
+
+            let back = t.frame_norm_to_stage_pixel([frame[0] as f32, frame[1] as f32]);
+            // The round trip through the f32 normalized frame is bounded by
+            // the f32 ULP of the frame coordinate scaled into stage pixels.
+            assert!((back[0] - sx).abs() < 1e-3, "x {sx}: {}", back[0]);
+            assert!((back[1] - sy).abs() < 1e-3, "y {sy}: {}", back[1]);
+        }
+    }
+
+    /// ROI projection uses the same transform for its four corners, so the
+    /// source ROI and its stage box round-trip inside the viewport.
+    #[test]
+    fn roi_projection_round_trips_inside_the_viewport() {
+        let t = transform(&Geometry::default(), SOURCE, [0.0, 0.0, 1.0, 1.0]);
+        let roi = [100.0f32, 80.0, 120.0, 90.0];
+        let stage = t.source_roi_to_stage(roi).unwrap();
+        assert!((stage[0] - 99.5).abs() < 1e-3);
+        assert!((stage[1] - 79.5).abs() < 1e-3);
+        assert!((stage[2] - 120.0).abs() < 1e-3);
+        assert!((stage[3] - 90.0).abs() < 1e-3);
+
+        let back = t.stage_roi_to_source(stage).unwrap();
+        assert!((back[0] - roi[0]).abs() < 1e-3);
+        assert!((back[1] - roi[1]).abs() < 1e-3);
+        assert!((back[2] - roi[2]).abs() < 1e-3);
+        assert!((back[3] - roi[3]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stage_transform_rejects_invalid_inputs() {
+        assert!(
+            FaceStageTransform::new([0, 300], SOURCE, [0.0, 0.0, 1.0, 1.0], &Geometry::default())
+                .is_err()
+        );
+        assert!(
+            FaceStageTransform::new(SOURCE, [400, 0], [0.0, 0.0, 1.0, 1.0], &Geometry::default())
+                .is_err()
+        );
+        for bad in [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, -1.0],
+            [f32::NAN, 0.0, 1.0, 1.0],
+            [0.0, f32::INFINITY, 1.0, 1.0],
+        ] {
+            assert!(
+                FaceStageTransform::new(SOURCE, SOURCE, bad, &Geometry::default()).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        let t = transform(&Geometry::default(), SOURCE, [0.0, 0.0, 1.0, 1.0]);
+        assert!(t.source_point_to_stage([f32::NAN, 1.0]).is_err());
+        assert!(t.stage_point_to_source([f32::INFINITY, 1.0]).is_err());
+        assert!(t.source_roi_to_stage([1.0, 1.0, 0.0, 2.0]).is_err());
+
+        // A point outside the viewport is refused by the clamped path but
+        // still projected by the mask path.
+        let zoom = transform(&Geometry::default(), SOURCE, [0.5, 0.5, 0.25, 0.25]);
+        assert!(zoom.source_point_to_stage([10.0, 10.0]).is_err());
+        assert!(zoom.source_point_to_stage_unclamped([10.0, 10.0]).is_ok());
+    }
+}
 
 #[cfg(test)]
 mod frame_digest_scope_tests {

@@ -49,6 +49,13 @@ struct O3MaskedWhitenParams {
 };
 static_assert(sizeof(O3MaskedWhitenParams) == 48, "O3 whiten ABI must stay 48 bytes");
 
+// `flags` bit 0 is this implementation's explicit "no same-job skin mask"
+// signal. A host that cannot supply a mask sets it instead of fabricating a
+// full-frame 255 plane; the kernel then copies the source unchanged. A zero
+// mask rectangle means the same thing, so a missing mask can never turn a
+// local skin effect into a full-frame application.
+constant uint O3_WHITEN_NO_MASK = 1u;
+
 // Exact signed floor/ceil division for the integral projection case. The first
 // implementation is deliberately restricted to integral ROI placement because
 // the non-integral vendor rounding law is open.
@@ -228,13 +235,31 @@ kernel void o3_masked_lut_whiten(
     destination_bgra[index + 2u] = r;
     destination_bgra[index + 3u] = a;
 
-    if (gid.x < p.mask_x || gid.y < p.mask_y
-        || gid.x >= p.mask_x + p.mask_width
-        || gid.y >= p.mask_y + p.mask_height) {
+    // Everything below only rewrites bytes inside a real mask footprint. The
+    // source copy above is the whole result when the mask is absent, empty or
+    // gated off, so an unmasked call is the identity rather than a global LUT.
+    if ((p.flags & O3_WHITEN_NO_MASK) != 0u
+        || p.mask_width == 0u
+        || p.mask_height == 0u) {
+        return;
+    }
+    // NaN-safe: none of these comparisons is true for a NaN alpha, so the
+    // source copy stands instead of producing undefined quantisation.
+    if (!(p.alpha > 0.001f)) {
+        return;
+    }
+    if (gid.x < p.mask_x || gid.y < p.mask_y) {
+        return;
+    }
+    // Subtract before comparing so a malformed `mask_x + mask_width` cannot
+    // wrap around and make an off-surface pixel look inside the mask.
+    uint mask_dx = gid.x - p.mask_x;
+    uint mask_dy = gid.y - p.mask_y;
+    if (mask_dx >= p.mask_width || mask_dy >= p.mask_height) {
         return;
     }
 
-    uint mask_index = (gid.y - p.mask_y) * p.mask_width + (gid.x - p.mask_x);
+    uint mask_index = mask_dy * p.mask_width + mask_dx;
     float weight = (float)mask_plane[mask_index] / 255.0f;
     float alpha = weight * p.alpha;
     if (!(alpha > 0.001f)) {

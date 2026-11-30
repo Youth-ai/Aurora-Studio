@@ -18,10 +18,28 @@
 //!    same bytes); the plan records the alias edge so
 //!    [`ArenaPlan::verify_no_overlap`] can prove the sharing is deliberate.
 //!    Disable with `AURORA_NATIVE_NO_INPLACE=1` for an A/B run.
+//!
+//! # Dynamic shapes
+//!
+//! A model whose activation shapes depend on the input resolution (the
+//! `subjectMasking` FPN builds its `Resize` targets from `Shape -> Gather ->
+//! Concat`) cannot be planned once at load time: at 320x320 half its tensors are
+//! still dynamic and every one of them falls out of the arena into a per-run
+//! `cuMemAlloc`. [`replan_for_runtime_shapes`] closes that gap — it binds the
+//! input shapes of *this* inference, re-runs shape inference together with the
+//! CPU shape-metadata evaluator, and produces a fresh [`ArenaPlan`] for the new
+//! resolution. The result is cached per shape signature by
+//! [`ArenaReplanCache`] so a stream of frames at one resolution plans once.
+//!
+//! Re-planning is **metadata only**: the CPU evaluates size vectors, never
+//! activations (see [`crate::native_infer::cpu_shape_eval`]). It does not turn a
+//! GPU inference into a CPU one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
-use crate::native_infer::graph::{IrGraph, Op, TensorId};
+use crate::native_infer::cpu_shape_eval::{CpuShapeEvaluator, ShapeEvalStats};
+use crate::native_infer::graph::{GraphError, IrGraph, NodeId, Op, TensorId};
 
 /// Alignment in bytes for CUDA global memory allocations (256 B guarantees
 /// optimal coalescing and Tensor Core / cuBLAS alignment).
@@ -70,6 +88,25 @@ impl ArenaPlan {
             return 0.0;
         }
         1.0 - (self.peak_bytes as f64 / self.naive_bytes as f64)
+    }
+
+    /// `true` when every intermediate activation had a static shape and is
+    /// therefore inside this plan. A plan that is not fully static cannot back a
+    /// CUDA Graph: the skipped tensors are allocated per run.
+    pub fn is_fully_static(&self) -> bool {
+        self.dynamic_skipped == 0
+    }
+
+    /// Whether `tensor` has a slot in this plan.
+    pub fn has_slot(&self, tensor: TensorId) -> bool {
+        self.allocations.contains_key(&tensor)
+    }
+
+    /// End of the last byte this plan can address. Callers size the single
+    /// device allocation from this, so a re-plan can compare it against the
+    /// buffer they already hold.
+    pub fn required_bytes(&self) -> usize {
+        self.peak_bytes
     }
 
     /// Follow the `aliased_from` chain to the tensor that owns the bytes.
@@ -515,6 +552,230 @@ fn align_up(n: usize, align: usize) -> usize {
     }
 }
 
+// ============================================================================
+// Dynamic-shape re-planning
+// ============================================================================
+
+/// Round trips allowed between the per-op shape rules and the CPU shape
+/// evaluator while re-planning.
+///
+/// Each round can unlock the next `Reshape` / `Expand` / `Resize` whose size
+/// operand only becomes a constant once an earlier chain resolved.
+pub const DYNAMIC_RESOLVE_ROUNDS: usize = 4;
+
+/// Why a dynamic re-plan could not produce a plan.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplanError {
+    /// The runtime shapes did not describe the graph inputs.
+    Shape(GraphError),
+    /// A tensor that the plan needs is still dynamic, so no correct arena
+    /// exists for this resolution. Carries the offending tensors so the caller
+    /// can report them instead of silently allocating per run.
+    StillDynamic { tensors: Vec<TensorId> },
+}
+
+impl fmt::Display for ReplanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shape(e) => write!(f, "dynamic re-plan: {e}"),
+            Self::StillDynamic { tensors } => write!(
+                f,
+                "dynamic re-plan: {} activation(s) are still dynamic after {DYNAMIC_RESOLVE_ROUNDS} rounds",
+                tensors.len()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReplanError {}
+
+impl From<GraphError> for ReplanError {
+    fn from(e: GraphError) -> Self {
+        Self::Shape(e)
+    }
+}
+
+/// Everything one dynamic re-plan produced.
+#[derive(Clone, Debug)]
+pub struct ReplanResult {
+    /// The graph re-inferred for this resolution (shapes differ from the base
+    /// graph; topology and weights do not).
+    pub graph: IrGraph,
+    /// Arena plan for `graph`.
+    pub arena: ArenaPlan,
+    /// Metadata nodes the CPU evaluator resolved while re-inferring.
+    pub shape_stats: ShapeEvalStats,
+    /// Device-op nodes whose output is still dynamic. Empty for a fully
+    /// resolved resolution; non-empty means [`ReplanError::StillDynamic`] was
+    /// not raised because the caller asked for a best-effort plan.
+    pub still_dynamic: Vec<NodeId>,
+}
+
+impl ReplanResult {
+    /// `true` when the plan is complete and can back a captured graph.
+    pub fn is_fully_static(&self) -> bool {
+        self.still_dynamic.is_empty() && self.arena.is_fully_static()
+    }
+}
+
+/// Re-derive the shapes of `base` for `input_shapes` and plan the arena.
+///
+/// `base` must be the graph as loaded (declared shapes only); the result is a
+/// new graph, so callers can keep several resolutions side by side. The
+/// procedure is:
+///
+/// 1. clone, [`IrGraph::reset_inferred_shapes`];
+/// 2. [`IrGraph::apply_runtime_input_shapes`] — validated, not silent;
+/// 3. up to [`DYNAMIC_RESOLVE_ROUNDS`] rounds of
+///    `infer_shapes` + CPU shape-metadata evaluation + shape publish-back;
+/// 4. [`plan_memory_arena_with`].
+///
+/// `strict` turns a still-dynamic activation into
+/// [`ReplanError::StillDynamic`]; without it the plan is returned with the
+/// dynamic tensors listed in [`ReplanResult::still_dynamic`], exactly as the
+/// static planner would skip them.
+pub fn replan_for_runtime_shapes(
+    base: &IrGraph,
+    input_shapes: &HashMap<String, Vec<usize>>,
+    options: ArenaOptions,
+    strict: bool,
+) -> Result<ReplanResult, ReplanError> {
+    let mut graph = base.clone();
+    graph.reset_inferred_shapes();
+    graph.apply_runtime_input_shapes(input_shapes)?;
+    // A re-plan that leaves an input unbound would silently plan against a
+    // shape from the previous pass, so it is a hard error.
+    for &id in &graph.inputs {
+        let info = &graph.tensors[id.0];
+        if info.static_shape().is_none() {
+            return Err(ReplanError::Shape(GraphError::InvalidInputShape {
+                input: info.name.clone(),
+                detail: "every graph input must be bound for a re-plan".into(),
+            }));
+        }
+    }
+
+    let mut shape_stats: Option<ShapeEvalStats> = None;
+    let static_count =
+        |g: &IrGraph| g.tensors.iter().filter(|t| t.static_shape().is_some()).count();
+    for _ in 0..DYNAMIC_RESOLVE_ROUNDS {
+        let before = static_count(&graph);
+        graph.infer_shapes_with_constants(&HashMap::new(), &HashMap::new())?;
+        let mut evaluator = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        let stats = evaluator.eval_graph(&graph);
+        evaluator.publish_shapes(&mut graph);
+        let seed = evaluator.integer_seed(64);
+        shape_stats = Some(stats);
+        graph.infer_shapes_with_constants(&HashMap::new(), &seed)?;
+        // A round that resolved nothing new is idempotent: the next one would
+        // see the same graph and the same weights.
+        if static_count(&graph) == before {
+            break;
+        }
+    }
+
+    let still_dynamic = graph.execution_partition().dynamic_device_nodes;
+    if strict && !still_dynamic.is_empty() {
+        let tensors = still_dynamic
+            .iter()
+            .filter_map(|nid| graph.nodes[nid.0].outputs.first().copied().flatten())
+            .collect();
+        return Err(ReplanError::StillDynamic { tensors });
+    }
+
+    let arena = plan_memory_arena_with(&graph, options);
+    Ok(ReplanResult {
+        graph,
+        arena,
+        shape_stats: shape_stats.unwrap_or_default(),
+        still_dynamic,
+    })
+}
+
+/// Cache of the arena plan for the most recent runtime shape signature.
+///
+/// A session at one resolution must plan once, not once per frame. The key is
+/// every graph input's shape in name order, so a batch or resolution change
+/// invalidates it and nothing else does. [`Self::get_or_plan`] returns the plan
+/// together with whether it was reused, so callers can skip re-binding buffers.
+#[derive(Clone, Debug, Default)]
+pub struct ArenaReplanCache {
+    key: Option<Vec<(String, Vec<usize>)>>,
+    plan: Option<ReplanResult>,
+    plans_built: usize,
+}
+
+/// Outcome of [`ArenaReplanCache::get_or_plan`].
+pub struct CachedPlan<'a> {
+    pub result: &'a ReplanResult,
+    /// `false` when the cached plan was reused for this signature.
+    pub replanned: bool,
+}
+
+impl ArenaReplanCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of plans actually built (a cache hit does not count).
+    pub fn plans_built(&self) -> usize {
+        self.plans_built
+    }
+
+    pub fn current_key(&self) -> Option<&[(String, Vec<usize>)]> {
+        self.key.as_deref()
+    }
+
+    /// The signature of `input_shapes` in name order.
+    pub fn signature(input_shapes: &HashMap<String, Vec<usize>>) -> Vec<(String, Vec<usize>)> {
+        let mut key: Vec<(String, Vec<usize>)> = input_shapes
+            .iter()
+            .map(|(name, dims)| (name.clone(), dims.clone()))
+            .collect();
+        key.sort();
+        key
+    }
+
+    /// Return the cached plan for `input_shapes`, or build one with
+    /// [`replan_for_runtime_shapes`].
+    pub fn get_or_plan(
+        &mut self,
+        base: &IrGraph,
+        input_shapes: &HashMap<String, Vec<usize>>,
+        options: ArenaOptions,
+        strict: bool,
+    ) -> Result<CachedPlan<'_>, ReplanError> {
+        let key = Self::signature(input_shapes);
+        let hit = self.key.as_deref() == Some(key.as_slice()) && self.plan.is_some();
+        if !hit {
+            let result = replan_for_runtime_shapes(base, input_shapes, options, strict)?;
+            self.key = Some(key);
+            self.plan = Some(result);
+            self.plans_built += 1;
+        }
+        Ok(CachedPlan {
+            result: self.plan.as_ref().expect("plan present after build"),
+            replanned: !hit,
+        })
+    }
+
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.plan = None;
+    }
+}
+
+/// The shape signature of a set of inputs as an ordered map, for logging and
+/// for stable comparisons in reports.
+pub fn shape_signature_map(
+    input_shapes: &HashMap<String, Vec<usize>>,
+) -> BTreeMap<String, Vec<usize>> {
+    input_shapes
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 fn insert_and_coalesce(free_list: &mut Vec<FreeBlock>, block: FreeBlock) {
     free_list.push(block);
     free_list.sort_by_key(|b| b.offset);
@@ -727,5 +988,217 @@ mod tests {
         assert_eq!(plan.peak_bytes, 0);
         assert_eq!(plan.inplace_reuses, 0);
         plan.verify_no_overlap().expect("valid");
+    }
+
+    // ------------------------------------------------------------------
+    // Dynamic re-planning
+    // ------------------------------------------------------------------
+
+    /// `x[1,3,None,None] -> Conv(3->4,1x1) -> Relu -> y` with the spatial dims
+    /// left dynamic. Inference over a bound runtime shape must resolve both
+    /// intermediates and let the arena place them.
+    fn dynamic_conv_graph() -> IrGraph {
+        let mut g = empty_graph("dynamic_conv");
+        let in_shape = Some(vec![Some(1), Some(3), None, None]);
+        let inp = g.register_tensor("x".into(), DataType::Float, in_shape, false, true, false);
+        g.inputs.push(inp);
+        let w = g.register_tensor(
+            "w".into(),
+            DataType::Float,
+            Some(vec![Some(4), Some(3), Some(1), Some(1)]),
+            true,
+            false,
+            false,
+        );
+        g.weights
+            .insert(w, crate::native_infer::onnx_proto::TensorProto::from_f32(
+                "w", vec![4, 3, 1, 1], &vec![0.5; 12],
+            ));
+        let c0 = g.register_tensor("c0".into(), DataType::Float, None, false, false, false);
+        let out = g.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        g.outputs.push(out);
+        g.nodes.push(IrNode {
+            id: NodeId(0),
+            name: "conv".into(),
+            op: Op::Conv(crate::native_infer::graph::ConvAttrs {
+                kernel_shape: Some(vec![1, 1]),
+                strides: vec![1, 1],
+                pads: vec![0, 0, 0, 0],
+                dilations: vec![1, 1],
+                group: 1,
+            }),
+            inputs: vec![Some(inp), Some(w)],
+            outputs: vec![Some(c0)],
+        });
+        g.nodes.push(IrNode {
+            id: NodeId(1),
+            name: "relu".into(),
+            op: Op::Relu,
+            inputs: vec![Some(c0)],
+            outputs: vec![Some(out)],
+        });
+        g
+    }
+
+    #[test]
+    fn replan_resolves_dynamic_conv_for_a_runtime_resolution() {
+        let base = dynamic_conv_graph();
+        // Before re-planning nothing can be placed.
+        let static_plan = plan_memory_arena_with(&base, options(true));
+        assert_eq!(static_plan.dynamic_skipped, 1);
+        assert_eq!(static_plan.peak_bytes, 0);
+
+        let shapes = HashMap::from([("x".to_string(), vec![1, 3, 32, 32])]);
+        let replanned =
+            replan_for_runtime_shapes(&base, &shapes, options(true), true).expect("re-plan");
+        replanned.arena.verify_no_overlap().expect("re-planned arena valid");
+        assert!(replanned.is_fully_static());
+        assert!(replanned.still_dynamic.is_empty());
+        // conv output 1*4*32*32 = 4096 elems * 4 B = 16384 B; the Relu writes the
+        // graph output, which is bound outside the arena.
+        assert_eq!(replanned.arena.peak_bytes, 16384);
+        assert_eq!(
+            replanned.graph.tensors[replanned.graph.name_to_id["y"].0].static_shape(),
+            Some(vec![1, 4, 32, 32])
+        );
+        // The base graph must not have been mutated.
+        assert!(base.tensors[base.name_to_id["y"].0].static_shape().is_none());
+    }
+
+    #[test]
+    fn replan_at_a_different_resolution_produces_a_different_plan() {
+        let base = dynamic_conv_graph();
+        let small = replan_for_runtime_shapes(
+            &base,
+            &HashMap::from([("x".to_string(), vec![1, 3, 16, 16])]),
+            options(true),
+            true,
+        )
+        .expect("16x16");
+        let large = replan_for_runtime_shapes(
+            &base,
+            &HashMap::from([("x".to_string(), vec![1, 3, 64, 64])]),
+            options(true),
+            true,
+        )
+        .expect("64x64");
+        assert_eq!(small.arena.peak_bytes, 4 * 16 * 16 * 4);
+        assert_eq!(large.arena.peak_bytes, 4 * 64 * 64 * 4);
+        assert!(large.arena.peak_bytes > small.arena.peak_bytes);
+    }
+
+    #[test]
+    fn replan_rejects_an_unknown_or_non_input_name() {
+        let base = dynamic_conv_graph();
+        let bad = HashMap::from([("not_an_input".to_string(), vec![1, 3, 32, 32])]);
+        let err = replan_for_runtime_shapes(&base, &bad, options(true), true)
+            .expect_err("unknown input must be rejected");
+        assert!(matches!(err, ReplanError::Shape(_)), "unexpected: {err}");
+
+        let wrong_rank = HashMap::from([("x".to_string(), vec![1, 3, 32])]);
+        let err = replan_for_runtime_shapes(&base, &wrong_rank, options(true), true)
+            .expect_err("rank mismatch must be rejected");
+        assert!(matches!(err, ReplanError::Shape(_)), "unexpected: {err}");
+    }
+
+    #[test]
+    fn strict_replan_reports_tensors_it_could_not_size() {
+        // A graph that cannot be resolved by binding inputs: the `Reshape`
+        // target is a graph *input*, so it is a runtime value and never a shape
+        // constant. Strict mode must refuse rather than produce a partial plan.
+        let mut g2 = empty_graph("unresolvable");
+        let x = g2.register_tensor("x".into(), DataType::Float, Some(vec![Some(2), Some(4)]), false, true, false);
+        let target = g2.register_tensor("target".into(), DataType::Int64, Some(vec![Some(2)]), false, true, false);
+        g2.inputs.push(x);
+        g2.inputs.push(target);
+        let r = g2.register_tensor("r".into(), DataType::Float, None, false, false, false);
+        let y = g2.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        g2.outputs.push(y);
+        g2.nodes.push(IrNode { id: NodeId(0), name: "reshape".into(), op: Op::Reshape { allowzero: false }, inputs: vec![Some(x), Some(target)], outputs: vec![Some(r)] });
+        g2.nodes.push(IrNode { id: NodeId(1), name: "relu".into(), op: Op::Relu, inputs: vec![Some(r)], outputs: vec![Some(y)] });
+        let shapes = HashMap::from([
+            ("x".to_string(), vec![2, 4]),
+            ("target".to_string(), vec![2]),
+        ]);
+        let err = replan_for_runtime_shapes(&g2, &shapes, options(true), true)
+            .expect_err("a runtime-dependent Reshape target cannot be planned");
+        match err {
+            ReplanError::StillDynamic { tensors } => assert!(!tensors.is_empty()),
+            other => panic!("unexpected: {other}"),
+        }
+    }
+
+    #[test]
+    fn replan_cache_plans_once_per_shape_signature() {
+        let base = dynamic_conv_graph();
+        let mut cache = ArenaReplanCache::new();
+        let a = HashMap::from([("x".to_string(), vec![1, 3, 32, 32])]);
+        let b = HashMap::from([("x".to_string(), vec![1, 3, 48, 48])]);
+
+        let (first_replanned, first_bytes) = {
+            let first = cache
+                .get_or_plan(&base, &a, options(true), true)
+                .expect("first plan");
+            (first.replanned, first.result.arena.peak_bytes)
+        };
+        assert!(first_replanned);
+        assert_eq!(cache.plans_built(), 1);
+
+        let (hit_replanned, hit_bytes) = {
+            let again = cache
+                .get_or_plan(&base, &a, options(true), true)
+                .expect("cache hit");
+            (again.replanned, again.result.arena.peak_bytes)
+        };
+        assert!(!hit_replanned, "same signature must reuse the plan");
+        assert_eq!(hit_bytes, first_bytes);
+        assert_eq!(cache.plans_built(), 1);
+
+        let (other_replanned, other_bytes) = {
+            let other = cache
+                .get_or_plan(&base, &b, options(true), true)
+                .expect("new resolution");
+            (other.replanned, other.result.arena.peak_bytes)
+        };
+        assert!(other_replanned);
+        assert_eq!(cache.plans_built(), 2);
+        assert_ne!(other_bytes, first_bytes);
+    }
+
+    #[test]
+    fn replan_does_not_depend_on_key_iteration_order() {
+        let mut g = empty_graph("two_inputs");
+        let a = g.register_tensor("a".into(), DataType::Float, Some(vec![Some(1), None]), false, true, false);
+        let b = g.register_tensor("b".into(), DataType::Float, Some(vec![Some(1), None]), false, true, false);
+        g.inputs.push(a);
+        g.inputs.push(b);
+        let out = g.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        g.outputs.push(out);
+        g.nodes.push(IrNode { id: NodeId(0), name: "add".into(), op: Op::Add, inputs: vec![Some(a), Some(b)], outputs: vec![Some(out)] });
+
+        let mut cache = ArenaReplanCache::new();
+        let shapes = HashMap::from([
+            ("b".to_string(), vec![1, 8]),
+            ("a".to_string(), vec![1, 8]),
+        ]);
+        assert!(
+            cache
+                .get_or_plan(&g, &shapes, options(true), true)
+                .unwrap()
+                .replanned
+        );
+        let key = cache.current_key().unwrap().to_vec();
+        assert_eq!(key[0].0, "a");
+        assert_eq!(key[1].0, "b");
+        // A second HashMap built in the opposite insertion order must hit.
+        let mut reversed = HashMap::new();
+        reversed.insert("a".to_string(), vec![1, 8]);
+        reversed.insert("b".to_string(), vec![1, 8]);
+        assert!(
+            !cache
+                .get_or_plan(&g, &reversed, options(true), true)
+                .unwrap()
+                .replanned
+        );
     }
 }

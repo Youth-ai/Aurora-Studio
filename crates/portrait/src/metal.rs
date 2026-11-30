@@ -2503,7 +2503,7 @@ mod tests {
     #[test]
     fn embedded_msl_is_the_reused_source() {
         assert_eq!(P15_MSL.len(), 13_511);
-        assert_eq!(WHITEN_MSL.len(), 8_940);
+        assert_eq!(WHITEN_MSL.len(), 10_097);
         assert_eq!(P15_MSL.matches("kernel void ").count(), 6);
         assert_eq!(WHITEN_MSL.matches("kernel void ").count(), 2);
         assert!(P15_MSL.contains("#pragma clang fp contract(off)"));

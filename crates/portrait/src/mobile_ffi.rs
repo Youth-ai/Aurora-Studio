@@ -8,10 +8,33 @@
 //!
 //! # Status of the bridge
 //!
-//! This is a designed + synthetic-tested bridge. No GPU, NPU, photo, or
-//! vendor-parity claim is made here. The only executable pixel path is the
-//! byte-exact CPU reference from [`crate::compute_backend`], which is also the
-//! host-testable fallback for Strict-mode refusals.
+//! This is a designed + synthetic-tested bridge. No NPU, photo, or
+//! vendor-parity claim is made here.
+//!
+//! `aurora_process_rgba8` starts from the ordered fused stage chain and then
+//! chooses a pixel path from the recorded plan:
+//!
+//! * a plan that selected Metal, declared by the host through
+//!   [`aurora_portrait_declare_backend`], runs the real
+//!   [`crate::metal_backend`] device executor (`native/metal/pixel_fusion.metal`)
+//!   and records `executed_backend = metal` with `AuroraReceipt::backend = 1`;
+//! * a CPU plan (the declared baseline, or an explicit CPU request) runs the
+//!   byte-exact CPU reference from [`crate::compute_backend`];
+//! * a Vulkan/QNN/NNRT plan has no device executor in this bridge: AutoFallback
+//!   runs the CPU reference and records why, while Strict refuses it.
+//!
+//! When the Metal executor cannot run — non-Apple host, no device, kernel
+//! compile or pipeline failure, a chain deeper than the kernel's 16
+//! descriptors, or a staging budget that cannot hold the frame — Strict mode
+//! returns [`AuroraStatus::StrictRejected`] instead of substituting CPU, while
+//! AutoFallback runs the CPU reference and records
+//! [`AuroraDispatchReason::FallbackUnavailable`] /
+//! [`AuroraDispatchReason::FallbackMemory`]. Strict applies the same rule to
+//! the recorded plan itself: a rejected plan, a plan AutoFallback already
+//! rewrote to CPU, and a Vulkan/QNN/NNRT plan all return
+//! [`AuroraStatus::StrictRejected`] before any CPU pixel runs. The device call
+//! is synchronous on the calling thread: the cancel token is sampled before
+//! it, and mid-kernel cancellation is not supported by the current kernel.
 //!
 //! # Device-aware dispatch
 //!
@@ -136,9 +159,11 @@ impl AuroraMemoryPressure {
 // The host declares which accelerators it can actually use (Metal / Vulkan /
 // QNN / NNRt); this module never probes hardware and never infers availability
 // from an OS name, matching [`crate::device`]. The plan is a *dispatch
-// decision*, not a hardware-execution claim: the only executable pixel path in
-// this bridge remains the CPU reference in [`crate::compute_backend`], and
-// [`AuroraDispatchInfo::executed_backend`] records that gap explicitly.
+// decision*: Metal plans run the real device executor in
+// [`crate::metal_backend`], while Vulkan/QNN/NNRT plans have no device executor
+// in this bridge and are refused by `ExecutionMode::Strict` rather than being
+// silently degraded to the CPU reference.
+// [`AuroraDispatchInfo::executed_backend`] records what actually ran.
 
 /// `preferred_backend` value meaning "no explicit request".
 pub const AURORA_BACKEND_AUTO: i32 = -1;
@@ -288,6 +313,19 @@ impl AuroraDispatchReason {
             other => other,
         }
     }
+
+    /// The Strict counterpart of a recorded fallback. Used when a Strict frame
+    /// meets a plan that AutoFallback already rewrote to the CPU reference:
+    /// the same condition that caused the fallback must be refused, not
+    /// silently accepted as a CPU frame.
+    const fn as_rejection(self) -> Self {
+        match self {
+            Self::FallbackUnavailable => Self::RejectedUnavailable,
+            Self::FallbackThermal => Self::RejectedThermal,
+            Self::FallbackMemory => Self::RejectedMemory,
+            other => other,
+        }
+    }
 }
 
 /// One dispatch decision, merged with the session's current thermal/memory
@@ -299,9 +337,10 @@ pub struct AuroraDispatchInfo {
     pub requested_backend: i32,
     /// Planned backend, or -1 when the plan was rejected.
     pub selected_backend: i32,
-    /// Backend that actually executed pixels, or -1 if nothing ran yet. This
-    /// bridge always executes the CPU reference, so a `metal`/`vulkan` plan
-    /// still reports `executed_backend == 0`.
+    /// Backend that actually executed pixels, or -1 if nothing ran yet. A
+    /// Metal plan reports `1` only after the device executor produced output;
+    /// a Vulkan/QNN/NNRT plan still reports `0` because no device executor is
+    /// wired for those backends in this bridge.
     pub executed_backend: i32,
     /// `AuroraDispatchReason` code.
     pub reason: i32,
@@ -404,7 +443,8 @@ pub struct AuroraReceipt {
     pub memory_passes: u32,
     /// 1 when the bounded-staging tiled path was used.
     pub tiled_fallback: u32,
-    /// Backend id; 0 is the CPU reference path.
+    /// Backend that produced these pixels: 0 is the CPU reference path, 1 is
+    /// the Metal device executor. This is execution evidence, not a plan.
     pub backend: u32,
     pub status_code: i32,
     pub reserved: u32,
@@ -768,6 +808,7 @@ fn capability_json(state: &SessionState) -> String {
             "\"features\":[\"rgba8_fusion\",\"cancel_token\",\"strict_mode\",",
             "\"thermal_budget\",\"memory_pressure_budget\",\"device_dispatch_plan\",",
             "\"thermal_dispatch_throttle\"],",
+            "\"metal_executor\":\"{}\",",
             "\"pixel_status\":\"DESIGNED\",\"name\":\"{}\"}}"
         ),
         AURORA_ABI_VERSION,
@@ -783,8 +824,113 @@ fn capability_json(state: &SessionState) -> String {
         dispatch_budget_percent(state.thermal, state.pressure),
         planned,
         reason,
+        metal_exec::host_status(),
         json_escape("Aurora Portrait mobile bridge"),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Real Metal executor
+// ---------------------------------------------------------------------------
+//
+// The plan is a decision; this module turns a Metal decision into a device
+// call. `MetalComputeBackend::open()` resolves the Apple frameworks at runtime
+// and compiles `native/metal/pixel_fusion.metal`; on any other host it returns
+// `ComputeError::BackendUnavailable`. A successful open is cached for the
+// process, and pooled device buffers are dropped on memory pressure/heat.
+
+/// Outcome of one Metal attempt inside `aurora_process_rgba8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetalAttempt {
+    /// The fused chain ran on the Metal device and wrote `dst`.
+    Executed,
+    /// The caller's cancel token fired before the device call.
+    Cancelled,
+    /// No device executor: non-Apple host, missing device, kernel/pipeline
+    /// failure, or a chain deeper than the kernel's descriptor array.
+    Unavailable,
+    /// The current thermal/memory budget cannot stage the frame on the device.
+    StagingBlocked,
+}
+
+mod metal_exec {
+    //! Thin bridge from the mobile plan to [`crate::metal_backend`].
+    //!
+    //! Nothing here probes an OS name and nothing substitutes CPU: a failure is
+    //! returned to the caller, which maps it onto a Strict refusal or an
+    //! explicit AutoFallback record.
+    //!
+    //! The device backend is cached per process and guarded by one mutex, so
+    //! concurrent hosts (and concurrent sessions) serialise their device calls
+    //! instead of sharing a command queue and buffer pool unsynchronised.
+
+    use std::sync::{Mutex, OnceLock};
+
+    use crate::compute_backend::{ComputeBackend, PixelStageFusion};
+    use crate::metal_backend::MetalComputeBackend;
+    use crate::Image;
+
+    static EXECUTOR: OnceLock<Mutex<Option<MetalComputeBackend>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<MetalComputeBackend>> {
+        EXECUTOR.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Whether this build can reach an Apple Metal device at all.
+    pub const fn host_supported() -> bool {
+        cfg!(any(target_os = "macos", target_os = "ios"))
+    }
+
+    /// Stable capability-JSON value for this build: whether the device executor
+    /// is compiled in, not whether a device exists or ran pixels.
+    pub const fn host_status() -> &'static str {
+        if host_supported() {
+            "compiled"
+        } else {
+            "unavailable"
+        }
+    }
+
+    /// Runs one fused chain on the Metal device and writes `dst` on success.
+    ///
+    /// The source is staged through an [`Image`] because the shared backend API
+    /// owns its input; that copy is deliberate rather than aliasing caller
+    /// memory into a device buffer pool.
+    pub fn dispatch(
+        fusion: &PixelStageFusion,
+        width: u32,
+        height: u32,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), ()> {
+        if !host_supported() {
+            return Err(());
+        }
+        let mut guard = slot().lock().map_err(|_| ())?;
+        if guard.is_none() {
+            *guard = Some(MetalComputeBackend::open().map_err(|_| ())?);
+        }
+        let backend = guard.as_mut().ok_or(())?;
+        let input = Image::new(width, height, src.to_vec()).ok_or(())?;
+        let (output, _receipt) = backend
+            .dispatch_pixel_fusion(&input, fusion)
+            .map_err(|_| ())?;
+        if output.width != width
+            || output.height != height
+            || output.pixels.len() != dst.len()
+        {
+            return Err(());
+        }
+        dst.copy_from_slice(&output.pixels);
+        Ok(())
+    }
+
+    // Reclaiming device memory is intentionally not attempted here: the
+    // compiled pipeline and the MTLBuffer cache live in `metal_backend`'s
+    // process-wide `MetalContext`, which does not expose a release entry point.
+    // Memory pressure is honoured by shrinking the reject/tiling budget and by
+    // the host suspending or cancelling work, not by a fake "trim" that would
+    // leave the device cache untouched.
 }
 
 // ---------------------------------------------------------------------------
@@ -944,6 +1090,94 @@ fn record_execution(session: &Session, backend: AuroraBackend) {
             info.fallback_used = 0;
         }
         info.executed_backend = backend.code();
+    }
+}
+
+/// Records that an AutoFallback device miss degraded to the CPU reference. The
+/// plan is rewritten to CPU and the reason kept visible, so telemetry never
+/// reads "Metal selected" after a CPU pass. `executed_backend` deliberately
+/// stays -1 until the CPU pass actually completes.
+fn record_fallback_plan(session: &Session, reason: AuroraDispatchReason) {
+    if let Ok(mut state) = session.state.lock() {
+        let strict = u32::from(state.mode == ExecutionMode::Strict);
+        let info = &mut state.last_dispatch;
+        info.selected_backend = AuroraBackend::Cpu.code();
+        info.executed_backend = -1;
+        info.reason = reason.code();
+        info.fallback_used = 1;
+        info.strict = strict;
+    }
+}
+
+/// Records that a planned dispatch was refused by the Strict contract.
+/// Nothing ran (`executed_backend` stays -1), but the plan itself is kept: the
+/// next frame re-evaluates it, so a Strict session keeps refusing instead of
+/// silently falling through to the CPU reference and can recover if the device
+/// or the thermal/memory policy becomes usable again.
+fn record_execution_refusal(session: &Session, reason: AuroraDispatchReason) {
+    if let Ok(mut state) = session.state.lock() {
+        let strict = u32::from(state.mode == ExecutionMode::Strict);
+        let info = &mut state.last_dispatch;
+        info.executed_backend = -1;
+        info.reason = reason.code();
+        info.fallback_used = 0;
+        info.strict = strict;
+    }
+}
+
+/// Whether a Strict frame must refuse before any CPU pixel runs.
+///
+/// The recorded plan is the host's hardware intent. In Strict mode the CPU
+/// reference may only run when it *is* the plan: the declared baseline (no
+/// plan made yet, or no accelerator declared) or an explicit CPU request. A
+/// rejected plan, an AutoFallback record already rewritten to CPU, and a
+/// Vulkan/QNN/NNRT plan (no device executor in this bridge) are refused here
+/// rather than quietly executed on the CPU.
+///
+/// A Metal plan always returns `None`: the device attempt below owns that
+/// decision, so a transient failure recorded on a previous frame is retried
+/// instead of being frozen into an early refusal.
+fn strict_plan_refusal(
+    selected: i32,
+    reason: AuroraDispatchReason,
+    fallback_used: bool,
+) -> Option<AuroraDispatchReason> {
+    match AuroraBackend::from_i32(selected) {
+        // The Metal attempt below distinguishes unavailable from staging-blocked
+        // and keeps the plan so the next frame can retry the device.
+        Some(AuroraBackend::Metal) => None,
+        // CPU is the plan, but only an explicit/baseline one is honourable: a
+        // rejection or a fallback rewrite means a hardware request was not
+        // satisfied.
+        Some(AuroraBackend::Cpu) => {
+            if reason.is_rejection() {
+                Some(reason)
+            } else if fallback_used {
+                let rejection = reason.as_rejection();
+                Some(if rejection.is_rejection() {
+                    rejection
+                } else {
+                    AuroraDispatchReason::RejectedUnavailable
+                })
+            } else {
+                None
+            }
+        }
+        // Declared accelerator without a device executor in this bridge.
+        Some(_) => Some(if reason.is_rejection() {
+            reason
+        } else {
+            AuroraDispatchReason::RejectedUnavailable
+        }),
+        // `-1`: a refused plan keeps its rejection; a pristine baseline is the
+        // declared CPU reference, not a silent fallback.
+        None => {
+            if reason.is_rejection() {
+                Some(reason)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -1271,6 +1505,9 @@ pub extern "C" fn aurora_notify_thermal_state(handle: u64, state: c_int) -> i32 
             match session.state.lock() {
                 Ok(mut inner) => {
                     inner.thermal = thermal;
+                    // Heat gates the plan and shrinks the budget; the device
+                    // buffer cache itself is owned by `metal_backend` and is
+                    // not released from this ABI.
                     inner.budget = recompute_budget(&session.base, thermal, inner.pressure);
                     AuroraStatus::Ok.code()
                 }
@@ -1295,6 +1532,9 @@ pub extern "C" fn aurora_notify_memory_pressure(handle: u64, pressure: c_int) ->
             match session.state.lock() {
                 Ok(mut inner) => {
                     inner.pressure = pressure;
+                    // Pressure shrinks the staging budget, which is what blocks
+                    // or degrades the next device frame; the host is also
+                    // expected to release its own buffers.
                     inner.budget = recompute_budget(&session.base, inner.thermal, pressure);
                     AuroraStatus::Ok.code()
                 }
@@ -1419,7 +1659,18 @@ pub extern "C" fn aurora_process_rgba8(
                 Ok(s) => s,
                 Err(code) => return code.code(),
             };
-            let (mode, budget) = match session.state.lock() {
+            // The recorded plan carries the host's hardware intent: which
+            // backend was selected, why, and whether the selection was a
+            // fallback. Strict mode consults it below before the CPU reference
+            // may run.
+            let (
+                mode,
+                budget,
+                selected_backend,
+                planned_reason,
+                planned_fallback,
+                metal_declared,
+            ) = match session.state.lock() {
                 Ok(inner) => {
                     let mode = if req.mode == AURORA_MODE_SESSION_DEFAULT {
                         inner.mode
@@ -1429,7 +1680,16 @@ pub extern "C" fn aurora_process_rgba8(
                             None => return AuroraStatus::ModeUnsupported.code(),
                         }
                     };
-                    (mode, inner.budget)
+                    let reason = AuroraDispatchReason::from_i32(inner.last_dispatch.reason)
+                        .unwrap_or(AuroraDispatchReason::CpuReferenceBaseline);
+                    (
+                        mode,
+                        inner.budget,
+                        inner.last_dispatch.selected_backend,
+                        reason,
+                        inner.last_dispatch.fallback_used != 0,
+                        inner.available & AuroraBackend::Metal.bit() != 0,
+                    )
                 }
                 Err(_) => return AuroraStatus::Internal.code(),
             };
@@ -1459,6 +1719,125 @@ pub extern "C" fn aurora_process_rgba8(
             let src = unsafe { std::slice::from_raw_parts(src_rgba8, byte_len) };
             let dst = unsafe { std::slice::from_raw_parts_mut(dst_rgba8, byte_len) };
 
+            // `Some(declared)` means the recorded plan selected Metal; the
+            // bool says whether the host still declares it.
+            let metal_plan = if selected_backend == AuroraBackend::Metal.code() {
+                Some(metal_declared)
+            } else {
+                None
+            };
+
+            // An empty chain is a passthrough copy, so there is no device work
+            // to schedule even when the plan named Metal.
+            let metal_plan = metal_plan.filter(|_| !fusion.is_empty());
+
+            // Strict must never substitute the CPU reference for a hardware
+            // plan it cannot satisfy: a rejected plan, an AutoFallback record
+            // rewritten to CPU, and a Vulkan/QNN/NNRT plan (no device executor
+            // in this bridge) are refused here instead of falling through to
+            // the CPU path below. A Metal plan continues into the device
+            // attempt, which applies its own Strict refusal.
+            if mode == ExecutionMode::Strict {
+                if let Some(reason) =
+                    strict_plan_refusal(selected_backend, planned_reason, planned_fallback)
+                {
+                    record_execution_refusal(&session, reason);
+                    let receipt = AuroraReceipt {
+                        fused_stages: fusion.len() as u32,
+                        pixel_count: pixel_count as u64,
+                        memory_passes: 1,
+                        tiled_fallback: 0,
+                        backend: 0,
+                        status_code: AuroraStatus::StrictRejected.code(),
+                        reserved: 0,
+                    };
+                    store_receipt(&session, receipt);
+                    return AuroraStatus::StrictRejected.code();
+                }
+            }
+
+            // A Metal plan runs on the real device executor. Every other plan
+            // (CPU, and Vulkan/QNN/NNRT which have no executor here) stays on
+            // the CPU reference below in AutoFallback mode.
+            if let Some(declared) = metal_plan {
+                let staging_needed = (byte_len as u64).saturating_mul(2);
+                let staging_blocked = staging_needed > budget.max_staging_bytes
+                    || staging_needed > budget.max_vram_bytes;
+                let cancelled =
+                    cancel.as_deref().is_some_and(CancelState::is_cancelled);
+                let attempt = if cancelled {
+                    MetalAttempt::Cancelled
+                } else if staging_blocked {
+                    MetalAttempt::StagingBlocked
+                } else if !declared {
+                    MetalAttempt::Unavailable
+                } else if metal_exec::dispatch(&fusion, req.width, req.height, src, dst).is_ok()
+                {
+                    MetalAttempt::Executed
+                } else {
+                    MetalAttempt::Unavailable
+                };
+
+                match attempt {
+                    MetalAttempt::Executed => {
+                        let receipt = AuroraReceipt {
+                            fused_stages: fusion.len() as u32,
+                            pixel_count: pixel_count as u64,
+                            memory_passes: 1,
+                            tiled_fallback: 0,
+                            backend: AuroraBackend::Metal.code() as u32,
+                            status_code: AuroraStatus::Ok.code(),
+                            reserved: 0,
+                        };
+                        record_execution(&session, AuroraBackend::Metal);
+                        store_receipt(&session, receipt);
+                        return AuroraStatus::Ok.code();
+                    }
+                    MetalAttempt::Cancelled => {
+                        let receipt = AuroraReceipt {
+                            fused_stages: fusion.len() as u32,
+                            pixel_count: pixel_count as u64,
+                            memory_passes: 1,
+                            tiled_fallback: 0,
+                            backend: 0,
+                            status_code: AuroraStatus::Cancelled.code(),
+                            reserved: 0,
+                        };
+                        store_receipt(&session, receipt);
+                        return AuroraStatus::Cancelled.code();
+                    }
+                    MetalAttempt::Unavailable | MetalAttempt::StagingBlocked => {
+                        let blocked = attempt == MetalAttempt::StagingBlocked;
+                        if mode == ExecutionMode::Strict {
+                            let reason = if blocked {
+                                AuroraDispatchReason::RejectedMemory
+                            } else {
+                                AuroraDispatchReason::RejectedUnavailable
+                            };
+                            record_execution_refusal(&session, reason);
+                            let receipt = AuroraReceipt {
+                                fused_stages: fusion.len() as u32,
+                                pixel_count: pixel_count as u64,
+                                memory_passes: 1,
+                                tiled_fallback: 0,
+                                backend: 0,
+                                status_code: AuroraStatus::StrictRejected.code(),
+                                reserved: 0,
+                            };
+                            store_receipt(&session, receipt);
+                            return AuroraStatus::StrictRejected.code();
+                        }
+                        let reason = if blocked {
+                            AuroraDispatchReason::FallbackMemory
+                        } else {
+                            AuroraDispatchReason::FallbackUnavailable
+                        };
+                        record_fallback_plan(&session, reason);
+                        // AutoFallback: fall through to the CPU reference.
+                    }
+                }
+            }
+
             let mut tiled = false;
             let outcome = execute_rgba8(
                 &req,
@@ -1481,9 +1860,18 @@ pub extern "C" fn aurora_process_rgba8(
             };
             match outcome {
                 Ok(()) => {
-                    // The bridge executes the byte-exact CPU reference only;
-                    // a Metal/Vulkan plan stays a plan until a device executor
-                    // is wired, and the info records that gap.
+                    // CPU reference completion: the planned CPU path, or an
+                    // AutoFallback after a Metal miss. Vulkan/QNN/NNRT plans
+                    // reach it only in AutoFallback because no device executor
+                    // is wired for them; Strict refused them above.
+                    //
+                    // A rejection recorded by an earlier Strict frame is a
+                    // fallback on this AutoFallback pass: record why before the
+                    // CPU execution is stamped, so the info never reads
+                    // "rejected" over pixels that actually ran.
+                    if mode == ExecutionMode::AutoFallback && planned_reason.is_rejection() {
+                        record_fallback_plan(&session, planned_reason.as_fallback());
+                    }
                     record_execution(&session, AuroraBackend::Cpu);
                     store_receipt(&session, receipt);
                     AuroraStatus::Ok.code()
@@ -2174,5 +2562,696 @@ mod tests {
         assert_eq!(receipt.backend, 0, "receipt backend 0 = CPU reference path");
 
         aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn strict_refuses_a_rejected_plan_instead_of_running_cpu() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        // QNN was never declared: the planner rejects the request by name and
+        // records selected_backend = -1.
+        let (code, out) = select(session, AuroraBackend::Qnn.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::StrictRejected.code());
+        assert_eq!(out, -1);
+
+        let stage = brightness(0.05);
+        let req = request(8, 8, &stage);
+        let src = vec![64u8; 8 * 8 * 4];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::StrictRejected.code(),
+            "a rejected plan must not silently run the CPU reference"
+        );
+        assert!(dst.iter().all(|&value| value == 0));
+
+        let info = dispatch_info(session);
+        assert_eq!(info.selected_backend, -1);
+        assert_eq!(info.executed_backend, -1);
+        assert_eq!(
+            info.reason,
+            AuroraDispatchReason::RejectedUnavailable.code()
+        );
+
+        let mut receipt = AuroraReceipt::default();
+        assert_eq!(
+            aurora_last_receipt(session, &mut receipt),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(receipt.status_code, AuroraStatus::StrictRejected.code());
+        assert_eq!(receipt.backend, 0);
+
+        // The refusal is per frame: the same request in AutoFallback mode still
+        // degrades to the CPU reference, and the info records the fallback
+        // instead of keeping the stale rejection.
+        let mut fallback_req = req;
+        fallback_req.mode = AURORA_MODE_AUTO_FALLBACK;
+        let mut fallback_dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(
+                session,
+                &fallback_req,
+                src.as_ptr(),
+                fallback_dst.as_mut_ptr()
+            ),
+            AuroraStatus::Ok.code()
+        );
+        let info = dispatch_info(session);
+        assert_eq!(info.selected_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.executed_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.fallback_used, 1);
+        assert_eq!(
+            info.reason,
+            AuroraDispatchReason::FallbackUnavailable.code()
+        );
+
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn strict_refuses_a_declared_accelerator_without_a_device_executor() {
+        // Vulkan can be declared and planned exactly, but this bridge has no
+        // Vulkan executor; Strict must refuse instead of substituting the CPU
+        // reference for the hardware request.
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Vulkan, true), AuroraStatus::Ok.code());
+        let (code, out) = select(session, AuroraBackend::Vulkan.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Vulkan.code());
+
+        let stage = brightness(0.05);
+        let req = request(8, 8, &stage);
+        let src = vec![64u8; 8 * 8 * 4];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::StrictRejected.code()
+        );
+        assert!(dst.iter().all(|&value| value == 0));
+
+        let info = dispatch_info(session);
+        assert_eq!(info.selected_backend, AuroraBackend::Vulkan.code());
+        assert_eq!(info.executed_backend, -1);
+        assert_eq!(
+            info.reason,
+            AuroraDispatchReason::RejectedUnavailable.code()
+        );
+
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn strict_refuses_after_an_auto_fallback_rewrote_the_plan_to_cpu() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        let (code, out) = select(session, AuroraBackend::Metal.code(), AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Metal.code());
+
+        // Critical memory pressure blocks device staging, so this frame is an
+        // explicit AutoFallback recorded as FallbackMemory.
+        assert_eq!(
+            aurora_notify_memory_pressure(session, AuroraMemoryPressure::Critical as i32),
+            AuroraStatus::Ok.code()
+        );
+        let stage = brightness(0.05);
+        let req = request(1024, 1024, &stage);
+        let src = vec![64u8; 1024 * 1024 * 4];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::Ok.code()
+        );
+        let info = dispatch_info(session);
+        assert_eq!(info.selected_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.fallback_used, 1);
+        assert_eq!(info.reason, AuroraDispatchReason::FallbackMemory.code());
+
+        // The same session in Strict mode must refuse instead of treating the
+        // fallback record as a legitimate CPU plan.
+        assert_eq!(
+            aurora_session_set_mode(session, AURORA_MODE_STRICT),
+            AuroraStatus::Ok.code()
+        );
+        let mut strict_dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), strict_dst.as_mut_ptr()),
+            AuroraStatus::StrictRejected.code()
+        );
+        assert!(strict_dst.iter().all(|&value| value == 0));
+
+        let info = dispatch_info(session);
+        assert_eq!(info.selected_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.executed_backend, -1);
+        assert_eq!(info.fallback_used, 0);
+        assert_eq!(info.reason, AuroraDispatchReason::RejectedMemory.code());
+
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn lut3d_stage_decoding_matches_reference_pipeline() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        let table: Vec<[f32; 3]> = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let mut bytes = Vec::with_capacity(table.len() * 12);
+        for entry in &table {
+            for channel in entry {
+                bytes.extend_from_slice(&channel.to_le_bytes());
+            }
+        }
+        let stage = AuroraPixelStage {
+            kind: AURORA_STAGE_LUT3D,
+            a: 0.0,
+            b: 0.0,
+            lut_ptr: bytes.as_ptr(),
+            lut_len: bytes.len() as u32,
+            lut_size: 2,
+            reserved: 0,
+        };
+        let req = request(2, 2, &stage);
+        let src = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 128, 64, 32, 200,
+        ];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::Ok.code()
+        );
+
+        let fusion = PixelStageFusion::from_stages(vec![PixelOp::Lut3D {
+            size: 2,
+            table: table.clone(),
+        }])
+        .unwrap();
+        let expected = fusion
+            .execute_fused(&crate::Image::new(2, 2, src.clone()).unwrap())
+            .unwrap();
+        assert_eq!(dst, expected.pixels);
+
+        // A byte length that does not equal size^3 * 12 is rejected instead of
+        // being read out of bounds.
+        let mut bad = stage;
+        bad.lut_len = bytes.len() as u32 - 12;
+        let req = request(2, 2, &bad);
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::InvalidArgument.code()
+        );
+        aurora_session_destroy(session);
+    }
+
+    // -- real Metal executor wiring (a device runs only on Apple hosts) -----
+    //
+    // These tests assert the contract on every host: a Metal plan either runs on
+    // the device and says so, or is refused / recorded as a fallback. They do
+    // not and cannot verify device pixels on the Windows host.
+
+    fn capabilities(handle: u64) -> String {
+        let mut len = 0usize;
+        assert_eq!(
+            aurora_capabilities_json(handle, ptr::null_mut(), 0, &mut len),
+            AuroraStatus::BufferTooSmall.code()
+        );
+        let mut buffer = vec![0u8; len];
+        assert_eq!(
+            aurora_capabilities_json(
+                handle,
+                buffer.as_mut_ptr() as *mut c_char,
+                buffer.len(),
+                &mut len
+            ),
+            AuroraStatus::Ok.code()
+        );
+        std::ffi::CStr::from_bytes_with_nul(&buffer)
+            .expect("NUL-terminated capability JSON")
+            .to_str()
+            .expect("ASCII JSON")
+            .to_string()
+    }
+
+    #[test]
+    fn metal_plan_executes_on_device_or_refuses_without_a_cpu_substitution() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        let (code, out) = select(session, AuroraBackend::Metal.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Metal.code());
+
+        let stage = brightness(0.05);
+        let req = request(8, 8, &stage);
+        let src = vec![64u8; 8 * 8 * 4];
+        let mut dst = vec![0u8; src.len()];
+        let code = aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr());
+
+        let mut receipt = AuroraReceipt::default();
+        assert_eq!(
+            aurora_last_receipt(session, &mut receipt),
+            AuroraStatus::Ok.code()
+        );
+        let info = dispatch_info(session);
+
+        if code == AuroraStatus::Ok.code() {
+            // A real Apple device ran the fused MSL kernel.
+            assert_eq!(receipt.backend, AuroraBackend::Metal.code() as u32);
+            assert_eq!(receipt.status_code, AuroraStatus::Ok.code());
+            assert_eq!(info.executed_backend, AuroraBackend::Metal.code());
+            assert_eq!(info.reason, AuroraDispatchReason::SelectedRequested.code());
+            assert_eq!(info.fallback_used, 0);
+            assert!(
+                dst.iter().any(|&value| value != 64),
+                "a successful Metal pass must write pixels"
+            );
+            for px in dst.chunks_exact(4) {
+                assert_eq!(px[3], 64, "alpha must survive the Metal path");
+            }
+        } else {
+            // No device executor on this host: Strict refuses, never CPU.
+            assert_eq!(code, AuroraStatus::StrictRejected.code());
+            assert_eq!(receipt.status_code, AuroraStatus::StrictRejected.code());
+            assert_eq!(receipt.backend, 0);
+            assert_eq!(info.executed_backend, -1);
+            // The plan is kept so the next frame retries the device.
+            assert_eq!(info.selected_backend, AuroraBackend::Metal.code());
+            assert_eq!(
+                info.reason,
+                AuroraDispatchReason::RejectedUnavailable.code()
+            );
+            assert!(dst.iter().all(|&value| value == 0));
+        }
+        aurora_session_destroy(session);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn auto_fallback_runs_the_cpu_reference_when_no_metal_device_exists() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        let (code, out) = select(
+            session,
+            AuroraBackend::Metal.code(),
+            AURORA_MODE_AUTO_FALLBACK,
+        );
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Metal.code());
+
+        let stage = brightness(0.05);
+        let req = request(8, 8, &stage);
+        let src = vec![64u8; 8 * 8 * 4];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::Ok.code()
+        );
+
+        let info = dispatch_info(session);
+        assert_eq!(info.selected_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.executed_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.fallback_used, 1);
+        assert_eq!(
+            info.reason,
+            AuroraDispatchReason::FallbackUnavailable.code()
+        );
+
+        let mut receipt = AuroraReceipt::default();
+        assert_eq!(
+            aurora_last_receipt(session, &mut receipt),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(receipt.backend, 0);
+        assert_eq!(receipt.status_code, AuroraStatus::Ok.code());
+        assert_eq!(receipt.tiled_fallback, 0);
+
+        let fusion =
+            PixelStageFusion::from_stages(vec![PixelOp::Brightness { delta: 0.05 }]).unwrap();
+        let mut expected = vec![0u8; src.len()];
+        fusion.execute_fused_into(&src, &mut expected).unwrap();
+        assert_eq!(dst, expected);
+
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn undeclaring_metal_after_the_plan_refuses_strict_execution() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(session, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        let (code, _) = select(session, AuroraBackend::Metal.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(declare(session, AuroraBackend::Metal, false), AuroraStatus::Ok.code());
+
+        let stage = brightness(0.05);
+        let req = request(8, 8, &stage);
+        let src = vec![64u8; 8 * 8 * 4];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::StrictRejected.code()
+        );
+        let info = dispatch_info(session);
+        assert_eq!(info.executed_backend, -1);
+        assert_eq!(
+            info.reason,
+            AuroraDispatchReason::RejectedUnavailable.code()
+        );
+        assert!(dst.iter().all(|&value| value == 0));
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn metal_plan_refuses_when_the_budget_cannot_stage_the_frame() {
+        // Strict: an explicit refusal, not a CPU substitution.
+        let mut strict = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut strict),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(strict, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        let (code, out) = select(strict, AuroraBackend::Metal.code(), AURORA_MODE_STRICT);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Metal.code());
+
+        // AutoFallback: the same plan degrades to the bounded-staging CPU path.
+        let mut auto = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut auto),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(auto, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        let (code, out) = select(auto, AuroraBackend::Metal.code(), AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Metal.code());
+
+        for handle in [strict, auto] {
+            assert_eq!(
+                aurora_notify_memory_pressure(
+                    handle,
+                    AuroraMemoryPressure::Critical as i32
+                ),
+                AuroraStatus::Ok.code()
+            );
+        }
+
+        // 1024x1024 RGBA8 needs 8 MiB of device staging; critical pressure caps
+        // the mobile staging budget at 5% of 64 MiB (3.2 MiB).
+        let stage = brightness(0.05);
+        let req = request(1024, 1024, &stage);
+        let src = vec![64u8; 1024 * 1024 * 4];
+        let mut dst = vec![0u8; src.len()];
+
+        assert_eq!(
+            aurora_process_rgba8(strict, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::StrictRejected.code()
+        );
+        let info = dispatch_info(strict);
+        assert_eq!(info.selected_backend, AuroraBackend::Metal.code());
+        assert_eq!(info.executed_backend, -1);
+        assert_eq!(info.reason, AuroraDispatchReason::RejectedMemory.code());
+        let mut receipt = AuroraReceipt::default();
+        assert_eq!(
+            aurora_last_receipt(strict, &mut receipt),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(receipt.status_code, AuroraStatus::StrictRejected.code());
+
+        assert_eq!(
+            aurora_process_rgba8(auto, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::Ok.code()
+        );
+        let info = dispatch_info(auto);
+        assert_eq!(info.selected_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.executed_backend, AuroraBackend::Cpu.code());
+        assert_eq!(info.fallback_used, 1);
+        assert_eq!(info.reason, AuroraDispatchReason::FallbackMemory.code());
+        assert_eq!(
+            aurora_last_receipt(auto, &mut receipt),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(receipt.backend, 0);
+        assert_eq!(receipt.tiled_fallback, 1);
+
+        aurora_session_destroy(strict);
+        aurora_session_destroy(auto);
+    }
+
+    #[test]
+    fn metal_plan_degrades_a_chain_deeper_than_the_device_kernel() {
+        // The MSL `pixel_fusion` kernel holds 16 descriptors, while the ABI
+        // accepts 64 stages. A 17-stage Metal plan cannot run on the device, so
+        // Strict must refuse and AutoFallback must run the CPU reference.
+        let stages: Vec<AuroraPixelStage> = (0..17i32)
+            .map(|index| brightness(index as f32 * 0.01))
+            .collect();
+        let req = AuroraFusionRequest {
+            width: 4,
+            height: 4,
+            stage_count: stages.len() as u32,
+            stages: stages.as_ptr(),
+            cancel_token: 0,
+            mode: AURORA_MODE_SESSION_DEFAULT,
+            reserved: 0,
+        };
+        let src = vec![48u8; 4 * 4 * 4];
+
+        let mut strict = 0u64;
+        let mut auto = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_STRICT, &mut strict),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut auto),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(strict, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        assert_eq!(declare(auto, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        assert_eq!(
+            select(strict, AuroraBackend::Metal.code(), AURORA_MODE_STRICT).0,
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            select(auto, AuroraBackend::Metal.code(), AURORA_MODE_AUTO_FALLBACK).0,
+            AuroraStatus::Ok.code()
+        );
+
+        let mut strict_dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(strict, &req, src.as_ptr(), strict_dst.as_mut_ptr()),
+            AuroraStatus::StrictRejected.code()
+        );
+        assert_eq!(
+            dispatch_info(strict).reason,
+            AuroraDispatchReason::RejectedUnavailable.code()
+        );
+        assert!(strict_dst.iter().all(|&value| value == 0));
+
+        let mut auto_dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(auto, &req, src.as_ptr(), auto_dst.as_mut_ptr()),
+            AuroraStatus::Ok.code()
+        );
+        let info = dispatch_info(auto);
+        assert_eq!(info.reason, AuroraDispatchReason::FallbackUnavailable.code());
+        assert_eq!(info.fallback_used, 1);
+        assert_eq!(info.executed_backend, AuroraBackend::Cpu.code());
+
+        let ops: Vec<PixelOp> = (0..17i32)
+            .map(|index| PixelOp::Brightness {
+                delta: index as f32 * 0.01,
+            })
+            .collect();
+        let fusion = PixelStageFusion::from_stages(ops).unwrap();
+        let mut expected = vec![0u8; src.len()];
+        fusion.execute_fused_into(&src, &mut expected).unwrap();
+        assert_eq!(auto_dst, expected);
+
+        aurora_session_destroy(strict);
+        aurora_session_destroy(auto);
+    }
+
+    #[test]
+    fn thermal_and_memory_notifications_validate_and_reach_the_report() {
+        let mut session = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut session),
+            AuroraStatus::Ok.code()
+        );
+
+        for bad in [-1, 4, 99] {
+            assert_eq!(
+                aurora_notify_thermal_state(session, bad),
+                AuroraStatus::InvalidArgument.code()
+            );
+            assert_eq!(
+                aurora_notify_memory_pressure(session, bad),
+                AuroraStatus::InvalidArgument.code()
+            );
+        }
+
+        assert_eq!(
+            aurora_notify_thermal_state(session, AuroraThermalState::Serious as i32),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_notify_memory_pressure(session, AuroraMemoryPressure::Warning as i32),
+            AuroraStatus::Ok.code()
+        );
+        let info = dispatch_info(session);
+        assert_eq!(info.thermal, AuroraThermalState::Serious as i32);
+        assert_eq!(info.memory_pressure, AuroraMemoryPressure::Warning as i32);
+        // Serious 50% * Warning 60% = 30%.
+        assert_eq!(info.budget_percent, 30);
+        assert_eq!(info.throttled, 1);
+        assert_eq!(info.max_inflight, 1);
+
+        let json = capabilities(session);
+        assert!(json.contains("\"thermal\":\"serious\""));
+        assert!(json.contains("\"memory_pressure\":\"warning\""));
+        assert!(json.contains("\"dispatch_budget_percent\":30"));
+        let executor = if cfg!(any(target_os = "macos", target_os = "ios")) {
+            "\"metal_executor\":\"compiled\""
+        } else {
+            "\"metal_executor\":\"unavailable\""
+        };
+        assert!(json.contains(executor), "capability JSON: {json}");
+
+        assert_eq!(
+            aurora_notify_thermal_state(session, AuroraThermalState::Nominal as i32),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_notify_memory_pressure(session, AuroraMemoryPressure::Normal as i32),
+            AuroraStatus::Ok.code()
+        );
+        let cool = dispatch_info(session);
+        assert_eq!(cool.budget_percent, 100);
+        assert_eq!(cool.throttled, 0);
+
+        aurora_session_destroy(session);
+        assert_eq!(
+            aurora_notify_thermal_state(session, AuroraThermalState::Nominal as i32),
+            AuroraStatus::InvalidHandle.code()
+        );
+        assert_eq!(
+            aurora_notify_memory_pressure(session, AuroraMemoryPressure::Normal as i32),
+            AuroraStatus::InvalidHandle.code()
+        );
+    }
+
+    #[test]
+    fn cancel_token_signalled_from_another_thread_stops_the_dispatch() {
+        let mut session = 0u64;
+        let mut token = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut session),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(aurora_cancel_token_create(&mut token), AuroraStatus::Ok.code());
+
+        let canceller = thread::spawn(move || aurora_cancel_token_cancel(token));
+        assert_eq!(canceller.join().expect("canceller must not panic"), AuroraStatus::Ok.code());
+
+        let mut flag = 0u32;
+        assert_eq!(
+            aurora_cancel_token_is_cancelled(token, &mut flag),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(flag, 1);
+
+        let stage = brightness(0.1);
+        let mut req = request(512, 512, &stage);
+        req.cancel_token = token;
+        let src = vec![10u8; 512 * 512 * 4];
+        let mut dst = vec![0u8; src.len()];
+        assert_eq!(
+            aurora_process_rgba8(session, &req, src.as_ptr(), dst.as_mut_ptr()),
+            AuroraStatus::Cancelled.code()
+        );
+        assert!(
+            dst.iter().all(|&value| value == 0),
+            "a cancelled dispatch must not write pixels"
+        );
+
+        assert_eq!(aurora_cancel_token_destroy(token), AuroraStatus::Ok.code());
+        aurora_session_destroy(session);
+    }
+
+    #[test]
+    fn one_session_pressure_does_not_change_another_session() {
+        let mut first = 0u64;
+        let mut second = 0u64;
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut first),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_session_create(AURORA_MODE_AUTO_FALLBACK, &mut second),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(declare(first, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        assert_eq!(declare(second, AuroraBackend::Metal, true), AuroraStatus::Ok.code());
+        assert_eq!(
+            select(first, AURORA_BACKEND_AUTO, AURORA_MODE_AUTO_FALLBACK).1,
+            AuroraBackend::Metal.code()
+        );
+
+        assert_eq!(
+            aurora_notify_memory_pressure(first, AuroraMemoryPressure::Critical as i32),
+            AuroraStatus::Ok.code()
+        );
+        assert_eq!(
+            aurora_notify_thermal_state(first, AuroraThermalState::Critical as i32),
+            AuroraStatus::Ok.code()
+        );
+
+        let cold = dispatch_info(second);
+        assert_eq!(cold.memory_pressure, AuroraMemoryPressure::Normal as i32);
+        assert_eq!(cold.thermal, AuroraThermalState::Nominal as i32);
+        assert_eq!(cold.budget_percent, 100);
+        let (code, out) = select(second, AURORA_BACKEND_AUTO, AURORA_MODE_AUTO_FALLBACK);
+        assert_eq!(code, AuroraStatus::Ok.code());
+        assert_eq!(out, AuroraBackend::Metal.code());
+
+        assert_eq!(
+            dispatch_info(first).memory_pressure,
+            AuroraMemoryPressure::Critical as i32
+        );
+
+        aurora_session_destroy(first);
+        aurora_session_destroy(second);
     }
 }

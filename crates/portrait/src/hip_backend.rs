@@ -9,6 +9,15 @@
 //! [`ExecutionMode::AutoFallback`] (the cross-backend router owns fallback
 //! ordering; this adapter never labels a CPU run as HIP).
 //!
+//! # Runtime discovery (D01)
+//!
+//! The loader tries, in order: an explicit [`HIP_RUNTIME_ENV`] path; the bare
+//! library name so the platform search path applies; the executable directory;
+//! then every HIP SDK / ROCm root — `HIP_PATH` / `ROCM_PATH` / `HIP_SDK_PATH`,
+//! `C:\Program Files\AMD\ROCm\<version>` (newest first), `/opt/rocm*` on Linux
+//! — each with its `bin`/`lib`/`lib64` layout. [`discover_hip_sdk`] reports the
+//! installation it found, which is a file-system fact only.
+//!
 //! # Kernel argument ABI
 //!
 //! The dispatcher speaks the **same kernel argument block as CUDA**:
@@ -16,11 +25,12 @@
 //! `width, height, op_count, vec_load, ops[16]` — plus the LUT blob layout
 //! produced by [`crate::cuda_backend::encode_stages`]. Both are reused from
 //! `cuda_backend` on purpose so the two adapters cannot drift apart. The
-//! legacy 52-byte `PixelFusionParams` bit-mask block (still used by
-//! `native/hip/pixel_fusion.hip`, the MSL shader and
-//! `metal_backend::fusion_params`) is no longer encoded here: it hardcoded a
+//! legacy 52-byte `PixelFusionParams` bit-mask block (used by the MSL shader
+//! and `metal_backend::fusion_params`) is not encoded here: it hardcoded a
 //! 1x1 frame, collapsed repeated stages into one bit and could not express
-//! stage order.
+//! stage order. `native/hip/pixel_fusion.hip` now declares the ordered
+//! 336-byte `PixelFusionUniforms` block, so the checked-in source and the host
+//! agree; the build scripts derive the manifest tag from that same rule.
 //!
 //! The kernel source at `native/hip/pixel_fusion.hip` is embedded verbatim as a
 //! source-level candidate. It must be compiled to a HIP module (HSACO/fatbin)
@@ -36,18 +46,19 @@
 //! into the kernel's argument segment from the host values in `kernelParams`,
 //! so a by-value 336-byte block costs one 336-byte copy, not a device buffer.
 //!
-//! Because the checked-in `.hip` source still declares the legacy 52-byte
-//! struct, a module built from today's source cannot be driven by the 336-byte
-//! host ABI. That mismatch would be undefined behaviour, so a module loaded
-//! from a path must be accompanied by a `<module>.manifest` produced by the
-//! build scripts whose `abi=` line reads [`HIP_MODULE_ABI`]. A verbatim
-//! in-memory module installed through [`HipComputeBackend::with_module`] is the
-//! caller's assertion that it already speaks that ABI.
+//! A module loaded from a path must be accompanied by a `<module>.manifest`
+//! produced by the build scripts whose `abi=` line reads [`HIP_MODULE_ABI`]
+//! and whose `arch=` line covers the probed `gfx` target. A module built for
+//! another target is skipped rather than launched, and an architecture-specific
+//! file name (`pixel_fusion.gfx1100.hsaco`) outranks the canonical one. A
+//! verbatim in-memory module installed through [`HipComputeBackend::with_module`]
+//! is the caller's assertion that it already speaks that ABI.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::autotune::{CandidateSpec, ExecutionMode, ParamBound, VerificationStatus};
 use crate::compute_backend::{
@@ -89,6 +100,43 @@ pub const HIP_VECTOR_LOAD: u32 = 1;
 /// variable is set.
 const HIP_MODULE_FILE_NAMES: &[&str] = &["pixel_fusion.hsaco", "pixel_fusion.fatbin"];
 
+/// Explicit runtime override: a full path to `amdhip64.dll` / `libamdhip64.so`.
+/// When set it is the only library the adapter tries, so an operator can pin a
+/// specific ROCm install without changing the process search path.
+pub const HIP_RUNTIME_ENV: &str = "AURORA_HIP_RUNTIME";
+
+/// Environment variables that may name a HIP SDK / ROCm installation root.
+pub const HIP_SDK_ENV_VARS: &[&str] = &["HIP_PATH", "ROCM_PATH", "HIP_SDK_PATH"];
+
+/// Runtime library names, newest first. Windows ships the unversioned name
+/// alongside versioned copies; Linux installs the unversioned symlink plus
+/// versioned sonames.
+#[cfg(windows)]
+pub const HIP_RUNTIME_FILE_NAMES: &[&str] = &[
+    "amdhip64.dll",
+    "amdhip64_7.dll",
+    "amdhip64_6.dll",
+    "amdhip64_5.dll",
+];
+#[cfg(target_os = "linux")]
+pub const HIP_RUNTIME_FILE_NAMES: &[&str] = &[
+    "libamdhip64.so",
+    "libamdhip64.so.7",
+    "libamdhip64.so.6",
+    "libamdhip64.so.5",
+];
+#[cfg(not(any(windows, target_os = "linux")))]
+pub const HIP_RUNTIME_FILE_NAMES: &[&str] = &["amdhip64"];
+
+/// A HIP SDK / ROCm installation found on this host. This is a file-system
+/// fact only: `hipcc` existing does not mean a device or a compiled kernel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HipSdkInstall {
+    pub root: PathBuf,
+    pub hipcc: Option<PathBuf>,
+    pub runtime: Option<PathBuf>,
+}
+
 /// `hipMemcpyKind` values (`hip_runtime_api.h`).
 const HIP_MEMCPY_HOST_TO_DEVICE: i32 = 1;
 const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2;
@@ -96,23 +144,22 @@ const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2;
 /// Largest frame the backend advertises. The kernel itself is bounds-checked.
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 
-/// Size of the zeroed buffer handed to `hipGetDeviceProperties`. ROCm 6's
-/// `hipDeviceProp_t` is roughly 1.2 KiB; 4 KiB leaves room for ROCm 5/6/7 and
-/// guarantees the runtime never writes past our allocation.
-const HIP_DEVICE_PROP_BYTES: usize = 4096;
-
-/// `hipDeviceProp_t` no longer fits in 4 KiB on some ROCm builds: ROCm 7
-/// appended `maxSharedMemoryPerMultiProcessor` and several reservation fields.
-/// The exact prefix size is recorded in the manifest so a 6 KiB buffer can be
-/// used when a ROCm 7 module is loaded.
-const HIP_DEVICE_PROP_BYTES_ROCM7: usize = 12 * 1024;
+/// Size of the zeroed buffer handed to `hipGetDeviceProperties`.
+///
+/// The C API writes a whole `hipDeviceProp_t` of *its own* build, not the size
+/// a manifest claims, so the buffer is always the largest struct any supported
+/// ROCm release defines (ROCm 7 appended shared-memory and reservation fields
+/// and is the biggest today). A manifest's `rocm=` line is telemetry only; it
+/// never selects a smaller write space, because an undersized buffer would be
+/// an out-of-bounds write inside the vendor runtime.
+const HIP_DEVICE_PROP_BYTES: usize = 12 * 1024;
 
 #[cfg(windows)]
-const HIP_LIBRARY: &str = "amdhip64.dll";
+pub const HIP_LIBRARY: &str = "amdhip64.dll";
 #[cfg(target_os = "linux")]
-const HIP_LIBRARY: &str = "libamdhip64.so";
+pub const HIP_LIBRARY: &str = "libamdhip64.so";
 #[cfg(not(any(windows, target_os = "linux")))]
-const HIP_LIBRARY: &str = "amdhip64";
+pub const HIP_LIBRARY: &str = "amdhip64";
 
 /// One `hipDeviceProp_t` field subset. `integrated != 0` identifies an APU.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +188,162 @@ impl HipDeviceInfo {
             32 => WaveSize::Wave32,
             64 => WaveSize::Wave64,
             _ => WaveSize::Unknown,
+        }
+    }
+
+    /// The `gfxNNNN` token inside `hipDeviceProp_t::name` / `gcnArchName` when
+    /// the runtime surfaces one. A marketing name without the token returns
+    /// `None`; the adapter never guesses an architecture from a product name.
+    pub fn gfx_target(&self) -> Option<String> {
+        let lower = self.name.to_ascii_lowercase();
+        let start = lower.find("gfx")?;
+        let rest = &lower[start + 3..];
+        let digits: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
+        (!digits.is_empty()).then(|| format!("gfx{digits}"))
+    }
+
+    /// GCN / CDNA / RDNA class, derived only from a real target token.
+    pub fn arch_class(&self) -> HipArchClass {
+        match self.gfx_target() {
+            Some(target)
+                if matches!(
+                    target.as_str(),
+                    "gfx908" | "gfx90a" | "gfx940" | "gfx941" | "gfx942" | "gfx950"
+                ) =>
+            {
+                HipArchClass::Cdna
+            }
+            Some(target) if target.starts_with("gfx9") => HipArchClass::Gcn,
+            Some(target)
+                if target.starts_with("gfx10")
+                    || target.starts_with("gfx11")
+                    || target.starts_with("gfx12") =>
+            {
+                HipArchClass::Rdna
+            }
+            _ => HipArchClass::Unknown,
+        }
+    }
+
+    /// Explicit candidate default for this architecture: RDNA wave32,
+    /// GCN/CDNA wave64, unknown reports `Unknown` rather than guessing.
+    pub fn default_wave(&self) -> WaveSize {
+        match self.arch_class() {
+            HipArchClass::Rdna => WaveSize::Wave32,
+            HipArchClass::Gcn | HipArchClass::Cdna => WaveSize::Wave64,
+            HipArchClass::Unknown => WaveSize::Unknown,
+        }
+    }
+
+    /// Wavefront widths the probed target can execute. RDNA parts run both
+    /// wave32 and wave64; GCN/CDNA are wave64-only. An unknown target states
+    /// nothing, so the list is empty and no width can be "confirmed" from it.
+    pub fn supported_waves(&self) -> &'static [WaveSize] {
+        match self.arch_class() {
+            HipArchClass::Rdna => &[WaveSize::Wave32, WaveSize::Wave64],
+            HipArchClass::Gcn | HipArchClass::Cdna => &[WaveSize::Wave64],
+            HipArchClass::Unknown => &[],
+        }
+    }
+
+    /// Wavefront width to launch with, cross-checked against the architecture.
+    ///
+    /// A runtime-reported width the target cannot execute (wave32 on CDNA, for
+    /// instance) is a **conflict**, not a preference: it is refused rather than
+    /// silently trusting either the driver or the `gfx` token. When the runtime
+    /// reports nothing the architecture default is used, and when neither side
+    /// states one the result is [`WaveSize::Unknown`] for the caller to refuse.
+    pub fn resolved_wave(&self) -> Result<WaveSize, ComputeError> {
+        let reported = self.wave();
+        let supported = self.supported_waves();
+        match reported {
+            WaveSize::Unknown => Ok(self.default_wave()),
+            known if supported.is_empty() || supported.contains(&known) => Ok(known),
+            _ => Err(ComputeError::BackendUnavailable(
+                "HIP runtime wavefront size conflicts with the probed gfx architecture",
+            )),
+        }
+    }
+
+    /// How a module manifest's `arch=` line relates to this device.
+    ///
+    /// An unconstrained manifest (`arch=any`, `unknown`, empty or absent) is
+    /// **not** evidence that the code object targets this device. Treating it
+    /// as a match would let a mis-built or forged sidecar bypass the gfx check
+    /// on any hardware, so it is reported as [`HipArchAttestation::Unconstrained`]
+    /// and the loader refuses it whenever the device names a real target.
+    pub fn manifest_arch_attestation(&self, arch: &str) -> HipArchAttestation {
+        let Some(gfx) = self.gfx_target() else {
+            // No `gfx` token in the runtime's device name: nothing can be
+            // checked. This is "unverified", never "verified".
+            return HipArchAttestation::Unverifiable;
+        };
+        let text = arch.trim();
+        if text.is_empty()
+            || text.eq_ignore_ascii_case("unknown")
+            || text.eq_ignore_ascii_case("any")
+        {
+            return HipArchAttestation::Unconstrained;
+        }
+        let attested = text.split(',').any(|part| {
+            let head = part
+                .trim()
+                .split(|c: char| c == ':' || c == '+' || c == ';')
+                .next()
+                .unwrap_or("");
+            head.eq_ignore_ascii_case(&gfx)
+        });
+        if attested {
+            HipArchAttestation::Attested
+        } else {
+            HipArchAttestation::Mismatch
+        }
+    }
+
+    /// True only when the manifest positively names this device's target, or
+    /// when the device reports no target at all (nothing to check).
+    pub fn manifest_arch_matches(&self, arch: &str) -> bool {
+        matches!(
+            self.manifest_arch_attestation(arch),
+            HipArchAttestation::Attested | HipArchAttestation::Unverifiable
+        )
+    }
+}
+
+/// Result of comparing a manifest's `arch=` line with the probed device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HipArchAttestation {
+    /// The manifest lists the probed `gfx` target (possibly among several).
+    Attested,
+    /// The manifest is empty, `unknown` or `any`; it attests nothing.
+    Unconstrained,
+    /// The manifest names targets but not this one.
+    Mismatch,
+    /// The device reports no `gfx` token, so no comparison is possible.
+    Unverifiable,
+}
+
+/// Coarse AMD architecture class used for module selection and candidate
+/// defaults. Detailed family identification (RDNA3.5, CDNA3, APU models) lives
+/// in the engine host, which owns the product-side schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HipArchClass {
+    Gcn,
+    Cdna,
+    Rdna,
+    Unknown,
+}
+
+impl HipArchClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gcn => "gcn",
+            Self::Cdna => "cdna",
+            Self::Rdna => "rdna",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -242,6 +445,11 @@ impl HipBudget {
     }
 }
 
+/// Memory-visibility choices a HIP candidate may declare. `apu_shared_mapped`
+/// is only legal on an integrated part; `dgpu_device_local` works everywhere
+/// but pays a staging copy on an APU.
+pub const HIP_MEMORY_STRATEGY_CHOICES: &[&str] = &["apu_shared_mapped", "dgpu_device_local"];
+
 static WAVE32_PARAMS: &[ParamBound] = &[
     ParamBound::DiscreteU32 {
         name: "block_size",
@@ -256,6 +464,10 @@ static WAVE32_PARAMS: &[ParamBound] = &[
         min: 64,
         max: 512,
         step: 64,
+    },
+    ParamBound::EnumChoice {
+        name: "memory_strategy",
+        choices: HIP_MEMORY_STRATEGY_CHOICES,
     },
 ];
 
@@ -273,6 +485,10 @@ static WAVE64_PARAMS: &[ParamBound] = &[
         min: 128,
         max: 1024,
         step: 128,
+    },
+    ParamBound::EnumChoice {
+        name: "memory_strategy",
+        choices: HIP_MEMORY_STRATEGY_CHOICES,
     },
 ];
 
@@ -342,8 +558,7 @@ enum PropLayout {
     R0600,
 }
 
-/// Zero-initialised backing store for one `hipDeviceProp_t`. Sized by the
-/// caller's module ABI (ROCm 7 needs more than the ROCm 5/6 prefix).
+/// Zero-initialised backing store for one `hipDeviceProp_t`.
 ///
 /// Backed by `u64` words, not `u8`, because `hipGetDeviceProperties` writes
 /// through the pointer with the C struct's alignment (`alignof == 8`). A
@@ -501,6 +716,157 @@ fn decode_device_props(buffer: &[u8], layout: PropLayout) -> Option<HipDeviceInf
 // Dynamic loading
 // ---------------------------------------------------------------------------
 
+fn push_existing_dir(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.is_dir() && !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+/// HIP SDK / ROCm roots from the environment plus the vendor default install
+/// locations. Versioned subdirectories are enumerated newest-first so a fresh
+/// install wins over an older one without hard-coding a version.
+fn default_sdk_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for name in HIP_SDK_ENV_VARS {
+        if let Some(value) = std::env::var_os(name) {
+            push_existing_dir(&mut roots, PathBuf::from(value));
+        }
+    }
+    #[cfg(windows)]
+    {
+        for base in [
+            r"C:\Program Files\AMD\ROCm",
+            r"C:\Program Files\AMD\HIP SDK",
+        ] {
+            push_existing_dir(&mut roots, PathBuf::from(base));
+            if let Ok(entries) = std::fs::read_dir(base) {
+                let mut versions: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect();
+                versions.sort();
+                versions.reverse();
+                for version in versions {
+                    push_existing_dir(&mut roots, version);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        push_existing_dir(&mut roots, PathBuf::from("/opt/rocm"));
+        if let Ok(entries) = std::fs::read_dir("/opt") {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_dir()
+                        && path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("rocm"))
+                })
+                .collect();
+            versions.sort();
+            versions.reverse();
+            for version in versions {
+                push_existing_dir(&mut roots, version);
+            }
+        }
+    }
+    roots
+}
+
+fn runtime_candidate_paths_from(
+    explicit: Option<&Path>,
+    roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = explicit {
+        candidates.push(path.to_path_buf());
+        return candidates;
+    }
+    // First the bare loader name, so the platform search path (PATH,
+    // LD_LIBRARY_PATH, the app directory on Windows) is honoured exactly as a
+    // plain `LoadLibraryA` / `dlopen` would.
+    for name in HIP_RUNTIME_FILE_NAMES {
+        candidates.push(PathBuf::from(name));
+    }
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(directory) = executable.parent() {
+            for name in HIP_RUNTIME_FILE_NAMES {
+                candidates.push(directory.join(name));
+            }
+        }
+    }
+    for root in roots {
+        // Vendor layout first (`bin` on Windows, `lib`/`lib64` on Linux), then
+        // the root itself in case it already names the library directory.
+        for name in HIP_RUNTIME_FILE_NAMES {
+            #[cfg(windows)]
+            candidates.push(root.join("bin").join(name));
+            #[cfg(unix)]
+            {
+                candidates.push(root.join("lib").join(name));
+                candidates.push(root.join("lib64").join(name));
+            }
+            candidates.push(root.join(name));
+        }
+    }
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !unique.contains(&candidate) {
+            unique.push(candidate);
+        }
+    }
+    unique
+}
+
+/// Library search order for the HIP runtime. An explicit
+/// [`HIP_RUNTIME_ENV`] wins; otherwise the loader search path, the executable
+/// directory, then every HIP/ROCm root (environment first, vendor defaults
+/// last).
+pub fn runtime_candidate_paths() -> Vec<PathBuf> {
+    let explicit = std::env::var_os(HIP_RUNTIME_ENV).map(PathBuf::from);
+    let roots = default_sdk_roots();
+    runtime_candidate_paths_from(explicit.as_deref(), &roots)
+}
+
+/// Find `hipcc` and the runtime library under the given SDK roots. Pure over
+/// its input so it can be tested without touching the host environment.
+pub fn discover_hip_sdk_in(roots: &[PathBuf]) -> Option<HipSdkInstall> {
+    for root in roots {
+        let hipcc = ["bin/hipcc.bat", "bin/hipcc.exe", "bin/hipcc"]
+            .iter()
+            .map(|relative| root.join(relative))
+            .find(|path| path.is_file());
+        let runtime = [
+            "bin/amdhip64.dll",
+            "lib/libamdhip64.so",
+            "lib/libamdhip64.so.7",
+            "lib/libamdhip64.so.6",
+            "lib64/libamdhip64.so",
+        ]
+        .iter()
+        .map(|relative| root.join(relative))
+        .find(|path| path.is_file());
+        if hipcc.is_some() || runtime.is_some() {
+            return Some(HipSdkInstall {
+                root: root.clone(),
+                hipcc,
+                runtime,
+            });
+        }
+    }
+    None
+}
+
+/// Probe the host's HIP SDK / ROCm installation. File-system evidence only.
+pub fn discover_hip_sdk() -> Option<HipSdkInstall> {
+    discover_hip_sdk_in(&default_sdk_roots())
+}
+
 /// Every entry point this adapter calls, with the real HIP C ABI. `hipInit`
 /// takes `unsigned int`, `hipModuleLaunchKernel` takes **three** grid and three
 /// block dimensions, the shared-memory byte count, a stream handle and the
@@ -539,7 +905,7 @@ struct HipApi {
 
 #[cfg(windows)]
 mod platform {
-    use super::{ComputeError, HipApi, HIP_LIBRARY, HIP_UNAVAILABLE};
+    use super::{ComputeError, HipApi, HIP_UNAVAILABLE};
     use std::ffi::{c_char, c_void};
 
     #[link(name = "kernel32")]
@@ -549,13 +915,19 @@ mod platform {
     }
 
     pub unsafe fn load() -> Result<HipApi, ComputeError> {
-        let library = std::ffi::CString::new(HIP_LIBRARY)
-            .map_err(|_| ComputeError::BackendUnavailable("HIP library name has an interior NUL"))?;
-        let handle = unsafe { LoadLibraryA(library.as_ptr()) };
-        if handle.is_null() {
-            return Err(ComputeError::BackendUnavailable(HIP_UNAVAILABLE));
+        // Try an explicit AURORA_HIP_RUNTIME path, the loader search path, the
+        // executable directory and every HIP SDK / ROCm root, in that order.
+        // A name without a separator is handed to LoadLibraryA unchanged so the
+        // Windows search rules still apply.
+        for candidate in super::runtime_candidate_paths() {
+            let name = std::ffi::CString::new(candidate.to_string_lossy().as_bytes())
+                .map_err(|_| ComputeError::BackendUnavailable(HIP_UNAVAILABLE))?;
+            let handle = unsafe { LoadLibraryA(name.as_ptr()) };
+            if !handle.is_null() {
+                return unsafe { resolve(handle) };
+            }
         }
-        unsafe { resolve(handle) }
+        Err(ComputeError::BackendUnavailable(HIP_UNAVAILABLE))
     }
 
     unsafe fn resolve(handle: *mut c_void) -> Result<HipApi, ComputeError> {
@@ -606,7 +978,7 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
-    use super::{ComputeError, HipApi, HIP_LIBRARY, HIP_UNAVAILABLE};
+    use super::{ComputeError, HipApi, HIP_UNAVAILABLE};
     use std::ffi::{c_char, c_void};
 
     const RTLD_NOW: i32 = 2;
@@ -617,13 +989,18 @@ mod platform {
     }
 
     pub unsafe fn load() -> Result<HipApi, ComputeError> {
-        let library = std::ffi::CString::new(HIP_LIBRARY)
-            .map_err(|_| ComputeError::BackendUnavailable("HIP library name has an interior NUL"))?;
-        let handle = unsafe { dlopen(library.as_ptr(), RTLD_NOW) };
-        if handle.is_null() {
-            return Err(ComputeError::BackendUnavailable(HIP_UNAVAILABLE));
+        // Same order as the Windows path: explicit override, loader search
+        // path, executable directory, then ROCm roots under /opt and the
+        // environment.
+        for candidate in super::runtime_candidate_paths() {
+            let name = std::ffi::CString::new(candidate.to_string_lossy().as_bytes())
+                .map_err(|_| ComputeError::BackendUnavailable(HIP_UNAVAILABLE))?;
+            let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
+            if !handle.is_null() {
+                return unsafe { resolve(handle) };
+            }
         }
-        unsafe { resolve(handle) }
+        Err(ComputeError::BackendUnavailable(HIP_UNAVAILABLE))
     }
 
     unsafe fn resolve(handle: *mut c_void) -> Result<HipApi, ComputeError> {
@@ -757,10 +1134,20 @@ unsafe fn probe_device(api: &HipApi, prop_bytes: usize) -> Result<HipDeviceInfo,
     ))
 }
 
-/// Identity of a compiled module in the process-wide cache.
+/// Identity of a compiled module in the process-wide cache. A path key carries
+/// the file's length and mtime so a rebuilt module is loaded afresh instead of
+/// reusing an image the process read before the rebuild.
+///
+/// `len` / `modified` are read through the derived `Hash`/`PartialEq`: they are
+/// what makes a rebuilt file a different cache key.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ModuleKey {
-    Path(PathBuf),
+    Path {
+        path: PathBuf,
+        len: u64,
+        modified: u128,
+    },
     Memory { len: usize, hash: u64 },
 }
 
@@ -772,6 +1159,25 @@ impl ModuleKey {
         Self::Memory {
             len: bytes.len(),
             hash: hasher.finish(),
+        }
+    }
+
+    fn for_path(path: &Path) -> Self {
+        let (len, modified) = std::fs::metadata(path)
+            .map(|metadata| {
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                (metadata.len(), modified)
+            })
+            .unwrap_or((0, 0));
+        Self::Path {
+            path: path.to_path_buf(),
+            len,
+            modified,
         }
     }
 }
@@ -1024,19 +1430,73 @@ pub fn encode_fusion(
     height: u32,
     fusion: &PixelStageFusion,
 ) -> Result<HipFusionEncoding, ComputeError> {
+    encode_fusion_with_vector_load(width, height, fusion, HIP_VECTOR_LOAD)
+}
+
+/// [`encode_fusion`] with an explicit pixels-per-thread, kept in step with the
+/// geometry by [`launch_geometry_with_vector_load`]. The uniform block's
+/// `vec_load` and the launch shape must always agree: the kernel clamps the
+/// block's value to 1..=4, so a mismatch would change which pixels a thread
+/// owns without changing the grid.
+pub fn encode_fusion_with_vector_load(
+    width: u32,
+    height: u32,
+    fusion: &PixelStageFusion,
+    vector_load: u32,
+) -> Result<HipFusionEncoding, ComputeError> {
+    if !matches!(vector_load, 1 | 2 | 4) {
+        return Err(ComputeError::InvalidParameter(
+            "HIP vector_load must be 1, 2 or 4",
+        ));
+    }
     let (ops, lut_blob) = encode_stages(fusion)?;
-    let uniforms = fusion_uniforms(width, height, HIP_VECTOR_LOAD, &ops)?;
+    let uniforms = fusion_uniforms(width, height, vector_load, &ops)?;
     Ok(HipFusionEncoding { uniforms, lut_blob })
 }
 
-/// Launch geometry for the fused kernel: one pixel per thread, `block.0`
-/// aligned to the device's wavefront width and capped by both the class budget
-/// and the device's own `maxThreadsPerBlock`.
+/// Launch geometry for the fused kernel.
+///
+/// The kernel at `native/hip/pixel_fusion.hip` derives its pixel from
+/// `x0 = (blockIdx.x * blockDim.x + threadIdx.x) * vec_load` and its row from
+/// `y = blockIdx.y * blockDim.y + threadIdx.y`. This function therefore emits
+/// the matching shape and nothing else:
+///
+/// * `block = (threads, 1, 1)` — a 1-D block, so `threadIdx.y == 0` and
+///   `blockDim.y == 1`;
+/// * `grid  = (ceil(width / (threads * vec_load)), height, 1)` — `blockIdx.y`
+///   is the row, and the X extent times the block's pixel span covers
+///   `[0, width)`, including a partial trailing block.
+///
+/// [`Self::covers`] restates that invariant so a future change to either side
+/// fails a test instead of silently leaving the right edge of the frame
+/// unwritten.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HipLaunchGeometry {
     pub grid: (u32, u32, u32),
     pub block: (u32, u32, u32),
     pub vector_load: u32,
+}
+
+impl HipLaunchGeometry {
+    /// Pixels along X one thread owns.
+    pub const fn pixels_per_thread(&self) -> u32 {
+        if self.vector_load > 1 {
+            self.vector_load
+        } else {
+            1
+        }
+    }
+
+    /// True when the launch writes every pixel of a `width * height` frame at
+    /// least once (the kernel's own bound checks drop the overhang).
+    pub fn covers(&self, width: u32, height: u32) -> bool {
+        // One block spans `block.0` threads along X, each owning
+        // `pixels_per_thread()` pixels; the Y span is `block.1` rows.
+        let span_x =
+            (self.grid.0 as u64) * (self.block.0 as u64) * (self.pixels_per_thread() as u64);
+        let span_y = (self.grid.1 as u64) * (self.block.1 as u64);
+        span_x >= width as u64 && span_y >= height as u64
+    }
 }
 
 /// Largest number of threads per group this adapter will ask for. 256 covers
@@ -1054,6 +1514,27 @@ pub fn launch_geometry(
     budget: HipBudget,
     device_max_threads: u32,
 ) -> Result<HipLaunchGeometry, ComputeError> {
+    launch_geometry_with_vector_load(
+        width,
+        height,
+        wave,
+        budget,
+        device_max_threads,
+        HIP_VECTOR_LOAD,
+    )
+}
+
+/// [`launch_geometry`] with an explicit pixels-per-thread. `HIP_VECTOR_LOAD`
+/// keeps the production path scalar; the 2/4 variants exist so the vectorised
+/// kernel paths are exercised against the same coverage invariant.
+pub fn launch_geometry_with_vector_load(
+    width: u32,
+    height: u32,
+    wave: WaveSize,
+    budget: HipBudget,
+    device_max_threads: u32,
+    vector_load: u32,
+) -> Result<HipLaunchGeometry, ComputeError> {
     if width == 0 || height == 0 {
         return Err(ComputeError::InvalidParameter(
             "HIP dispatch needs a non-empty frame",
@@ -1064,6 +1545,14 @@ pub fn launch_geometry(
             "image height exceeds the HIP grid limit",
         ));
     }
+    let vector_load = match vector_load {
+        1 | 2 | 4 => vector_load,
+        _ => {
+            return Err(ComputeError::InvalidParameter(
+                "HIP vector_load must be 1, 2 or 4",
+            ))
+        }
+    };
     let lanes = wave.launch_lanes();
     let ceiling = budget
         .max_threads_per_group
@@ -1075,13 +1564,138 @@ pub fn launch_geometry(
         ));
     }
     let threads = (ceiling / lanes) * lanes;
-    let span = threads.saturating_mul(HIP_VECTOR_LOAD).max(1);
-    let grid_x = width.div_ceil(span).max(1);
-    Ok(HipLaunchGeometry {
-        grid: (grid_x, height, 1),
+    // Same product the kernel uses: `threadIdx.x` indexes a thread, and each
+    // thread advances by `vector_load` pixels.
+    let span = (threads as u64) * (vector_load as u64);
+    let grid_x = ((width as u64).div_ceil(span)).min(u64::from(u32::MAX)) as u32;
+    let geometry = HipLaunchGeometry {
+        grid: (grid_x.max(1), height, 1),
         block: (threads, 1, 1),
-        vector_load: HIP_VECTOR_LOAD,
-    })
+        vector_load,
+    };
+    if !geometry.covers(width, height) {
+        // Defensive: the arithmetic above is exact, so this can only trip if
+        // the shape and the kernel's index formula drift apart again.
+        return Err(ComputeError::InvalidParameter(
+            "HIP launch geometry would not cover the frame",
+        ));
+    }
+    Ok(geometry)
+}
+
+/// Turn a device probe into the launch policy the engine host consumes: the
+/// wavefront width, the APU/dGPU memory strategy and the LDS ceiling. Returns
+/// `None` for the wavefront when neither the runtime nor the gfx target states
+/// one, so a strict caller refuses instead of guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HipLaunchPolicy {
+    pub wave: WaveSize,
+    pub memory: HipMemoryStrategy,
+    pub shared_mem_bytes: u32,
+    pub max_threads_per_group: u32,
+}
+
+/// Memory-visibility strategy the launch policy selects. Mirrors the engine
+/// host's own enum so both sides describe the same decision.
+///
+/// This is a **planning label**, not an execution contract: the dispatcher
+/// allocates through `hipMalloc` and copies with `hipMemcpy` on every device,
+/// including APUs. [`Self::executed`] reports what actually ran, so a plan that
+/// asked for `apu_shared_mapped` is visibly downgraded instead of being
+/// reported as zero-copy when it was not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HipMemoryStrategy {
+    ApuSharedMapped,
+    DgpuDeviceLocal,
+}
+
+impl HipMemoryStrategy {
+    pub fn for_device(info: &HipDeviceInfo) -> Self {
+        if info.is_apu() {
+            Self::ApuSharedMapped
+        } else {
+            Self::DgpuDeviceLocal
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ApuSharedMapped => "apu_shared_mapped",
+            Self::DgpuDeviceLocal => "dgpu_device_local",
+        }
+    }
+
+    /// True when this strategy, if implemented, would avoid the staging copy.
+    /// That is what the plan asks for.
+    pub const fn requests_zero_copy(self) -> bool {
+        matches!(self, Self::ApuSharedMapped)
+    }
+
+    /// True when the adapter really hands the kernel a host-mapped pointer.
+    /// The current dispatcher never does (`hipHostMallocMapped` /
+    /// `hipHostRegisterMapped` are not imported), so every launch is staged.
+    pub const fn is_zero_copy(self) -> bool {
+        false
+    }
+
+    /// What the dispatcher will actually do with this plan.
+    pub const fn executed(self) -> HipMemoryStrategy {
+        Self::DgpuDeviceLocal
+    }
+
+    /// True when the plan asked for a strategy the dispatcher cannot honour.
+    pub const fn is_downgraded(self) -> bool {
+        self.requests_zero_copy() && !self.is_zero_copy()
+    }
+}
+
+impl HipLaunchPolicy {
+    /// Wavefront width: the runtime's reported size, cross-checked against the
+    /// gfx architecture, then the architecture default. A device with neither
+    /// reports `Unknown` so a strict caller refuses instead of guessing.
+    pub fn for_device(info: &HipDeviceInfo) -> Self {
+        // `resolved_wave` is the only place that decides, so the policy and the
+        // dispatch path cannot disagree. A conflict is reported by
+        // `try_for_device`; this constructor keeps the last-known-good default
+        // and never promotes a conflicting width.
+        let wave = info.resolved_wave().unwrap_or(WaveSize::Unknown);
+        let budget = HipBudget::for_device(info);
+        Self {
+            wave,
+            memory: HipMemoryStrategy::for_device(info),
+            shared_mem_bytes: budget.max_shared_mem_bytes,
+            max_threads_per_group: budget.max_threads_per_group,
+        }
+    }
+
+    /// Fallible form of [`Self::for_device`]: refuses when the runtime's
+    /// reported wavefront width contradicts the probed `gfx` architecture.
+    pub fn try_for_device(info: &HipDeviceInfo) -> Result<Self, ComputeError> {
+        let wave = info.resolved_wave()?;
+        let budget = HipBudget::for_device(info);
+        Ok(Self {
+            wave,
+            memory: HipMemoryStrategy::for_device(info),
+            shared_mem_bytes: budget.max_shared_mem_bytes,
+            max_threads_per_group: budget.max_threads_per_group,
+        })
+    }
+
+    /// A candidate whose `wave_size` bound does not contain the device's
+    /// wavefront width cannot run here, regardless of mode.
+    pub fn admits_wave(&self, candidate: &CandidateSpec) -> bool {
+        let bound = candidate
+            .params
+            .iter()
+            .find(|param| param.name() == "wave_size");
+        match bound {
+            Some(ParamBound::DiscreteU32 { values, .. }) => match self.wave {
+                WaveSize::Unknown => false,
+                known => values.contains(&known.lanes()),
+            },
+            _ => false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1120,7 +1734,30 @@ fn module_manifest_path(path: &Path) -> PathBuf {
 
 /// Refuses a module image that was built for the legacy 52-byte block. Loading
 /// one and launching the 336-byte block would be undefined behaviour.
-fn verify_module_manifest(path: &Path) -> Result<usize, ComputeError> {
+///
+/// Returns the property-buffer size the probe must allocate. That size is a
+/// fixed worst case ([`HIP_DEVICE_PROP_BYTES`]), never derived from the
+/// manifest: the runtime writes its own struct size regardless of what the
+/// sidecar claims, so a manifest cannot be trusted to bound a C write.
+pub fn verify_module_manifest(path: &Path) -> Result<usize, ComputeError> {
+    Ok(verify_module_manifest_details(path)?.property_bytes)
+}
+
+/// Everything the loader needs from a verified manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HipManifestFacts {
+    property_bytes: usize,
+    arch: Option<String>,
+}
+
+fn manifest_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(name, _)| name.trim() == key)
+        .map(|(_, value)| value.trim())
+}
+
+fn verify_module_manifest_details(path: &Path) -> Result<HipManifestFacts, ComputeError> {
     let manifest = module_manifest_path(path);
     let text = std::fs::read_to_string(&manifest).map_err(|_| {
         ComputeError::BackendUnavailable(
@@ -1140,47 +1777,108 @@ fn verify_module_manifest(path: &Path) -> Result<usize, ComputeError> {
             ))
         }
     }
-    // `rocm=7` (and `hip-runtime=7...`) selects the larger property buffer.
-    // Unknown versions use the 4 KiB ROCm 5/6 buffer, which the runtime can
-    // never write past.
-    let is_rocm7 = text.lines().any(|line| {
-        let (key, value) = match line.split_once('=') {
-            Some(pair) => pair,
-            None => return false,
-        };
-        let key = key.trim();
-        let value = value.trim();
-        (key == "rocm" && value.split('.').next() == Some("7"))
-            || (key == "hip-runtime" && value.starts_with("7"))
-    });
-    Ok(if is_rocm7 {
-        HIP_DEVICE_PROP_BYTES_ROCM7
-    } else {
-        HIP_DEVICE_PROP_BYTES
+    if let Some(entry) = manifest_value(&text, "entry") {
+        if entry != PIXEL_FUSION_ENTRY {
+            return Err(ComputeError::BackendUnavailable(
+                "HIP module manifest entry does not match pixel_fusion",
+            ));
+        }
+    }
+    // `rocm=` / `hip-runtime=` are recorded for telemetry only. The property
+    // buffer is always the largest supported `hipDeviceProp_t`, because the
+    // runtime writes its own struct size and does not read the manifest.
+    Ok(HipManifestFacts {
+        property_bytes: HIP_DEVICE_PROP_BYTES,
+        arch: manifest_value(&text, "arch").map(str::to_string),
     })
 }
 
-fn module_path_from_environment_or_executable() -> Result<PathBuf, ComputeError> {
-    if let Some(value) = std::env::var_os(HIP_MODULE_ENV) {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(ComputeError::BackendUnavailable(
-            "AURORA_HIP_MODULE does not name a readable file",
-        ));
+/// Verify the manifest **and** that its `arch=` line names the probed device.
+/// A code object built for gfx1100 must not be scheduled on gfx90a, and an
+/// `arch=any` / `unknown` / empty line is not accepted as proof of anything:
+/// the runtime names a concrete `gfx` target, so the manifest has to name it
+/// back. Only a device that reports no target at all (nothing to compare) is
+/// allowed through, and that case is never reported as verified.
+fn verify_module_manifest_for_device(
+    path: &Path,
+    device: &HipDeviceInfo,
+) -> Result<HipManifestFacts, ComputeError> {
+    let facts = verify_module_manifest_details(path)?;
+    let arch = facts.arch.as_deref().unwrap_or("");
+    match device.manifest_arch_attestation(arch) {
+        HipArchAttestation::Attested | HipArchAttestation::Unverifiable => Ok(facts),
+        HipArchAttestation::Unconstrained => Err(ComputeError::BackendUnavailable(
+            "HIP module manifest does not attest a gfx target; rebuild it with the build scripts so arch= names the device",
+        )),
+        HipArchAttestation::Mismatch => Err(ComputeError::BackendUnavailable(
+            "HIP module was built for a different gfx target than the probed device",
+        )),
     }
+}
+
+/// Rank a module filename for a device. Architecture-specific images win, then
+/// the canonical name, then an image built for another target (which the
+/// manifest arch check will reject unless it is a multi-target fat binary).
+fn module_name_rank(name: &str, device: Option<&HipDeviceInfo>) -> (u8, u8) {
+    let lower = name.to_ascii_lowercase();
+    let target = lower
+        .find("gfx")
+        .map(|start| {
+            let digits: String = lower[start + 3..]
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            format!("gfx{digits}")
+        })
+        .filter(|target| target.len() > 3);
+    let canonical = HIP_MODULE_FILE_NAMES.contains(&lower.as_str());
+    let format_rank = u8::from(!lower.ends_with(".hsaco"));
+    let tier = match (device.and_then(HipDeviceInfo::gfx_target), target) {
+        (Some(device_target), Some(file_target)) if device_target == file_target => 0,
+        (Some(_), Some(_)) => 3,
+        (_, None) if canonical => 1,
+        _ => 2,
+    };
+    (tier, format_rank)
+}
+
+/// Candidate module paths: an explicit [`HIP_MODULE_ENV`] file, then every
+/// `pixel_fusion*` image in the executable directory, ranked for `device`.
+fn module_candidates(device: Option<&HipDeviceInfo>) -> Vec<PathBuf> {
+    if let Some(value) = std::env::var_os(HIP_MODULE_ENV) {
+        return vec![PathBuf::from(value)];
+    }
+    let mut found: Vec<PathBuf> = Vec::new();
     if let Ok(executable) = std::env::current_exe() {
         if let Some(directory) = executable.parent() {
-            for name in HIP_MODULE_FILE_NAMES {
-                let candidate = directory.join(name);
-                if candidate.is_file() {
-                    return Ok(candidate);
+            if let Ok(entries) = std::fs::read_dir(directory) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    let is_module = lower.starts_with("pixel_fusion")
+                        && [".hsaco", ".co", ".amdgcn", ".fatbin", ".hipfb"]
+                            .iter()
+                            .any(|extension| lower.ends_with(extension));
+                    if is_module && path.is_file() {
+                        found.push(path);
+                    }
                 }
             }
         }
     }
-    Err(ComputeError::BackendUnavailable(HIP_MODULE_MISSING))
+    found.sort_by_key(|path| {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (tier, format_rank) = module_name_rank(&name, device);
+        (tier, format_rank, name)
+    });
+    found
 }
 
 enum HipState {
@@ -1281,28 +1979,85 @@ impl HipComputeBackend {
     }
 
     fn open_in_place(&mut self) -> Result<(), ComputeError> {
-        let (key, bytes, prop_bytes) = self.resolve_module()?;
-        let cache = HipContextCache::shared(prop_bytes)?;
-        let module = cache.load_module(key, &bytes)?;
-        let stream = HipStream::create(cache.runtime.api)?;
-        self.state = HipState::Ready {
-            runtime: Arc::clone(&cache.runtime),
-            module,
-            stream,
-        };
-        Ok(())
-    }
-
-    fn resolve_module(&self) -> Result<(ModuleKey, Vec<u8>, usize), ComputeError> {
+        // An in-memory image is the caller's own assertion of the ABI, so the
+        // runtime is opened with the full-size property buffer and no arch
+        // check. The buffer size never depends on a manifest.
         if let Some(bytes) = self.module_bytes.as_ref() {
-            return Ok((ModuleKey::memory(bytes), bytes.clone(), HIP_DEVICE_PROP_BYTES));
+            let key = ModuleKey::memory(bytes);
+            let bytes = bytes.clone();
+            let cache = HipContextCache::shared(HIP_DEVICE_PROP_BYTES)?;
+            let module = cache.load_module(key, &bytes)?;
+            let stream = HipStream::create(cache.runtime.api)?;
+            self.state = HipState::Ready {
+                runtime: Arc::clone(&cache.runtime),
+                module,
+                stream,
+            };
+            return Ok(());
         }
-        let path = module_path_from_environment_or_executable()?;
-        let prop_bytes = verify_module_manifest(&path)?;
-        let bytes = std::fs::read(&path).map_err(|_| {
-            ComputeError::BackendUnavailable("HIP module file could not be read")
-        })?;
-        Ok((ModuleKey::Path(path), bytes, prop_bytes))
+
+        // Phase 1: every candidate module must attest its ABI before the device
+        // is probed. The property buffer is a fixed worst-case size, so this
+        // pass only decides *whether* a loadable module exists. An explicit
+        // AURORA_HIP_MODULE is the only candidate then, so its manifest error
+        // is reported as-is.
+        let explicit = std::env::var_os(HIP_MODULE_ENV).map(PathBuf::from);
+        if let Some(path) = explicit.as_ref() {
+            if !path.is_file() {
+                return Err(ComputeError::BackendUnavailable(
+                    "AURORA_HIP_MODULE does not name a readable file",
+                ));
+            }
+        }
+        let candidates = module_candidates(None);
+        if candidates.is_empty() {
+            return Err(ComputeError::BackendUnavailable(HIP_MODULE_MISSING));
+        }
+        let mut attested = false;
+        let mut manifest_error = ComputeError::BackendUnavailable(HIP_MODULE_MISSING);
+        for path in &candidates {
+            match verify_module_manifest_details(path) {
+                Ok(_) => attested = true,
+                Err(error) => {
+                    manifest_error = error;
+                    if explicit.is_some() {
+                        return Err(manifest_error);
+                    }
+                }
+            }
+        }
+        if !attested {
+            return Err(manifest_error);
+        }
+        let cache = HipContextCache::shared(HIP_DEVICE_PROP_BYTES)?;
+
+        // Phase 2: now that the device is known, pick the highest-ranked
+        // candidate whose manifest arch covers it. A gfx1100 image is skipped
+        // on a gfx90a host instead of aborting the whole open.
+        let mut last_error = ComputeError::BackendUnavailable(HIP_MODULE_MISSING);
+        for path in module_candidates(Some(&cache.runtime.info)) {
+            if let Err(error) = verify_module_manifest_for_device(&path, &cache.runtime.info) {
+                last_error = error;
+                continue;
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) if !bytes.is_empty() => bytes,
+                _ => {
+                    last_error =
+                        ComputeError::BackendUnavailable("HIP module file could not be read");
+                    continue;
+                }
+            };
+            let module = cache.load_module(ModuleKey::for_path(&path), &bytes)?;
+            let stream = HipStream::create(cache.runtime.api)?;
+            self.state = HipState::Ready {
+                runtime: Arc::clone(&cache.runtime),
+                module,
+                stream,
+            };
+            return Ok(());
+        }
+        Err(last_error)
     }
 
     fn unavailable(&self) -> ComputeError {
@@ -1562,7 +2317,7 @@ impl ComputeBackend for HipComputeBackend {
                 runtime.api,
                 module.function,
                 stream.ptr,
-                runtime.info.wave(),
+                runtime.info.resolved_wave()?,
                 runtime.budget,
                 runtime.info.max_threads_per_block,
             ),
@@ -1669,7 +2424,7 @@ impl ComputeBackend for HipComputeBackend {
                 runtime.api,
                 module.function,
                 stream.ptr,
-                runtime.info.wave(),
+                runtime.info.resolved_wave()?,
                 runtime.budget,
                 runtime.info.max_threads_per_block,
             ),
@@ -2241,6 +2996,19 @@ mod tests {
     }
 
     #[test]
+    fn hip_source_declares_the_ordered_336_byte_abi() {
+        // The checked-in source must speak the block the host launches. The
+        // build scripts derive the manifest `abi=` line from this same rule, so
+        // the two cannot drift apart.
+        assert_eq!(hip_source_abi(PIXEL_FUSION_HIP), HIP_MODULE_ABI);
+        assert_ne!(hip_source_abi(PIXEL_FUSION_HIP), HIP_MODULE_LEGACY_ABI);
+        assert!(PIXEL_FUSION_HIP.contains("static_assert(sizeof(PixelFusionUniforms) == 336"));
+        assert!(PIXEL_FUSION_HIP.contains("static_assert(sizeof(PixelFusionOp) == 20"));
+        assert!(PIXEL_FUSION_HIP.contains("ops[PIXEL_FUSION_MAX_OPS]"));
+        assert!(PIXEL_FUSION_HIP.contains("#define PIXEL_FUSION_MAX_OPS 16"));
+    }
+
+    #[test]
     fn hip_source_abi_detects_the_ordered_block() {
         let v2 = "struct PixelFusionUniforms { int width; int height; };\n\
                   static_assert(sizeof(PixelFusionUniforms) == 336, \"x\");\n\
@@ -2257,7 +3025,301 @@ mod tests {
         assert_eq!(HIP_LIBRARY, "libamdhip64.so");
         #[cfg(not(any(windows, target_os = "linux")))]
         assert_eq!(HIP_LIBRARY, "amdhip64");
-        let _ = HIP_LIBRARY;
+        // The candidate list always starts with the unversioned name, so a
+        // plain loader-search-path resolution is tried first.
+        assert_eq!(HIP_RUNTIME_FILE_NAMES[0], HIP_LIBRARY);
+        assert!(HIP_RUNTIME_FILE_NAMES.len() >= 1);
+    }
+
+    #[test]
+    fn runtime_candidate_paths_put_the_explicit_override_first() {
+        let explicit = Path::new("C:/rocm/bin/amdhip64.dll");
+        let paths = runtime_candidate_paths_from(Some(explicit), &[]);
+        assert_eq!(paths, vec![explicit.to_path_buf()]);
+
+        // Without an override the loader name comes first, then SDK roots.
+        let root = std::env::temp_dir().join("aurora-hip-sdk-root-probe");
+        let paths = runtime_candidate_paths_from(None, &[root.clone()]);
+        assert_eq!(paths[0], PathBuf::from(HIP_RUNTIME_FILE_NAMES[0]));
+        assert!(paths.iter().any(|path| path.starts_with(&root)));
+        // Every name is tried once; no duplicate survives.
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), paths.len());
+    }
+
+    #[test]
+    fn sdk_discovery_reads_only_real_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "aurora-hip-sdk-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // The vendor layout differs per platform: `bin` on Windows, `lib` on
+        // Linux. Write to the directory `discover_hip_sdk_in` actually reads.
+        let (library_dir, runtime_name) = if cfg!(windows) {
+            ("bin", "amdhip64.dll")
+        } else {
+            ("lib", "libamdhip64.so")
+        };
+        let library_dir = directory.join(library_dir);
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::write(library_dir.join(runtime_name), b"fake").unwrap();
+
+        let install = discover_hip_sdk_in(&[directory.clone()]).unwrap();
+        assert_eq!(install.root, directory);
+        assert!(install.hipcc.is_none());
+        assert_eq!(
+            install.runtime.as_deref(),
+            Some(library_dir.join(runtime_name).as_path())
+        );
+
+        // A directory with neither hipcc nor the runtime is not an install.
+        let empty = std::env::temp_dir().join(format!(
+            "aurora-hip-sdk-empty-probe-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(discover_hip_sdk_in(&[empty.clone()]).is_none());
+        let _ = std::fs::remove_dir_all(&directory);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn device_architecture_is_read_from_the_gfx_target_only() {
+        let mut info = dgpu();
+        info.name = "gfx1100".into();
+        assert_eq!(info.gfx_target().as_deref(), Some("gfx1100"));
+        assert_eq!(info.arch_class(), HipArchClass::Rdna);
+        assert_eq!(info.default_wave(), WaveSize::Wave32);
+
+        info.name = "gfx90a:xnack+".into();
+        assert_eq!(info.gfx_target().as_deref(), Some("gfx90a"));
+        assert_eq!(info.arch_class(), HipArchClass::Cdna);
+        assert_eq!(info.default_wave(), WaveSize::Wave64);
+
+        info.name = "gfx908".into();
+        assert_eq!(info.arch_class(), HipArchClass::Cdna);
+
+        info.name = "gfx906".into();
+        assert_eq!(info.arch_class(), HipArchClass::Gcn);
+        assert_eq!(info.default_wave(), WaveSize::Wave64);
+
+        // A marketing name without the target token is not guessed.
+        info.name = "AMD Radeon RX 7900 XTX".into();
+        assert_eq!(info.gfx_target(), None);
+        assert_eq!(info.arch_class(), HipArchClass::Unknown);
+        assert_eq!(info.default_wave(), WaveSize::Unknown);
+    }
+
+    #[test]
+    fn manifest_arch_must_cover_the_probed_device() {
+        let mut info = dgpu();
+        info.name = "gfx1100".into();
+        assert!(info.manifest_arch_matches("gfx1100"));
+        assert!(info.manifest_arch_matches("gfx1100:xnack-"));
+        assert!(info.manifest_arch_matches("gfx1030,gfx1100"));
+        assert!(!info.manifest_arch_matches("gfx90a"));
+        assert!(!info.manifest_arch_matches("gfx1030"));
+
+        // An unconstrained manifest is not a positive attestation. It is
+        // classified as such and refused for a device that names a target, so
+        // `arch=any` cannot bypass the gfx check.
+        for unconstrained in ["", "unknown", "ANY", "  any  "] {
+            assert_eq!(
+                info.manifest_arch_attestation(unconstrained),
+                HipArchAttestation::Unconstrained,
+                "{unconstrained:?}"
+            );
+            assert!(!info.manifest_arch_matches(unconstrained), "{unconstrained:?}");
+        }
+        assert_eq!(
+            info.manifest_arch_attestation("gfx90a"),
+            HipArchAttestation::Mismatch
+        );
+        assert_eq!(
+            info.manifest_arch_attestation("gfx1100,gfx1030"),
+            HipArchAttestation::Attested
+        );
+
+        // A device with no target token cannot be checked: the result is
+        // `Unverifiable`, never "attested".
+        info.name = "AMD Radeon Graphics".into();
+        assert_eq!(
+            info.manifest_arch_attestation("gfx1100"),
+            HipArchAttestation::Unverifiable
+        );
+        assert!(info.manifest_arch_matches("gfx1100"));
+    }
+
+    #[test]
+    fn module_name_ranking_prefers_the_matching_gfx_target() {
+        let mut info = dgpu();
+        info.name = "gfx1100".into();
+        let specific = module_name_rank("pixel_fusion.gfx1100.hsaco", Some(&info));
+        let canonical = module_name_rank("pixel_fusion.hsaco", Some(&info));
+        let foreign = module_name_rank("pixel_fusion.gfx90a.hsaco", Some(&info));
+        assert!(specific < canonical, "{specific:?} vs {canonical:?}");
+        assert!(canonical < foreign, "{canonical:?} vs {foreign:?}");
+        // An HSACO beats a fatbin at the same tier.
+        assert!(
+            module_name_rank("pixel_fusion.gfx1100.hsaco", Some(&info))
+                < module_name_rank("pixel_fusion.gfx1100.fatbin", Some(&info))
+        );
+    }
+
+    #[test]
+    fn manifest_arch_is_enforced_when_loading_from_a_path() {
+        let directory = std::env::temp_dir().join(format!(
+            "aurora-hip-arch-manifest-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let module = directory.join("pixel_fusion.gfx1100.hsaco");
+        std::fs::write(&module, b"fake code object").unwrap();
+        let manifest = module_manifest_path(&module);
+        std::fs::write(
+            &manifest,
+            "abi=pixel_fusion_uniforms_v2\narch=gfx1100\nentry=pixel_fusion\n",
+        )
+        .unwrap();
+
+        let mut rdna = dgpu();
+        rdna.name = "gfx1100".into();
+        assert!(verify_module_manifest_for_device(&module, &rdna).is_ok());
+        let mut cdna = dgpu();
+        cdna.name = "gfx90a".into();
+        assert!(matches!(
+            verify_module_manifest_for_device(&module, &cdna),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+
+        // `arch=any` is not an attestation: a device that names a target
+        // refuses it instead of letting a forged sidecar through.
+        std::fs::write(
+            &manifest,
+            "abi=pixel_fusion_uniforms_v2\narch=any\nentry=pixel_fusion\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_module_manifest_for_device(&module, &rdna),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+        // ... and so is a manifest with no arch line at all.
+        std::fs::write(
+            &manifest,
+            "abi=pixel_fusion_uniforms_v2\nentry=pixel_fusion\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_module_manifest_for_device(&module, &rdna),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+
+        // A manifest naming a different entry point is refused too.
+        std::fs::write(
+            &manifest,
+            "abi=pixel_fusion_uniforms_v2\narch=gfx1100\nentry=develop_stage\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_module_manifest_for_device(&module, &rdna),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn launch_policy_selects_wave_memory_and_lds_from_the_probe() {
+        let mut rdna = dgpu();
+        rdna.name = "gfx1100".into();
+        rdna.wavefront_size = 0;
+        rdna.warp_size = 0;
+        let policy = HipLaunchPolicy::for_device(&rdna);
+        assert_eq!(policy.wave, WaveSize::Wave32);
+        assert_eq!(policy.memory, HipMemoryStrategy::DgpuDeviceLocal);
+        assert_eq!(policy.max_threads_per_group, 1024);
+        assert_eq!(policy.shared_mem_bytes, 48 * 1024);
+        assert!(policy.admits_wave(
+            HIP_CANDIDATES.iter().find(|c| c.id.contains("wave32")).unwrap()
+        ));
+        assert!(!policy.admits_wave(
+            HIP_CANDIDATES.iter().find(|c| c.id.contains("wave64")).unwrap()
+        ));
+
+        let apu_policy = HipLaunchPolicy::for_device(&apu());
+        assert_eq!(apu_policy.memory, HipMemoryStrategy::ApuSharedMapped);
+        assert_eq!(apu_policy.shared_mem_bytes, 16 * 1024);
+
+        // A device that states neither a wavefront nor a target refuses both.
+        let unknown = HipDeviceInfo {
+            name: "AMD Radeon Graphics".into(),
+            wavefront_size: 0,
+            warp_size: 0,
+            ..dgpu()
+        };
+        let policy = HipLaunchPolicy::for_device(&unknown);
+        assert_eq!(policy.wave, WaveSize::Unknown);
+        assert!(!policy.admits_wave(
+            HIP_CANDIDATES.iter().find(|c| c.id.contains("wave32")).unwrap()
+        ));
+    }
+
+    #[test]
+    fn runtime_wave_conflicting_with_the_arch_is_refused() {
+        // CDNA is wave64-only; a runtime that reports wave32 there is a
+        // conflict, not a preference. Neither side is trusted silently.
+        let mut cdna = dgpu();
+        cdna.name = "gfx90a".into();
+        cdna.wavefront_size = 32;
+        cdna.warp_size = 32;
+        assert_eq!(
+            cdna.resolved_wave(),
+            Err(ComputeError::BackendUnavailable(
+                "HIP runtime wavefront size conflicts with the probed gfx architecture"
+            ))
+        );
+        assert!(matches!(
+            HipLaunchPolicy::try_for_device(&cdna),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+        // The infallible constructor must not promote the conflicting width.
+        assert_eq!(HipLaunchPolicy::for_device(&cdna).wave, WaveSize::Unknown);
+
+        // RDNA can run both widths, so either report is accepted.
+        let mut rdna = dgpu();
+        rdna.name = "gfx1100".into();
+        rdna.wavefront_size = 64;
+        rdna.warp_size = 64;
+        assert_eq!(rdna.resolved_wave(), Ok(WaveSize::Wave64));
+        assert_eq!(
+            HipLaunchPolicy::try_for_device(&rdna).unwrap().wave,
+            WaveSize::Wave64
+        );
+        rdna.wavefront_size = 32;
+        rdna.warp_size = 32;
+        assert_eq!(rdna.resolved_wave(), Ok(WaveSize::Wave32));
+
+        // No runtime report falls back to the architecture default.
+        rdna.wavefront_size = 0;
+        rdna.warp_size = 0;
+        assert_eq!(rdna.resolved_wave(), Ok(WaveSize::Wave32));
+        // No report and no recognisable target stays unknown.
+        let unknown = HipDeviceInfo {
+            name: "AMD Radeon Graphics".into(),
+            wavefront_size: 0,
+            warp_size: 0,
+            ..dgpu()
+        };
+        assert_eq!(unknown.resolved_wave(), Ok(WaveSize::Unknown));
     }
 
     #[test]
@@ -2702,6 +3764,15 @@ mod tests {
             assert_eq!(candidate.status, VerificationStatus::Designed);
             assert!(candidate.max_threads_per_group >= 32);
             assert!(candidate.max_threads_per_group <= 1024);
+            // Every candidate declares a legal memory strategy, so the engine
+            // host can forward the choice without inventing a value.
+            let memory = candidate
+                .params
+                .iter()
+                .find(|p| p.name() == "memory_strategy")
+                .expect("memory_strategy bound");
+            assert!(matches!(memory, ParamBound::EnumChoice { choices, .. }
+                if *choices == HIP_MEMORY_STRATEGY_CHOICES));
         }
         let wave32 = HIP_CANDIDATES
             .iter()
@@ -2714,6 +3785,17 @@ mod tests {
         assert_ne!(wave32.params, wave64.params);
         assert!(wave32.params.iter().any(|p| p.name() == "wave_size"));
         assert!(wave64.params.iter().any(|p| p.name() == "wave_size"));
+
+        // APU-only wave32 candidates must fit the APU budget; the CDNA one must
+        // not be admitted on an APU in strict mode.
+        let apu_budget = HipBudget::for_device(&apu());
+        for candidate in HIP_CANDIDATES.iter().filter(|c| c.id.contains(".apu")) {
+            assert!(apu_budget.admits(candidate, ExecutionMode::Strict), "{}", candidate.id);
+        }
+        assert!(!apu_budget.admits(
+            HIP_CANDIDATES.iter().find(|c| c.id.contains("cdna")).unwrap(),
+            ExecutionMode::Strict
+        ));
     }
 
     #[test]
@@ -2843,6 +3925,90 @@ mod tests {
         assert!(launch_geometry(16, 70_000, WaveSize::Wave32, HipBudget::apu(), 256).is_err());
     }
 
+    #[test]
+    fn hip_source_kernel_index_model_matches_the_host_geometry() {
+        // The host emits a 1-D block and a row-per-`blockIdx.y` grid. Both the
+        // kernel's index formula and its row derivation have to be present, or
+        // the geometry contract this backend relies on no longer holds.
+        assert!(PIXEL_FUSION_HIP.contains("blockIdx.x * blockDim.x + threadIdx.x) * vec"));
+        assert!(PIXEL_FUSION_HIP.contains("blockIdx.y * blockDim.y + threadIdx.y"));
+        // The packed paths test the real device pointers, not just the pixel
+        // index; without that an unaligned `uint2`/`uint4` access is UB.
+        assert!(PIXEL_FUSION_HIP.contains("aligned_16(src + row + x0)"));
+        assert!(PIXEL_FUSION_HIP.contains("aligned_16(dst + row + x0)"));
+        assert!(PIXEL_FUSION_HIP.contains("aligned_8(src + row + x0)"));
+        assert!(PIXEL_FUSION_HIP.contains("aligned_8(dst + row + x0)"));
+        // The scalar tail must skip out-of-row pixels, not abort the thread.
+        assert!(PIXEL_FUSION_HIP.contains("if (x >= uniforms.width) {\n            continue;"));
+        // The source no longer claims an unimplemented APU zero-copy path.
+        assert!(PIXEL_FUSION_HIP.contains("is **not** implemented"));
+    }
+
+    #[test]
+    fn launch_geometry_covers_every_pixel_at_every_vector_width() {
+        // Widths above one block, widths that are not a multiple of the block
+        // span, and the 1-pixel frame are the cases where a mismatched kernel
+        // index formula used to leave the right edge unwritten.
+        for vector_load in [1u32, 2, 4] {
+            for (width, height) in [
+                (1, 1),
+                (37, 23),
+                (97, 5),
+                (640, 481),
+                (1920, 1080),
+                (4097, 3),
+            ] {
+                for (wave, budget, max_threads) in [
+                    (WaveSize::Wave32, HipBudget::apu(), 256),
+                    (WaveSize::Wave64, HipBudget::discrete(), 1024),
+                ] {
+                    let geometry = launch_geometry_with_vector_load(
+                        width,
+                        height,
+                        wave,
+                        budget,
+                        max_threads,
+                        vector_load,
+                    )
+                    .unwrap();
+                    assert_eq!(geometry.vector_load, vector_load);
+                    // 1-D block: the kernel computes the row from `blockIdx.y`
+                    // and `blockDim.y == 1`.
+                    assert_eq!(geometry.block.1, 1);
+                    assert_eq!(geometry.block.2, 1);
+                    assert_eq!(geometry.grid.1, height);
+                    assert_eq!(geometry.grid.2, 1);
+                    assert!(
+                        geometry.covers(width, height),
+                        "{vector_load}x {width}x{height} leaves pixels unwritten: {geometry:?}"
+                    );
+                    // Every pixel is covered by exactly the intended number of
+                    // thread slots: grid.x * block.x * vec is the smallest such
+                    // product that reaches `width`.
+                    let span = geometry.grid.0 as u64
+                        * geometry.block.0 as u64
+                        * vector_load as u64;
+                    assert!(span >= width as u64);
+                    assert!(span - (width as u64) < geometry.block.0 as u64 * vector_load as u64);
+                }
+            }
+        }
+        // Any other pixels-per-thread is refused rather than clamped.
+        for bad in [0u32, 3, 5, 8] {
+            assert!(matches!(
+                launch_geometry_with_vector_load(
+                    64,
+                    64,
+                    WaveSize::Wave32,
+                    HipBudget::apu(),
+                    256,
+                    bad
+                ),
+                Err(ComputeError::InvalidParameter(_))
+            ));
+        }
+    }
+
     fn legacy_props() -> HipDevicePropLegacy {
         let mut prop: HipDevicePropLegacy = unsafe { std::mem::zeroed() };
         prop.name[..7].copy_from_slice(b"gfx1100");
@@ -2906,9 +4072,11 @@ mod tests {
         assert_eq!(offset_of!(HipDevicePropR0600, major), 360);
         assert_eq!(offset_of!(HipDevicePropR0600, integrated), 396);
 
-        // Every offset the adapter reads has to fit in the default buffer.
+        // Every offset the adapter reads has to fit in the one buffer size the
+        // probe always allocates, which must be at least the largest supported
+        // `hipDeviceProp_t` (ROCm 7's 12 KiB).
         assert!(std::mem::size_of::<HipDevicePropR0600>() < HIP_DEVICE_PROP_BYTES);
-        assert!(std::mem::size_of::<HipDevicePropR0600>() < HIP_DEVICE_PROP_BYTES_ROCM7);
+        assert!(HIP_DEVICE_PROP_BYTES >= 12 * 1024);
     }
 
     #[test]
@@ -2971,7 +4139,7 @@ mod tests {
     }
 
     #[test]
-    fn module_manifest_selects_the_property_buffer_size() {
+    fn module_manifest_never_shrinks_the_property_buffer() {
         let directory = std::env::temp_dir().join(format!(
             "aurora-hip-manifest-test-{}-{}",
             std::process::id(),
@@ -2985,25 +4153,22 @@ mod tests {
         std::fs::write(&module, b"fake code object").unwrap();
         let manifest = module_manifest_path(&module);
 
-        // ROCm 5/6: 4 KiB is enough for the leading fields the adapter decodes.
-        std::fs::write(
-            &manifest,
-            "abi=pixel_fusion_uniforms_v2\nrocm=6.4\nentry=pixel_fusion\n",
-        )
-        .unwrap();
-        assert_eq!(verify_module_manifest(&module), Ok(HIP_DEVICE_PROP_BYTES));
-
-        // ROCm 7: a zero-initialised 12 KiB buffer keeps the larger struct
-        // entirely inside our allocation.
-        std::fs::write(
-            &manifest,
-            "abi=pixel_fusion_uniforms_v2\nhip-runtime=7.1.0\nentry=pixel_fusion\n",
-        )
-        .unwrap();
-        assert_eq!(
-            verify_module_manifest(&module),
-            Ok(HIP_DEVICE_PROP_BYTES_ROCM7)
-        );
+        // Whatever the manifest claims about the ROCm version, the probe gets
+        // the largest supported `hipDeviceProp_t` buffer: the runtime writes
+        // its own struct size and does not consult the sidecar.
+        for version_line in ["rocm=6.4", "rocm=7.1", "hip-runtime=7.1.0", "rocm=unknown"] {
+            std::fs::write(
+                &manifest,
+                format!("abi=pixel_fusion_uniforms_v2\n{version_line}\nentry=pixel_fusion\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                verify_module_manifest(&module),
+                Ok(HIP_DEVICE_PROP_BYTES),
+                "{version_line} must not select a smaller buffer"
+            );
+        }
+        assert!(HIP_DEVICE_PROP_BYTES >= 12 * 1024);
 
         // A legacy module stays refused regardless of the runtime version.
         std::fs::write(
@@ -3067,6 +4232,35 @@ mod tests {
         prop.warp_size = 32;
         prop.max_threads_per_block = 256;
         prop.major = 11;
+        prop.minor = 0;
+        prop.integrated = 0;
+        0
+    }
+    /// Device 0 as an APU whose runtime reports wave32 and `gfx1103`, so a
+    /// test can drive the dispatch path through a device whose reported wave
+    /// agrees with its architecture.
+    unsafe extern "C" fn fake_ok_prop_apu(ptr: *mut c_void, _: i32) -> i32 {
+        let prop = unsafe { &mut *(ptr as *mut HipDevicePropR0600) };
+        prop.name[..7].copy_from_slice(b"gfx1103");
+        prop.total_global_mem = 8 * 1024 * 1024 * 1024;
+        prop.shared_mem_per_block = 16 * 1024;
+        prop.warp_size = 32;
+        prop.max_threads_per_block = 256;
+        prop.major = 11;
+        prop.minor = 0;
+        prop.integrated = 1;
+        0
+    }
+    /// Device 0 as CDNA (`gfx90a`) whose runtime wrongly reports wave32; a
+    /// launch must refuse rather than pick one of the two.
+    unsafe extern "C" fn fake_ok_prop_cdna_wave32_conflict(ptr: *mut c_void, _: i32) -> i32 {
+        let prop = unsafe { &mut *(ptr as *mut HipDevicePropR0600) };
+        prop.name[..6].copy_from_slice(b"gfx90a");
+        prop.total_global_mem = 64 * 1024 * 1024 * 1024;
+        prop.shared_mem_per_block = 64 * 1024;
+        prop.warp_size = 32;
+        prop.max_threads_per_block = 1024;
+        prop.major = 9;
         prop.minor = 0;
         prop.integrated = 0;
         0
@@ -3177,6 +4371,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(geometry.block.0, 256);
+        assert_eq!(geometry.grid.1, 1080);
+        assert!(geometry.covers(1920, 1080));
+    }
+
+    #[test]
+    fn launch_geometry_follows_the_wave_arch_cross_check() {
+        // CDNA reports wave32 through the runtime: the dispatch path asks
+        // `resolved_wave()`, which refuses instead of launching at either width.
+        let conflict = HipRuntime::open(
+            HipApi {
+                get_properties: fake_ok_prop_cdna_wave32_conflict,
+                ..fake_api()
+            },
+            HIP_DEVICE_PROP_BYTES,
+        )
+        .unwrap();
+        assert_eq!(conflict.info.arch_class(), HipArchClass::Cdna);
+        assert!(matches!(
+            conflict.info.resolved_wave(),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+        // `launch_geometry` itself only speaks lanes; the gate is upstream, so
+        // `Unknown` (the policy fallback) is what would reach it and it must
+        // still cover the frame.
+        let geometry = launch_geometry(
+            640,
+            480,
+            WaveSize::Unknown,
+            conflict.budget,
+            conflict.info.max_threads_per_block,
+        )
+        .unwrap();
+        assert!(geometry.covers(640, 480));
+
+        // An APU whose reported wave32 agrees with gfx1103 is accepted.
+        let apu = HipRuntime::open(
+            HipApi {
+                get_properties: fake_ok_prop_apu,
+                ..fake_api()
+            },
+            HIP_DEVICE_PROP_BYTES,
+        )
+        .unwrap();
+        assert_eq!(apu.info.resolved_wave(), Ok(WaveSize::Wave32));
+        assert_eq!(apu.info.arch_class(), HipArchClass::Rdna);
+        assert!(apu.info.is_apu());
+    }
+
+    #[test]
+    fn apu_mapped_strategy_is_reported_as_downgraded_not_executed() {
+        // The dispatcher only ever stages through `hipMalloc` + `hipMemcpy`, so
+        // an APU plan's `apu_shared_mapped` label must be visible as a
+        // downgrade instead of being reported as a zero-copy launch.
+        let apu_strategy = HipMemoryStrategy::ApuSharedMapped;
+        assert!(apu_strategy.requests_zero_copy());
+        assert!(!apu_strategy.is_zero_copy());
+        assert_eq!(apu_strategy.executed(), HipMemoryStrategy::DgpuDeviceLocal);
+        assert!(apu_strategy.is_downgraded());
+        assert_eq!(
+            HipLaunchPolicy::for_device(&apu()).memory,
+            HipMemoryStrategy::ApuSharedMapped
+        );
+
+        let dgpu_strategy = HipMemoryStrategy::DgpuDeviceLocal;
+        assert!(!dgpu_strategy.is_downgraded());
+        assert_eq!(dgpu_strategy.executed(), dgpu_strategy);
     }
 
     #[test]

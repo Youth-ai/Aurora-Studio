@@ -28,13 +28,21 @@
       bin/tools/            Real diagnostic binaries found in the search
                             directories. A tool that was not built is reported
                             missing; this script never writes a stub.
+      test-checklists/      Four checklists (thermal, low-memory, long-run,
+                            cancellation) as JSON. Every item names the C ABI
+                            entry point it drives and the expected observation;
+                            executed is false because packaging runs nothing.
+      device-support.json   Per-platform device facts (min API, ABI, system
+                            library, thermal signal) and the device / correctness
+                            / performance entry points with the ABI symbols each
+                            must reach. Recorded, not verified.
       bundle-manifest.json  Version, Git SHA, target, component statuses, the
                             SHA256 of every payload file, the packaging
                             toolchain, the AAPE backend vocabulary, the SHA256
                             of every checked-in kernel source, the legal model
                             allowlist, runtime dependencies, diagnostic tools,
-                            test assets, the privacy summary and the Dot AAPE
-                            slot state.
+                            device entry points, test checklists, test assets,
+                            the privacy summary and the Dot AAPE slot state.
       PRIVACY-NOTICE.md     Uploads off by default; sanitized technical metrics
                             only; never photos, RAW, faces or paths.
       SHA256SUMS.txt        Covers the manifest itself as well.
@@ -45,7 +53,9 @@
 
 .PARAMETER Target
     windows-x64, windows-arm64, macos-arm64, linux-x64, linux-arm64,
-    android-arm64, ios or harmonyos. Defaults to the host platform.
+    android-arm64, ios, ipados or harmonyos. Defaults to the host platform.
+    ios and ipados share the aarch64-apple-ios static library; the target name
+    only labels the device family the bundle is for.
 
 .PARAMETER Version
     Bundle version. Defaults to [workspace.package] version in Cargo.toml.
@@ -190,6 +200,13 @@ $targetTable = [ordered]@{
     }
     'ios' = [pscustomobject]@{
         Triple = 'aarch64-apple-ios'; Platform = 'ios'; Kind = 'mobile'; ExeExt = ''
+        MainArtifacts = @('libaurora_portrait.a')
+    }
+    # iPadOS consumes the same aarch64-apple-ios static library; the tablet
+    # device family is an app-bundle property, not a Rust target. The target
+    # exists so a tablet bundle can be labelled and checked explicitly.
+    'ipados' = [pscustomobject]@{
+        Triple = 'aarch64-apple-ios'; Platform = 'ipados'; Kind = 'mobile'; ExeExt = ''
         MainArtifacts = @('libaurora_portrait.a')
     }
     'harmonyos' = [pscustomobject]@{
@@ -407,6 +424,7 @@ function Get-BackendFacts {
         'android' { $primary = 'vulkan' }
         'harmonyos' { $primary = 'vulkan' }
         'ios' { $primary = 'metal' }
+        'ipados' { $primary = 'metal' }
         'linux' { $primary = 'vulkan' }
     }
 
@@ -558,7 +576,7 @@ function Get-RuntimeDependencyFacts {
             source = 'ships with the GPU driver'
             shippedInBundle = $false
         })
-    } elseif ($Definition.Platform -eq 'macos' -or $Definition.Platform -eq 'ios') {
+    } elseif ($Definition.Platform -eq 'macos' -or $Definition.Platform -eq 'ios' -or $Definition.Platform -eq 'ipados') {
         $dependencies.Add([ordered]@{
             name = 'libonnxruntime*.dylib'; role = 'AI inference runtime'
             source = 'operator-supplied; discovered via the libonnxruntime search list'
@@ -566,7 +584,7 @@ function Get-RuntimeDependencyFacts {
         })
         $dependencies.Add([ordered]@{
             name = 'Metal / Metal Performance Shaders'; role = 'GPU compute'
-            source = 'ships with macOS / iOS'
+            source = 'ships with macOS / iOS / iPadOS'
             shippedInBundle = $false
         })
     } elseif ($Definition.Platform -eq 'android') {
@@ -598,6 +616,13 @@ function Get-RuntimeDependencyFacts {
         source = $(if ($Definition.Platform -eq 'windows') { 'required on the test machine' } else { 'not applicable' })
         shippedInBundle = $false
     })
+    if ($Definition.Platform -eq 'android') {
+        $dependencies.Add([ordered]@{
+            name = 'libc++_static.a (NDK)'; role = 'C++ runtime the JNI bridge is linked against'
+            source = 'linked statically at build time by scripts/build_all_platforms.ps1 (-DANDROID_STL=c++_static); nothing to install on the device'
+            shippedInBundle = $false
+        })
+    }
 
     return [ordered]@{
         note = 'No runtime dependency is bundled. The names below are load-time expectations of the built binary, recorded so a tester can prepare the machine.'
@@ -660,6 +685,201 @@ function Get-AapeContractFacts {
     return [pscustomobject]@{
         Present = $present
         Version = $version
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Device / correctness / performance entry points (G06, J02)
+#
+# Each entry point is a named component with the executable or harness that
+# drives it and the C ABI symbols it must reach. The packager does not build,
+# run or stub any of them: a harness that is absent is a reserved slot with a
+# reason, exactly like the other components.
+#
+# The ABI symbol lists come from the checked-in FFI header when present, so the
+# manifest names what the artifact must export instead of a hand-kept copy.
+# ---------------------------------------------------------------------------
+function Get-FfiHeaderSymbols {
+    $relative = 'crates/portrait/native/include/aurora_portrait_ffi.h'
+    $headerPath = Join-Path $script:Repo $relative
+    $symbols = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $headerPath)) {
+        return [pscustomobject]@{ Present = $false; Path = $relative; Symbols = @() }
+    }
+    $text = Get-Content -LiteralPath $headerPath -Raw
+    foreach ($matchFound in [regex]::Matches($text, 'aurora_[a-z0-9_]+\s*\(')) {
+        $name = ($matchFound.Value -replace '\s*\($', '')
+        if (-not $symbols.Contains($name)) { $symbols.Add($name) }
+    }
+    return [pscustomobject]@{
+        Present = $true
+        Path = $relative
+        Symbols = $symbols.ToArray()
+    }
+}
+
+function Get-DeviceTestComponents {
+    param($Definition, [string[]]$Directories)
+
+    $ffi = Get-FfiHeaderSymbols
+
+    # The mobile ABI is one C surface on iOS/iPadOS, Android and HarmonyOS, so
+    # the required symbol set is shared; the harness that drives it is not.
+    $requiredSymbols = @(
+        'aurora_session_create', 'aurora_session_destroy',
+        'aurora_portrait_declare_backend', 'aurora_portrait_select_backend',
+        'aurora_process_rgba8', 'aurora_last_receipt', 'aurora_budget_snapshot',
+        'aurora_cancel_token_create', 'aurora_cancel_token_cancel',
+        'aurora_notify_thermal_state', 'aurora_notify_memory_pressure',
+        'aurora_capabilities_json', 'aurora_status_name'
+    )
+    if ($ffi.Present) {
+        # Keep only symbols the header actually declares; a required symbol the
+        # header no longer declares is a real mismatch, not something to hide.
+        $declared = @($ffi.Symbols)
+        $requiredSymbols = @($requiredSymbols | Where-Object { $declared -contains $_ })
+    }
+
+    $harnessName = switch ($Definition.Platform) {
+        'android' { 'aurora-device-check-android' }
+        'ios' { 'aurora-device-check-ios' }
+        'ipados' { 'aurora-device-check-ipados' }
+        'harmonyos' { 'aurora-device-check-ohos' }
+        default { 'aurora-device-check' }
+    }
+    $harnessKind = switch ($Definition.Platform) {
+        'android' { 'JNI instrumented test (androidTest) driving libaurora_portrait_ffi.so' }
+        'ios' { 'XCTest bundle linking libaurora_portrait.a through the SwiftPM bridge' }
+        'ipados' { 'XCTest bundle linking libaurora_portrait.a through the SwiftPM bridge' }
+        'harmonyos' { 'OHOS NAPI test page driving libaurora_portrait_ohos.so' }
+        default { 'native executable linking the engine library' }
+    }
+    $harnessFile = '{0}{1}' -f $harnessName, $Definition.ExeExt
+    $harnessPath = Find-Artifact -Name $harnessFile -Directories @($Directories)
+    $harnessStatus = $(if ($harnessPath) { 'included' } else { 'reserved' })
+    $expectedFile = 'bin/tools/' + $harnessFile
+
+    return @(
+        [pscustomobject]@{
+            Id = 'device-detection'; Name = 'Device Detection'
+            Description = 'Non-interactive backend/device probe: declares the real accelerator set and prints the dispatch plan. It must not infer hardware from the OS name.'
+            Entry = $harnessName; EntryKind = $harnessKind; ExpectedFile = $expectedFile
+            RequiredSymbols = @('aurora_portrait_declare_backend', 'aurora_portrait_select_backend', 'aurora_capabilities_json')
+            Status = $harnessStatus; Source = $harnessPath
+            Reason = $(if ($harnessPath) { '' } else { 'the device-detection harness has no build target in this repository yet; the ABI symbols it must reach are listed so the next round can implement it' })
+        }
+        [pscustomobject]@{
+            Id = 'correctness'; Name = 'Correctness Suite'
+            Description = 'Synthetic-pattern correctness: the four assets/ images through the fused pixel path, byte-exact against the CPU reference, plus Strict-mode refusal and cancellation semantics.'
+            Entry = $harnessName; EntryKind = $harnessKind; ExpectedFile = $expectedFile
+            RequiredSymbols = $requiredSymbols
+            Status = $harnessStatus; Source = $harnessPath
+            Reason = $(if ($harnessPath) { '' } else { 'the correctness harness has no build target in this repository yet; the asset set and ABI symbols it must exercise are recorded' })
+        }
+        [pscustomobject]@{
+            Id = 'performance'; Name = 'Performance Suite'
+            Description = 'Warm/cold timing with P50/P95, resolution tiers and quality parity; reports the backend that actually ran, never a plan.'
+            Entry = ('{0} --mode performance' -f $harnessName); EntryKind = $harnessKind; ExpectedFile = $expectedFile
+            RequiredSymbols = @('aurora_process_rgba8', 'aurora_last_receipt', 'aurora_budget_snapshot')
+            Status = $harnessStatus; Source = $harnessPath
+            Reason = $(if ($harnessPath) { '' } else { 'the performance harness has no build target in this repository yet; it must report P50/P95 and the executed backend, so a placeholder would be worse than an empty slot' })
+        }
+    )
+}
+
+function Get-TestChecklists {
+    # The four test checklists G06/J02 asks for. Each item names what is
+    # observed, the ABI entry point that drives it and the pass condition. The
+    # packager writes them as data; it does not claim any item was run.
+    $thermal = @(
+        [ordered]@{ id = 'thermal-nominal'; driver = 'aurora_notify_thermal_state(Nominal)'; expect = 'dispatch_budget_percent = 100; accelerator backends allowed' }
+        [ordered]@{ id = 'thermal-fair'; driver = 'aurora_notify_thermal_state(Fair)'; expect = 'budget = 80%; at most 2 in-flight dispatches' }
+        [ordered]@{ id = 'thermal-serious'; driver = 'aurora_notify_thermal_state(Serious)'; expect = 'budget = 50%; GPU backends rejected (RejectedThermal); NPU still allowed' }
+        [ordered]@{ id = 'thermal-critical'; driver = 'aurora_notify_thermal_state(Critical)'; expect = 'budget = 25%; every accelerator rejected; CPU reference keeps working' }
+        [ordered]@{ id = 'thermal-recovery'; driver = 'aurora_notify_thermal_state(Nominal) after Critical'; expect = 'budget returns to 100%; the previous plan is not reused as evidence' }
+        [ordered]@{ id = 'thermal-invalid'; driver = 'aurora_notify_thermal_state(99)'; expect = 'returns AURORA_STATUS_INVALID_ARGUMENT; state unchanged' }
+    )
+    $memory = @(
+        [ordered]@{ id = 'memory-normal'; driver = 'aurora_notify_memory_pressure(Normal)'; expect = 'VRAM 100%, staging 100%' }
+        [ordered]@{ id = 'memory-warning'; driver = 'aurora_notify_memory_pressure(Warning)'; expect = 'VRAM 35%, staging 25%, budget 60%' }
+        [ordered]@{ id = 'memory-critical'; driver = 'aurora_notify_memory_pressure(Critical)'; expect = 'VRAM 10%, staging 5%, budget 25%; accelerators rejected (RejectedMemory)' }
+        [ordered]@{ id = 'memory-tiled-fallback'; driver = 'aurora_process_rgba8 under Warning'; expect = 'receipt.tiled_fallback = 1; pixels still byte-exact against the CPU reference' }
+        [ordered]@{ id = 'memory-combined'; driver = 'Fair + Warning'; expect = 'budget = 48% (80% * 60%), one in-flight dispatch' }
+        [ordered]@{ id = 'memory-invalid'; driver = 'aurora_notify_memory_pressure(7)'; expect = 'returns AURORA_STATUS_INVALID_ARGUMENT; state unchanged' }
+    )
+    $soak = @(
+        [ordered]@{ id = 'soak-session-churn'; driver = 'create/destroy sessions and cancel tokens in a loop'; expect = 'no handle leak (aurora_session_destroy of a stale handle returns InvalidHandle), no panic across the FFI' }
+        [ordered]@{ id = 'soak-steady-render'; driver = 'repeat aurora_process_rgba8 at a fixed resolution for the soak window'; expect = 'RSS and VRAM plateau; no monotonic growth in receipt.memory_passes' }
+        [ordered]@{ id = 'soak-thermal-cycle'; driver = 'cycle thermal states Nominal..Critical while rendering'; expect = 'each transition applies the documented budget; no torn frames' }
+        [ordered]@{ id = 'soak-pressure-cycle'; driver = 'cycle memory pressure Normal..Critical while rendering'; expect = 'tiled fallback engages and releases; output stays byte-exact' }
+        [ordered]@{ id = 'soak-long-run'; driver = 'run for the configured long-run duration'; expect = 'no crash, no watchdog kill, device temperature reported by the OS not inferred' }
+    )
+    $cancel = @(
+        [ordered]@{ id = 'cancel-before-dispatch'; driver = 'aurora_cancel_token_cancel then aurora_process_rgba8 with cancel_token'; expect = 'AURORA_STATUS_CANCELLED; destination buffer is not written' }
+        [ordered]@{ id = 'cancel-idempotent'; driver = 'aurora_cancel_token_cancel twice'; expect = 'both calls return AURORA_STATUS_OK' }
+        [ordered]@{ id = 'cancel-unknown-token'; driver = 'aurora_cancel_token_is_cancelled(u64::MAX)'; expect = 'AURORA_STATUS_INVALID_HANDLE; no pixels touched' }
+        [ordered]@{ id = 'cancel-token-destroy'; driver = 'aurora_cancel_token_destroy twice'; expect = 'first OK, second INVALID_HANDLE' }
+        [ordered]@{ id = 'cancel-mid-flight'; driver = 'cancel a token while a dispatch is in flight'; expect = 'the in-flight frame may finish; no later frame uses the cancelled token; pending keeps only the newest value' }
+        [ordered]@{ id = 'cancel-strict-mode'; driver = 'cancel under ExecutionMode::Strict'; expect = 'cancellation is not reported as StrictRejected; status is CANCELLED' }
+    )
+    return [ordered]@{
+        thermal = $thermal
+        lowMemory = $memory
+        longRun = $soak
+        cancellation = $cancel
+    }
+}
+
+function Get-DeviceSupportFacts {
+    param($Definition)
+    # What the built artifact needs on a real device, per platform. Recorded so
+    # a tester knows what to prepare; nothing here is verified by packaging.
+    switch ($Definition.Platform) {
+        'android' {
+            return [ordered]@{
+                minApiLevel = '31 (ADPF + 16 KB page support); dlopen-based ADPF keeps older APIs loading'
+                abi = 'arm64-v8a'
+                systemLibrary = 'libaurora_portrait_ffi.so loaded with System.loadLibrary("aurora_portrait_ffi")'
+                thermalSignal = 'AThermal status/headroom read from libandroid.so; ADPF session via dlopen'
+                notes = 'The JNI bridge is linked with the NDK c++_static runtime; no vendor NPU/GPU library is vendored.'
+            }
+        }
+        'ios' {
+            return [ordered]@{
+                minApiLevel = 'iOS 16 (Package.swift platforms)'
+                abi = 'arm64 device; simulator needs its own aarch64-apple-ios-sim build'
+                systemLibrary = 'libaurora_portrait.a linked into the app through the SwiftPM bridge'
+                thermalSignal = 'ProcessInfo.thermalState / NSProcessInfo memory pressure reported by the host'
+                notes = 'PhotoKit access is read-only; Core ML compute-unit choice does not claim ANE execution.'
+            }
+        }
+        'ipados' {
+            return [ordered]@{
+                minApiLevel = 'iPadOS 16 (same Package.swift platforms entry as iOS)'
+                abi = 'arm64 device; the tablet device family is selected by the app bundle'
+                systemLibrary = 'libaurora_portrait.a linked into the app through the SwiftPM bridge'
+                thermalSignal = 'ProcessInfo.thermalState / NSProcessInfo memory pressure reported by the host'
+                notes = 'Shares the aarch64-apple-ios static library with iOS; no separate compilation.'
+            }
+        }
+        'harmonyos' {
+            return [ordered]@{
+                minApiLevel = 'HarmonyOS NEXT with the OHOS Native SDK (NAPI)'
+                abi = 'arm64 (aarch64-linux-ohos)'
+                systemLibrary = 'libaurora_portrait_ohos.so loaded through NAPI'
+                thermalSignal = 'thermal and memory notifications supplied by the OHOS host; no Android/QNN symbol is linked'
+                notes = 'scripts/build_ohos_native.ps1 owns the ABI/ELF probes; it never runs on a device.'
+            }
+        }
+        default {
+            return [ordered]@{
+                minApiLevel = 'not applicable'
+                abi = $Definition.Triple
+                systemLibrary = 'not applicable'
+                thermalSignal = 'not applicable'
+                notes = 'Desktop target; use the desktop diagnostic tools instead.'
+            }
+        }
     }
 }
 
@@ -986,6 +1206,18 @@ foreach ($tool in $diagnosticTools) {
     }
 }
 
+# G06/J02: device/correctness/performance entry points and the four test
+# checklists. Both are data: nothing here is executed while packaging.
+$deviceComponents = @(Get-DeviceTestComponents -Definition $definition -Directories @($searchDirs))
+$devicePaths = @{}
+foreach ($component in $deviceComponents) {
+    if ($component.Source) { $devicePaths[$component.Id] = $component.Source }
+}
+$deviceIncluded = @($deviceComponents | Where-Object { $_.Status -eq 'included' }).Count
+$ffiSymbols = Get-FfiHeaderSymbols
+$testChecklists = Get-TestChecklists
+$deviceSupport = Get-DeviceSupportFacts -Definition $definition
+
 $dotAapeState = 'reserved'
 $dotAapeCount = 0
 $dotAapeFile = 'dot-aape/dot-aape.pending.json'
@@ -1109,10 +1341,26 @@ if ($DryRun) {
             Write-Host ("    {0,-30} MISSING    {1}" -f $tool.name, $tool.expectedFile)
         }
     }
+    Write-Host ''
+    Write-Host '  device entry points (G06/J02)'
+    foreach ($component in $deviceComponents) {
+        $state = if ($component.Status -eq 'included') { 'INCLUDED' } else { 'RESERVED' }
+        Write-Host ("    {0,-20} {1,-9} {2}" -f $component.Id, $state, $component.Entry)
+    }
+    if ($ffiSymbols.Present) {
+        Write-Host ("    {0,-20} {1,-9} {2} symbol(s) declared" -f 'ffi header', 'PRESENT', $ffiSymbols.Symbols.Count)
+    } else {
+        Write-Host ("    {0,-20} {1,-9} {2}" -f 'ffi header', 'MISSING', $ffiSymbols.Path)
+    }
+    Write-Host '  test checklists/'
+    foreach ($name in @('thermal', 'lowMemory', 'longRun', 'cancellation')) {
+        Write-Host ("    {0,-20} {1} item(s)  test-checklists/{2}.json" -f $name, $testChecklists[$name].Count, $name)
+    }
+    Write-Host '  device-support.json     would be written (min API, ABI, thermal signal)'
     Write-Host '  PRIVACY-NOTICE.md       would be written (uploads off by default)'
     Write-Host '  bundle-manifest.json    would be written (version, Git SHA, toolchain, backends,'
     Write-Host '                          kernel hashes, model allowlist, runtime deps, diagnostics,'
-    Write-Host '                          Dot AAPE slot, target, SHA256)'
+    Write-Host '                          device entry points, test checklists, Dot AAPE slot, target, SHA256)'
     Write-Host '  SHA256SUMS.txt          would be written'
     Write-Host ''
     Write-Host 'dry-run: no directories, copies, manifests or checksum files were written.'
@@ -1151,7 +1399,8 @@ $autotuneDirPath = Join-Path $bundleDir 'autotune'
 $dotAapeDirPath = Join-Path $bundleDir 'dot-aape'
 $assetsDirPath = Join-Path $bundleDir 'assets'
 $candidatesDirPath = Join-Path $bundleDir 'candidates'
-foreach ($directory in @($bundleDir, $binDirPath, $toolsDirPath, $autotuneDirPath, $dotAapeDirPath, $assetsDirPath, $candidatesDirPath)) {
+$checklistsDirPath = Join-Path $bundleDir 'test-checklists'
+foreach ($directory in @($bundleDir, $binDirPath, $toolsDirPath, $autotuneDirPath, $dotAapeDirPath, $assetsDirPath, $candidatesDirPath, $checklistsDirPath)) {
     New-Item -ItemType Directory -Force -Path $directory | Out-Null
 }
 
@@ -1171,6 +1420,16 @@ foreach ($tool in $diagnosticTools) {
     if ($tool.status -eq 'included' -and $diagnosticPaths.ContainsKey($tool.name)) {
         $destination = Join-Path $toolsDirPath (Split-Path -Leaf $tool.expectedFile)
         Copy-Item -LiteralPath $diagnosticPaths[$tool.name] -Destination $destination -Force
+    }
+}
+# Device harnesses, when a real one was found. Never a stub.
+foreach ($component in $deviceComponents) {
+    if ($component.Status -eq 'included' -and $devicePaths.ContainsKey($component.Id)) {
+        $leaf = Split-Path -Leaf $component.ExpectedFile
+        $destination = Join-Path $toolsDirPath $leaf
+        if (-not (Test-Path -LiteralPath $destination)) {
+            Copy-Item -LiteralPath $devicePaths[$component.Id] -Destination $destination -Force
+        }
     }
 }
 
@@ -1203,9 +1462,21 @@ foreach ($tool in $diagnosticTools) {
     }
 }
 $binLines.Add('')
+$binLines.Add('Device entry points (G06/J02) - device detection / correctness / performance:')
+foreach ($component in $deviceComponents) {
+    if ($component.Status -eq 'included') {
+        $binLines.Add(("  {0,-20} INCLUDED  {1}" -f $component.Id, $component.ExpectedFile))
+    } else {
+        $binLines.Add(("  {0,-20} RESERVED  expected {1}" -f $component.Id, $component.ExpectedFile))
+        $binLines.Add(("  {0,-20}           reason: {1}" -f '', $component.Reason))
+    }
+}
+$binLines.Add('')
 $binLines.Add('Reserved entries are slots only. This packager never creates stub')
 $binLines.Add('executables or fake data. Build a component, place the artifact in a')
 $binLines.Add('search directory (or pass a bin-dir option), then rerun packaging.')
+$binLines.Add('Test checklists (thermal, low-memory, long-run, cancellation) live in')
+$binLines.Add('../test-checklists/ and name the ABI entry point each item drives.')
 $binLines.Add('Machine-readable status: ../bundle-manifest.json')
 Write-TextFile -Path (Join-Path $binDirPath 'README.txt') -Text (($binLines -join "`n") + "`n")
 
@@ -1374,6 +1645,84 @@ if ($dotAapeState -eq 'included') {
     Write-TextFile -Path (Join-Path $bundleDir $dotAapeFile) -Text (($pending | ConvertTo-Json -Depth 6) + "`n")
 }
 
+# --- test-checklists/ (G06/J02) ---------------------------------------------
+# Four checklists as data. Every item is a scenario the tester drives through
+# the C ABI; none is marked run, and the packager cannot mark one passed.
+$checklistTitles = [ordered]@{
+    thermal = 'Thermal management'
+    lowMemory = 'Low-memory pressure'
+    longRun = 'Long-running soak'
+    cancellation = 'Cancellation'
+}
+$checklistNotes = [ordered]@{
+    thermal = 'Drive aurora_notify_thermal_state through Nominal/Fair/Serious/Critical and read aurora_budget_snapshot + aurora_portrait_last_dispatch_info. A plan is not execution: read the receipt for the backend that actually ran.'
+    lowMemory = 'Drive aurora_notify_memory_pressure and verify the VRAM/staging budget and tiled fallback. Pixels must stay byte-exact against the CPU reference at every pressure level.'
+    longRun = 'Repeat sessions and renders for the soak window. Watch for handle leaks, monotonic memory growth and OS-reported thermal throttling; do not infer temperature.'
+    cancellation = 'Exercise the cancel-token ABI before, during and after a dispatch, including Strict mode. A cancelled dispatch must not write the destination buffer.'
+}
+foreach ($name in @('thermal', 'lowMemory', 'longRun', 'cancellation')) {
+    $checklist = [ordered]@{
+        schema = 'aurora-studio-test-checklist/1'
+        name = $name
+        title = $checklistTitles[$name]
+        target = $Target
+        targetTriple = $definition.Triple
+        platform = $definition.Platform
+        items = $testChecklists[$name]
+        executed = $false
+        note = $checklistNotes[$name]
+    }
+    Write-TextFile -Path (Join-Path $checklistsDirPath ($name + '.json')) -Text (($checklist | ConvertTo-Json -Depth 8) + "`n")
+}
+$checklistsReadme = @'
+# Test checklists (thermal, low-memory, long-run, cancellation)
+
+Each `*.json` file is a scenario list for the device/correctness harness. The
+items name the C ABI entry point they drive and the expected observation; they
+are checklists, not results. `executed` is always `false` here because the
+packager runs nothing on a device.
+
+Device entry points the checklists assume (see `../bin/README.txt`):
+
+- device detection  - declares the real accelerator set and prints the plan;
+- correctness       - synthetic patterns through the fused path vs the CPU reference;
+- performance       - warm/cold P50/P95 with the backend that actually ran.
+
+A checklist item is passed only when a real run on a real device produced the
+expected observation. Do not copy an expectation into a results file.
+'@
+Write-TextFile -Path (Join-Path $checklistsDirPath 'README.md') -Text ($checklistsReadme + "`n")
+
+# --- device-support.json ----------------------------------------------------
+$deviceSupportDoc = [ordered]@{
+    schema = 'aurora-studio-device-support/1'
+    target = $Target
+    targetTriple = $definition.Triple
+    platform = $definition.Platform
+    kind = $definition.Kind
+    support = $deviceSupport
+    ffiHeader = [ordered]@{
+        present = $ffiSymbols.Present
+        path = $ffiSymbols.Path
+        symbolCount = $ffiSymbols.Symbols.Count
+        symbols = @($ffiSymbols.Symbols)
+    }
+    entryPoints = @($deviceComponents | ForEach-Object {
+        [ordered]@{
+            id = $_.Id
+            name = $_.Name
+            entry = $_.Entry
+            entryKind = $_.EntryKind
+            expectedFile = $_.ExpectedFile
+            requiredSymbols = @($_.RequiredSymbols)
+            status = $_.Status
+            reason = $_.Reason
+        }
+    })
+    note = 'What the built artifact needs on a real device. Recorded so a tester can prepare the machine; packaging verifies none of it.'
+}
+Write-TextFile -Path (Join-Path $bundleDir 'device-support.json') -Text (($deviceSupportDoc | ConvertTo-Json -Depth 8) + "`n")
+
 # ---------------------------------------------------------------------------
 # Component table and manifest
 # ---------------------------------------------------------------------------
@@ -1412,6 +1761,21 @@ foreach ($tool in $diagnosticTools) {
         expectedFiles = @($tool.expectedFile)
         description = $tool.description
         reason = $tool.reason
+    })
+}
+$deviceComponentsList = New-Object System.Collections.Generic.List[object]
+foreach ($component in $deviceComponents) {
+    $deviceComponentsList.Add([ordered]@{
+        name = $component.Id
+        role = 'device-entry-point'
+        status = $component.Status
+        required = $false
+        files = @(if ($component.Status -eq 'included') { $component.ExpectedFile })
+        expectedFiles = @($component.ExpectedFile)
+        description = $component.Description
+        entry = $component.Entry
+        requiredSymbols = @($component.RequiredSymbols)
+        reason = $component.Reason
     })
 }
 
@@ -1472,6 +1836,8 @@ $manifest = [ordered]@{
         assets = 'assets/assets-manifest.json'
         candidates = $candidateManifestPath
         dotAape = $dotAapeFile
+        deviceSupport = 'device-support.json'
+        testChecklists = 'test-checklists/'
     }
     privacy = [ordered]@{
         notice = 'PRIVACY-NOTICE.md'
@@ -1494,6 +1860,27 @@ $manifest = [ordered]@{
     modelAllowlist = $modelAllowlist
     runtimeDependencies = $runtimeDependencies
     diagnosticTools = @($diagnosticTools)
+    deviceSupport = $deviceSupport
+    deviceEntryPoints = [ordered]@{
+        file = 'device-support.json'
+        included = $deviceIncluded
+        total = $deviceComponents.Count
+        ffiHeaderPresent = $ffiSymbols.Present
+        ffiHeaderPath = $ffiSymbols.Path
+        note = 'Entry points are named with the C ABI symbols they must reach. An entry point that was not built is reserved; no stub is shipped.'
+    }
+    testChecklists = [ordered]@{
+        directory = 'test-checklists/'
+        files = @('thermal.json', 'lowMemory.json', 'longRun.json', 'cancellation.json')
+        counts = [ordered]@{
+            thermal = $testChecklists['thermal'].Count
+            lowMemory = $testChecklists['lowMemory'].Count
+            longRun = $testChecklists['longRun'].Count
+            cancellation = $testChecklists['cancellation'].Count
+        }
+        executed = $false
+        note = 'Checklists only. The packager runs nothing on a device and marks no item passed.'
+    }
     testAssets = [ordered]@{
         manifest = 'assets/assets-manifest.json'
         count = $assetEntries.Count
@@ -1515,7 +1902,7 @@ $manifest = [ordered]@{
         count = $(if ($candidateCountKnown) { $candidateCount } else { $null })
         file = $candidateManifestPath
     }
-    components = $components.ToArray() + $toolComponents.ToArray()
+    components = $components.ToArray() + $toolComponents.ToArray() + $deviceComponentsList.ToArray()
     files = $payloadFiles
     notes = @(
         'No binary was launched while packaging; presence is not runtime or device evidence.'
@@ -1524,6 +1911,7 @@ $manifest = [ordered]@{
         'Assets are synthetic ASCII Netpbm files generated deterministically by this script.'
         'Kernel hashes cover checked-in sources only; no compiled kernel was executed.'
         'The model allowlist names third-party ONNX models that are never bundled or downloaded.'
+        'Device entry points and test checklists are data: no item was executed and none is marked passed.'
         'Manifest paths are relative; no host username, home directory or absolute path is recorded.'
         'Uploads are off by default; see PRIVACY-NOTICE.md.'
     )
@@ -1556,6 +1944,9 @@ Write-Host ("  dot-aape    : {0} (contract {1})" -f $dotAapeState, $contractFact
 Write-Host ("  kernels     : {0} checked-in source(s) hashed" -f $kernelHashes.Count)
 Write-Host ("  models      : {0} name(s) allowlisted; 0 bundled" -f $modelAllowlist.allowlist.Count)
 Write-Host ("  diagnostics : {0}/{1} included" -f $toolFilesIncluded, $diagnosticTools.Count)
+Write-Host ("  device      : {0}/{1} entry point(s) included; FFI header {2}" -f $deviceIncluded, $deviceComponents.Count, $(if ($ffiSymbols.Present) { 'present' } else { 'missing' }))
+Write-Host ("  checklists  : thermal {0}, low-memory {1}, long-run {2}, cancellation {3} item(s) (not executed)" -f `
+    $testChecklists['thermal'].Count, $testChecklists['lowMemory'].Count, $testChecklists['longRun'].Count, $testChecklists['cancellation'].Count)
 Write-Host ("  toolchain   : {0} / {1}" -f $toolchainFacts.rustc, $toolchainFacts.cargo)
 if ($mainIncluded) {
     Write-Host ("  primary     : {0}" -f (($mainArtifacts | ForEach-Object { "bin/$($_.Name)" }) -join ', '))

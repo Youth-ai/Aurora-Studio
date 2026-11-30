@@ -18,8 +18,18 @@
                          build machine but not a self-contained executable);
            macos-arm64   Xcode/xcrun, the macOS SDK, the Metal compiler, rustup;
            linux-*       a Linux host, a C linker (or aarch64 cross gcc), rustup;
-           android-arm64 Android NDK (arm64 clang), rustup target;
-           ios           macOS host, Xcode/iphoneos SDK, rustup target;
+           android-arm64 Android NDK (arm64 clang and clang++), rustup target;
+                         after the Rust static library is built, the minimal
+                         JNI bridge in crates/portrait/native/android is linked
+                         with the NDK clang++ into libaurora_portrait_ffi.so
+                         (the library name System.loadLibrary expects);
+           ios           macOS host, Xcode/iphoneos SDK, rustup target, and the
+                         checked-in SwiftPM/FFI wiring;
+           ipados        the same aarch64-apple-ios static library: iPadOS has
+                         no separate Rust triple, the tablet device family is
+                         selected by the app bundle. Reported as its own target
+                         so the mobile matrix is explicit, but it is not a
+                         second compilation;
            harmonyos     OHOS Native SDK (node_api.h), PowerShell, rustup target;
                          the build itself is delegated to the existing
                          scripts/build_ohos_native.ps1 so the OHOS ABI/ELF probe
@@ -34,9 +44,9 @@
            aurora-hardware-registry   the aurora-engine report collector that
                                       serves the read-only Dot AutoTune export.
                                       Desktop targets only; mobile and OHOS
-                                      targets receive it from a host build, so
-                                      the companion is reported NOT_APPLICABLE
-                                      there instead of being faked;
+                                      targets are not given a cross-built host
+                                      binary, so the companion is reported
+                                      NOT_APPLICABLE there instead of faked;
            aurora-performance-contracts  the AAPE contract vocabulary
                                       (crates/perf-contracts). Compiled for the
                                       target so its "Compiled" evidence is real
@@ -49,9 +59,20 @@
       6. copies the produced artifact into <OutDir>/<target>/ and writes
          BUILD-INFO.txt plus build-report.json / build-report.txt.
 
-    The hardware registry is a desktop-side server. On android-arm64, ios and
-    harmonyos the script reports NOT_APPLICABLE with the reason; it neither
-    cross-builds a host binary for those targets nor emits a placeholder.
+    The hardware registry is a desktop-side server. On android-arm64, ios,
+    ipados and harmonyos the script reports NOT_APPLICABLE with the reason; it
+    neither cross-builds a host binary for those targets nor emits a placeholder.
+
+    Minimum mobile artifacts:
+
+      android-arm64  libaurora_portrait.a (cargo staticlib) plus
+                     libaurora_portrait_ffi.so, linked from the checked-in JNI
+                     bridge with the NDK clang++ (the name
+                     System.loadLibrary("aurora_portrait_ffi") expects);
+      ios/ipados     libaurora_portrait.a, consumed by the checked-in SwiftPM
+                     manifest; the app bundle selects the device family;
+      harmonyos      delegated to scripts/build_ohos_native.ps1, which also
+                     runs its own source-ABI and ELF probes.
 
     Status vocabulary:
 
@@ -63,11 +84,12 @@
                     but the expected artifact is absent.
 
     This script builds only. It does not launch the produced binaries, does not
-    run tests, and a BUILT status is not device, parity or performance evidence.
+    install them on a device, does not run tests, and a BUILT status is not
+    device, parity or performance evidence.
 
 .PARAMETER Target
     windows-x64, windows-arm64, macos-arm64, linux-x64, linux-arm64,
-    android-arm64, ios, harmonyos, or all (default).
+    android-arm64, ios, ipados, harmonyos, or all (default).
 
 .PARAMETER DryRun
     Resolve and print the toolchain checks and exact command lines without
@@ -94,7 +116,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('windows-x64', 'windows-arm64', 'macos-arm64', 'linux-x64', 'linux-arm64', 'android-arm64', 'ios', 'harmonyos', 'all')]
+    [ValidateSet('windows-x64', 'windows-arm64', 'macos-arm64', 'linux-x64', 'linux-arm64', 'android-arm64', 'ios', 'ipados', 'harmonyos', 'all')]
     [string]$Target = 'all',
 
     [switch]$DryRun,
@@ -179,6 +201,15 @@ $targetTable = [ordered]@{
     }
     'ios' = [pscustomobject]@{
         Id = 'ios'; Triple = 'aarch64-apple-ios'; Platform = 'ios'
+        Arch = 'arm64'; Kind = 'staticlib'; HostOs = @('macos'); Artifact = 'libaurora_portrait.a'
+        RequiredArtifact = 'libaurora_portrait.a'
+    }
+    # iPadOS is not a separate Rust target: both device families consume the
+    # aarch64-apple-ios static library, and the app bundle selects the tablet
+    # device family. Listing it here keeps the mobile matrix explicit without
+    # pretending a second compilation exists.
+    'ipados' = [pscustomobject]@{
+        Id = 'ipados'; Triple = 'aarch64-apple-ios'; Platform = 'ipados'
         Arch = 'arm64'; Kind = 'staticlib'; HostOs = @('macos'); Artifact = 'libaurora_portrait.a'
         RequiredArtifact = 'libaurora_portrait.a'
     }
@@ -443,7 +474,18 @@ function Get-LinuxLinkerCheck {
     return New-Check 'C linker' 'missing' 'no cc/gcc/clang found' 'install build-essential or the platform C toolchain'
 }
 
-function Get-AndroidNdkCheck {
+$script:AndroidNdkFacts = $null
+$script:AndroidNdkProbed = $false
+
+function Get-AndroidNdkFacts {
+    # Resolve the arm64 NDK toolchain once. The JNI link step needs the same
+    # facts (clang++, sysroot, API level), so the probe returns them instead of
+    # printing a check and throwing the paths away. The probe is read-only, so
+    # the result is cached: the matrix asks for it for checks, the plan line and
+    # the link itself.
+    if ($script:AndroidNdkProbed) { return $script:AndroidNdkFacts }
+    $script:AndroidNdkProbed = $true
+
     $roots = New-Object System.Collections.Generic.List[string]
     foreach ($name in @('AURORA_ANDROID_NDK', 'ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT')) {
         $value = [Environment]::GetEnvironmentVariable($name)
@@ -462,19 +504,136 @@ function Get-AndroidNdkCheck {
     $localNdk = Join-Path $script:Repo 'toolchain/android-ndk'
     if (Test-Path -LiteralPath $localNdk) { $roots.Add($localNdk) }
 
+    $expectedHost = switch ($script:HostOs) {
+        'windows' { 'windows' }
+        'macos' { 'darwin' }
+        default { 'linux' }
+    }
+    $candidates = New-Object System.Collections.Generic.List[object]
+
     foreach ($root in $roots) {
         if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
         $prebuilt = Join-Path $root 'toolchains/llvm/prebuilt'
         if (-not (Test-Path -LiteralPath $prebuilt)) { continue }
-        $clang = Get-ChildItem -LiteralPath $prebuilt -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '^aarch64-linux-android[0-9]+-clang(\.exe|\.cmd)?$' } |
-            Select-Object -First 1
-        if ($clang) {
-            return New-Check 'Android NDK' 'ok' ("{0} ({1})" -f $root, $clang.Name) ''
+        foreach ($hostDir in @(Get-ChildItem -LiteralPath $prebuilt -Directory -ErrorAction SilentlyContinue)) {
+            $bin = Join-Path $hostDir.FullName 'bin'
+            if (-not (Test-Path -LiteralPath $bin)) { continue }
+            $clangs = @(Get-ChildItem -LiteralPath $bin -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^aarch64-linux-android([0-9]+)-clang(\.exe|\.cmd)?$' })
+            if ($clangs.Count -eq 0) { continue }
+            # Highest API level, not highest name: a plain name sort puts
+            # android9 above android31.
+            $clang = @($clangs | Sort-Object -Property @{ Expression = {
+                $match = [regex]::Match($_.Name, '^aarch64-linux-android([0-9]+)-clang')
+                if ($match.Success) { [int]$match.Groups[1].Value } else { -1 }
+            } })[-1]
+            $apiMatch = [regex]::Match($clang.Name, '^aarch64-linux-android([0-9]+)-clang')
+            $api = if ($apiMatch.Success) { $apiMatch.Groups[1].Value } else { '' }
+            $suffix = ''
+            if ($clang.Name -match '\.exe$') { $suffix = '.exe' } elseif ($clang.Name -match '\.cmd$') { $suffix = '.cmd' }
+            $clangxx = Join-Path $bin ('aarch64-linux-android' + $api + '-clang++' + $suffix)
+            $sysroot = Join-Path $hostDir.FullName 'sysroot'
+            $candidates.Add([pscustomobject]@{
+                Root = $root
+                HostDir = $hostDir.Name
+                Bin = $bin
+                Clang = $clang.FullName
+                Clangxx = $(if (Test-Path -LiteralPath $clangxx) { $clangxx } else { '' })
+                ApiLevel = $api
+                Sysroot = $(if (Test-Path -LiteralPath $sysroot) { $sysroot } else { '' })
+                # CMakeLists.txt default; c++_shared would need the runtime
+                # shipped beside the .so, which a test bundle does not carry.
+                Stl = 'c++_static'
+                # Which android-<api> platform directories this sysroot has, so
+                # the link uses a level the NDK actually ships.
+                Platforms = @(Get-ChildItem -LiteralPath (Join-Path $sysroot 'usr/lib/aarch64-linux-android') -Directory -ErrorAction SilentlyContinue |
+                    ForEach-Object { $_.Name } |
+                    Where-Object { $_ -match '^[0-9]+$' } |
+                    ForEach-Object { [int]$_ } |
+                    Sort-Object)
+            })
         }
-        return New-Check 'Android NDK' 'warn' "$root has no aarch64 clang" 'install an NDK r26+ with the arm64 toolchain'
     }
-    return New-Check 'Android NDK' 'missing' 'Android NDK not found' 'set ANDROID_NDK_HOME (NDK r26+, arm64-v8a) or ANDROID_HOME/ndk/<version>'
+
+    if ($candidates.Count -eq 0) { return $null }
+    foreach ($candidate in $candidates) {
+        if ($candidate.HostDir -like ($expectedHost + '*')) {
+            $script:AndroidNdkFacts = $candidate
+            return $candidate
+        }
+    }
+    $script:AndroidNdkFacts = $candidates[0]
+    return $candidates[0]
+}
+
+function Get-AndroidNdkCheck {
+    $facts = Get-AndroidNdkFacts
+    if (-not $facts) {
+        return New-Check 'Android NDK' 'missing' 'Android NDK not found' 'set ANDROID_NDK_HOME (NDK r26+, arm64-v8a) or ANDROID_HOME/ndk/<version>'
+    }
+    $detail = ("{0} ({1}, API {2})" -f $facts.Root, $facts.HostDir, $facts.ApiLevel)
+    if (-not $facts.Clangxx) {
+        return New-Check 'Android NDK' 'missing' "$detail has no aarch64 clang++" 'install an NDK r26+ whose llvm toolchain contains clang++ for arm64'
+    }
+    if (-not $facts.Sysroot) {
+        return New-Check 'Android NDK' 'missing' "$detail has no sysroot" 'reinstall the NDK; the JNI link needs toolchains/llvm/prebuilt/<host>/sysroot'
+    }
+    return New-Check 'Android NDK' 'ok' $detail ''
+}
+
+function Get-AndroidLinkerCheck {
+    # The JNI link needs a shared-object linker for the device ABI. The NDK
+    # ships llvm-ar/ld in the same bin/ directory as clang++; check that pair so
+    # a stripped NDK fails here instead of halfway through the link.
+    $facts = Get-AndroidNdkFacts
+    if (-not $facts) {
+        return New-Check 'Android linker' 'missing' 'Android NDK not found' 'set ANDROID_NDK_HOME or ANDROID_HOME/ndk/<version>'
+    }
+    # ld.lld OR lld satisfies the link; llvm-ar is needed for the archive step.
+    # Each group needs at least one member, not every spelling.
+    $groups = @(
+        @('ld.lld', 'lld'),
+        @('llvm-ar')
+    )
+    $missing = @()
+    foreach ($group in $groups) {
+        $found = $false
+        foreach ($name in $group) {
+            if ((Test-Path -LiteralPath (Join-Path $facts.Bin $name)) -or
+                (Test-Path -LiteralPath (Join-Path $facts.Bin ($name + '.exe')))) {
+                $found = $true
+                break
+            }
+        }
+        if (-not $found) { $missing += ($group -join ' or ') }
+    }
+    if ($missing.Count -gt 0) {
+        return New-Check 'Android linker' 'missing' ("missing under {0}: {1}" -f $facts.Bin, ($missing -join ', ')) 'install the complete NDK LLVM toolchain (r26+); the JNI shared object cannot be linked without it'
+    }
+    return New-Check 'Android linker' 'ok' $facts.Bin ''
+}
+
+function Get-AndroidJniSourceCheck {
+    $source = 'crates/portrait/native/android/aurora_jni.cpp'
+    $header = 'crates/portrait/native/include/aurora_portrait_ffi.h'
+    foreach ($relative in @($source, $header)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $script:Repo $relative))) {
+            return New-Check 'Android JNI source' 'missing' "$relative not found" 'restore the checked-in JNI bridge and FFI header'
+        }
+    }
+    return New-Check 'Android JNI source' 'ok' ($source + ' + FFI header') ''
+}
+
+function Get-AppleMobileWiringCheck {
+    param([string]$Label)
+    $manifest = 'crates/portrait/native/apple/Package.swift'
+    $header = 'crates/portrait/native/include/aurora_portrait_ffi.h'
+    foreach ($relative in @($manifest, $header)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $script:Repo $relative))) {
+            return New-Check "$Label wiring" 'missing' "$relative not found" 'restore the checked-in SwiftPM manifest and FFI header that consume the static library'
+        }
+    }
+    return New-Check "$Label wiring" 'ok' ($manifest + ' + FFI header') ''
 }
 
 function Get-OhosNdkPath {
@@ -554,19 +713,30 @@ function Get-TargetChecks {
             }
             'ios' {
                 $checks.Add((Get-XcodeCheck 'iphoneos'))
+                $checks.Add((Get-AppleMobileWiringCheck -Label 'iOS'))
+            }
+            'ipados' {
+                $checks.Add((Get-XcodeCheck 'iphoneos'))
+                $checks.Add((Get-AppleMobileWiringCheck -Label 'iPadOS'))
             }
             'linux' {
                 $checks.Add((Get-LinuxLinkerCheck $Definition.Arch))
             }
             'android' {
                 $checks.Add((Get-AndroidNdkCheck))
+                $checks.Add((Get-AndroidLinkerCheck))
+                $checks.Add((Get-AndroidJniSourceCheck))
             }
             'harmonyos' {
                 foreach ($check in (Get-OhosChecks)) { $checks.Add($check) }
             }
         }
     } elseif ($Definition.Platform -eq 'android') {
+        # Wrong host OS: still report what the NDK/JNI side needs, so the
+        # blocker list is complete instead of hiding the missing pieces.
         $checks.Add((Get-AndroidNdkCheck))
+        $checks.Add((Get-AndroidLinkerCheck))
+        $checks.Add((Get-AndroidJniSourceCheck))
     }
 
     return $checks
@@ -609,6 +779,101 @@ function Get-CommandDisplay {
     return ('cargo ' + ((Get-CargoArguments $Definition) -join ' '))
 }
 
+# ---------------------------------------------------------------------------
+# Android JNI link
+#
+# The Rust static library is the portable core, but an Android host loads
+# System.loadLibrary("aurora_portrait_ffi"), which needs a shared object. The
+# checked-in CMakeLists.txt and aurora_jni.cpp define that link; this script
+# performs the same link with the NDK clang++ so the target produces the pair
+# the test bundle expects. The link result is a build-assisted artifact only:
+# nothing is installed on a device and no runtime claim is made.
+# ---------------------------------------------------------------------------
+function Get-AndroidJniPaths {
+    param($Definition, [string]$TargetOut)
+    $base = Join-Path $script:TargetRoot (Join-Path $Definition.Triple 'release')
+    return [pscustomobject]@{
+        Source = Join-Path $script:Repo 'crates/portrait/native/android/aurora_jni.cpp'
+        Include = Join-Path $script:Repo 'crates/portrait/native/include'
+        StaticLib = Join-Path $base 'libaurora_portrait.a'
+        Output = Join-Path $TargetOut 'libaurora_portrait_ffi.so'
+    }
+}
+
+function Get-AndroidApiLevel {
+    # Never ask for a platform level the sysroot does not carry: the wrapper
+    # clang would silently fall back to a lower one, or fail to link. Prefer 31
+    # (the CMakeLists.txt default) when available, otherwise the highest level
+    # at or below it, otherwise the lowest installed level.
+    param($Facts)
+    if (-not $Facts -or -not $Facts.Platforms -or $Facts.Platforms.Count -eq 0) { return '31' }
+    $requested = 31
+    if ($Facts.ApiLevel -match '^[0-9]+$') { $requested = [int]$Facts.ApiLevel }
+    $eligible = @($Facts.Platforms | Where-Object { $_ -le $requested })
+    if ($eligible.Count -gt 0) { return "$($eligible[-1])" }
+    return "$($Facts.Platforms[0])"
+}
+
+function Get-AndroidJniArguments {
+    param($Definition, [string]$TargetOut, $Facts)
+    $paths = Get-AndroidJniPaths -Definition $Definition -TargetOut $TargetOut
+    $api = Get-AndroidApiLevel -Facts $Facts
+    $sysroot = '<ndk>/toolchains/llvm/prebuilt/<host>/sysroot'
+    if ($Facts -and $Facts.Sysroot) { $sysroot = $Facts.Sysroot }
+    # Match CMakeLists.txt's AURORA_ANDROID_STL default (c++_static). The NDK
+    # toolchain maps c++_static onto -static-libstdc++ and c++_shared onto
+    # -lc++_shared, so use those driver spellings rather than a raw archive name.
+    $arguments = @(
+        '-shared', '-fPIC', '-O2', '-std=c++17', '-fvisibility=hidden',
+        ('--target=aarch64-linux-android' + $api),
+        ('--sysroot=' + $sysroot),
+        ('-I' + $paths.Include),
+        $paths.Source,
+        '-Wl,--whole-archive', $paths.StaticLib, '-Wl,--no-whole-archive',
+        '-Wl,-soname,libaurora_portrait_ffi.so',
+        '-llog', '-ldl', '-lm'
+    )
+    $stl = 'c++_static'
+    if ($Facts -and $Facts.Stl) { $stl = $Facts.Stl }
+    if ($stl -eq 'c++_shared') {
+        $arguments += '-lc++_shared'
+    } else {
+        $arguments += '-static-libstdc++'
+    }
+    $arguments += @('-o', $paths.Output)
+    return $arguments
+}
+
+function Get-AndroidJniCommandDisplay {
+    param($Definition, [string]$TargetOut)
+    $facts = Get-AndroidNdkFacts
+    $leaf = 'clang++'
+    if ($facts -and $facts.Clangxx) { $leaf = Split-Path -Leaf $facts.Clangxx }
+    return ($leaf + ' ' + ((Get-AndroidJniArguments -Definition $Definition -TargetOut $TargetOut -Facts $facts) -join ' '))
+}
+
+function Invoke-AndroidJniLink {
+    param($Definition, [string]$TargetOut)
+    $facts = Get-AndroidNdkFacts
+    if (-not $facts) { throw 'the Android NDK is not resolved; the JNI shared object cannot be linked' }
+    if (-not $facts.Clangxx) { throw ("the Android NDK has no aarch64 clang++ under {0}" -f $facts.Bin) }
+
+    $paths = Get-AndroidJniPaths -Definition $Definition -TargetOut $TargetOut
+    if (-not (Test-Path -LiteralPath $paths.StaticLib -PathType Leaf)) {
+        throw ("the Rust static library is missing before the JNI link: {0}" -f $paths.StaticLib)
+    }
+    $arguments = Get-AndroidJniArguments -Definition $Definition -TargetOut $TargetOut -Facts $facts
+    Invoke-NativeBuild -FilePath $facts.Clangxx -Arguments $arguments -LogPath (Join-Path $TargetOut 'jni-link.log') -What 'Android JNI link'
+    if (-not (Test-Path -LiteralPath $paths.Output -PathType Leaf)) {
+        throw ("the JNI link reported success but produced no file: {0}" -f $paths.Output)
+    }
+    return [pscustomobject]@{
+        Output = $paths.Output
+        Compiler = $facts.Clangxx
+        ApiLevel = (Get-AndroidApiLevel -Facts $facts)
+    }
+}
+
 function Invoke-NativeBuild {
     param(
         [string]$FilePath,
@@ -642,10 +907,13 @@ function Invoke-NativeBuild {
 }
 
 function Get-TargetArtifacts {
-    param($Definition)
+    param($Definition, [string]$TargetOut)
 
     if ($Definition.Kind -eq 'ohos') {
-        $base = Join-Path $script:Repo 'target/ohos/dist'
+        # build_ohos_native.ps1 is invoked with -OutDir <TargetOut>/ohos-dist,
+        # so the published shared object, static library and SPIR-V blob live
+        # there, not in the repository target/ohos/dist default.
+        $base = Join-Path $TargetOut 'ohos-dist'
         $names = @('libaurora_portrait_ohos.so', 'libaurora_portrait.a', 'pixel_fusion_ohos.spv')
     } else {
         $base = Join-Path $script:TargetRoot (Join-Path $Definition.Triple 'release')
@@ -657,9 +925,18 @@ function Get-TargetArtifacts {
         $path = Join-Path $base $name
         if (Test-Path -LiteralPath $path -PathType Leaf) { $found += $path }
     }
+
+    $requiredPaths = @((Join-Path $base $Definition.RequiredArtifact))
+    if ($Definition.Platform -eq 'android') {
+        # The JNI shared object is linked into TargetOut, not the cargo base.
+        $jni = Join-Path $TargetOut 'libaurora_portrait_ffi.so'
+        if (Test-Path -LiteralPath $jni -PathType Leaf) { $found += $jni }
+        $requiredPaths += $jni
+    }
+
     return [pscustomobject]@{
         Base = $base
-        RequiredPath = (Join-Path $base $Definition.RequiredArtifact)
+        RequiredPaths = $requiredPaths
         Found = $found
         FoundNames = @($found | ForEach-Object { Split-Path -Leaf $_ })
     }
@@ -906,6 +1183,18 @@ foreach ($targetId in $selected) {
     $logPath = Join-Path $targetOut 'build.log'
     $command = Get-CommandDisplay -Definition $definition -TargetOut $targetOut
     Write-Host ("   {0,-20} {1,-8} {2}" -f 'command', 'PLAN', $command)
+    $jniCommand = ''
+    if ($definition.Platform -eq 'android') {
+        if ($missing.Count -eq 0) {
+            $jniCommand = Get-AndroidJniCommandDisplay -Definition $definition -TargetOut $targetOut
+            Write-Host ("   {0,-20} {1,-8} {2}" -f 'jni link', 'PLAN', $jniCommand)
+        } else {
+            Write-Host ("   {0,-20} {1,-8} {2}" -f 'jni link', 'SKIP', 'needs the Android NDK clang++ check')
+        }
+    }
+    if ($definition.Id -eq 'ipados') {
+        Write-Host ("   {0,-20} {1,-8} {2}" -f 'device family', 'NOTE', 'tablet; shares the aarch64-apple-ios static library (no separate compilation)')
+    }
     $companionPlanState = if ($missing.Count -gt 0) { 'SKIP' } else { 'PLAN' }
     foreach ($companion in (Get-CompanionSpecs $definition)) {
         if ($companion.Applies) {
@@ -923,6 +1212,7 @@ foreach ($targetId in $selected) {
     $artifacts = @()
     $reason = ''
     $companions = @()
+    $jniLink = $null
 
     if ($missing.Count -gt 0) {
         $status = 'BLOCKED'
@@ -942,18 +1232,32 @@ foreach ($targetId in $selected) {
             } else {
                 $cargo = Find-Executable 'cargo'
                 Invoke-NativeBuild -FilePath $cargo -Arguments (Get-CargoArguments $definition) -LogPath $logPath -What 'cargo build'
+                if ($definition.Platform -eq 'android') {
+                    # The static library is the cargo output; the JNI shared
+                    # object is linked from it with the NDK clang++.
+                    $jniLink = Invoke-AndroidJniLink -Definition $definition -TargetOut $targetOut
+                }
             }
 
-            $found = Get-TargetArtifacts -Definition $definition
-            if (-not (Test-Path -LiteralPath $found.RequiredPath -PathType Leaf)) {
-                throw ("build reported success but the required artifact is missing: {0}" -f $found.RequiredPath)
+            $found = Get-TargetArtifacts -Definition $definition -TargetOut $targetOut
+            foreach ($requiredPath in $found.RequiredPaths) {
+                if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
+                    throw ("build reported success but the required artifact is missing: {0}" -f $requiredPath)
+                }
             }
 
+            # <OutDir>/<target> is a flat publish directory: copy every found
+            # artifact next to BUILD-INFO.txt. The Android JNI shared object is
+            # linked straight into that directory, so copying it onto itself is
+            # skipped; the hash still covers it.
             $hashLines = @()
             foreach ($path in $found.Found) {
                 $leaf = Split-Path -Leaf $path
-                Copy-Item -LiteralPath $path -Destination (Join-Path $targetOut $leaf) -Force
-                $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+                $destination = Join-Path $targetOut $leaf
+                if ([System.IO.Path]::GetFullPath($path) -ne [System.IO.Path]::GetFullPath($destination)) {
+                    Copy-Item -LiteralPath $path -Destination $destination -Force
+                }
+                $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
                 $hashLines += ("{0}  {1}" -f $hash, $leaf)
                 $artifacts += $leaf
             }
@@ -975,6 +1279,11 @@ foreach ($targetId in $selected) {
                 }
             )
 
+            $extraInfoLines = @()
+            if ($jniCommand) { $extraInfoLines += ("jni command   : {0}" -f $jniCommand) }
+            if ($jniLink) { $extraInfoLines += ("jni link      : {0} (NDK API {1})" -f $jniLink.Output, $jniLink.ApiLevel) }
+            if ($definition.Id -eq 'ipados') { $extraInfoLines += 'device family : tablet; shares the aarch64-apple-ios static library (no separate compilation)' }
+
             $info = @(
                 ("target        : {0} ({1})" -f $definition.Id, $definition.Triple)
                 ("status        : BUILT (compilation only; no runtime verification)")
@@ -984,6 +1293,7 @@ foreach ($targetId in $selected) {
                 ("aape contract : {0} (crates/perf-contracts)" -f $script:ContractInfo.Version)
                 ("aape slot     : aape/aape-slot.json (reserved; no Dot data provided)")
                 ("command       : {0}" -f $command)
+                $extraInfoLines
                 ("artifact base : {0}" -f $found.Base)
                 ("companions    :")
                 $companionLines
@@ -1022,6 +1332,8 @@ foreach ($targetId in $selected) {
         kind = $definition.Kind
         status = $status
         command = $command
+        jniCommand = $jniCommand
+        jniLinked = [bool]($null -ne $jniLink)
         reason = $reason
         failure = $failure
         artifacts = @($artifacts)
@@ -1094,6 +1406,7 @@ if ($DryRun) {
         if ($result.reason) { $textLines += ("  blocked: {0}" -f $result.reason) }
         if ($result.failure) { $textLines += ("  failed : {0}" -f $result.failure) }
         $textLines += ("  command: {0}" -f $result.command)
+        if ($result.jniCommand) { $textLines += ("  jni    : {0}" -f $result.jniCommand) }
         foreach ($companion in $result.companions) {
             $textLines += ("  companion: {0} = {1}" -f $companion.id, $companion.status)
         }

@@ -7,6 +7,9 @@
  */
 
 export const AURORA_STATUS_OK: number;
+export const AURORA_STATUS_STRICT_REJECTED: number;
+export const AURORA_STATUS_CANCELLED: number;
+export const AURORA_STATUS_MODE_UNSUPPORTED: number;
 export const AURORA_MODE_SESSION_DEFAULT: number;
 export const AURORA_MODE_STRICT: number;
 export const AURORA_MODE_AUTO_FALLBACK: number;
@@ -15,7 +18,6 @@ export const AURORA_BACKEND_AUTO: number;
 export const AURORA_BACKEND_CPU: number;
 export const AURORA_BACKEND_METAL: number;
 export const AURORA_BACKEND_VULKAN: number;
-export const AURORA_BACKEND_QNN: number;
 export const AURORA_BACKEND_NNRT: number;
 
 /** Stable stage tags (must match aurora_portrait_ffi.h). */
@@ -40,13 +42,21 @@ export interface AuroraReceipt {
   pixelCount: bigint;
   memoryPasses: number;
   tiledFallback: number;
-  /** Backend that actually wrote pixels; 0 = CPU reference. */
+  /** Backend that actually wrote pixels; 0 = CPU reference, 2 = Vulkan, and
+   * 0xFFFFFFFF (read as -1) when nothing wrote them (Strict refusal/cancel). */
   backend: number;
-  /** 1 when a real vkQueueSubmit + fence wait completed. */
+  /** 1 only when the whole frame's vkQueueSubmit + fence wait completed and its
+   * rows were read back. 0 whenever the frame failed, was refused in Strict
+   * mode or was cancelled — never a partial-frame claim. */
   vulkanSubmitted: number;
   vulkanCompleted: number;
   dispatchCalls: number;
+  /** Row tiles the frame was split into (1 when the whole frame was bound). */
+  tileCount: number;
   groupCountX: number;
+  groupCountY: number;
+  /** 1 when the frame ran under Strict mode. */
+  strict: number;
 }
 
 /** Opaque handle to a Rust session. Never inspect or serialize it. */
@@ -74,6 +84,9 @@ export interface AuroraNapiBridge {
    * Queue a fused RGBA8 pass on a libuv worker. `shaderModule` holds SPIR-V
    * compiled from pixel_fusion_ohos.comp; without it Strict mode refuses the
    * frame and AutoFallback runs the byte-exact CPU reference.
+   * `stagingBudgetBytes` bounds the tile-local src+dst pair (0 = whole frame);
+   * a nonzero budget smaller than one row pair is refused.
+   * At most 16 stages (the fused descriptor array size).
    */
   processRgba8(
     session: AuroraNativeSession,
@@ -85,17 +98,19 @@ export interface AuroraNapiBridge {
     mode?: number,
     cancelToken?: bigint,
     shaderModule?: Uint8Array,
+    stagingBudgetBytes?: bigint,
   ): number;
 
   /**
    * AI tier: 0=MindSpore Lite Kit, 1=NNRt, 2=CANN Kit (Kirin NPU only).
    * `resolvedSymbols` is the count from the host's official OHOS SDK symbol
-   * probe; 0 means the tier is unsupported. Queues a dedicated serialized
-   * worker; never claims NPU execution.
+   * probe; fewer than 4 means the tier is unsupported. Queues a dedicated
+   * serialized worker; never claims NPU execution.
    */
   aiDispatch(tier: number, resolvedSymbols: number, callback: StatusCallback): number;
 
-  /** Legacy two-argument form used by AuroraBridge.ets; queues only. */
+  /** Legacy two-argument form. Queues the worker but reports
+   * AURORA_STATUS_MODE_UNSUPPORTED because no symbol probe backs the tier. */
   nnrtDispatch(tier: number, callback: StatusCallback): number;
 
   notifyThermal(session: AuroraNativeSession, state: number): number;

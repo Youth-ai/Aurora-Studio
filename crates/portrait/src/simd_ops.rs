@@ -18,15 +18,30 @@
 //!     fallback always exists, including for non-x86 targets.
 //!   * AVX-512F kernels are `#[target_feature(enable = "avx512f")]` and are only
 //!     dispatched when `SimdCapabilities::avx512f` — a runtime CPUID probe — is
-//!     true. Every AVX-512 kernel has an AVX2/SSE4.1/scalar fallback, so a CPU
+//!     true. Every AVX-512 kernel (NN dot products, bilinear rows and the
+//!     16-pixel fusion loop) has an AVX2/SSE4.1/scalar fallback, so a CPU
 //!     without AVX-512 never executes one.
+//!   * Dispatch is workload-aware, not "widest ISA wins unconditionally":
+//!     `SimdCapabilities::pixel_kernel` keeps small fused-pixel buffers on the
+//!     128-bit path (below `AVX2_PIXEL_MIN_PIXELS`) and only takes the 512-bit
+//!     fusion kernel once a buffer is at least `AVX512_PIXEL_MIN_PIXELS` pixels
+//!     wide, where the wider load/store amortises the wide-vector cost. NN
+//!     tensor math uses the widest unfused dot kernel
+//!     (`SimdCapabilities::nn_dot_kernel`) and
+//!     `SimdCapabilities::activation_kernel` switches long activation tensors
+//!     to the 8-lane AVX2 kernel while short ones stay on SSE4.1. Every size
+//!     threshold only chooses between byte-identical kernels; the parity tests
+//!     call each kernel directly, not just the dispatched one.
 //!   * aarch64 NEON is gated by `#[cfg(target_arch = "aarch64")]` and performs
 //!     exactly the same scalar FP32 sequence (no fused multiply-add).
 //!     `dotprod` integer-dot kernels are additionally gated at run time by
 //!     `is_aarch64_feature_detected!`; I8MM hosts use the same legal DotProd
 //!     instruction. Without the hardware extension (or on any other
 //!     architecture) they fall back to AVX2 / scalar without ever executing an
-//!     illegal instruction.
+//!     illegal instruction. NEON is used for pixel fusion, NN dot products,
+//!     activations and bilinear rows; DotProd only ever runs inside a
+//!     `#[target_feature(enable = "dotprod,neon")]` function reached from the
+//!     `dotprod` probe.
 //!   * SVE2 and SME probed bits are exported for inventory only. Both are
 //!     `Unsupported` for adoption here: neither has a vector-length-agnostic
 //!     kernel or production wiring in this crate. Detection is deliberately
@@ -36,6 +51,11 @@
 //!     them to the accumulator in index order, so the AVX2/AVX-512/NEON paths
 //!     reproduce the scalar `acc += x[i] * w[i]` sequence bit-for-bit instead of
 //!     relying on a reassociated horizontal sum.
+//!   * every dispatched kernel has a directly callable scalar reference next to
+//!     it (`dot8_scalar`, `dot16_scalar`, `dot_i8_block_scalar`,
+//!     `activation_scalar_ref`, `resize_row_scalar`, `fused_scalar_byte_exact`).
+//!     The tests call the reference and each concrete SIMD kernel directly, so
+//!     a size threshold can never hide a broken wide path behind a scalar tail.
 //!   * every `unsafe` intrinsic entry point carries a `#[target_feature]` and
 //!     a `// SAFETY:` comment recording the caller's precondition.
 
@@ -189,6 +209,11 @@ impl SimdCapabilities {
     /// Probe the executing CPU. Never infers features from the OS or crate
     /// features: `is_x86_feature_detected!` / `is_aarch64_feature_detected!`
     /// consult the real CPUID bits / ID registers.
+    ///
+    /// Every field is a direct runtime probe; a feature the toolchain cannot
+    /// name is simply absent from the target's detection macro set and stays
+    /// `false`, which is the conservative answer because no kernel is selected
+    /// without a true bit.
     pub fn detect() -> Self {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -256,15 +281,53 @@ impl SimdCapabilities {
         }
     }
 
+    /// Kernel actually used for pixel-stage fusion on a buffer of `pixels`
+    /// RGBA pixels.
+    ///
+    /// Unlike [`Self::best_kernel`] this is size-aware: the widest ISA is only
+    /// worth its fixed cost for large images, so small buffers stay on the
+    /// 128-bit path. Every returned kernel is byte-identical to the scalar
+    /// oracle (the fused stages quantise after each stage, so the wide kernels
+    /// only change how bytes are loaded and stored).
+    pub fn pixel_kernel(&self, pixels: usize) -> &'static str {
+        select_pixel_kernel(*self, pixels).name()
+    }
+
+    /// Widest **unfused** dot kernel this CPU can execute for NN operators.
+    ///
+    /// Never returns the FMA kernel: fused multiply-add rounds once where the
+    /// reference rounds twice, so it stays an explicit opt-in.
+    pub fn nn_dot_kernel(&self) -> &'static str {
+        match select_dot_kind(*self) {
+            DotKind::Avx512F => "dot16_avx512f",
+            DotKind::Avx2 => "dot8_avx2",
+            DotKind::Sse => "dot8_sse41",
+            DotKind::Neon => "dot8_neon",
+            DotKind::Scalar | DotKind::Avx2Fma => "dot_scalar",
+        }
+    }
+
+    /// Activation kernel used for a tensor of `lanes` elements.
+    ///
+    /// Long NN tensors take the 8-lane AVX2 kernel; short tensors stay on the
+    /// 4-lane SSE4.1 path to avoid unnecessary wide-vector state transitions.
+    /// `exp` remains a scalar libm call on every path, so all of them return
+    /// bit-identical values.
+    pub fn activation_kernel(&self, lanes: usize) -> &'static str {
+        select_activation_kernel(*self, lanes).name()
+    }
+
     /// Dispatch candidates exposed to AutoTune. Statuses are honest: the
     /// kernels are implemented and synthetically verified, but production
     /// wiring and performance sign-off require integration evidence.
     ///
     /// `cpu_simd_avx512` describes the AVX-512F NN kernels (`conv2d`/`matmul`
-    /// dot products and bilinear resize), not the pixel-fusion pipeline: that
-    /// pipeline still dispatches AVX2/SSE4.1/NEON. It stays `Designed` until a
-    /// host with AVX-512 has run the production path, so no consumer treats it
-    /// as a verified throughput number.
+    /// dot products and bilinear resize), not the pixel-fusion pipeline. It
+    /// stays `Designed` until a host with AVX-512 has run the production path,
+    /// so no consumer treats it as a verified throughput number.
+    /// `cpu_simd_avx512_pixels` is the separate 16-pixel fusion candidate: the
+    /// kernel exists and is parity-tested here, but it is only chosen above
+    /// `AVX512_PIXEL_MIN_PIXELS` and has no performance sign-off yet.
     ///
     /// The int8 kernels (`matmul_i8_simd` / `conv2d_i8_quantized_simd`) register
     /// as `SyntheticOk`: they are parity-tested in this module against the exact
@@ -274,6 +337,10 @@ impl SimdCapabilities {
         const PARAMS: &[ParamBound] = &[ParamBound::DiscreteU32 {
             name: "lane_count",
             values: &[1, 4, 8],
+        }];
+        const NEON_PARAMS: &[ParamBound] = &[ParamBound::DiscreteU32 {
+            name: "lane_count",
+            values: &[1, 4],
         }];
         const AVX512_PARAMS: &[ParamBound] = &[ParamBound::DiscreteU32 {
             name: "lane_count",
@@ -329,7 +396,7 @@ impl SimdCapabilities {
                 backend: Backend::Cpu,
                 kernel_entry: "simd_neon",
                 precision: Precision::Fp32,
-                params: PARAMS,
+                params: NEON_PARAMS,
                 max_shared_mem_bytes: 0,
                 max_threads_per_group: 1,
                 status: VerificationStatus::ParityOk,
@@ -339,6 +406,17 @@ impl SimdCapabilities {
                 algorithm_id: "nn_ops",
                 backend: Backend::Cpu,
                 kernel_entry: "dot16_avx512f",
+                precision: Precision::Fp32,
+                params: AVX512_PARAMS,
+                max_shared_mem_bytes: 0,
+                max_threads_per_group: 1,
+                status: VerificationStatus::Designed,
+            },
+            CandidateSpec {
+                id: "cpu_simd_avx512_pixels",
+                algorithm_id: "pixel_fusion",
+                backend: Backend::Cpu,
+                kernel_entry: "simd_avx512",
                 precision: Precision::Fp32,
                 params: AVX512_PARAMS,
                 max_shared_mem_bytes: 0,
@@ -409,11 +487,119 @@ fn sample_lut3d(size: usize, table: &[[f32; 3]], r_u8: u8, g_u8: u8, b_u8: u8) -
     out
 }
 
+// ---------------------------------------------------------------------------
+// Workload-aware kernel selection
+// ---------------------------------------------------------------------------
+
+/// Pixel count at which the AVX-512F fusion kernel becomes worthwhile.
+///
+/// 4096 RGBA pixels is 16 KiB of source data: below that the 512-bit path's
+/// wider state cost (and the per-call dispatch) outweighs the saved loop
+/// iterations, so those buffers use AVX2/SSE4.1 instead.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+const AVX512_PIXEL_MIN_PIXELS: usize = 4096;
+
+/// Pixel count below which the 128-bit SSE4.1 fusion kernel is preferred on
+/// x86. Both paths are byte-identical; this only avoids paying the 256-bit
+/// state transition for a handful of pixels.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+const AVX2_PIXEL_MIN_PIXELS: usize = 128;
+
+/// Activation element count at which the 8-lane AVX2 kernel replaces SSE4.1.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+const AVX2_ACTIVATION_MIN_LANES: usize = 512;
+
+/// Concrete fused-pixel kernel chosen for one buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PixelKernel {
+    Scalar,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Sse41,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx2,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx512F,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
+
+impl PixelKernel {
+    fn name(self) -> &'static str {
+        match self {
+            PixelKernel::Scalar => "simd_scalar",
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            PixelKernel::Sse41 => "simd_sse41",
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            PixelKernel::Avx2 => "simd_avx2",
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            PixelKernel::Avx512F => "simd_avx512",
+            #[cfg(target_arch = "aarch64")]
+            PixelKernel::Neon => "simd_neon",
+        }
+    }
+}
+
+/// Size-aware pixel kernel choice. Only kernels the running CPU advertised are
+/// ever returned, and the caller dispatches on exactly this value, so the
+/// reported name and the executed kernel cannot diverge.
+fn select_pixel_kernel(caps: SimdCapabilities, pixels: usize) -> PixelKernel {
+    // `pixels` only refines the x86 choice; aarch64 and scalar ignore it.
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let _ = pixels;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON is the only vector path on aarch64; SVE2/SME are never selected.
+        if caps.neon {
+            return PixelKernel::Neon;
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        // Large images: 512-bit loads/stores once the buffer is big enough.
+        if caps.avx512f && pixels >= AVX512_PIXEL_MIN_PIXELS {
+            return PixelKernel::Avx512F;
+        }
+        // Medium images: 256-bit.
+        if caps.avx2 && pixels >= AVX2_PIXEL_MIN_PIXELS {
+            return PixelKernel::Avx2;
+        }
+        // Small images: 128-bit, or scalar if SSE4.1 is absent.
+        if caps.sse4_1 {
+            return PixelKernel::Sse41;
+        }
+        // Hypothetical CPUs without SSE4.1 but with wider vectors still get the
+        // widest kernel they can execute instead of silently running scalar.
+        if caps.avx2 {
+            return PixelKernel::Avx2;
+        }
+        if caps.avx512f {
+            return PixelKernel::Avx512F;
+        }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = caps;
+    }
+    PixelKernel::Scalar
+}
+
 /// Execute the fused pipeline with runtime SIMD dispatch.
 ///
 /// Byte-exact on alpha and within one ULP of `PixelStageFusion::execute_fused_into`
 /// on RGB for all `PixelOp` variants. Empty pipelines and length/shape
 /// mismatches reuse the canonical [`ComputeError`] variants.
+///
+/// The kernel is chosen by `select_pixel_kernel`: AVX-512F for large images,
+/// AVX2/SSE4.1 for medium and small ones, NEON on aarch64, scalar otherwise.
 pub fn execute_fused_simd(
     fusion: &PixelStageFusion,
     src: &[u8],
@@ -429,28 +615,34 @@ pub fn execute_fused_simd(
         });
     }
     let caps = SimdCapabilities::detect();
-    #[cfg(target_arch = "aarch64")]
-    if caps.neon {
-        // SAFETY: NEON is guaranteed on aarch64 when detected; the function
-        // processes whole RGBA pixels and is only called with 4-aligned spans.
-        unsafe { fused_neon(fusion, src, dst) };
-        return Ok(());
+    let pixels = src.len() / 4;
+    match select_pixel_kernel(caps, pixels) {
+        #[cfg(target_arch = "aarch64")]
+        PixelKernel::Neon => {
+            // SAFETY: NEON was runtime-detected; the kernel processes whole
+            // RGBA pixels and finishes the tail with the scalar loop.
+            unsafe { fused_neon(fusion, src, dst) };
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        PixelKernel::Avx512F => {
+            // SAFETY: AVX-512F was runtime-detected; the kernel bounds every
+            // 64-byte access by the vector span and runs the scalar tail.
+            unsafe { fused_avx512f(fusion, src, dst) };
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        PixelKernel::Avx2 => {
+            // SAFETY: AVX2 was runtime-detected immediately above; all
+            // loads/stores stay inside src/dst because the tail is scalar.
+            unsafe { fused_avx2(fusion, src, dst) };
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        PixelKernel::Sse41 => {
+            // SAFETY: SSE4.1 was runtime-detected immediately above; the helper
+            // reads/writes only whole aligned-by-4 RGBA pixels.
+            unsafe { fused_sse41(fusion, src, dst) };
+        }
+        _ => fused_scalar(fusion, src, dst),
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if caps.avx2 {
-        // SAFETY: AVX2 was runtime-detected immediately above; all loads/stores
-        // stay inside src/dst because the tail is handled by the scalar loop.
-        unsafe { fused_avx2(fusion, src, dst) };
-        return Ok(());
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if caps.sse4_1 {
-        // SAFETY: SSE4.1 was runtime-detected immediately above; the helper
-        // reads/writes only whole aligned-by-4 RGBA pixels.
-        unsafe { fused_sse41(fusion, src, dst) };
-        return Ok(());
-    }
-    fused_scalar(fusion, src, dst);
     Ok(())
 }
 
@@ -643,6 +835,69 @@ unsafe fn dwords8(v: &__m256i) -> [u8; 8] {
     }
 }
 
+/// 16 wide RGBA pixels using AVX-512F 512-bit loads and stores. This is the
+/// large-image path; it is only selected at or above
+/// `AVX512_PIXEL_MIN_PIXELS`.
+///
+/// AVX-512F has no byte shuffle (`vpshufb` is AVX-512BW), so the 64-byte block
+/// is moved with `_mm512_loadu_ps` / `_mm512_storeu_ps` and the fused stages
+/// run on the u8 lanes exactly like the scalar oracle. Every stage already
+/// quantises to u8, so the arithmetic cannot depend on lane width; only the
+/// load/store width changes, which keeps this byte-identical to the scalar
+/// reference by construction.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn fused_avx512f(fusion: &PixelStageFusion, src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    const LANES: usize = 16;
+    const BLOCK_BYTES: usize = LANES * 4;
+    let pixels = src.len() / 4;
+    let wide = pixels / LANES;
+    let bytes = wide * BLOCK_BYTES;
+    // SAFETY: AVX-512F was detected by the caller; every 64-byte access is
+    // bounded by `bytes`, a multiple of 64 not exceeding either slice's length,
+    // and `src`/`dst` are disjoint slices. The tail runs the scalar loop.
+    unsafe {
+        let idx = src.as_ptr();
+        let odx = dst.as_mut_ptr();
+        let mut input = [0u8; BLOCK_BYTES];
+        let mut output = [0u8; BLOCK_BYTES];
+        let mut off = 0usize;
+        while off < bytes {
+            _mm512_storeu_ps(
+                input.as_mut_ptr().cast::<f32>(),
+                _mm512_loadu_ps(idx.add(off).cast::<f32>()),
+            );
+            // Byte-exact stages: each op consumes u8 channels and produces u8
+            // channels, matching the reference oracle. Alpha is never touched.
+            for lane in 0..LANES {
+                let base = lane * 4;
+                let mut px = [
+                    input[base],
+                    input[base + 1],
+                    input[base + 2],
+                    input[base + 3],
+                ];
+                for op in fusion.stages() {
+                    px = apply_byte_stage(px, op);
+                }
+                output[base..base + 4].copy_from_slice(&px);
+            }
+            _mm512_storeu_ps(
+                odx.add(off).cast::<f32>(),
+                _mm512_loadu_ps(output.as_ptr().cast::<f32>()),
+            );
+            off += BLOCK_BYTES;
+        }
+    }
+    // Tail: portable scalar path, preserving alpha byte-for-byte.
+    fused_scalar(fusion, &src[bytes..], &mut dst[bytes..]);
+}
+
 /// 4 wide RGBA pixels using SSE4.1 shuffle loads. The fused stages are
 /// evaluated on the deinterleaved u8 lanes so rounding is byte-identical.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -782,33 +1037,42 @@ unsafe fn set_lanes_i32(values: [i32; 4]) -> __m128i {
     unsafe { _mm_loadu_si128(values.as_ptr().cast::<__m128i>()) }
 }
 
-/// NEON path: byte-exact stages with 8-byte vector loads/stores.
+/// NEON path: byte-exact stages with 16-byte (four-pixel) vector loads/stores.
+///
 /// `vfmaq` is intentionally not used; no integer quantisation is ever fused.
+/// NEON is the only vector path selected on aarch64; the DotProd/I8MM bits are
+/// irrelevant here because the fused stages are non-linear per-channel math
+/// and therefore stay on u8 lanes.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn fused_neon(fusion: &PixelStageFusion, src: &[u8], dst: &mut [u8]) {
     use std::arch::aarch64::*;
+    const LANES: usize = 4;
     let pixels = src.len() / 4;
-    let wide = pixels / 2;
-    let bytes = wide * 8;
-    // SAFETY: NEON detected by caller; 8-byte loads/stores are bounded by
-    // `bytes` (a multiple of 8) and do not overlap.
+    let wide = pixels / LANES;
+    let bytes = wide * LANES * 4;
+    // SAFETY: NEON detected by caller; 16-byte loads/stores are bounded by
+    // `bytes` (a multiple of 16) and `src`/`dst` do not overlap.
     unsafe {
         let mut off = 0usize;
         while off < bytes {
-            let mut raw = [0u8; 8];
-            vst1_u8(raw.as_mut_ptr(), vld1_u8(src.as_ptr().add(off)));
-            let mut p0 = [raw[0], raw[1], raw[2], raw[3]];
-            let mut p1 = [raw[4], raw[5], raw[6], raw[7]];
-            for op in fusion.stages() {
-                p0 = apply_byte_stage(p0, op);
-                p1 = apply_byte_stage(p1, op);
+            let mut raw = [0u8; LANES * 4];
+            vst1q_u8(raw.as_mut_ptr(), vld1q_u8(src.as_ptr().add(off)));
+            let mut px = [[0u8; 4]; LANES];
+            for lane in 0..LANES {
+                px[lane].copy_from_slice(&raw[lane * 4..lane * 4 + 4]);
             }
-            let mut out = [0u8; 8];
-            out[..4].copy_from_slice(&p0);
-            out[4..].copy_from_slice(&p1);
-            vst1_u8(dst.as_mut_ptr().add(off), vld1_u8(out.as_ptr()));
-            off += 8;
+            for op in fusion.stages() {
+                for lane in &mut px {
+                    *lane = apply_byte_stage(*lane, op);
+                }
+            }
+            let mut out = [0u8; LANES * 4];
+            for lane in 0..LANES {
+                out[lane * 4..lane * 4 + 4].copy_from_slice(&px[lane]);
+            }
+            vst1q_u8(dst.as_mut_ptr().add(off), vld1q_u8(out.as_ptr()));
+            off += LANES * 4;
         }
     }
     fused_scalar(fusion, &src[bytes..], &mut dst[bytes..]);
@@ -935,7 +1199,7 @@ fn conv_impl(
 /// AVX-512 product, two AVX2 products, or four NEON products per flush.
 const DOT_BLOCK: usize = 16;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DotKind {
     Scalar,
     Sse,
@@ -972,6 +1236,29 @@ fn select_dot_kind(caps: SimdCapabilities) -> DotKind {
     DotKind::Scalar
 }
 
+/// Scalar reference for the eight-lane dot product: plain MUL then ADD in
+/// index order. Every unfused SIMD variant must reproduce these exact bits.
+#[inline]
+fn dot8_scalar(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
+    let mut a = acc;
+    for i in 0..8 {
+        a += x[i] * w[i];
+    }
+    a
+}
+
+/// Scalar reference for the sixteen-lane dot product (AVX-512 block size).
+/// Kept next to the vector kernels as the oracle for the AVX-512 parity test.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+fn dot16_scalar(acc: f32, x: &[f32; 16], w: &[f32; 16]) -> f32 {
+    let mut a = acc;
+    for i in 0..16 {
+        a += x[i] * w[i];
+    }
+    a
+}
+
 /// Eight-lane dot product. Every unfused variant computes the eight products
 /// with one vector multiply and then adds them to `acc` in index order, which is
 /// bit-identical to the scalar reference. The FMA variant is kept for explicit
@@ -979,13 +1266,7 @@ fn select_dot_kind(caps: SimdCapabilities) -> DotKind {
 #[inline]
 unsafe fn dot8(acc: f32, x: &[f32; 8], w: &[f32; 8], kind: DotKind) -> f32 {
     match kind {
-        DotKind::Scalar => {
-            let mut a = acc;
-            for i in 0..8 {
-                a += x[i] * w[i];
-            }
-            a
-        }
+        DotKind::Scalar => dot8_scalar(acc, x, w),
         // SAFETY: each variant is only constructed after runtime detection in
         // `SimdCapabilities::detect()` / `select_dot_kind`.
         DotKind::Sse => unsafe { dot8_sse(acc, x, w) },
@@ -1079,11 +1360,7 @@ unsafe fn dot8_sse_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline]
 unsafe fn dot8_sse_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
-    let mut a = acc;
-    for i in 0..8 {
-        a += x[i] * w[i];
-    }
-    a
+    dot8_scalar(acc, x, w)
 }
 
 #[inline]
@@ -1121,11 +1398,7 @@ unsafe fn dot8_avx2_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline]
 unsafe fn dot8_avx2_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
-    let mut a = acc;
-    for i in 0..8 {
-        a += x[i] * w[i];
-    }
-    a
+    dot8_scalar(acc, x, w)
 }
 
 #[inline]
@@ -1194,11 +1467,7 @@ unsafe fn dot8_avx512f_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline]
 unsafe fn dot8_avx512f_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
-    let mut a = acc;
-    for i in 0..8 {
-        a += x[i] * w[i];
-    }
-    a
+    dot8_scalar(acc, x, w)
 }
 
 #[inline]
@@ -1234,11 +1503,7 @@ unsafe fn dot8_neon_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 unsafe fn dot8_neon_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
-    let mut a = acc;
-    for i in 0..8 {
-        a += x[i] * w[i];
-    }
-    a
+    dot8_scalar(acc, x, w)
 }
 
 #[inline]
@@ -1269,11 +1534,7 @@ unsafe fn dot8_fma_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline]
 unsafe fn dot8_fma_impl(acc: f32, x: &[f32; 8], w: &[f32; 8]) -> f32 {
-    let mut a = acc;
-    for i in 0..8 {
-        a += x[i] * w[i];
-    }
-    a
+    dot8_scalar(acc, x, w)
 }
 
 #[inline]
@@ -1330,47 +1591,71 @@ pub fn matmul_simd(
     Ok(())
 }
 
+/// Scalar reference SiLU: `x / (1 + exp(-x))`.
+#[inline]
+fn silu_scalar(v: f32) -> f32 {
+    v / (1.0 + (-v).exp())
+}
+
+/// Scalar reference sigmoid: `1 / (1 + exp(-x))`.
+#[inline]
+fn sigmoid_scalar(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+
+/// Portable activation loop, used as the tail of every SIMD kernel and as the
+/// bit-exact oracle in the parity tests.
+#[inline]
+fn activation_scalar_ref(values: &mut [f32], kind: Activation) {
+    for v in values {
+        *v = match kind {
+            Activation::Silu => silu_scalar(*v),
+            Activation::Sigmoid => sigmoid_scalar(*v),
+        };
+    }
+}
+
+/// Size-aware activation dispatch: long NN tensors take the 8-lane AVX2 kernel,
+/// short tensors stay on SSE4.1, aarch64 uses NEON and other targets use the
+/// scalar reference. All paths return the same bits.
+fn dispatch_activation(values: &mut [f32], kind: Activation) {
+    let caps = SimdCapabilities::detect();
+    match select_activation_kernel(caps, values.len()) {
+        #[cfg(target_arch = "aarch64")]
+        ActivationKernel::Neon => {
+            // SAFETY: NEON was runtime-detected; both helpers use 128-bit
+            // loads/stores bounded by the slice length.
+            unsafe {
+                match kind {
+                    Activation::Silu => silu_inplace_neon(values),
+                    Activation::Sigmoid => sigmoid_inplace_neon(values),
+                }
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        ActivationKernel::Avx2 => {
+            // SAFETY: AVX2 was runtime-detected; the helper is bounded by the
+            // slice length and finishes the tail with the scalar reference.
+            unsafe { activation_avx2(values, kind) };
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        ActivationKernel::Sse41 => {
+            // SAFETY: SSE4.1 was runtime-detected; the helper is bounded by the
+            // slice length.
+            unsafe { activation_sse41(values, kind) };
+        }
+        _ => activation_scalar_ref(values, kind),
+    }
+}
+
 /// In-place SiLU: `x / (1 + exp(-x))`, same expression as the reference graph.
 pub fn silu_inplace_simd(values: &mut [f32]) {
-    let caps = SimdCapabilities::detect();
-    #[cfg(target_arch = "aarch64")]
-    if caps.neon {
-        // SAFETY: NEON was runtime-detected; the helper uses 128-bit loads and
-        // stores bounded by the slice length.
-        unsafe { silu_inplace_neon(values) };
-        return;
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if caps.sse4_1 {
-        // SAFETY: SSE4.1 was runtime-detected; helper uses SSE4.1 load/store
-        // intrinsics bounded by the slice length.
-        unsafe { activation_sse(values, Activation::Silu) };
-        return;
-    }
-    for v in values {
-        *v = *v / (1.0 + (-*v).exp());
-    }
+    dispatch_activation(values, Activation::Silu);
 }
 
 /// In-place sigmoid: `1 / (1 + exp(-x))`.
 pub fn sigmoid_inplace_simd(values: &mut [f32]) {
-    let caps = SimdCapabilities::detect();
-    #[cfg(target_arch = "aarch64")]
-    if caps.neon {
-        // SAFETY: NEON was runtime-detected; bounded by the slice length.
-        unsafe { sigmoid_inplace_neon(values) };
-        return;
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if caps.sse4_1 {
-        // SAFETY: SSE4.1 was runtime-detected; helper uses SSE4.1 load/store
-        // intrinsics bounded by the slice length.
-        unsafe { activation_sse(values, Activation::Sigmoid) };
-        return;
-    }
-    for v in values {
-        *v = 1.0 / (1.0 + (-*v).exp());
-    }
+    dispatch_activation(values, Activation::Sigmoid);
 }
 
 /// NEON SiLU: four lanes of `v / (1 + exp(-v))`. `exp` stays a scalar lane
@@ -1429,15 +1714,106 @@ unsafe fn sigmoid_inplace_neon(values: &mut [f32]) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Activation {
     Silu,
     Sigmoid,
 }
 
+/// Concrete activation kernel chosen for one tensor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationKernel {
+    Scalar,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Sse41,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+}
+
+impl ActivationKernel {
+    fn name(self) -> &'static str {
+        match self {
+            ActivationKernel::Scalar => "activation_scalar",
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            ActivationKernel::Sse41 => "activation_sse41",
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            ActivationKernel::Avx2 => "activation_avx2",
+            #[cfg(target_arch = "aarch64")]
+            ActivationKernel::Neon => "activation_neon",
+        }
+    }
+}
+
+/// Size-aware activation kernel choice. `exp` is a scalar libm call on every
+/// path, so this only trades vector width for state-transition cost.
+fn select_activation_kernel(caps: SimdCapabilities, lanes: usize) -> ActivationKernel {
+    // `lanes` only refines the x86 choice; other targets ignore it.
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let _ = lanes;
+    #[cfg(target_arch = "aarch64")]
+    {
+        if caps.neon {
+            return ActivationKernel::Neon;
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if caps.avx2 && lanes >= AVX2_ACTIVATION_MIN_LANES {
+            return ActivationKernel::Avx2;
+        }
+        if caps.sse4_1 {
+            return ActivationKernel::Sse41;
+        }
+        if caps.avx2 {
+            return ActivationKernel::Avx2;
+        }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = caps;
+    }
+    ActivationKernel::Scalar
+}
+
+/// Eight-lane AVX2 activation: the same per-lane `exp`, `add` and `div`
+/// sequence as the scalar reference, eight values per iteration.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn activation_avx2(values: &mut [f32], kind: Activation) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    // SAFETY: AVX2 was runtime-detected; the local buffer is 32 bytes and every
+    // 32-byte load/store covers exactly one whole chunk of the slice.
+    unsafe {
+        let mut tmp = [0.0f32; 8];
+        let mut chunks = values.chunks_exact_mut(8);
+        for chunk in &mut chunks {
+            let v = _mm256_loadu_ps(chunk.as_ptr());
+            let neg = _mm256_sub_ps(_mm256_setzero_ps(), v);
+            // Scalar lanes keep the exact `f32::exp` bits of the reference.
+            _mm256_storeu_ps(tmp.as_mut_ptr(), neg);
+            for lane in &mut tmp {
+                *lane = lane.exp();
+            }
+            let e = _mm256_loadu_ps(tmp.as_ptr());
+            let denom = _mm256_add_ps(_mm256_set1_ps(1.0), e);
+            let out = match kind {
+                Activation::Silu => _mm256_div_ps(v, denom),
+                Activation::Sigmoid => _mm256_div_ps(_mm256_set1_ps(1.0), denom),
+            };
+            _mm256_storeu_ps(chunk.as_mut_ptr(), out);
+        }
+        activation_scalar_ref(chunks.into_remainder(), kind);
+    }
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.1")]
-unsafe fn activation_sse(values: &mut [f32], kind: Activation) {
+unsafe fn activation_sse41(values: &mut [f32], kind: Activation) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -1465,12 +1841,7 @@ unsafe fn activation_sse(values: &mut [f32], kind: Activation) {
             };
             _mm_storeu_ps(chunk.as_mut_ptr(), out);
         }
-        for v in chunks.into_remainder() {
-            *v = match kind {
-                Activation::Silu => *v / (1.0 + (-*v).exp()),
-                Activation::Sigmoid => 1.0 / (1.0 + (-*v).exp()),
-            };
-        }
+        activation_scalar_ref(chunks.into_remainder(), kind);
     }
 }
 
@@ -1495,6 +1866,8 @@ pub fn linear_to_srgb_rgba8_simd(linear: &[f32], rgba8: &mut [u8]) {
         unsafe { linear_to_srgb_sse(linear, rgba8) };
         return;
     }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let _ = caps;
     for (chunk, out) in linear.chunks_exact(4).zip(rgba8.chunks_exact_mut(4)) {
         out[0] = encode_srgb(chunk[0]);
         out[1] = encode_srgb(chunk[1]);
@@ -1541,16 +1914,11 @@ unsafe fn linear_to_srgb_sse(linear: &[f32], rgba8: &mut [u8]) {
 // Int8 NN operators: runtime-gated ARM64 DotProd/I8MM and x86 AVX2/VNNI
 // ---------------------------------------------------------------------------
 
-/// Signed-saturating 8-bit dot product, identical for every dispatched path.
-///
-/// Inputs are raw `i8` bytes (zero-point already folded into the activation),
-/// K is walked in index order, and i16 intermediate products/gathers cannot
-/// overflow because |a*b| <= 127*127 and at most 4 lanes are summed before the
-/// widening add to i32. Accumulation uses wrapping two's-complement semantics
-/// (identical to hardware integer add); saturation to i8 happens once at the
-/// end, not after each tap, so every dispatched path is bit-exact.
+/// Scalar oracle for one 16-byte int8 block. Every dispatched kind must return
+/// these exact bits; the SIMD helpers widen to i16 and accumulate in i32, but
+/// the integer result is identical because no intermediate saturates.
 #[inline]
-fn dot_i8_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
+fn dot_i8_block_scalar(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
     // Wrapping two's-complement arithmetic exactly matches the hardware integer
     // adds used by the SIMD gathers; the final i8 saturation is applied by the
     // public operator after the whole dot product.
@@ -1582,7 +1950,7 @@ fn saturate_i32_i8(v: i32) -> i8 {
 #[inline]
 unsafe fn dot_i8_avx2_or_scalar(acc: i32, a: &[i8], b: &[i8], k: usize, kind: DotKindI8) -> i32 {
     match kind {
-        DotKindI8::Scalar => dot_i8_block(acc, a, b, k),
+        DotKindI8::Scalar => dot_i8_block_scalar(acc, a, b, k),
         // SAFETY: every non-scalar kind is produced only after runtime detection
         // in `resolve_i8_kind`, within the matching architecture cfg block.
         DotKindI8::Avx2 | DotKindI8::Avx2Vnni => unsafe { dot_i8_x86_block(acc, a, b, k) },
@@ -1657,7 +2025,7 @@ unsafe fn dot_i8_x86_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline]
 unsafe fn dot_i8_x86_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
-    dot_i8_block(acc, a, b, k)
+    dot_i8_block_scalar(acc, a, b, k)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1688,7 +2056,7 @@ unsafe fn dot_i8_neon_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 unsafe fn dot_i8_neon_block(acc: i32, a: &[i8], b: &[i8], k: usize) -> i32 {
-    dot_i8_block(acc, a, b, k)
+    dot_i8_block_scalar(acc, a, b, k)
 }
 
 /// Accumulate an arbitrary-length int8 K dimension in fixed 16-byte blocks.
@@ -1914,8 +2282,11 @@ pub fn resize_bilinear_nchw_simd(
                 let row0 = src_plane + y0 * xs.w;
                 let row1 = src_plane + y1 * xs.w;
                 let dst = &mut out[dst_plane + y * os.w..dst_plane + (y + 1) * os.w];
+                // Row width drives the vector choice: a row shorter than the
+                // kernel's lane count would spend more time on dispatch and the
+                // scalar tail than on vector math.
                 #[cfg(target_arch = "aarch64")]
-                if caps.neon {
+                if caps.neon && dst.len() >= 4 {
                     // SAFETY: NEON was runtime-detected; `dst` is exactly
                     // `os.w` elements and every gathered column index was
                     // validated against `xs` above.
@@ -1923,15 +2294,21 @@ pub fn resize_bilinear_nchw_simd(
                     continue;
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if caps.avx512f {
+                if caps.avx512f && dst.len() >= 16 {
                     // SAFETY: AVX-512F was runtime-detected; bounds as above.
                     unsafe { resize_row_avx512f(x, row0, row1, dst, &x0s, &x1s, &axs, ay) };
                     continue;
                 }
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if caps.avx2 {
+                if caps.avx2 && dst.len() >= 8 {
                     // SAFETY: AVX2 was runtime-detected; bounds as above.
                     unsafe { resize_row_avx2(x, row0, row1, dst, &x0s, &x1s, &axs, ay) };
+                    continue;
+                }
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if caps.sse4_1 && dst.len() >= 4 {
+                    // SAFETY: SSE4.1 was runtime-detected; bounds as above.
+                    unsafe { resize_row_sse41(x, row0, row1, dst, &x0s, &x1s, &axs, ay) };
                     continue;
                 }
                 resize_row_scalar(x, row0, row1, dst, &x0s, &x1s, &axs, ay);
@@ -1961,6 +2338,69 @@ fn resize_row_scalar(
         let v11 = src[row1 + x1s[x]];
         dst[x] = (1.0 - ay) * ((1.0 - ax) * v00 + ax * v01)
             + ay * ((1.0 - ax) * v10 + ax * v11);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn resize_row_sse41(
+    src: &[f32],
+    row0: usize,
+    row1: usize,
+    dst: &mut [f32],
+    x0s: &[usize],
+    x1s: &[usize],
+    axs: &[f32],
+    ay: f32,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    const LANES: usize = 4;
+    // SAFETY: caller validated gathered indices; `i + LANES <= dst.len()` keeps
+    // every 128-bit load/store in bounds; the tail runs the scalar row.
+    unsafe {
+        let ones = _mm_set1_ps(1.0);
+        let ayv = _mm_set1_ps(ay);
+        let omay = _mm_set1_ps(1.0 - ay);
+        let mut lanes = [[0.0f32; LANES]; 4];
+        let mut i = 0usize;
+        while i + LANES <= dst.len() {
+            for lane in 0..LANES {
+                let x0 = x0s[i + lane];
+                let x1 = x1s[i + lane];
+                lanes[0][lane] = src[row0 + x0];
+                lanes[1][lane] = src[row0 + x1];
+                lanes[2][lane] = src[row1 + x0];
+                lanes[3][lane] = src[row1 + x1];
+            }
+            let ax = _mm_loadu_ps(axs.as_ptr().add(i));
+            let iax = _mm_sub_ps(ones, ax);
+            let h0 = _mm_add_ps(
+                _mm_mul_ps(iax, _mm_loadu_ps(lanes[0].as_ptr())),
+                _mm_mul_ps(ax, _mm_loadu_ps(lanes[1].as_ptr())),
+            );
+            let h1 = _mm_add_ps(
+                _mm_mul_ps(iax, _mm_loadu_ps(lanes[2].as_ptr())),
+                _mm_mul_ps(ax, _mm_loadu_ps(lanes[3].as_ptr())),
+            );
+            let v = _mm_add_ps(_mm_mul_ps(omay, h0), _mm_mul_ps(ayv, h1));
+            _mm_storeu_ps(dst.as_mut_ptr().add(i), v);
+            i += LANES;
+        }
+        if i < dst.len() {
+            resize_row_scalar(
+                src,
+                row0,
+                row1,
+                &mut dst[i..],
+                &x0s[i..],
+                &x1s[i..],
+                &axs[i..],
+                ay,
+            );
+        }
     }
 }
 
@@ -2186,6 +2626,13 @@ pub fn srgb_to_linear_rgba8_simd(rgba8: &[u8], linear: &mut [f32]) {
         unsafe { srgb_to_linear_avx2(rgba8, linear) };
         return;
     }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if caps.sse4_1 {
+        // SAFETY: SSE4.1 was runtime-detected; the helper processes one pixel
+        // per iteration and never reads past the slice.
+        unsafe { srgb_to_linear_sse41(rgba8, linear) };
+        return;
+    }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let _ = caps;
     srgb_to_linear_scalar(rgba8, linear);
@@ -2262,6 +2709,31 @@ unsafe fn srgb_to_linear_avx2(rgba8: &[u8], linear: &mut [f32]) {
     }
 }
 
+/// SSE4.1 decode for hosts without AVX2. `powf` still runs per lane (there is
+/// no vector `pow`), so this is one pixel per iteration with a 128-bit store
+/// of the four resulting floats — same bits as the scalar formula.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn srgb_to_linear_sse41(rgba8: &[u8], linear: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    // SAFETY: SSE4.1 was runtime-detected; each iteration reads exactly four
+    // bytes and writes exactly four floats, both inside the validated slices.
+    unsafe {
+        for (px, out) in rgba8.chunks_exact(4).zip(linear.chunks_exact_mut(4)) {
+            let values = _mm_setr_ps(
+                decode_srgb(px[0]),
+                decode_srgb(px[1]),
+                decode_srgb(px[2]),
+                px[3] as f32 / 255.0,
+            );
+            _mm_storeu_ps(out.as_mut_ptr(), values);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests: parity with the reference implementations across tails / boundaries
 // ---------------------------------------------------------------------------
@@ -2323,9 +2795,10 @@ mod tests {
             "simd_scalar" | "simd_sse41" | "simd_avx2" | "simd_avx512" | "simd_neon"
         ));
         let ids: Vec<_> = SimdCapabilities::candidates().iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 7);
         assert!(ids.contains(&"cpu_simd_scalar"));
         assert!(ids.contains(&"cpu_simd_avx512"));
+        assert!(ids.contains(&"cpu_simd_avx512_pixels"));
         assert!(ids.contains(&"cpu_simd_int8_dot"));
         let avx512 = SimdCapabilities::candidates()
             .iter()
@@ -2334,6 +2807,13 @@ mod tests {
         // The kernel exists and is parity-tested on capable hosts, but it has no
         // production sign-off yet, so it must not claim `ParityOk`.
         assert_eq!(avx512.status, VerificationStatus::Designed);
+        let avx512_pixels = SimdCapabilities::candidates()
+            .iter()
+            .find(|c| c.id == "cpu_simd_avx512_pixels")
+            .expect("AVX-512 pixel-fusion candidate must be registered");
+        assert_eq!(avx512_pixels.status, VerificationStatus::Designed);
+        assert_eq!(avx512_pixels.algorithm_id, "pixel_fusion");
+        assert_eq!(avx512_pixels.kernel_entry, "simd_avx512");
         let int8 = SimdCapabilities::candidates()
             .iter()
             .find(|c| c.id == "cpu_simd_int8_dot")
@@ -2400,6 +2880,359 @@ mod tests {
             fused_scalar_byte_exact(&fusion, &src, &mut a);
             fusion.execute_fused_into(&src, &mut b).unwrap();
             assert_eq!(a, b, "byte-exact helper mismatch at n={n}");
+        }
+    }
+
+    /// Pixel counts that cross every dispatch threshold and every kernel's
+    /// vector width, with and without a scalar tail.
+    const PIXEL_COUNTS: &[usize] = &[
+        1, 2, 3, 4, 7, 8, 15, 16, 17, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097, 8191, 8192,
+    ];
+
+    #[test]
+    fn every_fused_kernel_matches_the_scalar_oracle_at_its_own_width() {
+        let fusion = sample_fusion();
+        for &n in PIXEL_COUNTS {
+            let src = boundary_pixels(n);
+            let mut expected = vec![0u8; src.len()];
+            fusion.execute_fused_into(&src, &mut expected).unwrap();
+
+            // The dispatched entry point (size-aware) must match too.
+            let mut dispatched = vec![0u8; src.len()];
+            execute_fused_simd(&fusion, &src, &mut dispatched).unwrap();
+            assert_eq!(dispatched, expected, "dispatched fusion at n={n}");
+
+            // Every concrete kernel the CPU can execute, called directly so a
+            // threshold can never hide a broken wide path.
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                let caps = SimdCapabilities::detect();
+                let mut out = vec![0u8; src.len()];
+                fused_scalar_byte_exact(&fusion, &src, &mut out);
+                assert_eq!(out, expected, "scalar kernel at n={n}");
+                if caps.sse4_1 {
+                    out.fill(0);
+                    // SAFETY: SSE4.1 was runtime-detected just above.
+                    unsafe { fused_sse41(&fusion, &src, &mut out) };
+                    assert_eq!(out, expected, "sse4.1 kernel at n={n}");
+                }
+                if caps.avx2 {
+                    out.fill(0);
+                    // SAFETY: AVX2 was runtime-detected just above.
+                    unsafe { fused_avx2(&fusion, &src, &mut out) };
+                    assert_eq!(out, expected, "avx2 kernel at n={n}");
+                }
+                if caps.avx512f {
+                    out.fill(0);
+                    // SAFETY: AVX-512F was runtime-detected just above.
+                    unsafe { fused_avx512f(&fusion, &src, &mut out) };
+                    assert_eq!(out, expected, "avx512f kernel at n={n}");
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if SimdCapabilities::detect().neon {
+                let mut out = vec![0u8; src.len()];
+                // SAFETY: NEON was runtime-detected just above.
+                unsafe { fused_neon(&fusion, &src, &mut out) };
+                assert_eq!(out, expected, "neon kernel at n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn pixel_kernel_selection_is_size_aware_and_only_picks_detected_isas() {
+        let caps = SimdCapabilities::detect();
+        // Small buffers must not jump to the widest ISA.
+        let small = caps.pixel_kernel(1);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let medium = caps.pixel_kernel(AVX2_PIXEL_MIN_PIXELS);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let large = caps.pixel_kernel(AVX512_PIXEL_MIN_PIXELS);
+        assert!(
+            matches!(
+                small,
+                "simd_scalar" | "simd_sse41" | "simd_avx2" | "simd_avx512" | "simd_neon"
+            ),
+            "unexpected small-buffer kernel {small}"
+        );
+        // Never widen before the buffer is large enough (only meaningful when a
+        // narrower ISA exists to fall back to).
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if caps.sse4_1 {
+            assert_ne!(small, "simd_avx512");
+            assert_ne!(small, "simd_avx2");
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if caps.avx512f {
+                assert_eq!(large, "simd_avx512");
+                assert_ne!(medium, "simd_avx512");
+            }
+            if caps.avx2 {
+                assert_eq!(medium, "simd_avx2");
+            }
+            if caps.sse4_1 {
+                assert_eq!(small, "simd_sse41");
+            }
+            // Synthetic capability sets: the selector must honour them exactly.
+            let none = SimdCapabilities {
+                sse4_1: false,
+                avx2: false,
+                avx512f: false,
+                avxvnni: false,
+                fma: false,
+                neon: false,
+                dotprod: false,
+                i8mm: false,
+                sve2: false,
+                sme: false,
+            };
+            assert_eq!(select_pixel_kernel(none, 1), PixelKernel::Scalar);
+            assert_eq!(select_pixel_kernel(none, 10_000).name(), "simd_scalar");
+            // A CPU that advertises AVX-512F (it implies AVX2/SSE4.1 in real
+            // hardware, but the selector must not assume that) still runs the
+            // AVX-512 kernel rather than scalar once the buffer is large.
+            let avx512_only = SimdCapabilities {
+                avx512f: true,
+                ..none
+            };
+            assert_eq!(
+                select_pixel_kernel(avx512_only, AVX512_PIXEL_MIN_PIXELS),
+                PixelKernel::Avx512F
+            );
+            assert_eq!(
+                select_pixel_kernel(avx512_only, 1),
+                PixelKernel::Avx512F,
+                "with no narrower ISA the wide kernel is still the only vector path"
+            );
+            let avx2_only = SimdCapabilities { avx2: true, ..none };
+            assert_eq!(
+                select_pixel_kernel(avx2_only, AVX2_PIXEL_MIN_PIXELS),
+                PixelKernel::Avx2
+            );
+            assert_eq!(select_pixel_kernel(avx2_only, 1), PixelKernel::Avx2);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if caps.neon {
+                assert_eq!(small, "simd_neon");
+                // On aarch64 NEON is chosen regardless of size.
+                assert_eq!(caps.pixel_kernel(4096), "simd_neon");
+            }
+        }
+        // The NN dot kernel must never be the FMA variant.
+        assert_ne!(caps.nn_dot_kernel(), "dot8_fma");
+    }
+
+    #[test]
+    fn activation_kernel_selection_covers_short_and_long_tensors() {
+        let caps = SimdCapabilities::detect();
+        assert!(matches!(
+            caps.activation_kernel(1),
+            "activation_scalar" | "activation_sse41" | "activation_neon"
+        ));
+        let none = SimdCapabilities {
+            sse4_1: false,
+            avx2: false,
+            avx512f: false,
+            avxvnni: false,
+            fma: false,
+            neon: false,
+            dotprod: false,
+            i8mm: false,
+            sve2: false,
+            sme: false,
+        };
+        assert_eq!(select_activation_kernel(none, 1), ActivationKernel::Scalar);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            // Without SSE4.1, AVX2 is the only vector path regardless of size.
+            let avx2_only = SimdCapabilities { avx2: true, ..none };
+            assert_eq!(
+                select_activation_kernel(avx2_only, AVX2_ACTIVATION_MIN_LANES),
+                ActivationKernel::Avx2
+            );
+            assert_eq!(
+                select_activation_kernel(avx2_only, 1),
+                ActivationKernel::Avx2,
+                "no SSE4.1 means AVX2 is the only vector path"
+            );
+            let sse_avx2 = SimdCapabilities {
+                sse4_1: true,
+                avx2: true,
+                ..none
+            };
+            assert_eq!(
+                select_activation_kernel(sse_avx2, 3),
+                ActivationKernel::Sse41
+            );
+            assert_eq!(
+                select_activation_kernel(sse_avx2, AVX2_ACTIVATION_MIN_LANES - 1),
+                ActivationKernel::Sse41
+            );
+            assert_eq!(
+                select_activation_kernel(sse_avx2, AVX2_ACTIVATION_MIN_LANES),
+                ActivationKernel::Avx2
+            );
+            let sse_only = SimdCapabilities {
+                sse4_1: true,
+                ..none
+            };
+            assert_eq!(
+                select_activation_kernel(sse_only, 100_000),
+                ActivationKernel::Sse41
+            );
+        }
+    }
+
+    #[test]
+    fn every_activation_kernel_matches_the_scalar_reference() {
+        let values: Vec<f32> = [0.0f32, -1.0, 1.0, -7.0, 7.0, 0.5, -0.5, 3.25, -20.0, 20.0]
+            .iter()
+            .cycle()
+            .take(AVX2_ACTIVATION_MIN_LANES * 2 + 7)
+            .copied()
+            .collect();
+        for &n in &[
+            0usize,
+            1,
+            3,
+            4,
+            5,
+            8,
+            9,
+            AVX2_ACTIVATION_MIN_LANES - 1,
+            AVX2_ACTIVATION_MIN_LANES,
+            AVX2_ACTIVATION_MIN_LANES + 5,
+            values.len(),
+        ] {
+            for kind in [Activation::Silu, Activation::Sigmoid] {
+                let mut reference = values[..n].to_vec();
+                activation_scalar_ref(&mut reference, kind);
+                let mut dispatched = values[..n].to_vec();
+                dispatch_activation(&mut dispatched, kind);
+                assert_eq!(dispatched, reference, "dispatched {kind:?} at n={n}");
+
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    let caps = SimdCapabilities::detect();
+                    if caps.sse4_1 {
+                        let mut a = values[..n].to_vec();
+                        // SAFETY: SSE4.1 was runtime-detected just above.
+                        unsafe { activation_sse41(&mut a, kind) };
+                        assert_eq!(a, reference, "sse4.1 {kind:?} at n={n}");
+                    }
+                    if caps.avx2 {
+                        let mut a = values[..n].to_vec();
+                        // SAFETY: AVX2 was runtime-detected just above.
+                        unsafe { activation_avx2(&mut a, kind) };
+                        assert_eq!(a, reference, "avx2 {kind:?} at n={n}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn srgb_decode_every_kernel_matches_the_scalar_formula() {
+        let rgba: Vec<u8> = (0..(256 * 4))
+            .map(|i| match i % 4 {
+                0 => i as u8,
+                1 => (255 - i / 4) as u8,
+                2 => ((i * 37) % 256) as u8,
+                _ => (i / 4) as u8,
+            })
+            .collect();
+        for &pixels in &[1usize, 3, 255, 256] {
+            let rgba = &rgba[..pixels * 4];
+            let mut reference = vec![0.0f32; rgba.len()];
+            srgb_to_linear_scalar(rgba, &mut reference);
+            let mut dispatched = vec![0.0f32; rgba.len()];
+            srgb_to_linear_rgba8_simd(rgba, &mut dispatched);
+            assert_f32_bits_or_nan(&dispatched, &reference, "dispatched srgb decode");
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                let caps = SimdCapabilities::detect();
+                if caps.sse4_1 {
+                    let mut out = vec![0.0f32; rgba.len()];
+                    // SAFETY: SSE4.1 was runtime-detected just above.
+                    unsafe { srgb_to_linear_sse41(rgba, &mut out) };
+                    assert_f32_bits_or_nan(&out, &reference, "sse4.1 srgb decode");
+                }
+                if caps.avx2 {
+                    let mut out = vec![0.0f32; rgba.len()];
+                    // SAFETY: AVX2 was runtime-detected just above.
+                    unsafe { srgb_to_linear_avx2(rgba, &mut out) };
+                    assert_f32_bits_or_nan(&out, &reference, "avx2 srgb decode");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_pixel_kernel_for_a_real_image_size_matches_the_oracle() {
+        // A real preview size (640x360 = 230,400 px) is far above every
+        // dispatch threshold, so this exercises the large-image path end to end.
+        let fusion = sample_fusion();
+        let n = 640 * 360;
+        let src = boundary_pixels(n);
+        let mut expected = vec![0u8; src.len()];
+        fusion.execute_fused_into(&src, &mut expected).unwrap();
+        let mut actual = vec![0u8; src.len()];
+        execute_fused_simd(&fusion, &src, &mut actual).unwrap();
+        assert_eq!(actual, expected, "large-image fusion dispatch");
+        // At this size the widest detected ISA must be the chosen kernel.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let caps = SimdCapabilities::detect();
+            if caps.avx512f {
+                assert_eq!(caps.pixel_kernel(n), "simd_avx512");
+            }
+        }
+    }
+
+    #[test]
+    fn resize_rows_use_every_available_vector_width() {
+        // `caps` is only read inside the arch-specific blocks below; on other
+        // targets the reference row is the only kernel that exists.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        let caps = SimdCapabilities::detect();
+        let src: Vec<f32> = (0..64).map(|i| (i as f32 * 0.31).sin()).collect();
+        let x0s: Vec<usize> = (0..40).map(|i| i % 16).collect();
+        let x1s: Vec<usize> = (0..40).map(|i| (i % 16) + 1).collect();
+        let axs: Vec<f32> = (0..40).map(|i| (i as f32 * 0.11).fract()).collect();
+        let ay = 0.37f32;
+        let mut reference = vec![0.0f32; 40];
+        resize_row_scalar(&src, 0, 16, &mut reference, &x0s, &x1s, &axs, ay);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if caps.sse4_1 {
+                let mut out = vec![0.0f32; 40];
+                // SAFETY: SSE4.1 was runtime-detected just above.
+                unsafe { resize_row_sse41(&src, 0, 16, &mut out, &x0s, &x1s, &axs, ay) };
+                assert_f32_bits_or_nan(&out, &reference, "sse4.1 resize row");
+            }
+            if caps.avx2 {
+                let mut out = vec![0.0f32; 40];
+                // SAFETY: AVX2 was runtime-detected just above.
+                unsafe { resize_row_avx2(&src, 0, 16, &mut out, &x0s, &x1s, &axs, ay) };
+                assert_f32_bits_or_nan(&out, &reference, "avx2 resize row");
+            }
+            if caps.avx512f {
+                let mut out = vec![0.0f32; 40];
+                // SAFETY: AVX-512F was runtime-detected just above.
+                unsafe { resize_row_avx512f(&src, 0, 16, &mut out, &x0s, &x1s, &axs, ay) };
+                assert_f32_bits_or_nan(&out, &reference, "avx512f resize row");
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if caps.neon {
+                let mut out = vec![0.0f32; 40];
+                // SAFETY: NEON was runtime-detected just above.
+                unsafe { resize_row_neon(&src, 0, 16, &mut out, &x0s, &x1s, &axs, ay) };
+                assert_f32_bits_or_nan(&out, &reference, "neon resize row");
+            }
         }
     }
 
@@ -2782,6 +3615,60 @@ mod tests {
     }
 
     #[test]
+    fn scalar_dot_references_match_the_documented_sequences() {
+        let (x, w) = block_values(0.125);
+        let x8: &[f32; 8] = (&x[..8]).try_into().unwrap();
+        let w8: &[f32; 8] = (&w[..8]).try_into().unwrap();
+        let mut expected8 = 0.25f32;
+        for i in 0..8 {
+            expected8 += x8[i] * w8[i];
+        }
+        assert_eq!(dot8_scalar(0.25, x8, w8).to_bits(), expected8.to_bits());
+
+        let mut expected16 = -0.75f32;
+        for i in 0..16 {
+            expected16 += x[i] * w[i];
+        }
+        assert_eq!(dot16_scalar(-0.75, &x, &w).to_bits(), expected16.to_bits());
+
+        // The dispatched NN kernel name must agree with the kind that runs.
+        let caps = SimdCapabilities::detect();
+        let expected_name = match select_dot_kind(caps) {
+            DotKind::Avx512F => "dot16_avx512f",
+            DotKind::Avx2 => "dot8_avx2",
+            DotKind::Sse => "dot8_sse41",
+            DotKind::Neon => "dot8_neon",
+            DotKind::Scalar | DotKind::Avx2Fma => "dot_scalar",
+        };
+        assert_eq!(caps.nn_dot_kernel(), expected_name);
+    }
+
+    /// The FMA kernel is an explicit opt-in, not part of the parity path. When
+    /// the CPU has FMA it must still reproduce the reference on exact cases
+    /// (products representable without rounding), and the public kernels must
+    /// never select it.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn fma_kernel_is_opt_in_and_never_dispatched() {
+        let caps = SimdCapabilities::detect();
+        assert_ne!(select_dot_kind(caps), DotKind::Avx2Fma);
+        if !(caps.avx2 && caps.fma) {
+            return;
+        }
+        // Powers of two and small integers: every product and partial sum is
+        // exactly representable, so fused and unfused agree bit-for-bit.
+        let x = [1.0f32, -2.0, 4.0, -8.0, 16.0, 0.5, -0.25, 0.125];
+        let w = [2.0f32, 0.5, -1.0, 0.25, 0.125, -4.0, 8.0, -0.5];
+        let mut expected = 0.0f32;
+        for i in 0..8 {
+            expected += x[i] * w[i];
+        }
+        // SAFETY: AVX2+FMA were runtime-detected just above.
+        let actual = unsafe { dot8_fma(0.0, &x, &w) };
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+
+    #[test]
     fn conv_and_matmul_match_reference_across_block_boundaries() {
         // K = 27 taps per output: one 16-wide flush, one 8-wide flush and a
         // three-element tail, so the block boundaries are all exercised.
@@ -2843,6 +3730,17 @@ mod tests {
         assert!(!caps.sve2 && !caps.sme);
         assert!(!caps.neon && !caps.dotprod && !caps.i8mm);
         assert_eq!(caps.adoption("sve2"), SimdAdoption::Unsupported);
+        // AVX-VNNI is a real x86 bit; it must never license a dot kernel on
+        // its own. Synthetic set: VNNI without AVX2 stays on the scalar path.
+        let mut vnni_without_avx2 = caps;
+        vnni_without_avx2.avxvnni = true;
+        vnni_without_avx2.avx2 = false;
+        assert_eq!(resolve_i8_kind(vnni_without_avx2), DotKindI8::Scalar);
+        // The FMA flag is probe-only for pixel math: it never selects a kernel.
+        assert!(matches!(
+            caps.adoption("fma"),
+            SimdAdoption::ProbeOnly | SimdAdoption::Unsupported
+        ));
         match select_dot_kind(caps) {
             DotKind::Avx512F => assert!(caps.avx512f),
             DotKind::Avx2 => assert!(caps.avx2 && !caps.avx512f),
@@ -2876,6 +3774,14 @@ mod tests {
             matches!(resolve_i8_kind(caps), DotKindI8::NeonDot),
             caps.dotprod
         );
+        // Detection is not adoption: SVE2/SME are inventory-only on this crate.
+        assert_eq!(caps.adoption("sve2"), SimdAdoption::Unsupported);
+        assert_eq!(caps.adoption("sme"), SimdAdoption::Unsupported);
+        // I8MM never bypasses the DotProd gate for the int8 kernels.
+        let mut i8mm_only = caps;
+        i8mm_only.dotprod = false;
+        i8mm_only.i8mm = true;
+        assert_eq!(resolve_i8_kind(i8mm_only), DotKindI8::Scalar);
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2919,6 +3825,52 @@ mod tests {
                 *v = 1.0 / (1.0 + (-*v).exp());
             }
             assert_eq!(a, b, "neon sigmoid at n={n}");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_fused_pixels_match_the_scalar_oracle() {
+        if !SimdCapabilities::detect().neon {
+            return;
+        }
+        let fusion = sample_fusion();
+        for &n in &[1usize, 3, 4, 5, 7, 8, 63, 64, 65, 257] {
+            let src = boundary_pixels(n);
+            let mut expected = vec![0u8; src.len()];
+            fused_scalar_byte_exact(&fusion, &src, &mut expected);
+            let mut out = vec![0u8; src.len()];
+            // SAFETY: NEON was runtime-detected above.
+            unsafe { fused_neon(&fusion, &src, &mut out) };
+            assert_eq!(out, expected, "neon fusion at n={n}");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_int8_dot_matches_the_scalar_oracle() {
+        if !SimdCapabilities::detect().dotprod {
+            return;
+        }
+        let a: Vec<i8> = (0..16usize)
+            .map(|i| match i % 4 {
+                0 => i8::MIN,
+                1 => i8::MAX,
+                2 => 0,
+                _ => (i as i32 * 13 - 100) as i8,
+            })
+            .collect();
+        let b: Vec<i8> = (0..16usize)
+            .map(|i| ((i as i32 * 29) % 251 - 125) as i8)
+            .collect();
+        for k in 1..=16usize {
+            let mut expected = 11i32;
+            for i in 0..k {
+                expected = expected.wrapping_add((a[i] as i32).wrapping_mul(b[i] as i32));
+            }
+            // SAFETY: DotProd was runtime-detected above; `a`/`b` hold k <= 16.
+            let actual = unsafe { dot_i8_neon_block(11, &a[..k], &b[..k], k) };
+            assert_eq!(actual, expected, "SDOT diverged at k={k}");
         }
     }
 
@@ -2984,6 +3936,12 @@ mod tests {
             for i in 0..k {
                 expected = expected.wrapping_add((a[i] as i32).wrapping_mul(b[i] as i32));
             }
+            // The scalar oracle helper must agree with the inline loop.
+            assert_eq!(
+                dot_i8_block_scalar(7, &a[..k], &b[..k], k),
+                expected,
+                "scalar int8 oracle disagreed at k={k}"
+            );
             for &kind in &kinds {
                 // SAFETY: kind comes from the runtime probe and `a`/`b` hold
                 // at least k elements.

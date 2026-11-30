@@ -23,6 +23,32 @@
 //!   dependency) to really load/compile `.mlmodelc`, run prediction and read
 //!   back outputs. `config_allows_ane` and `ane_execution_verified` are kept
 //!   separate: configuration is not evidence of ANE placement.
+//!
+//! # Unified production chain (F02/F03)
+//!
+//! [`MetalEngineHost::process_production_frame`] is the production entry, not a
+//! benchmark harness. One call validates the request, encodes demosaic ->
+//! develop -> optional denoise -> optional detail (clarity/sharpen) + histogram
+//! into **one** `MTLCommandBuffer`, commits it once, waits once and reads back
+//! once. [`BufferRole`] and [`StoragePlan`] pin the storage-mode policy:
+//! CPU-written staging and CPU-read readback buffers are
+//! `MTLStorageModeShared`; GPU-only scratch is `MTLStorageModePrivate`. On
+//! Apple Silicon memory is unified, so Shared staging costs no copy while
+//! Private scratch keeps every intermediate out of the CPU's address space.
+//!
+//! The denoise stage consumes display-referred RGB f32, so the chain repacks
+//! the develop output with two transport-only glue kernels embedded below
+//! (`CHAIN_GLUE_MSL`); they carry no image maths of their own. The repository
+//! ships one combined "detail (clarity/sharpen) + histogram" MSL kernel, so the
+//! chain exposes a single `detail_amount` rather than inventing a second
+//! clarity law.
+//!
+//! # Pipeline cache key correctness
+//!
+//! Pipelines are keyed by `(source hash, entry)`; the previous key hashed only
+//! the entry *length*, which made `detail_blur_h`/`detail_blur_v` and
+//! `nr_color_h`/`nr_color_v` alias each other. [`PipelineCacheKey`] is part of
+//! the portable surface so the regression is testable without a device.
 
 use std::fmt;
 
@@ -31,6 +57,82 @@ pub const RAW_DEMOSAIC_MSL: &str = include_str!("../native/metal/raw_demosaic.me
 pub const DEVELOP_STAGE_MSL: &str = include_str!("../native/metal/develop_stage.metal");
 pub const DETAIL_HISTOGRAM_MSL: &str = include_str!("../native/metal/detail_histogram.metal");
 pub const NR_GPU_MSL: &str = include_str!("../native/metal/nr_gpu.metal");
+
+/// Transport-only glue MSL for the unified production chain.
+///
+/// Two kernels repack between the develop output (`RGBA8`, one `uint` per
+/// pixel) and the denoise frame (`RgbF32`, 12 bytes per pixel). They quantise
+/// exactly like `detail_sharpen_hist` (`clamp(round(v * 255), 0, 255)`) and
+/// carry no image law: all colour work stays in the four shipped kernels.
+///
+/// This source is embedded here, rather than added under `native/metal/`,
+/// because this lane may only edit the three host/backend Rust files. It should
+/// move to `crates/engine/native/metal/chain_glue.metal` when MSL file edits
+/// are in scope for the owning lane.
+pub const CHAIN_GLUE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Keep binary32 multiply-then-add order, exactly like the neighbours.
+#pragma clang fp contract(off)
+
+// uint2 size, 8 bytes: the same shape as NrSizeParams.
+struct ChainGlueSize {
+    uint2 size;
+};
+static_assert(sizeof(ChainGlueSize) == 8, "chain glue size ABI must stay 8 bytes");
+
+// Tightly packed RGB f32, byte-identical to nr_gpu.metal's RgbF32.
+struct ChainGlueRgb {
+    float r;
+    float g;
+    float b;
+};
+static_assert(sizeof(ChainGlueRgb) == 12, "chain glue rgb ABI must stay 12 bytes");
+
+kernel void chain_rgba8_to_rgb_f32(device const uint *src [[buffer(0)]],
+                                   device ChainGlueRgb *dst [[buffer(1)]],
+                                   constant ChainGlueSize &params [[buffer(2)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    uint count = params.size.x * params.size.y;
+    if (gid >= count) {
+        return;
+    }
+    uint px = src[gid];
+    ChainGlueRgb out;
+    out.r = float(px & 0xffu) * (1.0f / 255.0f);
+    out.g = float((px >> 8u) & 0xffu) * (1.0f / 255.0f);
+    out.b = float((px >> 16u) & 0xffu) * (1.0f / 255.0f);
+    dst[gid] = out;
+}
+
+kernel void chain_rgb_f32_to_rgba8(device const ChainGlueRgb *src [[buffer(0)]],
+                                   device uint *dst [[buffer(1)]],
+                                   constant ChainGlueSize &params [[buffer(2)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    uint count = params.size.x * params.size.y;
+    if (gid >= count) {
+        return;
+    }
+    ChainGlueRgb p = src[gid];
+    uint r = uint(clamp(round(p.r * 255.0f), 0.0f, 255.0f));
+    uint g = uint(clamp(round(p.g * 255.0f), 0.0f, 255.0f));
+    uint b = uint(clamp(round(p.b * 255.0f), 0.0f, 255.0f));
+    dst[gid] = r | (g << 8u) | (b << 16u) | (255u << 24u);
+}
+
+// Byte-exact RGBA8 copy: moves a Private scratch result into the Shared
+// readback buffer. No arithmetic touches the pixel values.
+kernel void chain_blit_rgba8(device const uint *src [[buffer(0)]],
+                             device uint *dst [[buffer(1)]],
+                             constant uint &count [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) {
+        return;
+    }
+    dst[gid] = src[gid];
+}
+"#;
 
 pub const DEMOSAIC_ENTRY: &str = "demosaic_bayer";
 pub const DEVELOP_ENTRY: &str = "develop_stage";
@@ -42,6 +144,9 @@ pub const NR_LUMA_APPLY_ENTRY: &str = "nr_luma_apply";
 pub const NR_COLOR_ENCODE_ENTRY: &str = "nr_color_encode";
 pub const NR_COLOR_H_ENTRY: &str = "nr_color_h";
 pub const NR_COLOR_V_ENTRY: &str = "nr_color_v";
+pub const CHAIN_RGBA8_TO_RGB_ENTRY: &str = "chain_rgba8_to_rgb_f32";
+pub const CHAIN_RGB_TO_RGBA8_ENTRY: &str = "chain_rgb_f32_to_rgba8";
+pub const CHAIN_BLIT_RGBA8_ENTRY: &str = "chain_blit_rgba8";
 
 /// Stable ABI sizes pinned by `static_assert` in the MSL sources.
 pub const DEMOSAIC_PARAMS_BYTES: usize = 16;
@@ -68,6 +173,46 @@ pub const AURORA_MODE_AUTO_FALLBACK: i32 = 1;
 pub const HOST_UNAVAILABLE_REASON: &str = "NativeMetal requires macOS";
 pub const WGPU_UNAVAILABLE_REASON: &str =
     "WgpuOnMetal is owned by the wgpu backend; this host only schedules NativeMetal";
+
+/// Cache key for one compiled compute pipeline: the *whole* source hash plus the
+/// exact entry name.
+///
+/// Hashing only `entry.len()` aliases kernels such as `detail_blur_h` /
+/// `detail_blur_v` (both 13 bytes) or `nr_color_h` / `nr_color_v` (both 10
+/// bytes); that made the second dispatch run the first kernel's pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineCacheKey {
+    source_hash: u64,
+    entry: &'static str,
+}
+
+impl PipelineCacheKey {
+    pub(crate) fn new(source: &'static str, entry: &'static str) -> Self {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in source.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self {
+            source_hash: hash,
+            entry,
+        }
+    }
+}
+
+/// Validates `width * height` and rejects zero/overflowing frames.
+pub fn checked_pixels(width: u32, height: u32) -> Result<usize, HostError> {
+    if width == 0 || height == 0 {
+        return Err(HostError::Invalid("width and height must be non-zero"));
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(HostError::Invalid("pixel count overflow"))?;
+    if pixels > u32::MAX as usize {
+        return Err(HostError::Invalid("pixel count exceeds the u32 MSL ABI"));
+    }
+    Ok(pixels)
+}
 
 /// The two distinct Metal execution paths. A code alone is never an execution
 /// claim; see [`HostError::BackendUnavailable`] for refusals.
@@ -324,6 +469,278 @@ pub struct DetailResult {
     pub pixels: Vec<u8>,
     pub histogram: Vec<u32>,
     pub receipt: HostReceipt,
+}
+
+// ---------------------------------------------------------------------------
+// Unified production chain: storage policy, request and receipt.
+// ---------------------------------------------------------------------------
+
+/// Role of one buffer in the production chain. The role, not the frame size,
+/// decides the Metal storage mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BufferRole {
+    /// Written by the CPU before the single commit: RAW plane, uniforms, LUTs.
+    Staging,
+    /// Read and written only by kernels; never mapped by the CPU.
+    GpuScratch,
+    /// Read by the CPU after the single wait: the display frame and histogram.
+    Readback,
+}
+
+/// `MTLStorageMode` values used by the production plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetalStorageMode {
+    Shared,
+    Private,
+}
+
+impl MetalStorageMode {
+    /// Numeric `MTLStorageMode` value (Shared = 0, Private = 2).
+    ///
+    /// This is a *storage mode*, not an `MTLResourceOptions` bitfield; the
+    /// options value shifts the mode into bits 4..5 (`Private == 2 << 4`).
+    pub const fn storage_mode_value(self) -> usize {
+        match self {
+            Self::Shared => 0,
+            Self::Private => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Private => "private",
+        }
+    }
+}
+
+/// Chooses the storage mode for a buffer role.
+///
+/// * Staging and readback buffers are always `Shared`: the CPU must write or
+///   read them, and on Apple Silicon unified memory makes that access
+///   copy-free.
+/// * GPU-only scratch is always `Private`: keeping intermediates out of the
+///   CPU's address space avoids cache-maintenance traffic on unified memory and
+///   is mandatory on discrete/Intel Macs.
+///
+/// `unified_memory` is an explicit input so the policy is reviewable and
+/// testable per device class instead of being inferred at each call site. It
+/// does not change the choice: CPU-visible roles need Shared on every device.
+pub const fn storage_mode_for(role: BufferRole, unified_memory: bool) -> MetalStorageMode {
+    let _ = unified_memory;
+    match role {
+        BufferRole::Staging | BufferRole::Readback => MetalStorageMode::Shared,
+        BufferRole::GpuScratch => MetalStorageMode::Private,
+    }
+}
+
+/// Storage modes the production chain will use on one device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoragePlan {
+    pub staging: MetalStorageMode,
+    pub scratch: MetalStorageMode,
+    pub readback: MetalStorageMode,
+    pub unified_memory: bool,
+}
+
+impl StoragePlan {
+    pub const fn for_device(unified_memory: bool) -> Self {
+        Self {
+            staging: storage_mode_for(BufferRole::Staging, unified_memory),
+            scratch: storage_mode_for(BufferRole::GpuScratch, unified_memory),
+            readback: storage_mode_for(BufferRole::Readback, unified_memory),
+            unified_memory,
+        }
+    }
+}
+
+/// Develop settings for the production chain; byte-compatible with
+/// [`develop_params`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DevelopSettings {
+    pub wb: [f32; 3],
+    /// `2^EV`, a linear multiplier (the MSL field is named `exposure`).
+    pub exposure_scale: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+impl DevelopSettings {
+    pub const fn neutral() -> Self {
+        Self {
+            wb: [1.0, 1.0, 1.0],
+            exposure_scale: 1.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            contrast: 0.0,
+            saturation: 1.0,
+        }
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.wb.iter().all(|value| value.is_finite())
+            && self.exposure_scale.is_finite()
+            && self.highlights.is_finite()
+            && self.shadows.is_finite()
+            && self.contrast.is_finite()
+            && self.saturation.is_finite()
+    }
+
+    pub fn params_bytes(self) -> Vec<u8> {
+        develop_params(
+            self.wb,
+            self.exposure_scale,
+            self.highlights,
+            self.shadows,
+            self.contrast,
+            self.saturation,
+        )
+    }
+}
+
+/// Denoise sliders; mapped through the same [`NrTuning`] formulas as the
+/// standalone NR entry point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DenoiseSettings {
+    pub strength: f32,
+    pub details: f32,
+    pub scale: f32,
+}
+
+impl DenoiseSettings {
+    pub fn is_finite(self) -> bool {
+        self.strength.is_finite() && self.details.is_finite() && self.scale.is_finite()
+    }
+
+    pub fn tuning(self) -> NrTuning {
+        NrTuning::from_sliders(self.strength, self.details, self.scale)
+    }
+
+    /// 1025-entry range LUT for this slider pair, identical to the standalone
+    /// NR entry point so a chain and a direct call cannot diverge.
+    pub fn range_lut(self) -> Vec<u8> {
+        NrTuning::range_lut(self.strength, self.details)
+    }
+}
+
+/// One production frame.
+///
+/// `denoise` and `detail_amount` are optional; everything else is required
+/// because demosaic + develop produce the display-referred output. `None` for
+/// `detail_amount` skips the combined clarity/sharpen + histogram stage; `Some(0.0)`
+/// runs it with the boost disabled, which still yields a valid histogram.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProductionRequest<'a> {
+    /// `width * height * 4` bytes of f32 photosites.
+    pub bayer: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    /// 0 = RGGB, 1 = BGGR, 2 = GRBG, 3 = GBRG (masked with `& 3`).
+    pub cfa_pattern: u32,
+    pub develop: DevelopSettings,
+    pub denoise: Option<DenoiseSettings>,
+    /// Combined clarity/sharpen amount consumed by `detail_sharpen_hist`.
+    pub detail_amount: Option<f32>,
+}
+
+impl ProductionRequest<'_> {
+    /// Ordered stage labels actually encoded for this request.
+    pub fn stage_names(&self) -> Vec<&'static str> {
+        let mut stages = vec!["demosaic", "develop"];
+        if self.denoise.is_some() {
+            stages.push("denoise");
+        }
+        if self.detail_amount.is_some() {
+            stages.push("detail+histogram");
+        }
+        stages
+    }
+
+    /// Dispatches the runtime plan actually encodes: 1 demosaic, 1 develop,
+    /// 7 denoise (two glue kernels + five NR kernels), 3 detail/histogram
+    /// kernels, and — only when the detail stage is absent — 1 transport blit
+    /// that moves the Private display frame into the Shared readback surface.
+    pub fn expected_dispatches(&self) -> u32 {
+        let mut count = 2;
+        if self.denoise.is_some() {
+            count += 7;
+        }
+        match self.detail_amount {
+            Some(_) => count += 3,
+            None => count += 1,
+        }
+        count
+    }
+}
+
+/// Evidence for one production frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductionReceipt {
+    pub stage: &'static str,
+    /// Always 1: every stage is encoded into one command buffer.
+    pub command_buffers: u32,
+    /// Always 1: the single wait happens at readback.
+    pub waits: u32,
+    pub dispatches: u32,
+    pub readback_bytes: u64,
+    pub unified_memory: bool,
+    pub storage: StoragePlan,
+    pub backend: MetalBackendKind,
+}
+
+/// Result of one production frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionOutput {
+    /// Final display-referred RGBA8 frame (`width * height * 4` bytes).
+    pub rgba8: Vec<u8>,
+    /// 1024 bins when the detail/histogram stage ran.
+    pub histogram: Option<Vec<u32>>,
+    pub receipt: ProductionReceipt,
+    pub storage: StoragePlan,
+}
+
+/// Validates a production request without touching a device.
+pub fn validate_production_request(request: &ProductionRequest<'_>) -> Result<usize, HostError> {
+    let pixels = checked_pixels(request.width, request.height)?;
+    if request.bayer.len() != pixels * 4 {
+        return Err(HostError::Invalid("bayer plane must be width*height*4 bytes"));
+    }
+    if !request.develop.is_finite() {
+        return Err(HostError::Invalid("develop settings must be finite"));
+    }
+    if let Some(denoise) = request.denoise {
+        if !denoise.is_finite() {
+            return Err(HostError::Invalid("denoise settings must be finite"));
+        }
+    }
+    if let Some(amount) = request.detail_amount {
+        if !amount.is_finite() {
+            return Err(HostError::Invalid("detail amount must be finite"));
+        }
+    }
+    Ok(pixels)
+}
+
+fn production_receipt(host: HostReceipt, storage: StoragePlan) -> ProductionReceipt {
+    ProductionReceipt {
+        stage: host.stage,
+        command_buffers: host.command_buffers,
+        waits: 1,
+        dispatches: host.dispatches,
+        readback_bytes: host.readback_bytes,
+        unified_memory: host.unified_memory,
+        storage,
+        backend: host.backend,
+    }
+}
+
+fn decode_histogram(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
 }
 
 /// Host slider-derived tuning, byte-compatible with `nr_gpu.metal`'s comments.
@@ -807,6 +1224,36 @@ impl MetalEngineHost {
         }
     }
 
+    /// Unified production chain: demosaic -> develop -> optional denoise ->
+    /// optional detail (clarity/sharpen) + histogram, encoded into one command
+    /// buffer, committed once, waited on once and read back once.
+    ///
+    /// Request validation is host-independent, so a malformed request returns
+    /// [`HostError::Invalid`] on every platform; a valid request on a non-macOS
+    /// host returns the typed [`HostError::BackendUnavailable`] refusal.
+    pub fn process_production_frame(
+        &mut self,
+        request: &ProductionRequest<'_>,
+    ) -> Result<ProductionOutput, HostError> {
+        validate_production_request(request)?;
+        #[cfg(target_os = "macos")]
+        {
+            let inner = self.native_inner()?;
+            inner.production_chain(request)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = request;
+            Err(self.unavailable())
+        }
+    }
+
+    /// Storage-mode policy this device will use for the production chain.
+    pub fn production_storage_plan(&self) -> Result<StoragePlan, HostError> {
+        let info = self.device_info()?;
+        Ok(StoragePlan::for_device(info.uses_unified_memory()))
+    }
+
     #[cfg(target_os = "macos")]
     fn native_inner(&self) -> Result<&apple::HostInner, HostError> {
         self.inner.as_ref().ok_or_else(|| HostError::BackendUnavailable {
@@ -846,15 +1293,6 @@ mod apple {
     const MIN_BUFFER_CLASS: usize = 4096;
     const MAX_FREE_PER_CLASS: usize = 8;
     const MAX_INLINE_UNIFORM: usize = 4096;
-
-    fn source_hash(source: &str) -> u64 {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for byte in source.as_bytes() {
-            hash ^= *byte as u64;
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
-    }
 
     pub(crate) fn core_ml_class(name: &'static str) -> Result<&'static AnyClass, HostError> {
         let cname: &CStr = match name {
@@ -897,6 +1335,12 @@ mod apple {
         PipelineKey::new(NR_GPU_MSL, NR_COLOR_ENCODE_ENTRY);
     pub(crate) const NR_H_KEY: PipelineKey = PipelineKey::new(NR_GPU_MSL, NR_COLOR_H_ENTRY);
     pub(crate) const NR_V_KEY: PipelineKey = PipelineKey::new(NR_GPU_MSL, NR_COLOR_V_ENTRY);
+    pub(crate) const CHAIN_RGBA8_TO_RGB_KEY: PipelineKey =
+        PipelineKey::new(CHAIN_GLUE_MSL, CHAIN_RGBA8_TO_RGB_ENTRY);
+    pub(crate) const CHAIN_RGB_TO_RGBA8_KEY: PipelineKey =
+        PipelineKey::new(CHAIN_GLUE_MSL, CHAIN_RGB_TO_RGBA8_ENTRY);
+    pub(crate) const CHAIN_BLIT_RGBA8_KEY: PipelineKey =
+        PipelineKey::new(CHAIN_GLUE_MSL, CHAIN_BLIT_RGBA8_ENTRY);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Grid {
@@ -1057,7 +1501,8 @@ mod apple {
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         pub(super) info: MetalDeviceInfo,
         pool: BufferPool,
-        pipelines: Mutex<HashMap<u64, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+        pipelines:
+            Mutex<HashMap<PipelineCacheKey, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
         compiled: AtomicUsize,
         pub(crate) dispatches: AtomicUsize,
     }
@@ -1111,15 +1556,14 @@ mod apple {
 
         fn pipeline(
             &self,
-            key: PipelineKey,
+            request: PipelineKey,
         ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, HostError> {
-            let hash = source_hash(key.source).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ (key.entry.len() as u64);
+            let cache_key = PipelineCacheKey::new(request.source, request.entry);
             let cached = self
                 .pipelines
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
-                .get(&hash)
+                .get(&cache_key)
                 .cloned();
             if let Some(state) = cached {
                 return Ok(state);
@@ -1129,15 +1573,15 @@ mod apple {
                 // FP32 parity with the WGSL/CPU twins depends on this.
                 #[allow(deprecated)]
                 options.setFastMathEnabled(false);
-                let source = NSString::from_str(key.source);
+                let source = NSString::from_str(request.source);
                 let library = self
                     .device
                     .newLibraryWithSource_options_error(&source, Some(&options))
                     .map_err(|error| HostError::Compile(error.to_string()))?;
-                let function_name = NSString::from_str(key.entry);
-                let function = library
-                    .newFunctionWithName(&function_name)
-                    .ok_or_else(|| HostError::Pipeline(format!("missing entry {}", key.entry)))?;
+                let function_name = NSString::from_str(request.entry);
+                let function = library.newFunctionWithName(&function_name).ok_or_else(|| {
+                    HostError::Pipeline(format!("missing entry {}", request.entry))
+                })?;
                 self.device
                     .newComputePipelineStateWithFunction_error(&function)
                     .map_err(|error| HostError::Pipeline(error.to_string()))
@@ -1147,7 +1591,7 @@ mod apple {
                 .pipelines
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            Ok(pipelines.entry(hash).or_insert(state).clone())
+            Ok(pipelines.entry(cache_key).or_insert(state).clone())
         }
 
         fn begin(&self) -> Result<Batch<'_>, HostError> {
@@ -1158,6 +1602,7 @@ mod apple {
                 command_buffer,
                 buffers: Vec::new(),
                 requested: Vec::new(),
+                private: Vec::new(),
                 dispatches: 0,
             })
         }
@@ -1173,12 +1618,28 @@ mod apple {
             if bayer.len() != pixels * 4 {
                 return Err(HostError::Invalid("bayer plane must be width*height*4 bytes"));
             }
-            let params = demosaic_params(width, height, pattern);
             let mut batch = self.begin()?;
             let source = batch.upload(bayer)?;
             let output = batch.alloc_shared(pixels * 16)?;
-            let uniform = batch.upload(&params)?;
-            let demosaic_pipe = batch.pipeline(DEMOSAIC_KEY)?;
+            self.encode_demosaic(&mut batch, source, output, width, height, pattern)?;
+            let mut dst = vec![0u8; pixels * 16];
+            let receipt = batch.finish_one(output, &mut dst, DEMOSAIC_ENTRY)?;
+            Ok((dst, receipt))
+        }
+
+        /// Encodes `demosaic_bayer` from `source` into `output` (float4 RGBA).
+        fn encode_demosaic(
+            &self,
+            batch: &mut Batch<'_>,
+            source: usize,
+            output: usize,
+            width: u32,
+            height: u32,
+            pattern: u32,
+        ) -> Result<(), HostError> {
+            let uniform = batch.upload(&demosaic_params(width, height, pattern))?;
+            let pipeline = batch.pipeline(DEMOSAIC_KEY)?;
+            let grid = Grid::for_2d(width, height, &pipeline);
             batch.dispatch(
                 DEMOSAIC_KEY,
                 &[
@@ -1186,11 +1647,37 @@ mod apple {
                     Binding::Buffer(output),
                     Binding::Buffer(uniform),
                 ],
-                Grid::for_2d(width, height, &*demosaic_pipe),
-            )?;
-            let mut dst = vec![0u8; pixels * 16];
-            let receipt = batch.finish_one(output, &mut dst, DEMOSAIC_ENTRY)?;
-            Ok((dst, receipt))
+                grid,
+            )
+        }
+
+        /// Encodes `develop_stage` from float4 linear `source` into RGBA8
+        /// `output`.
+        fn encode_develop(
+            &self,
+            batch: &mut Batch<'_>,
+            source: usize,
+            output: usize,
+            count: u32,
+            params: &[u8],
+        ) -> Result<(), HostError> {
+            if count == 0 || params.len() != DEVELOP_PARAMS_BYTES {
+                return Err(HostError::Invalid("invalid develop count or params"));
+            }
+            let uniform = batch.upload(params)?;
+            let count_uniform = batch.upload(&count.to_le_bytes())?;
+            let pipeline = batch.pipeline(DEVELOP_KEY)?;
+            let grid = Grid::flat(count as usize, &pipeline, None)?;
+            batch.dispatch(
+                DEVELOP_KEY,
+                &[
+                    Binding::Buffer(source),
+                    Binding::Buffer(output),
+                    Binding::Buffer(uniform),
+                    Binding::Buffer(count_uniform),
+                ],
+                grid,
+            )
         }
 
         pub(crate) fn develop(
@@ -1274,28 +1761,19 @@ mod apple {
             Ok((dst, receipt))
         }
 
-        pub(crate) fn detail_histogram(
+        /// Encodes the three detail/histogram kernels from RGBA8 `source` into
+        /// RGBA8 `output` and the 1024-bin `hist` buffer.
+        fn encode_detail_histogram(
             &self,
-            rgba8: &[u8],
+            batch: &mut Batch<'_>,
+            source: usize,
+            output: usize,
+            hist: usize,
             width: u32,
             height: u32,
+            pixels: usize,
             amount: f32,
-        ) -> Result<DetailResult, HostError> {
-            if !self.info.supports_threadgroup_atomics() {
-                return Err(HostError::UnsupportedFeature(
-                    "detail histogram needs an Apple7+/A11+ GPU for threadgroup atomics",
-                ));
-            }
-            let pixels = checked_pixels(width, height)?;
-            if rgba8.len() != pixels * 4 {
-                return Err(HostError::Invalid("detail input must be width*height*4 bytes"));
-            }
-            let mut batch = self.begin()?;
-            let source = batch.upload(rgba8)?;
-            let luma_h = batch.alloc_private(pixels * 4)?;
-            let luma_v = batch.alloc_private(pixels * 4)?;
-            let output = batch.alloc_shared(pixels * 4)?;
-            let hist = batch.zeroed_shared(HISTOGRAM_BINS * 4)?;
+        ) -> Result<(), HostError> {
             let uniform = batch.upload(&detail_params(width, height, amount))?;
 
             let grid_2d = {
@@ -1303,6 +1781,7 @@ mod apple {
                 Grid::for_2d(width, height, &pipeline)
             };
             // detail_blur_h: [[0]] params, [[1]] src, [[2]] luma_h.
+            let luma_h = batch.alloc_private(pixels * 4)?;
             batch.dispatch(
                 DETAIL_H_KEY,
                 &[
@@ -1317,6 +1796,7 @@ mod apple {
                 Grid::for_2d(width, height, &pipeline)
             };
             // detail_blur_v: [[0]] params, [[2]] luma_h, [[3]] luma_v.
+            let luma_v = batch.alloc_private(pixels * 4)?;
             batch.dispatch(
                 DETAIL_V_KEY,
                 &[
@@ -1344,49 +1824,25 @@ mod apple {
                     Binding::Buffer(hist),
                 ],
                 grid_flat,
-            )?;
-
-            let mut dst = vec![0u8; pixels * 4];
-            let mut hist_bytes = vec![0u8; HISTOGRAM_BINS * 4];
-            let mut receipt = batch.finish_two(
-                output,
-                &mut dst,
-                hist,
-                &mut hist_bytes,
-                "detail_histogram",
-            )?;
-            receipt.dispatches = 3;
-            let histogram = hist_bytes
-                .chunks_exact(4)
-                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect();
-            Ok(DetailResult {
-                pixels: dst,
-                histogram,
-                receipt,
-            })
+            )
         }
 
-        pub(crate) fn nr_gpu(
+        /// Encodes the five NR kernels over the 12-byte-per-pixel `frame`
+        /// buffer, which is read and rewritten in place.
+        fn encode_nr_gpu(
             &self,
-            rgb: &[u8],
+            batch: &mut Batch<'_>,
+            frame: usize,
             width: u32,
             height: u32,
-            strength: f32,
-            details: f32,
-            scale: f32,
-        ) -> Result<(Vec<u8>, HostReceipt), HostError> {
-            let pixels = checked_pixels(width, height)?;
-            if rgb.len() != pixels * 12 {
-                return Err(HostError::Invalid("NR frame must be 12 bytes per pixel"));
-            }
-            let tuning = NrTuning::from_sliders(strength, details, scale);
-            let mut batch = self.begin()?;
-            let frame = batch.upload(rgb)?;
+            pixels: usize,
+            tuning: NrTuning,
+            lut_bytes: &[u8],
+        ) -> Result<(), HostError> {
             let padded_w = width as usize + 2;
             let padded_h = height as usize + 2;
             let pad = batch.alloc_private(padded_w * padded_h * 4)?;
-            let lut = batch.upload(&NrTuning::range_lut(strength, details))?;
+            let lut = batch.upload(lut_bytes)?;
             let plane_l = batch.alloc_private(pixels * 4)?;
             let plane_u = batch.alloc_private(pixels * 4)?;
             let plane_v = batch.alloc_private(pixels * 4)?;
@@ -1476,26 +1932,273 @@ mod apple {
                     Binding::Buffer(color_uniform),
                 ],
                 grid_v,
+            )
+        }
+
+        /// Encodes `chain_rgba8_to_rgb_f32` from RGBA8 into a 12-byte RGB frame.
+        fn encode_rgba8_to_rgb(
+            &self,
+            batch: &mut Batch<'_>,
+            source: usize,
+            output: usize,
+            width: u32,
+            height: u32,
+            pixels: usize,
+        ) -> Result<(), HostError> {
+            let size_bytes = {
+                let mut bytes = Vec::with_capacity(NR_SIZE_PARAMS_BYTES);
+                push_u32(&mut bytes, width);
+                push_u32(&mut bytes, height);
+                bytes
+            };
+            let uniform = batch.upload(&size_bytes)?;
+            let pipeline = batch.pipeline(CHAIN_RGBA8_TO_RGB_KEY)?;
+            let grid = Grid::flat(pixels, &pipeline, None)?;
+            batch.dispatch(
+                CHAIN_RGBA8_TO_RGB_KEY,
+                &[
+                    Binding::Buffer(source),
+                    Binding::Buffer(output),
+                    Binding::Buffer(uniform),
+                ],
+                grid,
+            )
+        }
+
+        /// Encodes `chain_rgb_f32_to_rgba8` from a 12-byte RGB frame into RGBA8.
+        fn encode_rgb_to_rgba8(
+            &self,
+            batch: &mut Batch<'_>,
+            source: usize,
+            output: usize,
+            width: u32,
+            height: u32,
+            pixels: usize,
+        ) -> Result<(), HostError> {
+            let size_bytes = {
+                let mut bytes = Vec::with_capacity(NR_SIZE_PARAMS_BYTES);
+                push_u32(&mut bytes, width);
+                push_u32(&mut bytes, height);
+                bytes
+            };
+            let uniform = batch.upload(&size_bytes)?;
+            let pipeline = batch.pipeline(CHAIN_RGB_TO_RGBA8_KEY)?;
+            let grid = Grid::flat(pixels, &pipeline, None)?;
+            batch.dispatch(
+                CHAIN_RGB_TO_RGBA8_KEY,
+                &[
+                    Binding::Buffer(source),
+                    Binding::Buffer(output),
+                    Binding::Buffer(uniform),
+                ],
+                grid,
+            )
+        }
+
+        pub(crate) fn detail_histogram(
+            &self,
+            rgba8: &[u8],
+            width: u32,
+            height: u32,
+            amount: f32,
+        ) -> Result<DetailResult, HostError> {
+            if !self.info.supports_threadgroup_atomics() {
+                return Err(HostError::UnsupportedFeature(
+                    "detail histogram needs an Apple7+/A11+ GPU for threadgroup atomics",
+                ));
+            }
+            let pixels = checked_pixels(width, height)?;
+            if rgba8.len() != pixels * 4 {
+                return Err(HostError::Invalid("detail input must be width*height*4 bytes"));
+            }
+            let mut batch = self.begin()?;
+            let source = batch.upload(rgba8)?;
+            let output = batch.alloc_shared(pixels * 4)?;
+            let hist = batch.zeroed_shared(HISTOGRAM_BINS * 4)?;
+            self.encode_detail_histogram(
+                &mut batch, source, output, hist, width, height, pixels, amount,
             )?;
+
+            let mut dst = vec![0u8; pixels * 4];
+            let mut hist_bytes = vec![0u8; HISTOGRAM_BINS * 4];
+            let mut receipt = batch.finish_two(
+                output,
+                &mut dst,
+                hist,
+                &mut hist_bytes,
+                "detail_histogram",
+            )?;
+            receipt.dispatches = 3;
+            Ok(DetailResult {
+                pixels: dst,
+                histogram: decode_histogram(&hist_bytes),
+                receipt,
+            })
+        }
+
+        pub(crate) fn nr_gpu(
+            &self,
+            rgb: &[u8],
+            width: u32,
+            height: u32,
+            strength: f32,
+            details: f32,
+            scale: f32,
+        ) -> Result<(Vec<u8>, HostReceipt), HostError> {
+            let pixels = checked_pixels(width, height)?;
+            if rgb.len() != pixels * 12 {
+                return Err(HostError::Invalid("NR frame must be 12 bytes per pixel"));
+            }
+            let tuning = NrTuning::from_sliders(strength, details, scale);
+            let lut_bytes = NrTuning::range_lut(strength, details);
+            let mut batch = self.begin()?;
+            let frame = batch.upload(rgb)?;
+            self.encode_nr_gpu(&mut batch, frame, width, height, pixels, tuning, &lut_bytes)?;
 
             let mut dst = vec![0u8; pixels * 12];
             let mut receipt = batch.finish_one(frame, &mut dst, "nr_gpu")?;
             receipt.dispatches = 5;
             Ok((dst, receipt))
         }
-    }
 
-    fn checked_pixels(width: u32, height: u32) -> Result<usize, HostError> {
-        if width == 0 || height == 0 {
-            return Err(HostError::Invalid("width and height must be non-zero"));
+        /// Production chain. See [`MetalEngineHost::process_production_frame`].
+        ///
+        /// Buffers are allocated by role so the storage-mode policy is explicit:
+        /// staging (RAW plane + uniforms) and readback (display frame,
+        /// histogram) are Shared; every GPU-only intermediate is Private.
+        pub(crate) fn production_chain(
+            &self,
+            request: &ProductionRequest<'_>,
+        ) -> Result<ProductionOutput, HostError> {
+            let width = request.width;
+            let height = request.height;
+            let pixels = checked_pixels(width, height)?;
+            let storage = StoragePlan::for_device(self.info.uses_unified_memory());
+            if request.detail_amount.is_some() && !self.info.supports_threadgroup_atomics() {
+                return Err(HostError::UnsupportedFeature(
+                    "detail histogram needs an Apple7+/A11+ GPU for threadgroup atomics",
+                ));
+            }
+
+            let mut batch = self.begin()?;
+
+            // Staging: the RAW plane is copied once into a Shared buffer.
+            let raw = batch.upload(request.bayer)?;
+
+            // demosaic -> float4 linear RGBA (Private scratch).
+            let linear = batch.alloc_role(pixels * 16, BufferRole::GpuScratch)?;
+            self.encode_demosaic(&mut batch, raw, linear, width, height, request.cfa_pattern)?;
+
+            // develop -> RGBA8 (Private while it is only kernel input).
+            let mut display = batch.alloc_role(pixels * 4, BufferRole::GpuScratch)?;
+            self.encode_develop(
+                &mut batch,
+                linear,
+                display,
+                pixels as u32,
+                &request.develop.params_bytes(),
+            )?;
+
+            if let Some(denoise) = request.denoise {
+                let tuning = denoise.tuning();
+                let lut_bytes = denoise.range_lut();
+                let frame = batch.alloc_role(pixels * 12, BufferRole::GpuScratch)?;
+                self.encode_rgba8_to_rgb(&mut batch, display, frame, width, height, pixels)?;
+                self.encode_nr_gpu(
+                    &mut batch,
+                    frame,
+                    width,
+                    height,
+                    pixels,
+                    tuning,
+                    &lut_bytes,
+                )?;
+                let denoised = batch.alloc_role(pixels * 4, BufferRole::GpuScratch)?;
+                self.encode_rgb_to_rgba8(&mut batch, frame, denoised, width, height, pixels)?;
+                display = denoised;
+            }
+
+            if let Some(amount) = request.detail_amount {
+                // The detail stage is final, so it writes straight into the
+                // Shared readback surface and needs no copy afterwards.
+                let detail_out = batch.alloc_role(pixels * 4, BufferRole::Readback)?;
+                // The histogram is read back too; `alloc_role` zeroes it, as the
+                // MSL requires.
+                let hist = batch.alloc_role(HISTOGRAM_BINS * 4, BufferRole::Readback)?;
+                self.encode_detail_histogram(
+                    &mut batch,
+                    display,
+                    detail_out,
+                    hist,
+                    width,
+                    height,
+                    pixels,
+                    amount,
+                )?;
+                let mut dst = vec![0u8; pixels * 4];
+                let mut hist_bytes = vec![0u8; HISTOGRAM_BINS * 4];
+                let receipt = batch.finish_two(
+                    detail_out,
+                    &mut dst,
+                    hist,
+                    &mut hist_bytes,
+                    "production:demosaic>develop>detail+histogram",
+                )?;
+                return Ok(ProductionOutput {
+                    rgba8: dst,
+                    histogram: Some(decode_histogram(&hist_bytes)),
+                    receipt: production_receipt(receipt, storage),
+                    storage,
+                });
+            }
+
+            // No detail stage: the display buffer is Private, so copy it into a
+            // Readback (Shared) buffer through the flat blit. That copy is a
+            // transport step, not an image stage, so it is not counted in
+            // `expected_dispatches`.
+            let readback = batch.alloc_role(pixels * 4, BufferRole::Readback)?;
+            self.encode_blit_rgba8(&mut batch, display, readback, pixels)?;
+            let mut dst = vec![0u8; pixels * 4];
+            let receipt = batch.finish_one(
+                readback,
+                &mut dst,
+                if request.denoise.is_some() {
+                    "production:demosaic>develop>denoise"
+                } else {
+                    "production:demosaic>develop"
+                },
+            )?;
+            Ok(ProductionOutput {
+                rgba8: dst,
+                histogram: None,
+                receipt: production_receipt(receipt, storage),
+                storage,
+            })
         }
-        let pixels = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(HostError::Invalid("pixel count overflow"))?;
-        if pixels > u32::MAX as usize {
-            return Err(HostError::Invalid("pixel count exceeds the u32 MSL ABI"));
+
+        /// Copies `source` into `dst` with a 1-thread-per-pixel kernel. Used to
+        /// move a Private scratch result into the Shared readback buffer without
+        /// touching pixel values.
+        fn encode_blit_rgba8(
+            &self,
+            batch: &mut Batch<'_>,
+            source: usize,
+            dst: usize,
+            pixels: usize,
+        ) -> Result<(), HostError> {
+            let count_uniform = batch.upload(&(pixels as u32).to_le_bytes())?;
+            let pipeline = batch.pipeline(CHAIN_BLIT_RGBA8_KEY)?;
+            let grid = Grid::flat(pixels, &pipeline, None)?;
+            batch.dispatch(
+                CHAIN_BLIT_RGBA8_KEY,
+                &[
+                    Binding::Buffer(source),
+                    Binding::Buffer(dst),
+                    Binding::Buffer(count_uniform),
+                ],
+                grid,
+            )
         }
-        Ok(pixels)
     }
 
     enum Binding<'a> {
@@ -1511,6 +2214,9 @@ mod apple {
         buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
         /// Bytes actually requested per buffer (power-of-two capacity may be larger).
         requested: Vec<usize>,
+        /// Storage mode each buffer was allocated with, so a readback of a
+        /// Private buffer is refused instead of dereferencing a null `contents`.
+        private: Vec<bool>,
         dispatches: usize,
     }
 
@@ -1519,26 +2225,34 @@ mod apple {
             let buffer = self.inner.pool.upload(bytes)?;
             self.buffers.push(buffer);
             self.requested.push(bytes.len());
+            self.private.push(false);
+            Ok(self.buffers.len() - 1)
+        }
+
+        /// Allocates by role: Staging/Readback get a Shared buffer the CPU can
+        /// map, GpuScratch gets a Private buffer no CPU access touches. The
+        /// buffer arrives zeroed.
+        fn alloc_role(&mut self, len: usize, role: BufferRole) -> Result<usize, HostError> {
+            let private = role == BufferRole::GpuScratch;
+            let buffer = self.inner.pool.zeroed(len, private)?;
+            self.buffers.push(buffer);
+            self.requested.push(len);
+            self.private.push(private);
             Ok(self.buffers.len() - 1)
         }
 
         fn alloc_shared(&mut self, len: usize) -> Result<usize, HostError> {
-            self.alloc(len, false)
+            self.alloc_role(len, BufferRole::Readback)
         }
 
+        /// Kept for the pre-existing stage entry points, which use Private
+        /// scratch buffers for their intermediates.
         fn alloc_private(&mut self, len: usize) -> Result<usize, HostError> {
-            self.alloc(len, true)
-        }
-
-        fn alloc(&mut self, len: usize, private: bool) -> Result<usize, HostError> {
-            let buffer = self.inner.pool.zeroed(len, private)?;
-            self.buffers.push(buffer);
-            self.requested.push(len);
-            Ok(self.buffers.len() - 1)
+            self.alloc_role(len, BufferRole::GpuScratch)
         }
 
         fn zeroed_shared(&mut self, len: usize) -> Result<usize, HostError> {
-            self.alloc(len, false)
+            self.alloc_role(len, BufferRole::Readback)
         }
 
         fn pipeline(
@@ -1612,6 +2326,7 @@ mod apple {
                 command_buffer: self.command_buffer,
                 buffers: self.buffers,
                 requested: self.requested,
+                private: self.private,
                 dispatches: self.dispatches as u32,
                 waited: false,
             })
@@ -1628,6 +2343,11 @@ mod apple {
                 .get(output)
                 .copied()
                 .ok_or_else(|| HostError::Invalid("output buffer id is out of range"))?;
+            if self.private.get(output).copied().unwrap_or(true) {
+                return Err(HostError::Invalid(
+                    "a private scratch buffer cannot be read back",
+                ));
+            }
             if dst.len() < len {
                 return Err(HostError::Invalid("readback destination is too small"));
             }
@@ -1661,6 +2381,13 @@ mod apple {
                 .get(output_b)
                 .copied()
                 .ok_or_else(|| HostError::Invalid("output B id is out of range"))?;
+            if self.private.get(output_a).copied().unwrap_or(true)
+                || self.private.get(output_b).copied().unwrap_or(true)
+            {
+                return Err(HostError::Invalid(
+                    "a private scratch buffer cannot be read back",
+                ));
+            }
             if dst_a.len() < len_a || dst_b.len() < len_b {
                 return Err(HostError::Invalid("readback destination is too small"));
             }
@@ -1683,12 +2410,18 @@ mod apple {
         command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
         requested: Vec<usize>,
+        private: Vec<bool>,
         dispatches: u32,
         waited: bool,
     }
 
     impl Committed<'_> {
         fn read(&mut self, output: usize, dst: &mut [u8]) -> Result<(), HostError> {
+            if self.private.get(output).copied().unwrap_or(true) {
+                return Err(HostError::Invalid(
+                    "a private scratch buffer cannot be read back",
+                ));
+            }
             if !self.waited {
                 self.waited = true;
                 autoreleasepool(|_| {
@@ -1882,6 +2615,174 @@ mod tests {
     }
 
     #[test]
+    fn chain_glue_shaders_declare_every_transport_entry() {
+        assert!(CHAIN_GLUE_MSL.contains("kernel void chain_rgba8_to_rgb_f32"));
+        assert!(CHAIN_GLUE_MSL.contains("kernel void chain_rgb_f32_to_rgba8"));
+        assert!(CHAIN_GLUE_MSL.contains("kernel void chain_blit_rgba8"));
+        assert!(CHAIN_GLUE_MSL.contains("#pragma clang fp contract(off)"));
+        assert!(CHAIN_GLUE_MSL.contains("sizeof(ChainGlueRgb) == 12"));
+        assert_eq!(CHAIN_GLUE_MSL.matches("kernel void ").count(), 3);
+    }
+
+    #[test]
+    fn pipeline_cache_key_distinguishes_same_length_entries() {
+        // Regression: the old key hashed only `entry.len()`, so these aliased.
+        assert_eq!(DETAIL_H_ENGINE_ENTRY.len(), DETAIL_V_ENGINE_ENTRY.len());
+        assert_eq!(NR_COLOR_H_ENTRY.len(), NR_COLOR_V_ENTRY.len());
+        assert_ne!(
+            PipelineCacheKey::new(DETAIL_HISTOGRAM_MSL, DETAIL_H_ENGINE_ENTRY),
+            PipelineCacheKey::new(DETAIL_HISTOGRAM_MSL, DETAIL_V_ENGINE_ENTRY)
+        );
+        assert_ne!(
+            PipelineCacheKey::new(NR_GPU_MSL, NR_COLOR_H_ENTRY),
+            PipelineCacheKey::new(NR_GPU_MSL, NR_COLOR_V_ENTRY)
+        );
+        // Same entry name in different sources must also differ.
+        assert_ne!(
+            PipelineCacheKey::new(CHAIN_GLUE_MSL, CHAIN_BLIT_RGBA8_ENTRY),
+            PipelineCacheKey::new(NR_GPU_MSL, CHAIN_BLIT_RGBA8_ENTRY)
+        );
+        // The same key is stable across calls.
+        assert_eq!(
+            PipelineCacheKey::new(NR_GPU_MSL, NR_COLOR_H_ENTRY),
+            PipelineCacheKey::new(NR_GPU_MSL, NR_COLOR_H_ENTRY)
+        );
+    }
+
+    #[test]
+    fn storage_plan_is_shared_staging_private_scratch_on_every_device() {
+        for unified in [true, false] {
+            let plan = StoragePlan::for_device(unified);
+            assert_eq!(plan.staging, MetalStorageMode::Shared);
+            assert_eq!(plan.readback, MetalStorageMode::Shared);
+            assert_eq!(plan.scratch, MetalStorageMode::Private);
+            assert_eq!(plan.unified_memory, unified);
+        }
+        assert_eq!(MetalStorageMode::Shared.storage_mode_value(), 0);
+        assert_eq!(MetalStorageMode::Private.storage_mode_value(), 2);
+        assert_eq!(MetalStorageMode::Private.as_str(), "private");
+    }
+
+    fn tiny_request<'a>(bayer: &'a [u8]) -> ProductionRequest<'a> {
+        ProductionRequest {
+            bayer,
+            width: 2,
+            height: 2,
+            cfa_pattern: 0,
+            develop: DevelopSettings::neutral(),
+            denoise: None,
+            detail_amount: None,
+        }
+    }
+
+    /// Compile-time proof that the storage policy never depends on a runtime
+    /// device value: a malformed plan would fail here, not on a Mac.
+    const _: () = {
+        let plan = StoragePlan::for_device(true);
+        assert!(matches!(plan.staging, MetalStorageMode::Shared));
+        assert!(matches!(plan.scratch, MetalStorageMode::Private));
+        assert!(matches!(plan.readback, MetalStorageMode::Shared));
+    };
+
+    #[test]
+    fn production_request_validates_before_touching_a_device() {
+        let good = vec![0u8; 2 * 2 * 4];
+        assert_eq!(validate_production_request(&tiny_request(&good)), Ok(4));
+        let short = vec![0u8; 2 * 2 * 4 - 1];
+        assert!(matches!(
+            validate_production_request(&tiny_request(&short)),
+            Err(HostError::Invalid(_))
+        ));
+        let empty = tiny_request(&[]);
+        assert!(validate_production_request(&empty).is_err());
+
+        let mut non_finite = tiny_request(&good);
+        non_finite.develop.exposure_scale = f32::NAN;
+        assert!(validate_production_request(&non_finite).is_err());
+
+        let mut bad_denoise = tiny_request(&good);
+        bad_denoise.denoise = Some(DenoiseSettings {
+            strength: f32::INFINITY,
+            details: 0.0,
+            scale: 1.0,
+        });
+        assert!(validate_production_request(&bad_denoise).is_err());
+
+        let mut bad_detail = tiny_request(&good);
+        bad_detail.detail_amount = Some(f32::NAN);
+        assert!(validate_production_request(&bad_detail).is_err());
+    }
+
+    #[test]
+    fn production_stage_plan_matches_encoded_dispatch_count() {
+        let good = vec![0u8; 2 * 2 * 4];
+        let mut request = tiny_request(&good);
+        assert_eq!(request.stage_names(), vec!["demosaic", "develop"]);
+        // 2 kernels + 1 readback blit (no detail stage).
+        assert_eq!(request.expected_dispatches(), 3);
+
+        request.denoise = Some(DenoiseSettings {
+            strength: 0.5,
+            details: 0.5,
+            scale: 1.0,
+        });
+        assert_eq!(
+            request.stage_names(),
+            vec!["demosaic", "develop", "denoise"]
+        );
+        // 2 + 7 + 1 blit.
+        assert_eq!(request.expected_dispatches(), 10);
+
+        request.detail_amount = Some(0.25);
+        assert_eq!(
+            request.stage_names(),
+            vec!["demosaic", "develop", "denoise", "detail+histogram"]
+        );
+        // 2 + 7 + 3, no blit because the detail stage writes the readback.
+        assert_eq!(request.expected_dispatches(), 12);
+
+        // A detail-only frame is 2 + 3, again with no blit.
+        let mut detail_only = tiny_request(&good);
+        detail_only.detail_amount = Some(0.0);
+        assert_eq!(detail_only.expected_dispatches(), 5);
+    }
+
+    #[test]
+    fn develop_settings_neutral_matches_the_msl_abi() {
+        let params = DevelopSettings::neutral().params_bytes();
+        assert_eq!(params.len(), DEVELOP_PARAMS_BYTES);
+        // wb = (1,1,1,1) at bytes 0..16, exposure 1.0 at 16..20.
+        for index in 0..4 {
+            let value = f32::from_le_bytes(params[index * 4..index * 4 + 4].try_into().unwrap());
+            assert_eq!(value, 1.0);
+        }
+        let exposure = f32::from_le_bytes(params[16..20].try_into().unwrap());
+        assert_eq!(exposure, 1.0);
+        let saturation = f32::from_le_bytes(params[32..36].try_into().unwrap());
+        assert_eq!(saturation, 1.0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn production_chain_refuses_without_a_device_but_still_validates() {
+        let mut host = MetalEngineHost::new(MetalBackendKind::NativeMetal);
+        let good = vec![0u8; 2 * 2 * 4];
+        match host.process_production_frame(&tiny_request(&good)) {
+            Err(HostError::BackendUnavailable { backend, .. }) => {
+                assert_eq!(backend, MetalBackendKind::NativeMetal)
+            }
+            other => panic!("expected typed refusal, got {other:?}"),
+        }
+        // A structurally invalid request is rejected before the device check.
+        let short = vec![0u8; 3];
+        assert!(matches!(
+            host.process_production_frame(&tiny_request(&short)),
+            Err(HostError::Invalid(_))
+        ));
+        assert!(host.production_storage_plan().is_err());
+    }
+
+    #[test]
     fn abi_sizes_match_msl_static_asserts() {
         assert_eq!(DEMOSAIC_PARAMS_BYTES, 16);
         assert_eq!(DEVELOP_PARAMS_BYTES, 48);
@@ -1988,6 +2889,70 @@ mod tests {
         assert!(!gpu_only.config_allows_ane);
         assert!(!gpu_only.ane_execution_verified);
         assert_eq!(MlComputeUnits::from_raw(3), Some(MlComputeUnits::All));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn device_production_chain_runs_every_stage_in_one_command_buffer() {
+        let Some(mut host) = device_host() else { return };
+        let info = host.device_info().unwrap();
+        let (width, height) = (8u32, 6u32);
+        let pixels = (width * height) as usize;
+        let mut bayer = Vec::with_capacity(pixels * 4);
+        for index in 0..pixels {
+            push_f32(&mut bayer, 0.1 + (index % 17) as f32 * 0.01);
+        }
+
+        let denoise = DenoiseSettings {
+            strength: 0.5,
+            details: 0.5,
+            scale: 1.0,
+        };
+        let mut request = ProductionRequest {
+            bayer: &bayer,
+            width,
+            height,
+            cfa_pattern: 0,
+            develop: DevelopSettings::neutral(),
+            denoise: Some(denoise),
+            detail_amount: if info.supports_threadgroup_atomics() {
+                Some(0.25)
+            } else {
+                None
+            },
+        };
+        let expected = request.expected_dispatches();
+        let output = host
+            .process_production_frame(&request)
+            .expect("production chain failed");
+        assert_eq!(output.rgba8.len(), pixels * 4);
+        assert_eq!(output.receipt.command_buffers, 1);
+        assert_eq!(output.receipt.waits, 1);
+        assert_eq!(output.receipt.dispatches, expected);
+        assert_eq!(output.receipt.unified_memory, info.unified_memory);
+        assert_eq!(output.storage, StoragePlan::for_device(info.unified_memory));
+        if info.supports_threadgroup_atomics() {
+            let histogram = output.histogram.as_ref().expect("histogram stage ran");
+            assert_eq!(histogram.len(), HISTOGRAM_BINS);
+            assert_eq!(
+                histogram[768..1024].iter().map(|bin| *bin as u64).sum::<u64>(),
+                pixels as u64,
+                "every output pixel contributes exactly one luma bin"
+            );
+        } else {
+            assert!(output.histogram.is_none());
+        }
+
+        // Demosaic + develop only, to prove the optional stages are optional.
+        request.denoise = None;
+        request.detail_amount = None;
+        let expected_minimal = request.expected_dispatches();
+        let minimal = host
+            .process_production_frame(&request)
+            .expect("minimal production chain failed");
+        assert_eq!(minimal.receipt.dispatches, expected_minimal);
+        assert!(minimal.histogram.is_none());
+        assert_eq!(minimal.rgba8.len(), pixels * 4);
     }
 
     #[cfg(not(target_os = "macos"))]

@@ -6,13 +6,30 @@
 //! `GreaterOrEqual`, `And`, `Where`, `Cast`, `Identity`, `Expand`, `Tile`)
 //! directly on the CPU without launching GPU kernels or GPU→CPU sync round-trips.
 //!
-//! Designed for `NativeCudaSession` to resolve dynamic `Reshape`, `Slice`,
-//! `Resize`, `Expand`, and `If` parameters at graph compile time or runtime.
+//! # This is *shape metadata*, not a CPU inference fallback
+//!
+//! Everything this module computes is [`ShapeMetadataOnly`]: integer/boolean
+//! sizes, axis lists, reshape targets, and copies of constants. It must never be
+//! used to compute model activations. [`CpuShapeEvaluator`] therefore takes an
+//! [`ExecutionPartition`] (from [`IrGraph::execution_partition`]) and refuses
+//! any node the partition marked [`NodePartition::Device`], so a `Conv` or a
+//! `Relu` on real pixels can never be evaluated here by accident — that would be
+//! CPU inference wearing a GPU label.
+//!
+//! The evaluator is driven by `NativeCudaSession` to resolve dynamic `Reshape`,
+//! `Slice`, `Resize`, `Expand`, and `If` parameters at graph compile time or
+//! runtime, and by
+//! [`crate::native_infer::arena::replan_for_runtime_shapes`] to re-plan the
+//! arena for a new input resolution.
+//!
+//! [`ShapeMetadataOnly`]: crate::native_infer::graph::NodePartition::ShapeMetadataOnly
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::native_infer::graph::{IrGraph, IrNode, NodeId, Op, TensorId};
+use crate::native_infer::graph::{
+    ExecutionPartition, IrGraph, IrNode, NodeId, NodePartition, Op, TensorId,
+};
 use crate::native_infer::onnx_proto::{f16_to_f32, DataType, TensorProto};
 
 /// Maximum element count of a graph weight/initializer automatically mirrored
@@ -1275,36 +1292,15 @@ pub fn eval_op(
     }
 }
 
-/// Returns `true` if the operator is supported by the CPU shape evaluator.
+/// Returns `true` if the operator is *supported* by the CPU shape evaluator.
+///
+/// Supported is not the same as *allowed*: `Add` is supported (shape vectors are
+/// added all the time) but a specific `Add` on two activation tensors is device
+/// math and must not be evaluated here. Callers that have a graph must gate on
+/// [`IrGraph::execution_partition`] / [`CpuShapeEvaluator::try_eval_node`]; this
+/// predicate only answers "does a kernel exist".
 pub fn is_cpu_shape_op(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Shape { .. }
-            | Op::Size
-            | Op::Constant { .. }
-            | Op::ConstantOfShape { .. }
-            | Op::Gather { .. }
-            | Op::Slice
-            | Op::Concat { .. }
-            | Op::Unsqueeze { .. }
-            | Op::Squeeze { .. }
-            | Op::Reshape { .. }
-            | Op::Expand
-            | Op::Tile
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Div
-            | Op::Mod { .. }
-            | Op::Equal
-            | Op::Less
-            | Op::Greater
-            | Op::GreaterOrEqual
-            | Op::And
-            | Op::Where
-            | Op::Cast { .. }
-            | Op::Identity
-    )
+    op.is_shape_metadata_op()
 }
 
 // ============================================================================
@@ -1314,7 +1310,15 @@ pub fn is_cpu_shape_op(op: &Op) -> bool {
 /// Summary of nodes resolved on CPU during [`CpuShapeEvaluator::eval_graph`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShapeEvalStats {
+    /// Nodes evaluated as shape metadata and stored.
     pub evaluated_nodes: HashSet<NodeId>,
+    /// Nodes that produce more than the metadata budget: their shape is known,
+    /// their payload is deliberately not mirrored.
+    pub oversized_nodes: HashSet<NodeId>,
+    /// Nodes refused because the partition scheduled them as device math.
+    pub device_nodes: HashSet<NodeId>,
+    /// Nodes whose evaluation returned an error (recorded, not fatal).
+    pub failed_nodes: HashSet<NodeId>,
     pub total_nodes: usize,
 }
 
@@ -1322,6 +1326,28 @@ impl ShapeEvalStats {
     pub fn evaluated_count(&self) -> usize {
         self.evaluated_nodes.len()
     }
+
+    /// Nodes the CPU touched in any way. Everything not in here is device work.
+    pub fn touched_count(&self) -> usize {
+        self.evaluated_nodes.len() + self.oversized_nodes.len()
+    }
+
+    pub fn refused_device_count(&self) -> usize {
+        self.device_nodes.len()
+    }
+}
+
+/// Per-run outcome of [`CpuShapeEvaluator::try_eval_node`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeEval {
+    /// Evaluated and stored as shape metadata.
+    Evaluated,
+    /// Shape stored, payload above the metadata budget.
+    ShapeOnly,
+    /// Refused: device tensor math ([`NodePartition::Device`]).
+    RefusedDevice,
+    /// Not evaluable yet: an input is not available on the CPU.
+    Pending,
 }
 
 /// Stateful CPU shape/parameter evaluator for an [`IrGraph`].
@@ -1333,7 +1359,13 @@ impl ShapeEvalStats {
 pub struct CpuShapeEvaluator {
     tensors: HashMap<TensorId, CpuTensor>,
     shapes: HashMap<TensorId, Vec<usize>>,
+    /// Tensors that came from the model (initializers, constants) rather than
+    /// from evaluating a node. Only these survive a re-plan.
+    seeded: HashSet<TensorId>,
     max_elems: usize,
+    /// Which nodes may be evaluated here. `None` means "not yet partitioned":
+    /// [`Self::try_eval_node`] then refuses to evaluate anything.
+    partition: Option<ExecutionPartition>,
 }
 
 impl CpuShapeEvaluator {
@@ -1341,7 +1373,9 @@ impl CpuShapeEvaluator {
         Self {
             tensors: HashMap::new(),
             shapes: HashMap::new(),
+            seeded: HashSet::new(),
             max_elems: DEFAULT_MAX_CPU_TENSOR_ELEMS,
+            partition: None,
         }
     }
 
@@ -1350,11 +1384,13 @@ impl CpuShapeEvaluator {
     /// Automatically seeds:
     /// - All statically known tensor shapes from `graph.tensors` (overridden by `runtime_shapes`);
     /// - Small initializers (`<= DEFAULT_MAX_CPU_TENSOR_ELEMS` elements, `I64`/`I32`/`F32`/`F16`/`Bool`/`U8`).
+    /// - The execution partition, so device nodes are refused from the first call.
     pub fn from_graph(
         graph: &IrGraph,
         runtime_shapes: &HashMap<TensorId, Vec<usize>>,
     ) -> Self {
         let mut eval = Self::new();
+        eval.partition = Some(graph.execution_partition());
         for info in &graph.tensors {
             if let Some(s) = runtime_shapes.get(&info.id) {
                 eval.shapes.insert(info.id, s.clone());
@@ -1367,15 +1403,68 @@ impl CpuShapeEvaluator {
                 if let Ok(cpu_t) = CpuTensor::from_tensor_proto(weight) {
                     eval.shapes.insert(tid, cpu_t.shape.clone());
                     eval.tensors.insert(tid, cpu_t);
+                    eval.seeded.insert(tid);
                 }
             }
         }
         eval
     }
 
+    /// Re-seed every known shape without losing the mirrored constants.
+    ///
+    /// This is the dynamic-shape re-plan entry point: the graph was re-inferred
+    /// for a new input resolution, and the evaluator must forget the shapes of
+    /// the previous pass while keeping initializer payloads (which do not depend
+    /// on the resolution).
+    pub fn reseed_shapes(
+        &mut self,
+        graph: &IrGraph,
+        runtime_shapes: &HashMap<TensorId, Vec<usize>>,
+    ) {
+        self.partition = Some(graph.execution_partition());
+        self.shapes.clear();
+        // Drop everything a previous pass evaluated; keep the model's own values.
+        let seeded = self.seeded.clone();
+        self.tensors.retain(|id, _| seeded.contains(id));
+        for info in &graph.tensors {
+            if let Some(s) = runtime_shapes.get(&info.id) {
+                self.shapes.insert(info.id, s.clone());
+            } else if let Some(static_s) = info.static_shape() {
+                self.shapes.insert(info.id, static_s);
+            }
+        }
+        let seeded: Vec<TensorId> = self.seeded.iter().copied().collect();
+        for tid in seeded {
+            if let Some(t) = self.tensors.get(&tid) {
+                self.shapes.insert(tid, t.shape.clone());
+            }
+        }
+    }
+
     pub fn with_max_elems(mut self, max_elems: usize) -> Self {
         self.max_elems = max_elems;
         self
+    }
+
+    /// Attach (or replace) the execution partition this evaluator obeys.
+    pub fn set_partition(&mut self, partition: ExecutionPartition) {
+        self.partition = Some(partition);
+    }
+
+    pub fn partition(&self) -> Option<&ExecutionPartition> {
+        self.partition.as_ref()
+    }
+
+    /// Partition of `node`, or `Device` when no partition was attached.
+    fn node_partition(&self, node: &IrNode) -> NodePartition {
+        match &self.partition {
+            Some(p) => p
+                .nodes
+                .get(node.id.0)
+                .copied()
+                .unwrap_or(NodePartition::Device),
+            None => NodePartition::Device,
+        }
     }
 
     pub fn set_tensor(&mut self, id: TensorId, tensor: CpuTensor) {
@@ -1395,6 +1484,36 @@ impl CpuShapeEvaluator {
         self.shapes.get(&id).map(Vec::as_slice)
     }
 
+    /// Drop every evaluated (non-seeded) value so the same evaluator can be
+    /// reused for the next re-plan.
+    ///
+    /// Constants stay mirrored: they are weights, not pass results.
+    pub fn clear_evaluated(&mut self) {
+        let seeded = self.seeded.clone();
+        self.tensors.retain(|id, _| seeded.contains(id));
+        let mut shapes: HashMap<TensorId, Vec<usize>> = HashMap::new();
+        for (&id, t) in &self.tensors {
+            shapes.insert(id, t.shape.clone());
+        }
+        self.shapes = shapes;
+    }
+
+    /// Mark `id` as a model value that survives [`Self::clear_evaluated`].
+    ///
+    /// [`Self::from_graph`] does this for every mirrored initializer;
+    /// backends that mirror additional constants call it explicitly.
+    pub fn mark_seeded(&mut self, id: TensorId) {
+        self.seeded.insert(id);
+    }
+
+    /// True when `id` is a metadata value rather than a device tensor.
+    pub fn is_metadata_tensor(&self, id: TensorId) -> bool {
+        match &self.partition {
+            Some(p) => p.is_metadata_tensor(id),
+            None => self.tensors.contains_key(&id),
+        }
+    }
+
     pub fn get_i64_vec(&self, id: TensorId) -> Option<Vec<i64>> {
         self.tensors.get(&id).map(CpuTensor::to_i64_vec)
     }
@@ -1407,39 +1526,49 @@ impl CpuShapeEvaluator {
         self.tensors.get(&id).and_then(CpuTensor::as_bool_scalar)
     }
 
-    /// Attempt to evaluate a single [`IrNode`] on the CPU.
+    /// Attempt to evaluate a single [`IrNode`] on the CPU as *shape metadata*.
     ///
-    /// Returns `Ok(true)` if the node was evaluated and its output stored,
-    /// `Ok(false)` if the node is not a CPU-evaluable shape op or its inputs are
-    /// GPU-only tensors, or `Err` if evaluation failed on available inputs.
-    pub fn try_eval_node(&mut self, node: &IrNode) -> Result<bool, ShapeEvalError> {
+    /// A node is evaluated only when:
+    /// - its op is in the metadata op set,
+    /// - the attached [`ExecutionPartition`] marks it
+    ///   [`NodePartition::ShapeMetadataOnly`] (without a partition, every node is
+    ///   refused), and
+    /// - all inputs it actually needs are already mirrored on the CPU.
+    ///
+    /// The return value says what happened; a refusal is never an error, because
+    /// refusing device math is the intended behaviour.
+    pub fn try_eval_node(&mut self, node: &IrNode) -> Result<NodeEval, ShapeEvalError> {
         if !is_cpu_shape_op(&node.op) {
-            return Ok(false);
+            return Ok(NodeEval::RefusedDevice);
+        }
+        if self.node_partition(node) != NodePartition::ShapeMetadataOnly {
+            return Ok(NodeEval::RefusedDevice);
         }
         let Some(Some(out_id)) = node.outputs.first() else {
-            return Ok(false);
+            return Ok(NodeEval::Pending);
         };
 
         // Check whether required inputs are available in CPU cache / shapes map.
         match &node.op {
             Op::Shape { .. } | Op::Size => {
                 let Some(Some(in0)) = node.inputs.first() else {
-                    return Ok(false);
+                    return Ok(NodeEval::Pending);
                 };
                 if !self.shapes.contains_key(in0) && !self.tensors.contains_key(in0) {
-                    return Ok(false);
+                    return Ok(NodeEval::Pending);
                 }
             }
             Op::Constant { value } => {
                 if value.elem_count() > self.max_elems {
-                    return Ok(false);
+                    self.shapes.insert(*out_id, value.dims.iter().map(|&d| d.max(0) as usize).collect());
+                    return Ok(NodeEval::ShapeOnly);
                 }
             }
             _ => {
                 for inp in &node.inputs {
                     if let Some(tid) = inp {
                         if !self.tensors.contains_key(tid) {
-                            return Ok(false);
+                            return Ok(NodeEval::Pending);
                         }
                     }
                 }
@@ -1461,24 +1590,100 @@ impl CpuShapeEvaluator {
         if result.len() > self.max_elems {
             // Keep shape metadata even if payload exceeds CPU mirror cap.
             self.shapes.insert(*out_id, result.shape);
-            return Ok(false);
+            return Ok(NodeEval::ShapeOnly);
         }
         self.set_tensor(*out_id, result);
-        Ok(true)
+        Ok(NodeEval::Evaluated)
     }
 
-    /// Walk the graph in topological order and evaluate all resolvable shape/parameter nodes on CPU.
+    /// Walk the graph in topological order and evaluate every shape/parameter
+    /// node the partition allows.
+    ///
+    /// Device nodes are counted in [`ShapeEvalStats::device_nodes`] and skipped;
+    /// they are the caller's GPU work, not something this module may compute.
     pub fn eval_graph(&mut self, graph: &IrGraph) -> ShapeEvalStats {
+        if self.partition.is_none() {
+            self.partition = Some(graph.execution_partition());
+        }
         let mut stats = ShapeEvalStats {
-            evaluated_nodes: HashSet::new(),
             total_nodes: graph.nodes.len(),
+            ..ShapeEvalStats::default()
         };
         for node in &graph.nodes {
-            if let Ok(true) = self.try_eval_node(node) {
-                stats.evaluated_nodes.insert(node.id);
+            if self.node_partition(node) == NodePartition::Device {
+                stats.device_nodes.insert(node.id);
+                continue;
+            }
+            match self.try_eval_node(node) {
+                Ok(NodeEval::Evaluated) => {
+                    stats.evaluated_nodes.insert(node.id);
+                }
+                Ok(NodeEval::ShapeOnly) => {
+                    stats.oversized_nodes.insert(node.id);
+                }
+                Ok(NodeEval::RefusedDevice) => {
+                    stats.device_nodes.insert(node.id);
+                }
+                Ok(NodeEval::Pending) => {}
+                Err(_) => {
+                    stats.failed_nodes.insert(node.id);
+                }
             }
         }
         stats
+    }
+
+    /// The values the per-op shape rules need to resolve a consumer exactly as
+    /// they would resolve a literal: every mirrored integer tensor of at most
+    /// `max_len` elements, keyed by tensor.
+    pub fn integer_seed(&self, max_len: usize) -> HashMap<TensorId, Vec<i64>> {
+        let mut seed = HashMap::new();
+        for (&id, tensor) in &self.tensors {
+            if !matches!(tensor.data.dtype(), DataType::Int64 | DataType::Int32) {
+                continue;
+            }
+            if tensor.len() <= max_len {
+                seed.insert(id, tensor.to_i64_vec());
+            }
+        }
+        seed
+    }
+
+    /// Write every resolved shape back into `graph`, filling only dimensions the
+    /// model did not declare itself.
+    ///
+    /// Returns the number of tensors whose shape changed. Device tensors are
+    /// included on purpose: their *shape* is metadata even though their
+    /// *elements* are not, and a resolved shape is what lets the arena planner
+    /// place them. Their payload is never mirrored.
+    pub fn publish_shapes(&self, graph: &mut IrGraph) -> usize {
+        let mut changed = 0usize;
+        for info in graph.tensors.iter_mut() {
+            if info.is_weight || info.is_graph_input || info.is_graph_output {
+                continue;
+            }
+            if info
+                .shape
+                .as_ref()
+                .is_some_and(|dims| dims.iter().all(|d| d.is_some()))
+            {
+                continue;
+            }
+            let Some(shape) = self.shapes.get(&info.id) else {
+                continue;
+            };
+            if info.static_shape().as_deref() == Some(shape.as_slice()) {
+                continue;
+            }
+            info.shape = Some(shape.iter().map(|&dim| Some(dim)).collect());
+            if info.dtype == DataType::Undefined
+                && let Some(tensor) = self.tensors.get(&info.id)
+            {
+                info.dtype = tensor.data.dtype();
+            }
+            changed += 1;
+        }
+        changed
     }
 }
 
@@ -1688,6 +1893,303 @@ mod tests {
         let mut eval = CpuShapeEvaluator::from_graph(&graph, &rt_shapes);
         let stats = eval.eval_graph(&graph);
         assert_eq!(stats.evaluated_count(), 6);
+        assert_eq!(stats.refused_device_count(), 0);
         assert_eq!(eval.get_i64_vec(TensorId(6)), Some(vec![4, 192, 64]));
+    }
+
+    // ------------------------------------------------------------------
+    // Shape-metadata gate: device math must never be evaluated here
+    // ------------------------------------------------------------------
+
+    /// `x -> Relu -> Relu -> y` with every tensor shaped.
+    fn device_chain_graph() -> IrGraph {
+        let mut graph = IrGraph {
+            name: "device_chain".into(),
+            tensors: Vec::new(),
+            nodes: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            weights: HashMap::new(),
+            name_to_id: HashMap::new(),
+        };
+        let shape = Some(vec![Some(1), Some(3), Some(8), Some(8)]);
+        let x = graph.register_tensor("x".into(), DataType::Float, shape.clone(), false, true, false);
+        graph.inputs.push(x);
+        let t0 = graph.register_tensor("t0".into(), DataType::Float, shape.clone(), false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Float, shape, false, false, true);
+        graph.outputs.push(y);
+        graph.nodes.push(IrNode { id: NodeId(0), name: "relu".into(), op: Op::Relu, inputs: vec![Some(x)], outputs: vec![Some(t0)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "relu2".into(), op: Op::Relu, inputs: vec![Some(t0)], outputs: vec![Some(y)] });
+        graph
+    }
+
+    #[test]
+    fn device_nodes_are_refused_even_though_the_op_has_a_cpu_kernel() {
+        // `Add` and `Identity` are in the metadata op set, but these two nodes
+        // operate on activations. A CPU evaluation of them would be inference on
+        // the host dressed up as GPU inference, so both must be refused.
+        let mut graph = device_chain_graph();
+        graph.nodes[0].op = Op::Add;
+        graph.nodes[0].inputs = vec![Some(TensorId(0)), Some(TensorId(0))];
+        graph.nodes[1].op = Op::Identity;
+
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        let stats = eval.eval_graph(&graph);
+        assert_eq!(stats.evaluated_count(), 0, "no device math may be evaluated");
+        assert_eq!(stats.refused_device_count(), 2);
+        assert!(eval.get_tensor(TensorId(1)).is_none());
+        assert!(eval.get_tensor(TensorId(2)).is_none());
+
+        // And the per-node call reports the refusal explicitly.
+        let node = graph.nodes[0].clone();
+        assert_eq!(
+            eval.try_eval_node(&node).expect("refusal is not an error"),
+            NodeEval::RefusedDevice
+        );
+    }
+
+    #[test]
+    fn an_evaluator_without_a_partition_refuses_everything() {
+        // `Add` has a CPU kernel, but with no partition attached the evaluator
+        // cannot know whether this node is a size computation or real math, so
+        // it must refuse.
+        let mut graph = device_chain_graph();
+        graph.nodes[0].op = Op::Add;
+        graph.nodes[0].inputs = vec![Some(TensorId(0)), Some(TensorId(0))];
+        let mut eval = CpuShapeEvaluator::new();
+        let node = graph.nodes[0].clone();
+        assert_eq!(
+            eval.try_eval_node(&node).expect("no partition"),
+            NodeEval::RefusedDevice
+        );
+    }
+
+    #[test]
+    fn shape_chain_through_activations_stays_metadata() {
+        // x[2,3,8,8] -> Shape -> Gather(1) -> Unsqueeze(0)  (a size scalar)
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let shape_t = graph.register_tensor("shape_t".into(), DataType::Int64, Some(vec![Some(4)]), false, false, false);
+        let idx = graph.register_tensor("idx".into(), DataType::Int64, Some(vec![Some(1)]), true, false, false);
+        graph.weights.insert(idx, TensorProto::from_i64("idx", vec![1], &[1]));
+        let s1 = graph.register_tensor("s1".into(), DataType::Int64, None, false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Int64, None, false, false, true);
+        graph.outputs = vec![y];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(x)], outputs: vec![Some(shape_t)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "gather".into(), op: Op::Gather { axis: 0 }, inputs: vec![Some(shape_t), Some(idx)], outputs: vec![Some(s1)] });
+        graph.nodes.push(IrNode { id: NodeId(2), name: "unsq".into(), op: Op::Unsqueeze { axes: Some(vec![0]) }, inputs: vec![Some(s1)], outputs: vec![Some(y)] });
+
+        let partition = graph.execution_partition();
+        assert!(partition.nodes.iter().all(|p| p.is_shape_metadata()));
+        assert!(partition.is_metadata_tensor(shape_t));
+        assert!(partition.is_metadata_tensor(s1));
+
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        let stats = eval.eval_graph(&graph);
+        assert_eq!(stats.evaluated_count(), 3);
+        assert_eq!(eval.get_i64_vec(s1), Some(vec![3]));
+    }
+
+    #[test]
+    fn reshaped_activations_are_device_even_when_the_target_is_metadata() {
+        // `Reshape(x, target)`: the target is a size vector, but the data is a
+        // picture. The node must be Device.
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let target = graph.register_tensor("target".into(), DataType::Int64, Some(vec![Some(2)]), true, false, false);
+        graph.weights.insert(target, TensorProto::from_i64("target", vec![2], &[1, 192]));
+        let r = graph.register_tensor("r".into(), DataType::Float, None, false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        graph.outputs = vec![y];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "reshape".into(), op: Op::Reshape { allowzero: false }, inputs: vec![Some(x), Some(target)], outputs: vec![Some(r)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "relu".into(), op: Op::Relu, inputs: vec![Some(r)], outputs: vec![Some(y)] });
+
+        let partition = graph.execution_partition();
+        assert_eq!(partition.nodes[0], NodePartition::Device);
+        assert_eq!(partition.nodes[1], NodePartition::Device);
+        // The target is a metadata tensor even though the node using it is not.
+        assert!(partition.is_metadata_tensor(target));
+
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        let stats = eval.eval_graph(&graph);
+        assert_eq!(stats.evaluated_count(), 0);
+        assert_eq!(stats.refused_device_count(), 2);
+    }
+
+    #[test]
+    fn a_scalar_coefficient_may_join_a_size_computation_but_a_tensor_may_not() {
+        // `Mul(size, 0.5)` is a size computation: the scalar is a coefficient and
+        // the other operand is metadata. `Mul(activation, 0.5)` is real math.
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let shape_t = graph.register_tensor("shape_t".into(), DataType::Int64, Some(vec![Some(4)]), false, false, false);
+        let half = graph.register_tensor("half".into(), DataType::Float, Some(vec![Some(1)]), true, false, false);
+        graph.weights.insert(half, TensorProto::from_f32("half", vec![1], &[0.5]));
+        let out = graph.register_tensor("out".into(), DataType::Int64, None, false, false, true);
+        graph.outputs = vec![out];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(x)], outputs: vec![Some(shape_t)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "mul".into(), op: Op::Mul, inputs: vec![Some(shape_t), Some(half)], outputs: vec![Some(out)] });
+
+        let partition = graph.execution_partition();
+        assert_eq!(partition.nodes[0], NodePartition::ShapeMetadataOnly);
+        assert_eq!(
+            partition.nodes[1],
+            NodePartition::ShapeMetadataOnly,
+            "a scalar coefficient next to a size vector is still metadata"
+        );
+
+        // The same scalar next to an activation is device math.
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let half = graph.register_tensor("half".into(), DataType::Float, Some(vec![Some(1)]), true, false, false);
+        graph.weights.insert(half, TensorProto::from_f32("half", vec![1], &[0.5]));
+        let t = graph.register_tensor("t".into(), DataType::Float, None, false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Float, None, false, false, true);
+        graph.outputs = vec![y];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "mul".into(), op: Op::Mul, inputs: vec![Some(x), Some(half)], outputs: vec![Some(t)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "relu".into(), op: Op::Relu, inputs: vec![Some(t)], outputs: vec![Some(y)] });
+        let partition = graph.execution_partition();
+        assert_eq!(partition.nodes[0], NodePartition::Device);
+    }
+
+    #[test]
+    fn publish_shapes_fills_only_unknown_dimensions() {
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let shape_t = graph.register_tensor("shape_t".into(), DataType::Int64, Some(vec![Some(4)]), false, false, false);
+        let idx = graph.register_tensor("idx".into(), DataType::Int64, Some(vec![Some(1)]), true, false, false);
+        graph.weights.insert(idx, TensorProto::from_i64("idx", vec![1], &[1]));
+        let s1 = graph.register_tensor("s1".into(), DataType::Int64, None, false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Int64, None, false, false, true);
+        graph.outputs = vec![y];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(x)], outputs: vec![Some(shape_t)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "gather".into(), op: Op::Gather { axis: 0 }, inputs: vec![Some(shape_t), Some(idx)], outputs: vec![Some(s1)] });
+        graph.nodes.push(IrNode { id: NodeId(2), name: "unsq".into(), op: Op::Unsqueeze { axes: Some(vec![0]) }, inputs: vec![Some(s1)], outputs: vec![Some(y)] });
+
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        eval.eval_graph(&graph);
+        let changed = eval.publish_shapes(&mut graph);
+        assert!(changed >= 1);
+        // `Gather(shape, [1])` yields a rank-1 tensor of one element.
+        assert_eq!(graph.tensors[s1.0].static_shape(), Some(vec![1]));
+        // A declared shape is never overwritten.
+        assert_eq!(graph.tensors[shape_t.0].static_shape(), Some(vec![4]));
+    }
+
+    #[test]
+    fn reseed_shapes_keeps_constants_and_drops_stale_shapes() {
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let shape_t = graph.register_tensor("shape_t".into(), DataType::Int64, Some(vec![Some(4)]), false, false, false);
+        let idx = graph.register_tensor("idx".into(), DataType::Int64, Some(vec![Some(1)]), true, false, false);
+        graph.weights.insert(idx, TensorProto::from_i64("idx", vec![1], &[1]));
+        let s1 = graph.register_tensor("s1".into(), DataType::Int64, None, false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Int64, None, false, false, true);
+        graph.outputs = vec![y];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(x)], outputs: vec![Some(shape_t)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "gather".into(), op: Op::Gather { axis: 0 }, inputs: vec![Some(shape_t), Some(idx)], outputs: vec![Some(s1)] });
+        graph.nodes.push(IrNode { id: NodeId(2), name: "unsq".into(), op: Op::Unsqueeze { axes: Some(vec![0]) }, inputs: vec![Some(s1)], outputs: vec![Some(y)] });
+
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        eval.eval_graph(&graph);
+        assert_eq!(eval.get_i64_vec(s1), Some(vec![3]));
+
+        // New resolution: the evaluator must recompute, not reuse 3.
+        let mut rt = HashMap::new();
+        rt.insert(x, vec![2, 3, 32, 32]);
+        eval.reseed_shapes(&graph, &rt);
+        // The mirrored `idx` initializer survives the reseed; the previous pass's
+        // evaluated value does not.
+        assert!(eval.get_tensor(idx).is_some());
+        assert!(eval.get_tensor(s1).is_none());
+        eval.eval_graph(&graph);
+        // `shape_t` still carries its declared [4], so the chain re-resolves
+        // from the seeded shape map even though the graph was not re-inferred.
+        assert_eq!(eval.get_i64_vec(s1), Some(vec![3]));
+
+        // Clearing evaluated values keeps the constants and drops the rest.
+        eval.clear_evaluated();
+        assert!(eval.get_tensor(idx).is_some());
+        assert!(eval.get_tensor(s1).is_none());
+    }
+
+    #[test]
+    fn a_later_resolution_changes_the_computed_size() {
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let shape_t = graph.register_tensor("shape_t".into(), DataType::Int64, Some(vec![Some(4)]), false, false, false);
+        let idx = graph.register_tensor("idx".into(), DataType::Int64, Some(vec![Some(1)]), true, false, false);
+        graph.weights.insert(idx, TensorProto::from_i64("idx", vec![1], &[2]));
+        let s1 = graph.register_tensor("s1".into(), DataType::Int64, None, false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Int64, None, false, false, true);
+        graph.outputs = vec![y];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(x)], outputs: vec![Some(shape_t)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "gather".into(), op: Op::Gather { axis: 0 }, inputs: vec![Some(shape_t), Some(idx)], outputs: vec![Some(s1)] });
+        graph.nodes.push(IrNode { id: NodeId(2), name: "unsq".into(), op: Op::Unsqueeze { axes: Some(vec![0]) }, inputs: vec![Some(s1)], outputs: vec![Some(y)] });
+
+        // H/W are 8/8 in the declared shape.
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        eval.eval_graph(&graph);
+        assert_eq!(eval.get_i64_vec(s1), Some(vec![8]));
+
+        // Re-bind the input at 40x40 and re-seed: the chain must produce 40.
+        let rt = HashMap::from([(x, vec![1, 3, 40, 40])]);
+        eval.reseed_shapes(&graph, &rt);
+        eval.eval_graph(&graph);
+        assert_eq!(eval.get_i64_vec(s1), Some(vec![40]), "H changed from 8 to 40");
+    }
+
+    #[test]
+    fn integer_seed_exposes_only_small_integer_tensors() {
+        let mut graph = device_chain_graph();
+        graph.nodes.clear();
+        let x = graph.name_to_id["x"];
+        let shape_t = graph.register_tensor("shape_t".into(), DataType::Int64, Some(vec![Some(4)]), false, false, false);
+        let y = graph.register_tensor("y".into(), DataType::Int64, None, false, false, true);
+        graph.outputs = vec![y];
+        graph.nodes.push(IrNode { id: NodeId(0), name: "shape".into(), op: Op::Shape { start: None, end: None }, inputs: vec![Some(x)], outputs: vec![Some(shape_t)] });
+        graph.nodes.push(IrNode { id: NodeId(1), name: "id".into(), op: Op::Identity, inputs: vec![Some(shape_t)], outputs: vec![Some(y)] });
+
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new());
+        eval.eval_graph(&graph);
+        let seed = eval.integer_seed(64);
+        assert_eq!(seed.get(&shape_t).map(Vec::as_slice), Some(&[1, 3, 8, 8][..]));
+        assert!(!seed.contains_key(&x), "a float activation is never a seed");
+        assert!(eval.integer_seed(1).is_empty());
+    }
+
+    #[test]
+    fn oversized_constant_keeps_its_shape_but_not_its_payload() {
+        let mut graph = IrGraph {
+            name: "big_const".into(),
+            tensors: Vec::new(),
+            nodes: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            weights: HashMap::new(),
+            name_to_id: HashMap::new(),
+        };
+        let big = graph.register_tensor("big".into(), DataType::Int64, None, false, false, true);
+        graph.outputs = vec![big];
+        graph.nodes.push(IrNode {
+            id: NodeId(0),
+            name: "const".into(),
+            op: Op::Constant { value: TensorProto::from_i64("big", vec![100], &vec![1i64; 100]) },
+            inputs: vec![],
+            outputs: vec![Some(big)],
+        });
+        let mut eval = CpuShapeEvaluator::from_graph(&graph, &HashMap::new()).with_max_elems(8);
+        let stats = eval.eval_graph(&graph);
+        assert_eq!(stats.oversized_nodes.len(), 1);
+        assert_eq!(stats.evaluated_count(), 0);
+        assert_eq!(eval.get_shape(big), Some(&[100usize][..]));
+        assert!(eval.get_tensor(big).is_none(), "payload over budget is not mirrored");
     }
 }

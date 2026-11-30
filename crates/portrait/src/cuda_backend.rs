@@ -25,13 +25,25 @@
 //!   [`ExecutionMode::AutoFallback`] it runs the CPU reference and the
 //!   [`ExecutionReceipt`] says `Backend::Cpu`.
 //! * [`ComputeBackend::dispatch_chain_buffer`] submits every stage on the
-//!   device: the first stage's source is uploaded once (H2D only) and each
-//!   later stage reads the previous stage's output pointer directly, so no
-//!   intermediate ever crosses back to the host (`d2h_bytes == 0`,
-//!   `readbacks == 0`, `stayed_resident() == true`). Device ownership and the
-//!   context `generation` of every source/destination handle are checked
-//!   before the first launch, and a missing driver is still a typed refusal in
-//!   `Strict` mode.
+//!   device: each stage reads the previous stage's destination pointer
+//!   directly, so no intermediate ever crosses back to the host
+//!   (`d2h_bytes == 0`, `readbacks == 0`, `stayed_resident() == true`). A chain
+//!   wide enough to evict its own mirror reports the eviction flush honestly
+//!   instead of claiming zero. Device ownership and the context `generation` of
+//!   every source/destination handle are checked before the first launch, and a
+//!   missing driver is still a typed refusal in `Strict` mode.
+//! * Every host staging buffer keeps one device mirror
+//!   (`ResidentBufferMirror`) across dispatches. A chain therefore uploads a
+//!   source only when its host bytes changed since the last dispatch, a chain
+//!   destination stays on the device for the next chain, and a repeat chain
+//!   whose buffers are all resident performs no H2D at all. The mirror is
+//!   generation-scoped, flushed back into host staging when it is evicted or
+//!   reclaimed, and
+//!   [`ComputeBackend::download_buffer`] materializes a device-newer result on
+//!   demand — the chain itself never reads back.
+//! * [`ComputeBackend::dispatch_pixel_fusion_buffer`] is the same machinery for
+//!   a single fused pass between two resident buffers, so a buffer-to-buffer
+//!   dispatch also keeps its result on the device.
 //! * Device-resident buffers come from the crate-wide named pool in
 //!   [`crate::cuda`] (exact-shape reuse, one group per source/LUT/destination
 //!   triple). When the driver exposes pinned host memory and a non-blocking
@@ -50,7 +62,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::Instant;
-
 use crate::autotune::{
     BackendTiming, CandidateSpec, ExecutionMode, ParamBound, VerificationStatus,
 };
@@ -92,8 +103,29 @@ const MAX_IMAGE_DIMENSION: u32 = 16_384;
 /// Name of the shared device-buffer group used by this backend.
 const FUSION_POOL: &str = "cuda.pixel_fusion";
 
-/// How many exact chain shapes stay resident on the device.
-const RESIDENT_CHAIN_SLOTS: usize = 2;
+/// How many host staging buffers keep a device mirror between dispatches.
+///
+/// A chain touches a handful of buffers; eight covers a preview plus an export
+/// interleaved without evicting a live intermediate.
+const RESIDENT_BUFFER_SLOTS: usize = 8;
+
+/// Completed chain tokens retained so a later [`ComputeBackend::poll_submission`]
+/// still reports `Completed`. Submission ids are monotonic, so the oldest entry
+/// is dropped once this ceiling is crossed; a process-lifetime router therefore
+/// holds a fixed number of records instead of one per chain dispatch.
+const MAX_COMPLETED_CHAIN_TOKENS: usize = 64;
+
+/// Smallest pinned staging allocation the chain link keeps.
+const MIN_CHAIN_PINNED_BYTES: usize = 64;
+
+/// Pinned staging slots handed out per dispatch before the ring wraps.
+///
+/// A chain usually issues a LUT upload per stage plus a source upload per
+/// unlinked stage, so four slots cover several stages before a wrap. When the
+/// ring wraps, the staging helper fences the stream before overwriting a slot
+/// whose earlier DMA may still be queued. Keeping the ring bounded matters
+/// because every slot is image-sized pinned memory.
+const CHAIN_UPLOAD_SLOTS: usize = 4;
 
 /// One encoded [`PixelOp`] inside the kernel's argument block.
 ///
@@ -690,65 +722,81 @@ impl ResidentFusion {
     }
 }
 
-/// One exact chain shape's device-resident working set.
+/// Staging epoch that no device copy has ever matched, so a fresh mirror is
+/// always uploaded on first use.
+const NEVER_UPLOADED: u64 = u64::MAX;
+
+/// Returns the pinned staging slot for upload number `cursor` in the current
+/// dispatch, growing the slot on demand.
 ///
-/// The four buffers persist between chains so a repeated chain allocates no
-/// device memory and never sends an intermediate back to the host:
-/// `[source, lut, out_a, out_b]`. Stage `n` writes `out_a`/`out_b`
-/// alternately, and stage `n + 1` reads exactly the slot stage `n` wrote.
-struct ResidentChain {
-    stream: Stream<'static>,
-    source: DeviceBuffer<'static>,
-    lut: DeviceBuffer<'static>,
-    out_a: DeviceBuffer<'static>,
-    out_b: DeviceBuffer<'static>,
-    image_bytes: usize,
-    lut_bytes: usize,
-    /// Staged host bytes for the next chain's first source upload.
-    host_source: Vec<u8>,
-    /// Staged host bytes for the next chain's LUT upload.
-    host_lut: Vec<u8>,
-}
-
-// SAFETY: every handle belongs to the process-wide retained CUDA domain, not
-// the allocating thread. `CudaComputeBackend` serialises chains through
-// `&mut self`, and each driver call binds that domain on the calling thread.
-unsafe impl Send for ResidentChain {}
-
-impl ResidentChain {
-    fn matches(&self, image_bytes: usize, lut_bytes: usize) -> bool {
-        self.image_bytes == image_bytes && self.lut_bytes == lut_bytes
-    }
-
-    fn device_bytes(&self) -> usize {
-        self.image_bytes * 3 + self.lut_bytes
-    }
-
-    fn pinned_bytes(&self) -> usize {
-        self.host_source.capacity() + self.host_lut.capacity()
-    }
-}
-
-/// Allocates one resident chain group. A missing pinned allocator or stream
-/// surfaces as [`CudaError::Unavailable`].
-fn build_resident_chain(
+/// The first [`CHAIN_UPLOAD_SLOTS`] uploads of a dispatch each use a distinct
+/// slot, so no submitted DMA source is overwritten while it is still queued
+/// (the stream orders the device copies but not the host writes). Once the ring
+/// wraps, the helper synchronises the stream before reusing a slot, which both
+/// completes the earlier copy and makes the host rewrite safe.
+///
+/// A free function taking the pool by `&mut` rather than a method on the
+/// backend: the chain upload path needs the pinned pool and the mirror table
+/// borrowed at the same time, which a `&mut self` method cannot offer.
+fn chain_upload_staging<'a>(
+    slots: &'a mut Vec<PinnedBuffer<'static>>,
+    cursor: usize,
     gpu: &'static Nvidia,
-    image_bytes: usize,
-    lut_bytes: usize,
-) -> Result<ResidentChain, CudaError> {
-    let image_bytes = image_bytes.max(1);
-    let lut_bytes = lut_bytes.max(1);
-    Ok(ResidentChain {
-        stream: gpu.create_stream()?,
-        source: gpu.alloc_buffer(image_bytes)?,
-        lut: gpu.alloc_buffer(lut_bytes)?,
-        out_a: gpu.alloc_buffer(image_bytes)?,
-        out_b: gpu.alloc_buffer(image_bytes)?,
-        image_bytes,
-        lut_bytes,
-        host_source: vec![0u8; image_bytes],
-        host_lut: vec![0u8; lut_bytes],
-    })
+    stream: &Stream<'static>,
+    bytes: usize,
+) -> Result<&'a mut PinnedBuffer<'static>, CudaError> {
+    let bytes = bytes.max(MIN_CHAIN_PINNED_BYTES);
+    if cursor >= CHAIN_UPLOAD_SLOTS {
+        // Reusing a slot: an earlier copy that read it may still be queued on
+        // this stream, so drain the stream before the host writes it again.
+        gpu.stream_sync(stream)?;
+    }
+    let index = cursor % CHAIN_UPLOAD_SLOTS;
+    while slots.len() <= index {
+        slots.push(gpu.alloc_pinned(bytes)?);
+    }
+    let slot = slots
+        .get_mut(index)
+        .ok_or(CudaError::Unavailable("pinned chain upload staging"))?;
+    if slot.bytes() < bytes {
+        *slot = gpu.alloc_pinned(bytes)?;
+    }
+    Ok(slot)
+}
+
+/// One host staging buffer's long-lived device mirror.
+///
+/// A mirror outlives the dispatch that created it, so a chain destination stays
+/// on the device for the next chain and a repeated chain source is not uploaded
+/// again. `uploaded_epoch` is the staging epoch (bumped by every
+/// [`ComputeBackend::upload_buffer`]) whose bytes the device currently holds;
+/// `device_newer` records that a kernel wrote the device copy after the last
+/// host upload, which is what makes [`ComputeBackend::download_buffer`] serve
+/// the device bytes instead of the stale host staging copy.
+struct ResidentBufferMirror {
+    buffer: DeviceBuffer<'static>,
+    bytes: usize,
+    uploaded_epoch: u64,
+    device_newer: bool,
+    last_used: u64,
+}
+
+// SAFETY: the device handle belongs to the process-wide retained CUDA domain,
+// not to the allocating thread. `CudaComputeBackend` serialises every use
+// through `&mut self`, and each driver call binds that domain on the calling
+// thread. Same argument as `ResidentFusion`.
+unsafe impl Send for ResidentBufferMirror {}
+
+impl ResidentBufferMirror {
+    fn device_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// True when the device copy must be pulled back before the host staging
+    /// copy can be trusted again.
+    fn needs_flush(&self) -> bool {
+        self.device_newer
+    }
 }
 
 /// All-pinned-allocation stats for the resident hot path.
@@ -764,6 +812,14 @@ pub struct CudaResidentStats {
     pub device_buffer_bytes: usize,
     /// Pinned host bytes held by resident groups.
     pub pinned_bytes: usize,
+    /// Host staging buffers that currently have a device mirror.
+    pub resident_buffer_mirrors: usize,
+    /// Device bytes held by those mirrors.
+    pub resident_buffer_bytes: usize,
+    /// Chain stages that reused a destination that was already on the device.
+    pub chain_link_reuses: u64,
+    /// Host uploads skipped because the device copy already matched.
+    pub uploads_skipped: u64,
     /// Dispatches that took the async pinned + stream path.
     pub async_dispatches: u64,
     /// Dispatches that kept the GPU but fell back to pageable staging because an
@@ -918,11 +974,8 @@ pub struct CudaComputeBackend {
     allocations: u64,
     reuses: u64,
     resident: Vec<ResidentFusion>,
-    resident_chains: Vec<ResidentChain>,
     resident_allocations: u64,
     resident_reuses: u64,
-    chain_groups_allocated: u64,
-    chain_group_reuses: u64,
     async_dispatches: u64,
     sync_fallbacks: u64,
     pipelines: HashMap<PipelineKey, PipelineHandle>,
@@ -940,6 +993,47 @@ pub struct CudaComputeBackend {
     resident_registry: ResidentResourceRegistry,
     /// Last chain submission token, so a completed chain can release holders.
     chain_tokens: HashMap<u64, Vec<u64>>,
+    /// Device mirror of each host staging buffer, keyed by [`BufferId`]. The
+    /// mirror survives the dispatch that created it, so a chain destination is
+    /// still resident for the next chain.
+    buffer_mirrors: HashMap<BufferId, ResidentBufferMirror>,
+    /// Staging epoch of one buffer; bumped by every host upload so a mirror can
+    /// tell whether the device copy is still current.
+    staging_epochs: HashMap<BufferId, u64>,
+    next_staging_epoch: u64,
+    /// Stream the buffer mirrors are ordered on. All launches and copies that
+    /// touch a mirror are queued here and drained by one fence per dispatch.
+    buffer_stream: Option<Stream<'static>>,
+    /// Bounded ring of pinned host staging slots for the buffer-to-buffer and
+    /// chain upload paths. Sequential asynchronous H2D copies in one dispatch
+    /// use distinct slots, because a submitted DMA source must not be rewritten
+    /// until the stream has drained it; a wrap fences the stream first. The
+    /// slots outlive the dispatch and are reused afterwards.
+    chain_upload: Vec<PinnedBuffer<'static>>,
+    /// Upload number within the current dispatch; wraps modulo
+    /// [`CHAIN_UPLOAD_SLOTS`] to pick a staging slot. Reset by
+    /// [`Self::launch_chain_steps`] once the previous dispatch has fenced.
+    chain_upload_cursor: usize,
+    /// Scratch device buffer the per-stage LUT blob is uploaded into.
+    chain_lut: Option<DeviceBuffer<'static>>,
+    /// Capacity of [`Self::chain_lut`] in bytes.
+    chain_lut_bytes: usize,
+    /// Monotonic recency counter for mirror eviction.
+    buffer_tick: u64,
+    chain_link_reuses: u64,
+    uploads_skipped: u64,
+    /// Total bytes ever pulled from a mirror back into host staging. A chain
+    /// dispatch reports the delta, so a receipt never claims zero readbacks when
+    /// eviction forced one.
+    flushed_bytes: u64,
+    /// Total bytes ever uploaded into a mirror. The chain and buffer-to-buffer
+    /// paths report the delta as their `h2d_bytes`.
+    uploaded_bytes: u64,
+    /// Pins the backend to `!Send` on every platform, so the explicit `Send`
+    /// impl below is legal even where the driver stand-in handles would be
+    /// auto-`Send`.
+    #[allow(dead_code, reason = "pins the backend to !Send; see the Send impl")]
+    _not_auto_send: std::marker::PhantomData<*mut ()>,
 }
 
 impl Default for CudaComputeBackend {
@@ -947,6 +1041,15 @@ impl Default for CudaComputeBackend {
         Self::new()
     }
 }
+
+// SAFETY: the stream, pinned and device handles in the mirror fields belong to
+// the process-wide retained CUDA domain, exactly like the handles in
+// `ResidentFusion` (which is `Send` for the same reason). Every use is
+// serialised through `&mut self`, and each driver call binds that domain on the
+// calling thread, so moving the backend between threads cannot race device
+// work. The `_not_auto_send` field keeps the type out of the auto-`Send` set on
+// every platform, which is what makes this explicit impl legal everywhere.
+unsafe impl Send for CudaComputeBackend {}
 
 impl CudaComputeBackend {
     /// Strict backend: a missing device is an error, never a silent CPU run.
@@ -967,11 +1070,8 @@ impl CudaComputeBackend {
             allocations: 0,
             reuses: 0,
             resident: Vec::new(),
-            resident_chains: Vec::new(),
             resident_allocations: 0,
             resident_reuses: 0,
-            chain_groups_allocated: 0,
-            chain_group_reuses: 0,
             async_dispatches: 0,
             sync_fallbacks: 0,
             pipelines: HashMap::new(),
@@ -984,6 +1084,20 @@ impl CudaComputeBackend {
             next_submission_id: 1,
             resident_registry: ResidentResourceRegistry::new(),
             chain_tokens: HashMap::new(),
+            buffer_mirrors: HashMap::new(),
+            staging_epochs: HashMap::new(),
+            next_staging_epoch: 1,
+            buffer_stream: None,
+            chain_upload: Vec::new(),
+            chain_upload_cursor: 0,
+            chain_lut: None,
+            chain_lut_bytes: 0,
+            buffer_tick: 0,
+            chain_link_reuses: 0,
+            uploads_skipped: 0,
+            flushed_bytes: 0,
+            uploaded_bytes: 0,
+            _not_auto_send: std::marker::PhantomData,
         }
     }
 
@@ -1018,9 +1132,20 @@ impl CudaComputeBackend {
         self.last_dispatch.as_ref()
     }
 
-    /// Drops every idle host staging buffer. Resident device groups stay.
+    /// Drops every idle host staging buffer and every device mirror that is
+    /// already in sync with its host copy. A mirror whose device copy is newer
+    /// is kept: dropping it would lose the only copy of a chain result.
     pub fn trim_pool(&mut self) {
         self.free_pool.clear();
+        let stale: Vec<BufferId> = self
+            .buffer_mirrors
+            .iter()
+            .filter(|(_, mirror)| !mirror.needs_flush())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.buffer_mirrors.remove(&id);
+        }
     }
 
     /// Drops every resident device + pinned + stream group.
@@ -1030,22 +1155,26 @@ impl CudaComputeBackend {
 
     /// Resident hot-path telemetry.
     pub fn resident_stats(&self) -> CudaResidentStats {
+        let mirror_bytes: usize = self
+            .buffer_mirrors
+            .values()
+            .map(ResidentBufferMirror::device_bytes)
+            .sum();
         CudaResidentStats {
-            resident_groups: self.resident.len() + self.resident_chains.len(),
-            device_groups_allocated: self.resident_allocations + self.chain_groups_allocated,
-            device_group_reuses: self.resident_reuses + self.chain_group_reuses,
+            resident_groups: self.resident.len(),
+            device_groups_allocated: self.resident_allocations,
+            device_group_reuses: self.resident_reuses,
             device_buffer_bytes: self
                 .resident
                 .iter()
                 .map(ResidentFusion::device_bytes)
-                .chain(self.resident_chains.iter().map(ResidentChain::device_bytes))
-                .sum(),
-            pinned_bytes: self
-                .resident
-                .iter()
-                .map(ResidentFusion::pinned_bytes)
-                .chain(self.resident_chains.iter().map(ResidentChain::pinned_bytes))
-                .sum(),
+                .sum::<usize>()
+                + mirror_bytes,
+            pinned_bytes: self.resident.iter().map(ResidentFusion::pinned_bytes).sum(),
+            resident_buffer_mirrors: self.buffer_mirrors.len(),
+            resident_buffer_bytes: mirror_bytes,
+            chain_link_reuses: self.chain_link_reuses,
+            uploads_skipped: self.uploads_skipped,
             async_dispatches: self.async_dispatches,
             sync_fallbacks: self.sync_fallbacks,
             last_h2d_bytes: self.last_timing.h2d_bytes,
@@ -1218,15 +1347,19 @@ impl CudaComputeBackend {
     /// Drops idle host staging buffers and idle resident device groups, then
     /// removes zero-holder resident leases. Work still queued is never
     /// disturbed; each `ResidentFusion` synchronises its stream on drop.
+    ///
+    /// A device mirror that is newer than its host copy is flushed back into
+    /// staging first, so reclaiming never discards a chain result the caller
+    /// has not read yet.
     /// Returns the number of idle groups + leases + pooled buffers released.
     pub fn reclaim_memory(&mut self) -> usize {
         let leases = self.resident_registry.reclaim_idle().len();
-        let groups = self.resident.len() + self.resident_chains.len();
+        let groups = self.resident.len();
         let buffers = self.free_pool.len();
+        let mirrors = self.flush_and_drop_mirrors();
         self.resident.clear();
-        self.resident_chains.clear();
         self.trim_pool();
-        leases + groups + buffers
+        leases + groups + buffers + mirrors
     }
 
     /// Rebuild after device loss: invalidate all generation-scoped handles and
@@ -1235,8 +1368,16 @@ impl CudaComputeBackend {
         self.generation.0 += 1;
         self.gpu = None;
         self.resident.clear();
-        self.resident_chains.clear();
         self.chain_tokens.clear();
+        self.buffer_mirrors.clear();
+        self.staging_epochs.clear();
+        self.buffer_stream = None;
+        self.chain_upload.clear();
+        self.chain_upload_cursor = 0;
+        self.chain_lut = None;
+        self.chain_lut_bytes = 0;
+        self.flushed_bytes = 0;
+        self.uploaded_bytes = 0;
         self.last_dispatch = None;
         self.resident_registry = ResidentResourceRegistry::new();
     }
@@ -1248,31 +1389,694 @@ impl CudaComputeBackend {
         }
     }
 
-    /// Makes `(image_bytes, lut_bytes)` device-resident, evicting the least
-    /// recently used group when both slots are taken. A hit allocates nothing.
-    fn acquire_resident_chain(
+    /// Caps the completed-chain token table so a long-lived router keeps a
+    /// bounded number of records.
+    ///
+    /// Submission ids are monotonically increasing, so the smallest key is the
+    /// oldest completed chain. Its holders were already released at the context
+    /// fence; dropping the record only means a poll of that old token returns
+    /// `Failed(unknown submission token)` instead of `Completed`. The newest
+    /// [`MAX_COMPLETED_CHAIN_TOKENS`] chains always keep answering `Completed`.
+    fn prune_chain_tokens(&mut self) {
+        while self.chain_tokens.len() > MAX_COMPLETED_CHAIN_TOKENS {
+            let Some(oldest) = self.chain_tokens.keys().copied().min() else {
+                break;
+            };
+            if let Some(pins) = self.chain_tokens.remove(&oldest) {
+                self.resident_registry.release_holders_stale_ok(&pins);
+            }
+        }
+    }
+
+    // ---- Device mirrors of the host staging buffers ----------------------
+    //
+    // A `BufferId` names host staging memory; the device copy lives in
+    // `buffer_mirrors`. Keeping the copy between dispatches is what lets a
+    // chain stage read the previous stage's destination straight from device
+    // memory and lets the next chain start from a destination that is already
+    // there.
+
+    /// Current staging epoch of one buffer (`0` before the first upload).
+    fn staging_epoch(&self, id: BufferId) -> u64 {
+        self.staging_epochs.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Moves the mirror stream out of `self` for the duration of one dispatch.
+    ///
+    /// The stream is a driver object, not a borrow, so taking it lets the
+    /// dispatch hand `&mut self` to helpers while still queueing every copy and
+    /// kernel on one ordered stream. [`Self::restore_buffer_stream`] puts it
+    /// back once the dispatch is done.
+    fn take_buffer_stream(&mut self, gpu: &'static Nvidia) -> Result<Stream<'static>, CudaError> {
+        match self.buffer_stream.take() {
+            Some(stream) => Ok(stream),
+            None => gpu.create_stream(),
+        }
+    }
+
+    /// Puts back the stream a dispatch took with [`Self::take_buffer_stream`].
+    fn restore_buffer_stream(&mut self, stream: Stream<'static>) {
+        self.buffer_stream = Some(stream);
+    }
+
+    /// Drains the mirror stream, if one exists.
+    ///
+    /// Every mirror kernel is queued on a non-blocking stream, so a
+    /// synchronous `cuMemcpyDtoH` on the legacy stream is *not* ordered after
+    /// it. Any host readback of a mirror must fence this stream first. When a
+    /// dispatch has taken the stream out of `self`, it passes it explicitly.
+    fn sync_buffer_stream(
+        &self,
+        gpu: &'static Nvidia,
+        stream: Option<&Stream<'static>>,
+    ) -> Result<(), CudaError> {
+        match stream.or(self.buffer_stream.as_ref()) {
+            Some(stream) => gpu.stream_sync(stream),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes `bytes` of device memory available for `id`, evicting the least
+    /// recently used in-sync mirror when the slot table is full.
+    ///
+    /// A dirty mirror is flushed into staging before it is dropped, and a
+    /// mirror too small for the new shape is replaced. The mirror itself is
+    /// then fetched with [`Self::mirror_handle`].
+    ///
+    /// A chain with more distinct buffers than [`RESIDENT_BUFFER_SLOTS`] can
+    /// therefore evict its own intermediates mid-chain; the flush keeps the
+    /// result correct (the host staging copy is brought up to date before the
+    /// mirror is dropped), at the cost of a re-upload when the buffer is next
+    /// read.
+    fn ensure_buffer_mirror(
         &mut self,
         gpu: &'static Nvidia,
-        image_bytes: usize,
-        lut_bytes: usize,
+        stream: Option<&Stream<'static>>,
+        id: BufferId,
+        bytes: usize,
     ) -> Result<(), CudaError> {
-        if let Some(index) = self
-            .resident_chains
-            .iter()
-            .position(|group| group.matches(image_bytes, lut_bytes))
-        {
-            let group = self.resident_chains.remove(index);
-            self.resident_chains.push(group);
-            self.chain_group_reuses += 1;
+        self.buffer_tick = self.buffer_tick.wrapping_add(1);
+        let tick = self.buffer_tick;
+        let fits = self
+            .buffer_mirrors
+            .get(&id)
+            .is_some_and(|mirror| mirror.bytes >= bytes);
+        if fits {
+            if let Some(mirror) = self.buffer_mirrors.get_mut(&id) {
+                mirror.last_used = tick;
+            }
             return Ok(());
         }
-        if self.resident_chains.len() >= RESIDENT_CHAIN_SLOTS {
-            let _ = self.resident_chains.remove(0);
+        if self.buffer_mirrors.contains_key(&id) {
+            // Too small for the new shape: flush the old contents so the host
+            // copy stays authoritative, then reallocate.
+            self.flush_mirror(gpu, id, stream)?;
+            self.buffer_mirrors.remove(&id);
         }
-        let group = build_resident_chain(gpu, image_bytes, lut_bytes)?;
-        self.resident_chains.push(group);
-        self.chain_groups_allocated += 1;
+        while self.buffer_mirrors.len() >= RESIDENT_BUFFER_SLOTS {
+            let victim = self
+                .buffer_mirrors
+                .iter()
+                .min_by_key(|(_, mirror)| mirror.last_used)
+                .map(|(victim, _)| *victim);
+            match victim {
+                Some(victim) => {
+                    self.flush_mirror(gpu, victim, stream)?;
+                    self.buffer_mirrors.remove(&victim);
+                }
+                None => break,
+            }
+        }
+        let buffer = gpu.alloc_buffer(bytes.max(1))?;
+        self.buffer_mirrors.insert(
+            id,
+            ResidentBufferMirror {
+                buffer,
+                bytes: bytes.max(1),
+                uploaded_epoch: NEVER_UPLOADED,
+                device_newer: false,
+                last_used: tick,
+            },
+        );
         Ok(())
+    }
+
+    /// Pulls a dirty mirror back into its host staging buffer and marks it in
+    /// sync. A no-op when the host copy is already current.
+    ///
+    /// `stream` is the mirror stream when a dispatch has taken it out of
+    /// `self`, or `None` when the dispatch already fenced it (or none exists).
+    fn flush_mirror(
+        &mut self,
+        gpu: &'static Nvidia,
+        id: BufferId,
+        stream: Option<&Stream<'static>>,
+    ) -> Result<(), CudaError> {
+        let Some(bytes) = self
+            .buffer_mirrors
+            .get(&id)
+            .filter(|mirror| mirror.needs_flush())
+            .map(|mirror| mirror.bytes)
+        else {
+            return Ok(());
+        };
+        let staging_len = match self.staging.get(&id) {
+            Some(entry) => entry.data.len(),
+            None => return Ok(()),
+        };
+        let bytes = bytes.min(staging_len);
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut host = vec![0u8; bytes];
+        {
+            let mirror = self
+                .buffer_mirrors
+                .get(&id)
+                .ok_or(CudaError::Unavailable("buffer mirror"))?;
+            // The write was queued on the non-blocking mirror stream, so fence
+            // it before the legacy-stream D2H read or the copy could race the
+            // kernel that produced it.
+            self.sync_buffer_stream(gpu, stream)?;
+            gpu.download_buffer(&mirror.buffer, &mut host)?;
+        }
+        self.flushed_bytes = self.flushed_bytes.saturating_add(bytes as u64);
+        let epoch = self.staging_epoch(id);
+        if let Some(entry) = self.staging.get_mut(&id) {
+            let copy = bytes.min(entry.data.len());
+            entry.data[..copy].copy_from_slice(&host[..copy]);
+        }
+        if let Some(mirror) = self.buffer_mirrors.get_mut(&id) {
+            mirror.device_newer = false;
+            mirror.uploaded_epoch = epoch;
+        }
+        Ok(())
+    }
+
+    /// Flushes and drops every mirror that can be flushed, returning how many
+    /// were released.
+    ///
+    /// A mirror whose flush fails is *kept*: it is the only device-newer copy of
+    /// a chain result, so silently dropping it would leave stale host staging
+    /// behind and later serve it from [`ComputeBackend::download_buffer`]. When
+    /// the driver is unavailable nothing can be flushed, so every mirror stays
+    /// resident for a later reclaim.
+    fn flush_and_drop_mirrors(&mut self) -> usize {
+        let ids: Vec<BufferId> = self.buffer_mirrors.keys().copied().collect();
+        let mut released = 0;
+        if let Ok(gpu) = fusion_driver() {
+            for id in ids {
+                if self.flush_mirror(gpu, id, None).is_ok() {
+                    self.buffer_mirrors.remove(&id);
+                    released += 1;
+                }
+            }
+        }
+        released
+    }
+
+    /// Uploads `id`'s host staging bytes into its mirror unless the device copy
+    /// already matches the current staging epoch. Returns the bytes sent.
+    fn sync_mirror_upload(
+        &mut self,
+        gpu: &'static Nvidia,
+        stream: &Stream<'static>,
+        id: BufferId,
+        bytes: usize,
+    ) -> Result<u64, CudaError> {
+        self.ensure_buffer_mirror(gpu, Some(stream), id, bytes)?;
+        let epoch = self.staging_epoch(id);
+        // A mirror the kernel wrote after the last host upload is newer than
+        // staging, so it must not be overwritten; an epoch match means the
+        // device already holds exactly the staged bytes.
+        let current = self
+            .buffer_mirrors
+            .get(&id)
+            .is_some_and(|mirror| mirror.device_newer || mirror.uploaded_epoch == epoch);
+        if current {
+            self.uploads_skipped += 1;
+            return Ok(0);
+        }
+        let host = self
+            .staging
+            .get(&id)
+            .map(|entry| entry.data.as_slice())
+            .ok_or(CudaError::Refused(Refusal::ShapeMismatch("staging buffer")))?;
+        let copy = bytes.min(host.len());
+        // Every upload takes a fresh pinned slot: the stream orders the copies
+        // but not the host writes, so this copy's source must stay untouched
+        // until the dispatch fence.
+        let slot_index = self.chain_upload_cursor;
+        // The pinned pool and the mirror table are disjoint fields, so both are
+        // borrowed at once: no temporary copy of the host bytes is needed.
+        let (upload, mirrors) = (&mut self.chain_upload, &self.buffer_mirrors);
+        let mirror = mirrors
+            .get(&id)
+            .ok_or(CudaError::Unavailable("buffer mirror"))?;
+        let staging = chain_upload_staging(upload, slot_index, gpu, stream, copy)?;
+        staging.copy_from(&host[..copy]);
+        // Only the copied prefix is uploaded; the pinned block may be larger
+        // than this buffer's mirror.
+        gpu.upload_async(&mirror.buffer, &staging.as_slice()[..copy], stream)?;
+        self.chain_upload_cursor = slot_index + 1;
+        if let Some(mirror) = self.buffer_mirrors.get_mut(&id) {
+            mirror.uploaded_epoch = epoch;
+            mirror.device_newer = false;
+        }
+        self.uploaded_bytes = self.uploaded_bytes.saturating_add(copy as u64);
+        Ok(copy as u64)
+    }
+
+    /// Device pointer of a mirror, after ensuring it exists.
+    fn mirror_handle(&self, id: BufferId) -> Result<u64, CudaError> {
+        self.buffer_mirrors
+            .get(&id)
+            .map(|mirror| mirror.buffer.handle())
+            .ok_or(CudaError::Unavailable("buffer mirror"))
+    }
+
+    /// Marks a mirror's device copy as newer than the host staging buffer.
+    fn mark_mirror_written(&mut self, id: BufferId) {
+        if let Some(mirror) = self.buffer_mirrors.get_mut(&id) {
+            mirror.device_newer = true;
+        }
+    }
+
+    /// Uploads one stage's LUT blob into the scratch device buffer, growing it
+    /// when the blob no longer fits, and returns its device pointer.
+    fn stage_lut_pointer(
+        &mut self,
+        gpu: &'static Nvidia,
+        lut_blob: &[u8],
+        stream: &Stream<'static>,
+    ) -> Result<u64, CudaError> {
+        let lut_bytes = lut_blob.len().max(4);
+        if self.chain_lut.is_none() || self.chain_lut_bytes < lut_bytes {
+            self.chain_lut = Some(gpu.alloc_buffer(lut_bytes)?);
+            self.chain_lut_bytes = lut_bytes;
+        }
+        // The LUT upload gets its own pinned slot, so it can never overwrite
+        // the source bytes of another copy that is still queued on the stream.
+        let slot_index = self.chain_upload_cursor;
+        // Disjoint fields again: the pinned pool, the scratch LUT buffer and
+        // the host blob are all available at once.
+        let (upload, lut) = (&mut self.chain_upload, &self.chain_lut);
+        let staging = chain_upload_staging(upload, slot_index, gpu, stream, lut_bytes)?;
+        staging.copy_from(lut_blob);
+        let lut = lut
+            .as_ref()
+            .ok_or(CudaError::Unavailable("chain LUT buffer"))?;
+        gpu.upload_async(lut, &staging.as_slice()[..lut_blob.len()], stream)?;
+        let handle = lut.handle();
+        self.chain_upload_cursor = slot_index + 1;
+        Ok(handle)
+    }
+
+    /// Queues every chain stage on the mirror stream and returns the last real
+    /// dispatch.
+    ///
+    /// A stage whose source is the previous stage's destination — and whose
+    /// mirror is still resident — reads that device pointer directly; any other
+    /// source is uploaded only when its host bytes changed since the mirror last
+    /// matched them. Each step ensures its own two mirrors right before launch,
+    /// so a chain that outgrows [`RESIDENT_BUFFER_SLOTS`] degrades to a flush +
+    /// re-upload instead of reading a freed pointer.
+    fn launch_chain_steps(
+        &mut self,
+        gpu: &'static Nvidia,
+        stream: &Stream<'static>,
+        steps: &[ChainDispatchStep],
+        step_bytes: &[usize],
+        encoded: &[(FusionUniforms, Vec<u8>)],
+        config: FusionLaunchConfig,
+    ) -> Result<Option<Dispatch>, CudaError> {
+        // The caller fences the stream after this returns, so every slot from
+        // the previous dispatch has been drained; hand them out again from the
+        // start. Each upload below then takes a distinct slot for this dispatch.
+        self.chain_upload_cursor = 0;
+        let mut last_dispatch: Option<Dispatch> = None;
+        let mut previous_dst: Option<BufferId> = None;
+        for ((step, bytes), (uniforms, lut_blob)) in
+            steps.iter().zip(step_bytes).zip(encoded.iter())
+        {
+            let bytes = *bytes;
+            // The source must be resident before we read its pointer. Ensuring
+            // it also refreshes its LRU tick, so the destination ensure below
+            // cannot evict it.
+            self.ensure_buffer_mirror(gpu, Some(stream), step.src.id, bytes)?;
+            let linked = previous_dst == Some(step.src.id)
+                // Only trust the device pointer if the mirror still holds the
+                // previous stage's *written* result. A mirror that was evicted
+                // and recreated here is empty; its flushed bytes live in host
+                // staging, so a plain upload is both required and correct.
+                && self
+                    .buffer_mirrors
+                    .get(&step.src.id)
+                    .is_some_and(|mirror| mirror.device_newer);
+            if linked {
+                // The previous stage wrote exactly this mirror; reading it back
+                // from the host would be a pointless round trip.
+                self.chain_link_reuses += 1;
+            } else {
+                self.sync_mirror_upload(gpu, stream, step.src.id, bytes)?;
+            }
+            self.ensure_buffer_mirror(gpu, Some(stream), step.dst.id, bytes)?;
+
+            let lut_ptr = self.stage_lut_pointer(gpu, lut_blob, stream)?;
+            let mut source_arg = self.mirror_handle(step.src.id)?;
+            let mut lut_arg = lut_ptr;
+            let mut output_arg = self.mirror_handle(step.dst.id)?;
+            let mut block_arg = *uniforms;
+            let mut params: [*mut c_void; 4] = [
+                &mut source_arg as *mut u64 as *mut c_void,
+                &mut lut_arg as *mut u64 as *mut c_void,
+                &mut output_arg as *mut u64 as *mut c_void,
+                &mut block_arg as *mut FusionUniforms as *mut c_void,
+            ];
+            let (grid_x, grid_y) = config.grid(step.width, step.height);
+            let dispatch = gpu.launch_raw_stream(
+                PIXEL_FUSION_KERNEL,
+                (grid_x, grid_y),
+                (config.block_x, config.block_y),
+                &mut params,
+                stream,
+            )?;
+            self.mark_mirror_written(step.dst.id);
+            last_dispatch = Some(dispatch);
+            previous_dst = Some(step.dst.id);
+        }
+        Ok(last_dispatch)
+    }
+
+    /// Runs a whole resident chain: every stage is queued on the mirror stream
+    /// between the device mirrors of its source and destination buffers, and
+    /// one fence drains the lot.
+    fn dispatch_chain_buffer_impl(
+        &mut self,
+        steps: &[ChainDispatchStep],
+    ) -> Result<ChainDispatchReceipt, ComputeError> {
+        // Strict never falls back to the CPU; AutoFallback still refuses to
+        // attribute a host run to CUDA, so a missing module is an error here in
+        // every mode. The router owns the optional fallback policy.
+        let gpu = fusion_driver().map_err(map_cuda_error)?;
+
+        let config = self.config;
+        config.validate()?;
+        let owner = self.resource_owner();
+
+        // Validate the entire chain before touching the device, so a partially
+        // invalid chain cannot leave a half-written intermediate buffer.
+        let mut pinned: Vec<u64> = Vec::new();
+        let mut fused_stages = 0usize;
+        let mut pixel_count = 0usize;
+        let mut read_bytes = 0u64;
+        let mut write_bytes = 0u64;
+        let mut encoded: Vec<(FusionUniforms, Vec<u8>)> = Vec::with_capacity(steps.len());
+        let mut step_bytes: Vec<usize> = Vec::with_capacity(steps.len());
+        for step in steps {
+            if step.width == 0 || step.height == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "chain dispatch dimensions must be non-zero",
+                ));
+            }
+            if step.fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            let expected = (step.width as usize)
+                .checked_mul(step.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or(ComputeError::InvalidParameter(
+                    "chain dispatch byte length overflow",
+                ))?;
+            step_bytes.push(expected);
+            for (handle, writable) in [(step.src, false), (step.dst, true)] {
+                if handle.owner != owner {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain buffer handle belongs to another device",
+                    ));
+                }
+                if handle.generation != self.generation {
+                    return Err(ComputeError::StaleSubmission(format!(
+                        "chain buffer {} belongs to an older device generation",
+                        handle.id.0
+                    )));
+                }
+                let entry = self
+                    .staging
+                    .get(&handle.id)
+                    .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                if entry.data.len() != expected || handle.byte_len != expected {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected,
+                        actual: entry.data.len(),
+                    });
+                }
+                if writable && !entry.usage.is_writable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain destination buffer is not writable",
+                    ));
+                }
+                if !writable && !entry.usage.is_readable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain source buffer is not readable",
+                    ));
+                }
+            }
+            // Pin LUT/intermediate leases for the whole chain; they must stay
+            // alive until the final stream synchronisation below.
+            self.resident_registry.retain(&step.pinned)?;
+            for id in &step.pinned {
+                if !pinned.contains(id) {
+                    pinned.push(*id);
+                }
+            }
+            let (ops, lut_blob) = encode_stages(&step.fusion)?;
+            encoded.push((
+                fusion_uniforms(step.width, step.height, config.vector_load, &ops)?,
+                lut_blob,
+            ));
+            let pixels = (step.width as usize) * (step.height as usize);
+            pixel_count = pixel_count.saturating_add(pixels);
+            fused_stages = fused_stages.saturating_add(step.fusion.len());
+            read_bytes = read_bytes.saturating_add((pixels * 4) as u64);
+            write_bytes = write_bytes.saturating_add((pixels * 4) as u64);
+        }
+
+        // Every step runs straight between the device mirrors of its source
+        // and destination staging buffers, on the one mirror stream. A stage
+        // whose source is the previous stage's destination reads the pointer
+        // that stage wrote; any other source is uploaded only when its host
+        // bytes changed. The staging step sizes were resolved above (and are
+        // checked for overflow there), so nothing here can return early with the
+        // stream taken out of `self`.
+        let stream = match self.take_buffer_stream(gpu) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.resident_registry.release_holders_stale_ok(&pinned);
+                return Err(map_cuda_error(error));
+            }
+        };
+        // Mirror eviction can flush a buffer back to the host; the receipt below
+        // reports exactly that many readback bytes instead of assuming zero.
+        let flushes_before = self.flushed_bytes;
+        let uploads_before = self.uploaded_bytes;
+        let started = Instant::now();
+        let launches =
+            self.launch_chain_steps(gpu, &stream, steps, &step_bytes, &encoded, config);
+
+        // One stream fence proves every queued stage has completed, so the
+        // returned token truthfully means "done". No stage result is read back;
+        // the only possible host transfer is an eviction flush counted above.
+        let synced = gpu.stream_sync(&stream).map_err(map_cuda_error);
+        self.restore_buffer_stream(stream);
+        let flushed = self.flushed_bytes.saturating_sub(flushes_before);
+        let uploaded = self.uploaded_bytes.saturating_sub(uploads_before);
+        self.last_timing = BackendTiming {
+            queue_submit_ns: 0,
+            device_exec_ns: 0,
+            wall_ns: elapsed_ns(started),
+            h2d_bytes: uploaded,
+            d2h_bytes: flushed,
+        };
+
+        match launches {
+            Ok(last_dispatch) => {
+                if let Err(error) = synced {
+                    self.resident_registry.release_holders_stale_ok(&pinned);
+                    return Err(error);
+                }
+                if let Some(dispatch) = last_dispatch {
+                    self.last_dispatch = Some(dispatch);
+                }
+                let submitted_at_ns = crate::compute_backend::process_rel_ns();
+                let token = SubmissionToken::at_generation(
+                    self.next_submission_id,
+                    owner,
+                    submitted_at_ns,
+                    self.generation,
+                );
+                self.next_submission_id += 1;
+                // Work completed at the context fence; release every lease
+                // holder now.
+                self.resident_registry.release_holders_stale_ok(&pinned);
+                self.chain_tokens.insert(token.id, pinned);
+                // Keep the completed-token table bounded across the process
+                // lifetime; the oldest records are no longer pollable.
+                self.prune_chain_tokens();
+                let token = Some(token);
+                Ok(ChainDispatchReceipt {
+                    backend: Backend::Cuda,
+                    owner,
+                    chain_len: steps.len(),
+                    stages: steps.len(),
+                    fused_stages,
+                    pixel_count,
+                    memory_passes: steps.len(),
+                    bytes_read: read_bytes,
+                    bytes_written: write_bytes,
+                    d2h_bytes: flushed,
+                    readbacks: flushed,
+                    token,
+                    fallback_reason: None,
+                })
+            }
+            Err(error) => {
+                self.resident_registry.release_holders_stale_ok(&pinned);
+                Err(map_cuda_error(error))
+            }
+        }
+    }
+
+    /// One fused pass between two already-allocated buffers, entirely on the
+    /// device.
+    ///
+    /// Both buffers keep their device mirror afterwards, so the destination is
+    /// resident for the next dispatch and
+    /// [`ComputeBackend::download_buffer`] serves it without the dispatch ever
+    /// reading back. The source is uploaded only when its host bytes changed.
+    fn dispatch_buffer_pair(
+        &mut self,
+        src: BufferId,
+        dst: BufferId,
+        width: u32,
+        height: u32,
+        fusion: &PixelStageFusion,
+    ) -> Result<ExecutionReceipt, ComputeError> {
+        if fusion.is_empty() {
+            return Err(ComputeError::EmptyPipeline);
+        }
+        if width == 0 || height == 0 {
+            return Err(ComputeError::InvalidParameter(
+                "buffer fusion dimensions must be non-zero",
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(ComputeError::InvalidParameter(
+                "buffer fusion byte length overflow",
+            ))?;
+        let owner = self.resource_owner();
+        for (index, id) in [src, dst].into_iter().enumerate() {
+            let entry = self
+                .staging
+                .get(&id)
+                .ok_or(ComputeError::BufferNotFound(id))?;
+            if entry.data.len() != expected {
+                return Err(ComputeError::BufferSizeMismatch {
+                    expected,
+                    actual: entry.data.len(),
+                });
+            }
+            let writable = index == 1;
+            if writable && !entry.usage.is_writable() {
+                return Err(ComputeError::InvalidParameter(
+                    "destination buffer is not writable",
+                ));
+            }
+            if !writable && !entry.usage.is_readable() {
+                return Err(ComputeError::InvalidParameter(
+                    "source buffer is not readable",
+                ));
+            }
+        }
+        let pipeline = self.get_or_compile_pipeline(fusion)?;
+        let (ops, lut_blob) = encode_stages(fusion)?;
+        let uniforms = fusion_uniforms(width, height, self.config.vector_load, &ops)?;
+        let config = self.config;
+        config.validate()?;
+
+        let gpu = fusion_driver().map_err(map_cuda_error)?;
+        let stream = self.take_buffer_stream(gpu).map_err(map_cuda_error)?;
+
+        let step = ChainDispatchStep::new(
+            DeviceBufferHandle {
+                id: src,
+                owner,
+                byte_len: expected,
+                usage: self
+                    .staging
+                    .get(&src)
+                    .map(|entry| entry.usage)
+                    .unwrap_or(BufferUsage::StorageReadWrite),
+                generation: self.generation,
+            },
+            DeviceBufferHandle {
+                id: dst,
+                owner,
+                byte_len: expected,
+                usage: self
+                    .staging
+                    .get(&dst)
+                    .map(|entry| entry.usage)
+                    .unwrap_or(BufferUsage::StorageReadWrite),
+                generation: self.generation,
+            },
+            width,
+            height,
+            fusion.clone(),
+        );
+
+        let started = Instant::now();
+        let flushes_before = self.flushed_bytes;
+        let uploads_before = self.uploaded_bytes;
+        let launch = self.launch_chain_steps(
+            gpu,
+            &stream,
+            &[step],
+            &[expected],
+            &[(uniforms, lut_blob)],
+            config,
+        );
+        let synced = gpu.stream_sync(&stream);
+        self.restore_buffer_stream(stream);
+        let flushed = self.flushed_bytes.saturating_sub(flushes_before);
+        let uploaded = self.uploaded_bytes.saturating_sub(uploads_before);
+        let launch = match (launch, synced) {
+            (Ok(launch), Ok(())) => launch,
+            (Err(error), _) | (_, Err(error)) => return Err(map_cuda_error(error)),
+        };
+        if let Some(dispatch) = launch {
+            self.last_dispatch = Some(dispatch);
+        }
+        let wall_ns = elapsed_ns(started);
+        self.last_timing = BackendTiming {
+            wall_ns,
+            h2d_bytes: uploaded,
+            // A buffer-to-buffer pass does not read back itself; the only
+            // possible host transfer is an eviction flush.
+            d2h_bytes: flushed,
+            ..BackendTiming::default()
+        };
+        Ok(ExecutionReceipt {
+            backend: Backend::Cuda,
+            pipeline,
+            fused_stages: fusion.len(),
+            pixel_count: (width as usize) * (height as usize),
+            memory_passes: 1,
+            bytes_read: expected as u64,
+            bytes_written: expected as u64,
+        })
     }
 }
 
@@ -1328,10 +2132,43 @@ impl ComputeBackend for CudaComputeBackend {
     }
 
     fn release_buffer(&mut self, id: BufferId) -> Result<(), ComputeError> {
+        let staging_len = self
+            .staging
+            .get(&id)
+            .map(|entry| entry.data.len())
+            .ok_or(ComputeError::BufferNotFound(id))?;
+        // A released id is never reused for another allocation, so its mirror
+        // is dead weight. A dirty mirror is flushed into the staging bytes
+        // first so nothing the caller has not read is lost. If the flush fails
+        // the buffer and its mirror are kept and the typed error is returned:
+        // dropping the only device-newer copy would silently lose the result.
+        let dirty_bytes = self
+            .buffer_mirrors
+            .get(&id)
+            .filter(|mirror| mirror.needs_flush())
+            .map(|mirror| mirror.bytes.min(staging_len))
+            .filter(|bytes| *bytes > 0);
+        if let Some(bytes) = dirty_bytes {
+            let gpu = fusion_driver().map_err(map_cuda_error)?;
+            let mut host = vec![0u8; bytes];
+            self.sync_buffer_stream(gpu, None).map_err(map_cuda_error)?;
+            let mirror = self
+                .buffer_mirrors
+                .get(&id)
+                .ok_or(CudaError::Unavailable("buffer mirror"))
+                .map_err(map_cuda_error)?;
+            gpu.download_buffer(&mirror.buffer, &mut host)
+                .map_err(map_cuda_error)?;
+            if let Some(entry) = self.staging.get_mut(&id) {
+                entry.data[..bytes].copy_from_slice(&host);
+            }
+        }
         let entry = self
             .staging
             .remove(&id)
             .ok_or(ComputeError::BufferNotFound(id))?;
+        self.buffer_mirrors.remove(&id);
+        self.staging_epochs.remove(&id);
         self.free_pool.push(entry.data);
         Ok(())
     }
@@ -1348,6 +2185,13 @@ impl ComputeBackend for CudaComputeBackend {
             });
         }
         entry.data.copy_from_slice(data);
+        // A new host upload makes every device copy of this buffer stale.
+        self.next_staging_epoch = self.next_staging_epoch.wrapping_add(1).max(1);
+        self.staging_epochs.insert(id, self.next_staging_epoch);
+        if let Some(mirror) = self.buffer_mirrors.get_mut(&id) {
+            mirror.device_newer = false;
+            mirror.uploaded_epoch = NEVER_UPLOADED;
+        }
         Ok(())
     }
 
@@ -1356,6 +2200,21 @@ impl ComputeBackend for CudaComputeBackend {
             .staging
             .get(&id)
             .ok_or(ComputeError::BufferNotFound(id))?;
+        // A chain leaves its result on the device; materialize it here instead
+        // of ever making the chain itself read back.
+        if let Some(mirror) = self.buffer_mirrors.get(&id) {
+            if mirror.needs_flush() {
+                let gpu = fusion_driver().map_err(map_cuda_error)?;
+                let bytes = mirror.bytes.min(entry.data.len());
+                let mut host = vec![0u8; bytes];
+                self.sync_buffer_stream(gpu, None).map_err(map_cuda_error)?;
+                gpu.download_buffer(&mirror.buffer, &mut host)
+                    .map_err(map_cuda_error)?;
+                let mut out = entry.data.clone();
+                out[..bytes].copy_from_slice(&host);
+                return Ok(out);
+            }
+        }
         Ok(entry.data.clone())
     }
 
@@ -1442,15 +2301,24 @@ impl ComputeBackend for CudaComputeBackend {
     fn pool_stats(&self) -> BufferPoolStats {
         // Resident groups sit idle between dispatches and are reused by the
         // next exact-shape dispatch, so they are reported as pooled. Each group
-        // owns three logical device buffers (source / LUT / destination).
+        // owns three logical device buffers (source / LUT / destination). The
+        // per-buffer mirrors are pooled in the same sense: they outlive the
+        // dispatch that filled them and are reused by the next chain.
         let resident_buffers = self.resident.len() * 3;
         let resident_bytes: usize = self.resident.iter().map(ResidentFusion::device_bytes).sum();
+        let mirror_bytes: usize = self
+            .buffer_mirrors
+            .values()
+            .map(ResidentBufferMirror::device_bytes)
+            .sum();
         BufferPoolStats {
             allocations: self.allocations + self.resident_allocations,
             reuses: self.reuses + self.resident_reuses,
             active_buffers: self.staging.len(),
-            pooled_buffers: self.free_pool.len() + resident_buffers,
-            pooled_bytes: self.free_pool.iter().map(Vec::capacity).sum::<usize>() + resident_bytes,
+            pooled_buffers: self.free_pool.len() + resident_buffers + self.buffer_mirrors.len(),
+            pooled_bytes: self.free_pool.iter().map(Vec::capacity).sum::<usize>()
+                + resident_bytes
+                + mirror_bytes,
         }
     }
 
@@ -1469,249 +2337,18 @@ impl ComputeBackend for CudaComputeBackend {
         if steps.is_empty() {
             return Err(ComputeError::EmptyPipeline);
         }
+        self.dispatch_chain_buffer_impl(steps)
+    }
 
-        // Strict never falls back to the CPU; AutoFallback still refuses to
-        // attribute a host run to CUDA, so a missing module is an error here in
-        // every mode. The router owns the optional fallback policy.
-        let gpu = fusion_driver().map_err(map_cuda_error)?;
-
-        let config = self.config;
-        config.validate()?;
-        let owner = self.resource_owner();
-
-        // Validate the entire chain before touching the device, so a partially
-        // invalid chain cannot leave a half-written intermediate buffer.
-        let mut pinned: Vec<u64> = Vec::new();
-        let mut fused_stages = 0usize;
-        let mut pixel_count = 0usize;
-        let mut read_bytes = 0u64;
-        let mut write_bytes = 0u64;
-        let mut encoded: Vec<(FusionUniforms, Vec<u8>)> = Vec::with_capacity(steps.len());
-        for step in steps {
-            if step.width == 0 || step.height == 0 {
-                return Err(ComputeError::InvalidParameter(
-                    "chain dispatch dimensions must be non-zero",
-                ));
-            }
-            if step.fusion.is_empty() {
-                return Err(ComputeError::EmptyPipeline);
-            }
-            for (handle, writable) in [(step.src, false), (step.dst, true)] {
-                if handle.owner != owner {
-                    return Err(ComputeError::InvalidParameter(
-                        "chain buffer handle belongs to another device",
-                    ));
-                }
-                if handle.generation != self.generation {
-                    return Err(ComputeError::StaleSubmission(format!(
-                        "chain buffer {} belongs to an older device generation",
-                        handle.id.0
-                    )));
-                }
-                let entry = self
-                    .staging
-                    .get(&handle.id)
-                    .ok_or(ComputeError::BufferNotFound(handle.id))?;
-                let expected = (step.width as usize)
-                    .checked_mul(step.height as usize)
-                    .and_then(|pixels| pixels.checked_mul(4))
-                    .ok_or(ComputeError::InvalidParameter(
-                        "chain dispatch byte length overflow",
-                    ))?;
-                if entry.data.len() != expected || handle.byte_len != expected {
-                    return Err(ComputeError::BufferSizeMismatch {
-                        expected,
-                        actual: entry.data.len(),
-                    });
-                }
-                if writable && !entry.usage.is_writable() {
-                    return Err(ComputeError::InvalidParameter(
-                        "chain destination buffer is not writable",
-                    ));
-                }
-                if !writable && !entry.usage.is_readable() {
-                    return Err(ComputeError::InvalidParameter(
-                        "chain source buffer is not readable",
-                    ));
-                }
-            }
-            // Pin LUT/intermediate leases for the whole chain; they must stay
-            // alive until the final stream synchronisation below.
-            self.resident_registry.retain(&step.pinned)?;
-            for id in &step.pinned {
-                if !pinned.contains(id) {
-                    pinned.push(*id);
-                }
-            }
-            let (ops, lut_blob) = encode_stages(&step.fusion)?;
-            encoded.push((
-                fusion_uniforms(step.width, step.height, config.vector_load, &ops)?,
-                lut_blob,
-            ));
-            let pixels = (step.width as usize) * (step.height as usize);
-            pixel_count = pixel_count.saturating_add(pixels);
-            fused_stages = fused_stages.saturating_add(step.fusion.len());
-            read_bytes = read_bytes.saturating_add((pixels * 4) as u64);
-            write_bytes = write_bytes.saturating_add((pixels * 4) as u64);
-        }
-
-        // A single fixed-shape device group carries the whole chain:
-        // `[source, lut, out_a, out_b]`. Slots `out_a`/`out_b` alternate, so
-        // stage `n + 1` reads exactly the pointer stage `n` wrote — the
-        // intermediate never leaves the device and `d2h_bytes` stays zero.
-        let max_lut = encoded
-            .iter()
-            .map(|(_, blob)| blob.len())
-            .max()
-            .unwrap_or(4)
-            .max(1);
-        // Size every image slot for the largest stage so a chain whose stages
-        // differ in dimensions can never write past its device allocation.
-        let image_bytes = steps
-            .iter()
-            .map(|step| step.src.byte_len)
-            .max()
-            .unwrap_or(4)
-            .max(1);
-
-        // A stage chains straight from the previous stage's output when it
-        // consumes that exact buffer id; otherwise its source is seeded from
-        // host staging (H2D only, never a readback). Snapshot the seeds before
-        // the group is borrowed so the staging map and the group can coexist.
-        let mut seeds: Vec<Option<Vec<u8>>> = Vec::with_capacity(steps.len());
-        for (index, step) in steps.iter().enumerate() {
-            let chained = index > 0 && steps[index - 1].dst.id == step.src.id;
-            if chained {
-                seeds.push(None);
-            } else {
-                let mut seed = self
-                    .staging
-                    .get(&step.src.id)
-                    .map(|entry| entry.data.clone())
-                    .ok_or(ComputeError::BufferNotFound(step.src.id))?;
-                seed.resize(image_bytes, 0);
-                seeds.push(Some(seed));
-            }
-        }
-
-        // The group's stream is held for the whole chain: launches are queued
-        // back to back and drained by one stream fence below, so a concurrent
-        // chain can never observe a half-written intermediate.
-        self.acquire_resident_chain(gpu, image_bytes, max_lut)
-            .map_err(|error| {
-                self.resident_registry.release_holders_stale_ok(&pinned);
-                map_cuda_error(error)
-            })?;
-
-        let launches: Result<Option<Dispatch>, CudaError> = (|| {
-            let group = self
-                .resident_chains
-                .last_mut()
-                .ok_or(CudaError::Unavailable("resident chain group"))?;
-            let mut last_dispatch: Option<Dispatch> = None;
-            let mut previous_out_a: Option<bool> = None;
-            for (index, (step, (uniforms, lut_blob))) in
-                steps.iter().zip(encoded.iter()).enumerate()
-            {
-                // Copy the real blob into the reusable host slot and zero-pad
-                // the tail; the kernel only reads offsets inside the real blob.
-                let lut_len = lut_blob.len().min(group.lut_bytes);
-                group.host_lut[..lut_len].copy_from_slice(&lut_blob[..lut_len]);
-                group.host_lut[lut_len..].fill(0);
-                gpu.upload_async(&group.lut, &group.host_lut, &group.stream)?;
-
-                let source_ptr = match &seeds[index] {
-                    Some(seed) => {
-                        group.host_source.copy_from_slice(seed);
-                        gpu.upload_async(&group.source, &group.host_source, &group.stream)?;
-                        group.source.handle()
-                    }
-                    None => match previous_out_a {
-                        Some(true) => group.out_a.handle(),
-                        Some(false) => group.out_b.handle(),
-                        None => group.source.handle(),
-                    },
-                };
-
-                let output_is_a = index % 2 == 0;
-                let mut source_arg = source_ptr;
-                let mut lut_arg = group.lut.handle();
-                let mut output_arg = if output_is_a {
-                    group.out_a.handle()
-                } else {
-                    group.out_b.handle()
-                };
-                let mut block_arg = *uniforms;
-                let mut params: [*mut c_void; 4] = [
-                    &mut source_arg as *mut u64 as *mut c_void,
-                    &mut lut_arg as *mut u64 as *mut c_void,
-                    &mut output_arg as *mut u64 as *mut c_void,
-                    &mut block_arg as *mut FusionUniforms as *mut c_void,
-                ];
-                let (grid_x, grid_y) = config.grid(step.width, step.height);
-                let dispatch = gpu.launch_raw_stream(
-                    PIXEL_FUSION_KERNEL,
-                    (grid_x, grid_y),
-                    (config.block_x, config.block_y),
-                    &mut params,
-                    &group.stream,
-                )?;
-                last_dispatch = Some(dispatch);
-                previous_out_a = Some(output_is_a);
-            }
-            Ok(last_dispatch)
-        })();
-
-        match launches {
-            Ok(last_dispatch) => {
-                // One stream fence proves every queued stage has completed, so
-                // the returned token truthfully means "done". No result was
-                // read back: `d2h_bytes` and `readbacks` stay zero.
-                let synced = match self.resident_chains.last() {
-                    Some(group) => gpu.stream_sync(&group.stream),
-                    None => Ok(()),
-                };
-                if let Err(error) = synced.map_err(map_cuda_error) {
-                    self.resident_registry.release_holders_stale_ok(&pinned);
-                    return Err(error);
-                }
-                if let Some(dispatch) = last_dispatch {
-                    self.last_dispatch = Some(dispatch);
-                }
-                let submitted_at_ns = crate::compute_backend::process_rel_ns();
-                let token = SubmissionToken::at_generation(
-                    self.next_submission_id,
-                    owner,
-                    submitted_at_ns,
-                    self.generation,
-                );
-                self.next_submission_id += 1;
-                // Work completed at the context fence; release every lease
-                // holder now.
-                self.resident_registry.release_holders_stale_ok(&pinned);
-                self.chain_tokens.insert(token.id, pinned);
-                let token = Some(token);
-                Ok(ChainDispatchReceipt {
-                    backend: Backend::Cuda,
-                    owner,
-                    chain_len: steps.len(),
-                    stages: steps.len(),
-                    fused_stages,
-                    pixel_count,
-                    memory_passes: steps.len(),
-                    bytes_read: read_bytes,
-                    bytes_written: write_bytes,
-                    d2h_bytes: 0,
-                    readbacks: 0,
-                    token,
-                    fallback_reason: None,
-                })
-            }
-            Err(error) => {
-                self.resident_registry.release_holders_stale_ok(&pinned);
-                Err(map_cuda_error(error))
-            }
-        }
+    fn dispatch_pixel_fusion_buffer(
+        &mut self,
+        src: BufferId,
+        dst: BufferId,
+        width: u32,
+        height: u32,
+        fusion: &PixelStageFusion,
+    ) -> Result<ExecutionReceipt, ComputeError> {
+        self.dispatch_buffer_pair(src, dst, width, height, fusion)
     }
 
     fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
@@ -2190,6 +2827,27 @@ mod tests {
     }
 
     #[test]
+    fn completed_chain_token_table_stays_bounded() {
+        // No device is needed: the pruning policy is pure bookkeeping. A
+        // process-lifetime router must not accumulate one record per chain.
+        let mut backend = CudaComputeBackend::new();
+        let total = MAX_COMPLETED_CHAIN_TOKENS as u64 + 16;
+        for id in 0..total {
+            backend.chain_tokens.insert(id, Vec::new());
+            backend.prune_chain_tokens();
+        }
+        assert_eq!(backend.chain_tokens.len(), MAX_COMPLETED_CHAIN_TOKENS);
+        assert!(
+            backend.chain_tokens.contains_key(&(total - 1)),
+            "the newest completed token stays pollable"
+        );
+        assert!(
+            !backend.chain_tokens.contains_key(&0),
+            "the oldest records are evicted instead of growing without bound"
+        );
+    }
+
+    #[test]
     fn chain_buffer_reports_zero_readbacks() {
         if !device_available() {
             return;
@@ -2221,6 +2879,8 @@ mod tests {
         assert!(receipt.token.is_some());
 
         let token = receipt.token.unwrap();
+        // A completed chain stays pollable until its bounded record is evicted.
+        assert_eq!(backend.poll_submission(token), SubmissionState::Completed);
         assert_eq!(backend.poll_submission(token), SubmissionState::Completed);
         // The chain held the lease across the context fence and released it on
         // completion; releasing the recorded pins again is a harmless no-op.
@@ -2235,8 +2895,6 @@ mod tests {
             return;
         }
         let mut backend = CudaComputeBackend::new();
-        // A shape distinct from the other device test, so the two tests never
-        // share one named chain group and clobber each other's intermediates.
         let (width, height) = (5u32, 3u32);
         let bytes = (width as usize) * (height as usize) * 4;
         let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
@@ -2267,19 +2925,11 @@ mod tests {
         assert_eq!(receipt.d2h_bytes, 0);
         assert!(receipt.stayed_resident());
 
-        // Verification only: read the final *resident* output slot back. This
-        // happens after the chain and is not part of its receipt. Stage 0 wrote
-        // `out_a`, stage 1 wrote `out_b`, so the chain result lives in `out_b`.
-        let gpu = fusion_driver().expect("driver");
-        let mut out = vec![0u8; bytes];
-        {
-            let group = backend
-                .resident_chains
-                .last()
-                .expect("resident chain group");
-            gpu.download_buffer(&group.out_b, &mut out)
-                .expect("read resident output");
-        }
+        // Verification only: materialize the final *resident* result through the
+        // public path. The mirror is device-newer, so `download_buffer` serves it
+        // straight from the device; this happens after the chain and is not part
+        // of its receipt.
+        let out = backend.download_buffer(c).expect("read resident output");
 
         let once = fusion.execute_fused(&image).expect("cpu pass 1");
         let twice = fusion.execute_fused(&once).expect("cpu pass 2");
@@ -2297,6 +2947,229 @@ mod tests {
                     got[channel],
                     want[channel]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn buffer_pair_keeps_the_result_on_the_device() {
+        if !device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        let (width, height) = (7u32, 5u32);
+        let bytes = (width as usize) * (height as usize) * 4;
+        let src = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let dst = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let image = synthetic_rgba8(width, height);
+        backend.upload_buffer(src, &image.pixels).unwrap();
+
+        let fusion = portrait_chain();
+        let receipt = backend
+            .dispatch_pixel_fusion_buffer(src, dst, width, height, &fusion)
+            .expect("buffer pair dispatch");
+        assert_eq!(receipt.backend, Backend::Cuda);
+        assert_eq!(receipt.fused_stages, fusion.len());
+        assert_eq!(receipt.pixel_count, (width * height) as usize);
+        // The dispatch itself never read back; `download_buffer` does, on demand.
+        assert_eq!(backend.last_timing().d2h_bytes, 0);
+        assert_eq!(backend.resident_stats().resident_buffer_mirrors, 2);
+
+        let got = backend.download_buffer(dst).expect("resident result");
+        let want = fusion.execute_fused(&image).expect("cpu reference");
+        for (index, (got, want)) in got
+            .chunks_exact(4)
+            .zip(want.pixels.chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(got[3], want[3], "alpha differs at pixel {index}");
+            for channel in 0..3 {
+                let delta = (got[channel] as i32 - want[channel] as i32).abs();
+                assert!(
+                    delta <= 2,
+                    "channel {channel} at pixel {index} differs by {delta}: {} vs {}",
+                    got[channel],
+                    want[channel]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn buffer_pair_validates_before_touching_the_device() {
+        let mut backend = CudaComputeBackend::new();
+        let bytes = 4 * 4 * 4;
+        let src = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let dst = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let fusion = chain_fusion();
+
+        // Zero dimensions and an empty pipeline are refused in every mode.
+        assert!(matches!(
+            backend.dispatch_pixel_fusion_buffer(src, dst, 0, 4, &fusion),
+            Err(ComputeError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            backend.dispatch_pixel_fusion_buffer(src, dst, 4, 4, &PixelStageFusion::new()),
+            Err(ComputeError::EmptyPipeline)
+        ));
+        // A shape that does not match the staging buffers is refused.
+        assert!(matches!(
+            backend.dispatch_pixel_fusion_buffer(src, dst, 3, 4, &fusion),
+            Err(ComputeError::BufferSizeMismatch { .. })
+        ));
+        // An unknown id is a typed not-found, not a panic.
+        let missing = BufferId(9_999);
+        assert!(matches!(
+            backend.dispatch_pixel_fusion_buffer(missing, dst, 4, 4, &fusion),
+            Err(ComputeError::BufferNotFound(_))
+        ));
+
+        // Without a driver, Strict never silently runs the CPU reference.
+        if !device_available() {
+            assert!(matches!(
+                backend.dispatch_pixel_fusion_buffer(src, dst, 4, 4, &fusion),
+                Err(ComputeError::BackendUnavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn repeat_chain_reuses_resident_mirrors_without_uploading() {
+        if !device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        let (width, height) = (6u32, 4u32);
+        let bytes = (width as usize) * (height as usize) * 4;
+        let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        backend.upload_buffer(a, &synthetic_rgba8(width, height).pixels).unwrap();
+
+        let steps = vec![ChainDispatchStep::new(
+            backend.buffer_handle(a).unwrap(),
+            backend.buffer_handle(b).unwrap(),
+            width,
+            height,
+            chain_fusion(),
+        )];
+        backend.dispatch_chain_buffer(&steps).expect("first chain");
+        let after_first = backend.resident_stats();
+        assert_eq!(after_first.resident_buffer_mirrors, 2);
+        // The source had to be uploaded once; nothing else was.
+        assert_eq!(after_first.uploads_skipped, 0);
+
+        // Same chain again: the source is still resident and its host bytes did
+        // not change, so the second dispatch uploads nothing at all.
+        backend.dispatch_chain_buffer(&steps).expect("repeat chain");
+        let after_second = backend.resident_stats();
+        assert_eq!(after_second.resident_buffer_mirrors, 2);
+        assert_eq!(after_second.uploads_skipped, 1);
+        // The mirror table did not grow: the same two ids were reused.
+        assert_eq!(after_second.resident_buffer_bytes, after_first.resident_buffer_bytes);
+    }
+
+    #[test]
+    fn chain_links_read_the_previous_destination_directly() {
+        if !device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        let (width, height) = (6u32, 4u32);
+        let bytes = (width as usize) * (height as usize) * 4;
+        let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let c = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        backend.upload_buffer(a, &synthetic_rgba8(width, height).pixels).unwrap();
+
+        let fusion = chain_fusion();
+        let steps = vec![
+            ChainDispatchStep::new(
+                backend.buffer_handle(a).unwrap(),
+                backend.buffer_handle(b).unwrap(),
+                width,
+                height,
+                fusion.clone(),
+            ),
+            ChainDispatchStep::new(
+                backend.buffer_handle(b).unwrap(),
+                backend.buffer_handle(c).unwrap(),
+                width,
+                height,
+                fusion,
+            ),
+        ];
+        let receipt = backend.dispatch_chain_buffer(&steps).expect("chain");
+        assert!(receipt.stayed_resident());
+        // Stage 1's source is stage 0's destination: no host round trip.
+        assert_eq!(backend.resident_stats().chain_link_reuses, 1);
+        // Only `a` was uploaded; `b` and `c` were never read from the host.
+        assert_eq!(backend.resident_stats().uploads_skipped, 0);
+    }
+
+    #[test]
+    fn chain_that_outgrows_the_mirror_table_reports_its_flushes() {
+        if !device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        let (width, height) = (4u32, 4u32);
+        let bytes = (width as usize) * (height as usize) * 4;
+        let source = backend.allocate_buffer(bytes, BufferUsage::StorageRead).unwrap();
+        backend.upload_buffer(source, &synthetic_rgba8(width, height).pixels).unwrap();
+        // One destination per stage, plus a tail that reads back the first.
+        let mut dests = Vec::new();
+        for _ in 0..=RESIDENT_BUFFER_SLOTS {
+            dests
+                .push(backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap());
+        }
+
+        let fusion = chain_fusion();
+        let mut steps = Vec::new();
+        let src_handle = backend.buffer_handle(source).unwrap();
+        for &dst in &dests[..RESIDENT_BUFFER_SLOTS] {
+            steps.push(ChainDispatchStep::new(
+                src_handle,
+                backend.buffer_handle(dst).unwrap(),
+                width,
+                height,
+                fusion.clone(),
+            ));
+        }
+        // The oldest destination has been evicted by now; reading it forces a
+        // host round trip that the receipt must account for.
+        steps.push(ChainDispatchStep::new(
+            backend.buffer_handle(dests[0]).unwrap(),
+            backend.buffer_handle(dests[RESIDENT_BUFFER_SLOTS]).unwrap(),
+            width,
+            height,
+            fusion,
+        ));
+
+        let receipt = backend.dispatch_chain_buffer(&steps).expect("wide chain");
+        assert!(
+            receipt.d2h_bytes > 0,
+            "an evicted intermediate must be reported as a readback"
+        );
+        assert_eq!(receipt.readbacks, receipt.d2h_bytes);
+        assert!(
+            !receipt.stayed_resident(),
+            "a chain that flushed an intermediate is not fully resident"
+        );
+        // The final result must still be correct: the tail fused the first
+        // stage's output once more on the CPU reference.
+        let got = backend.download_buffer(dests[RESIDENT_BUFFER_SLOTS]).unwrap();
+        let image = synthetic_rgba8(width, height);
+        let once = chain_fusion().execute_fused(&image).expect("cpu pass 1");
+        let want = chain_fusion().execute_fused(&once).expect("cpu pass 2");
+        for (index, (got, want)) in got
+            .chunks_exact(4)
+            .zip(want.pixels.chunks_exact(4))
+            .enumerate()
+        {
+            assert_eq!(got[3], want[3], "alpha differs at pixel {index}");
+            for channel in 0..3 {
+                let delta = (got[channel] as i32 - want[channel] as i32).abs();
+                assert!(delta <= 2, "channel {channel} pixel {index} delta {delta}");
             }
         }
     }
@@ -2353,6 +3226,43 @@ mod tests {
             Err(ComputeError::BackendUnavailable(_))
         ));
         assert!(backend.last_dispatch().is_none());
+    }
+
+    #[test]
+    fn trim_keeps_dirty_mirrors_and_reclaim_flushes_them() {
+        if !device_available() {
+            return;
+        }
+        let mut backend = CudaComputeBackend::new();
+        let (width, height) = (5u32, 5u32);
+        let bytes = (width as usize) * (height as usize) * 4;
+        let a = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        let b = backend.allocate_buffer(bytes, BufferUsage::StorageReadWrite).unwrap();
+        backend.upload_buffer(a, &synthetic_rgba8(width, height).pixels).unwrap();
+
+        let fusion = chain_fusion();
+        let steps = vec![ChainDispatchStep::new(
+            backend.buffer_handle(a).unwrap(),
+            backend.buffer_handle(b).unwrap(),
+            width,
+            height,
+            fusion.clone(),
+        )];
+        backend.dispatch_chain_buffer(&steps).expect("chain");
+        let expected = backend.download_buffer(b).expect("chain result");
+
+        // `trim_pool` may drop the in-sync source mirror but must keep the
+        // dirty destination: dropping it would lose the only copy of the
+        // result. The result therefore survives a trim.
+        backend.trim_pool();
+        assert_eq!(backend.resident_stats().resident_buffer_mirrors, 1);
+        assert_eq!(backend.download_buffer(b).expect("after trim"), expected);
+
+        // Reclaim flushes the dirty mirror into host staging before dropping
+        // it, so the result is still readable from the host copy afterwards.
+        assert!(backend.reclaim_memory() >= 1);
+        assert_eq!(backend.resident_stats().resident_buffer_mirrors, 0);
+        assert_eq!(backend.download_buffer(b).expect("after reclaim"), expected);
     }
 
     #[test]

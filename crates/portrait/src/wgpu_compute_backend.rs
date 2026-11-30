@@ -16,7 +16,15 @@
 //!   pooled buffer tied to the dead device and opens a fresh `(Device, Queue)`.
 //!   A failed recovery returns a typed [`WgpuError`]; nothing panics.
 //! - [`ComputeBackend`] is implemented with a size-class/usage-keyed GPU buffer
-//!   pool and a [`PipelineKey`]-keyed pipeline cache.
+//!   pool and a [`PipelineKey`]-keyed pipeline cache. Idle pool memory is capped
+//!   by a byte budget, so a long session on a low-VRAM part reclaims instead of
+//!   accumulating every frame size it has seen.
+//! - `dispatch_pixel_fusion_buffer` dispatches between two already-resident
+//!   device buffers, `dispatch_chain_buffer` encodes every step of a resident
+//!   chain into **one** command encoder with **one** submit and **one** poll,
+//!   and `dispatch_pixel_fusion_texture` runs the same kernels between two
+//!   `rgba8unorm` textures whose result stays on the device. None of the three
+//!   copies an intermediate image through host memory.
 //! - [`PixelStageFusion`] compiles to one dynamically generated WGSL compute
 //!   shader with all seven [`PixelOp`] variants inlined in stage order. The
 //!   output is RGBA8 with the alpha channel copied byte-for-byte.
@@ -48,8 +56,11 @@ mod imp {
         VerificationStatus,
     };
     use crate::compute_backend::{
-        BufferId, BufferPoolStats, BufferUsage, ComputeBackend, ComputeError, ExecutionReceipt,
-        PipelineCacheStats, PipelineHandle, PipelineKey, PixelOp, PixelStageFusion,
+        BufferId, BufferPoolStats, BufferUsage, ChainDispatchReceipt, ChainDispatchStep,
+        ComputeBackend, ComputeError, DeviceBufferHandle, DeviceGeneration, DeviceResourceOwner,
+        DeviceTextureHandle, ExecutionReceipt, PipelineCacheStats, PipelineHandle, PipelineKey,
+        PixelOp, PixelStageFusion, ResidentResourceRegistry, SubmissionState, SubmissionToken,
+        TextureFormat,
     };
     use crate::device::{Backend, DeviceProbe};
     use crate::shader_catalog::{self, ShaderEntry};
@@ -588,6 +599,10 @@ mod imp {
         features: wgpu::Features,
         selector: WgpuBackendSelector,
         preference: AdapterPreference,
+        /// Driver-level `wgpu::PipelineCache`, created only when the adapter
+        /// advertises `Features::PIPELINE_CACHE`. It survives nothing by itself;
+        /// its purpose is to make a recompile hit the driver's cache.
+        pipeline_cache: Option<wgpu::PipelineCache>,
         /// Filled by the wgpu device-lost callback and by fatal scope errors.
         loss: Arc<DeviceLossState>,
     }
@@ -601,10 +616,18 @@ mod imp {
             let info = adapter.get_info();
             let limits = adapter.limits();
             let features = adapter.features();
+            // Only request features the adapter really has; requesting an
+            // unsupported one makes `request_device` fail outright.
+            let driver_cache_supported = features.contains(wgpu::Features::PIPELINE_CACHE);
+            let required_features = if driver_cache_supported {
+                wgpu::Features::PIPELINE_CACHE
+            } else {
+                wgpu::Features::empty()
+            };
             let (device, queue) = match futures_lite_block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("aurora-portrait-wgpu"),
-                    required_features: wgpu::Features::empty(),
+                    required_features,
                     required_limits: limits.clone(),
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
                     memory_hints: wgpu::MemoryHints::Performance,
@@ -613,6 +636,19 @@ mod imp {
             )) {
                 Ok(pair) => pair,
                 Err(err) => return Err(WgpuError::DeviceUnavailable(format!("{err}"))),
+            };
+            let pipeline_cache = if driver_cache_supported {
+                // SAFETY: `data` is `None`, so no external blob is claimed to be
+                // compatible with this adapter.
+                Some(unsafe {
+                    device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                        label: Some("aurora-portrait-pipeline-cache"),
+                        data: None,
+                        fallback: true,
+                    })
+                })
+            } else {
+                None
             };
             let loss = Arc::new(DeviceLossState::default());
             {
@@ -633,6 +669,7 @@ mod imp {
                 features,
                 selector,
                 preference,
+                pipeline_cache,
                 loss,
             })
         }
@@ -796,7 +833,11 @@ mod imp {
 
         fn wgpu_flags(self) -> wgpu::BufferUsages {
             match self {
-                Self::StorageRead => wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                Self::StorageRead => {
+                    wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC
+                }
                 Self::StorageWrite => wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 Self::StorageReadWrite => {
                     wgpu::BufferUsages::STORAGE
@@ -809,13 +850,19 @@ mod imp {
         }
     }
 
-    /// Round up to a power-of-two size class, at least 4 bytes.
+    /// Size class for the reuse pool, at least 4 bytes.
+    ///
+    /// Small allocations keep power-of-two classes so uniform/LUT planes stay
+    /// cheap. A full-frame plane (which is what actually consumes VRAM) is
+    /// rounded to 4 KiB instead: a 4K RGBA8 frame is ~33 MiB and must not be
+    /// doubled to 64 MiB by a power-of-two class.
     fn size_class(byte_len: usize) -> u64 {
-        if byte_len <= 4 {
-            return 4;
+        let n = byte_len.max(4) as u64;
+        if n <= 4096 {
+            n.next_power_of_two()
+        } else {
+            n.next_multiple_of(4096)
         }
-        let n = byte_len as u64;
-        1u64 << (64 - n.leading_zeros())
     }
 
     /// Pixel count for one dispatch frame. Zero dimensions are refused before
@@ -832,11 +879,45 @@ mod imp {
             .ok_or_else(|| WgpuError::InvalidBuffer("frame dimensions overflow usize".into()))
     }
 
+    impl PoolUsage {
+        fn is_readable(self) -> bool {
+            matches!(self, Self::StorageRead | Self::StorageReadWrite)
+        }
+
+        fn is_writable(self) -> bool {
+            matches!(self, Self::StorageWrite | Self::StorageReadWrite)
+        }
+    }
+
     struct LiveBuffer {
         buffer: wgpu::Buffer,
         byte_len: usize,
+        usage: BufferUsage,
         key: PoolKey,
     }
+
+    /// A texture this backend owns, created through `allocate_texture`.
+    struct LiveTexture {
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+        byte_len: usize,
+    }
+
+    fn texture_wgpu_format(format: TextureFormat) -> wgpu::TextureFormat {
+        match format {
+            TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+            TextureFormat::Rgba16Unorm => wgpu::TextureFormat::Rgba16Unorm,
+            TextureFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+        }
+    }
+
+    /// Default ceiling for idle pooled device buffers in this backend.
+    const DEFAULT_POOL_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+    /// Completed submission tokens retained for `poll_submission`.
+    const COMPLETED_TOKEN_HISTORY: usize = 256;
 
     // ---------------------------------------------------------------------
     // Pipeline cache
@@ -858,10 +939,21 @@ mod imp {
         pool: HashMap<PoolKey, Vec<wgpu::Buffer>>,
         allocations: u64,
         reuses: u64,
+        /// Idle pooled bytes above which the largest idle buffer is released.
+        pool_budget_bytes: u64,
+        pool_evictions: u64,
         pipeline_cache: HashMap<PipelineKey, PipelineHandle>,
         pipelines: HashMap<PipelineHandle, CachedPipeline>,
         cache_hits: u64,
         cache_misses: u64,
+        /// Textures created through `allocate_texture`, keyed by handle id.
+        textures: HashMap<u64, LiveTexture>,
+        next_texture_id: u64,
+        /// Leases pinned by a resident chain (same contract as the CUDA path).
+        resident: ResidentResourceRegistry,
+        next_submission_id: u64,
+        /// Tokens of synchronous submissions, so `poll_submission` is truthful.
+        completed_submissions: Vec<u64>,
         /// Timings from the most recent dispatch, recorded in dispatch order.
         last_timing: Option<BackendTiming>,
         /// Monotonic device generation; bumped by every successful recovery.
@@ -901,13 +993,119 @@ mod imp {
                 pool: HashMap::new(),
                 allocations: 0,
                 reuses: 0,
+                pool_budget_bytes: DEFAULT_POOL_BUDGET_BYTES,
+                pool_evictions: 0,
                 pipeline_cache: HashMap::new(),
                 pipelines: HashMap::new(),
                 cache_hits: 0,
                 cache_misses: 0,
+                textures: HashMap::new(),
+                next_texture_id: 1,
+                resident: ResidentResourceRegistry::new(),
+                next_submission_id: 1,
+                completed_submissions: Vec::new(),
                 last_timing: None,
                 generation: 0,
             })
+        }
+
+        /// Device-scoped identity stamped into every buffer/texture handle.
+        fn resource_owner(&self) -> DeviceResourceOwner {
+            DeviceResourceOwner::new(self.backend_identity(), 0)
+        }
+
+        /// Monotonic context generation as the handle vocabulary spells it.
+        fn handle_generation(&self) -> DeviceGeneration {
+            DeviceGeneration(self.generation.saturating_add(1))
+        }
+
+        /// Total idle pooled device bytes.
+        fn pooled_bytes_u64(&self) -> u64 {
+            self.pool
+                .iter()
+                .map(|(key, buffers)| buffers.len() as u64 * key.size_class)
+                .sum()
+        }
+
+        /// Releases the largest idle buffers until the pool fits its budget.
+        /// This is the low-VRAM policy: an idle cache is a convenience, never a
+        /// reason to make the next allocation fail.
+        fn enforce_pool_budget(&mut self) {
+            let mut bytes = self.pooled_bytes_u64();
+            while bytes > self.pool_budget_bytes {
+                let victim = self
+                    .pool
+                    .iter()
+                    .filter(|(_, buffers)| !buffers.is_empty())
+                    .max_by_key(|(key, _)| key.size_class)
+                    .map(|(key, _)| *key);
+                let Some(key) = victim else { break };
+                let mut evicted = false;
+                if let Some(buffers) = self.pool.get_mut(&key) {
+                    evicted = buffers.pop().is_some();
+                }
+                if !evicted {
+                    self.pool.remove(&key);
+                    continue;
+                }
+                bytes = bytes.saturating_sub(key.size_class);
+                self.pool_evictions = self.pool_evictions.saturating_add(1);
+                if self.pool.get(&key).is_some_and(|buffers| buffers.is_empty()) {
+                    self.pool.remove(&key);
+                }
+            }
+        }
+
+        /// Replace the idle-byte ceiling and evict immediately if needed.
+        pub fn set_pool_budget_bytes(&mut self, bytes: u64) {
+            self.pool_budget_bytes = bytes;
+            self.enforce_pool_budget();
+        }
+
+        /// Current idle-byte ceiling.
+        pub fn pool_budget_bytes(&self) -> u64 {
+            self.pool_budget_bytes
+        }
+
+        /// Idle buffers released to stay within the pool budget.
+        pub fn pool_evictions(&self) -> u64 {
+            self.pool_evictions
+        }
+
+        /// Self-describing handle for a live buffer, or `None` if it was released.
+        pub fn buffer_handle(&self, id: BufferId) -> Option<DeviceBufferHandle> {
+            self.active.get(&id).map(|live| DeviceBufferHandle {
+                id,
+                owner: self.resource_owner(),
+                byte_len: live.byte_len,
+                usage: live.usage,
+                generation: self.handle_generation(),
+            })
+        }
+
+        /// Lease registry used by `dispatch_chain_buffer`, mirroring the CUDA
+        /// backend's contract for `ChainDispatchStep::pinned`.
+        pub fn resident_registry(&self) -> &ResidentResourceRegistry {
+            &self.resident
+        }
+
+        /// Mutable view used to register LUT/mask leases before a chain pins them.
+        pub fn resident_registry_mut(&mut self) -> &mut ResidentResourceRegistry {
+            &mut self.resident
+        }
+
+        /// Number of live textures.
+        pub fn texture_count(&self) -> usize {
+            self.textures.len()
+        }
+
+        /// Releases every idle pooled buffer and zero-holder resident lease;
+        /// returns the number of buffers + leases freed.
+        pub fn reclaim_memory(&mut self) -> usize {
+            let leases = self.resident.reclaim_idle().len();
+            let buffers = self.pool.values().map(Vec::len).sum::<usize>();
+            self.pool.clear();
+            leases + buffers
         }
 
         /// Enumerate every real adapter visible to `selector` without creating a
@@ -983,7 +1181,8 @@ mod imp {
             let replacement = WgpuDevice::create_with_preference(selector, preference)?;
 
             let released_buffers = self.active.len()
-                + self.pool.values().map(Vec::len).sum::<usize>();
+                + self.pool.values().map(Vec::len).sum::<usize>()
+                + self.textures.len();
             let released_pipelines = self.pipelines.len();
             // Every one of these handles belongs to the old Device. Dropping
             // them before the device keeps the driver from seeing handles whose
@@ -992,6 +1191,10 @@ mod imp {
             self.pool.clear();
             self.pipelines.clear();
             self.pipeline_cache.clear();
+            self.textures.clear();
+            self.completed_submissions.clear();
+            // Leases pinned by the dead device cannot pin anything now.
+            let _ = self.resident.on_device_lost();
             self.last_timing = None;
 
             let old = std::mem::replace(&mut self.device, replacement);
@@ -1142,7 +1345,9 @@ mod imp {
                     module: &module,
                     entry_point: Some("main"),
                     compilation_options: Default::default(),
-                    cache: None,
+                    // Driver-level shader cache: a recompile after device
+                    // recreation can hit instead of re-running the front end.
+                    cache: self.device.pipeline_cache.as_ref(),
                 });
             let error = futures_lite_block_on(scope.pop());
             if let Some(err) = error {
@@ -1744,6 +1949,525 @@ mod imp {
         }
     }
 
+    impl WgpuComputeBackend {
+        /// Largest 1-D dispatch this device accepts.
+        fn max_workgroups_1d(&self) -> u32 {
+            self.device.limits.max_compute_workgroups_per_dimension
+        }
+
+        /// Rejects a 1-D grid that exceeds the device's per-axis limit instead
+        /// of letting validation fail on a huge frame.
+        fn check_grid_1d(&self, workgroups: u32) -> Result<(), ComputeError> {
+            let limit = self.max_workgroups_1d();
+            if workgroups > limit {
+                return Err(ComputeError::InvalidParameter(
+                    "pixel fusion grid exceeds the device workgroup limit",
+                ));
+            }
+            Ok(())
+        }
+
+        fn check_texture(&self, handle: &DeviceTextureHandle) -> Result<(), ComputeError> {
+            if handle.owner != self.resource_owner() {
+                return Err(ComputeError::InvalidParameter(
+                    "texture handle belongs to another device",
+                ));
+            }
+            if handle.generation != self.handle_generation() {
+                return Err(ComputeError::StaleSubmission(format!(
+                    "texture {} belongs to an older device generation",
+                    handle.id
+                )));
+            }
+            Ok(())
+        }
+
+        fn texture<'a>(
+            &'a self,
+            handle: &DeviceTextureHandle,
+        ) -> Result<&'a LiveTexture, ComputeError> {
+            self.textures
+                .get(&handle.id)
+                .ok_or(ComputeError::InvalidParameter("texture handle not found"))
+        }
+
+        /// Native buffer-to-buffer fused dispatch: both buffers are already
+        /// resident, so this encodes one compute pass and submits it without any
+        /// host transfer. `bytes_read`/`bytes_written` describe device traffic
+        /// only; `last_timing` reports `h2d_bytes: 0, d2h_bytes: 0`.
+        pub fn dispatch_fusion_buffer_resident(
+            &mut self,
+            src: BufferId,
+            dst: BufferId,
+            width: u32,
+            height: u32,
+            fusion: &PixelStageFusion,
+        ) -> Result<ExecutionReceipt, ComputeError> {
+            if fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            if width == 0 || height == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "buffer fusion dimensions must be non-zero",
+                ));
+            }
+            if src == dst {
+                // One buffer bound as both a read source and a read/write
+                // destination is a usage conflict on the GPU, so it is refused
+                // rather than left to validation.
+                return Err(ComputeError::InvalidParameter(
+                    "source and destination buffers must differ",
+                ));
+            }
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or(ComputeError::InvalidParameter(
+                    "buffer fusion byte length overflow",
+                ))?;
+            if self.device.is_lost() {
+                return Err(ComputeError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                ));
+            }
+
+            let (src_buf, dst_buf) = {
+                let src_live = self
+                    .active
+                    .get(&src)
+                    .ok_or(ComputeError::BufferNotFound(src))?;
+                if src_live.byte_len != expected {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected,
+                        actual: src_live.byte_len,
+                    });
+                }
+                if !src_live.usage.is_readable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "source buffer is not readable",
+                    ));
+                }
+                let dst_live = self
+                    .active
+                    .get(&dst)
+                    .ok_or(ComputeError::BufferNotFound(dst))?;
+                if dst_live.byte_len != expected {
+                    return Err(ComputeError::BufferSizeMismatch {
+                        expected,
+                        actual: dst_live.byte_len,
+                    });
+                }
+                if !dst_live.usage.is_writable() {
+                    return Err(ComputeError::InvalidParameter(
+                        "destination buffer is not writable",
+                    ));
+                }
+                (src_live.buffer.clone(), dst_live.buffer.clone())
+            };
+
+            let pipeline_handle = self.get_or_compile_pipeline(fusion)?;
+            let (layout, compute) = {
+                let cached = self.pipelines.get(&pipeline_handle).ok_or(
+                    ComputeError::BackendUnavailable("pipeline cache lost its compiled pipeline"),
+                )?;
+                (cached.layout.clone(), cached.pipeline.clone())
+            };
+
+            let uniform_data = fusion_uniform_bytes_for(fusion, width, height);
+            let uniform = self
+                .device
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("aurora-portrait-fusion-uniform"),
+                    contents: &uniform_data,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let lut_data = fusion_lut_bytes(fusion);
+            let lut = self
+                .device
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("aurora-portrait-fusion-lut"),
+                    contents: &lut_data,
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let bind_group = self
+                .device
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("aurora-portrait-fusion-bind"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &uniform,
+                                offset: 0,
+                                size: None,
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &src_buf,
+                                offset: 0,
+                                size: None,
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &dst_buf,
+                                offset: 0,
+                                size: None,
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &lut,
+                                offset: 0,
+                                size: None,
+                            }),
+                        },
+                    ],
+                });
+
+            let pixel_count = expected / 4;
+            let workgroups = pixel_count.div_ceil(256) as u32;
+            self.check_grid_1d(workgroups)?;
+
+            let scope = self
+                .device
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let start = Instant::now();
+            let mut encoder = self
+                .device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("aurora-portrait-fusion-buffer"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("aurora-portrait-fusion-buffer"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&compute);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            self.device.queue.submit(Some(encoder.finish()));
+            let submit_ns = start.elapsed().as_nanos() as u64;
+            if let Err(err) = self
+                .device
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(ComputeError::DeviceLost(fault.message));
+            }
+            if let Some(err) = futures_lite_block_on(scope.pop()) {
+                let fault = self.device.record_gpu_error(&err);
+                return Err(if fault.kind.requires_device_recreation() {
+                    ComputeError::DeviceLost(fault.message)
+                } else {
+                    ComputeError::BackendUnavailable(Box::leak(
+                        format!("GPU error: {}", fault.message).into_boxed_str(),
+                    ))
+                });
+            }
+            let wall_ns = start.elapsed().as_nanos() as u64;
+            self.last_timing = Some(BackendTiming {
+                queue_submit_ns: submit_ns,
+                device_exec_ns: wall_ns.saturating_sub(submit_ns),
+                wall_ns,
+                h2d_bytes: 0,
+                d2h_bytes: 0,
+            });
+            Ok(ExecutionReceipt {
+                backend: self.backend_identity(),
+                pipeline: pipeline_handle,
+                fused_stages: fusion.len(),
+                pixel_count,
+                memory_passes: 1,
+                bytes_read: expected as u64,
+                bytes_written: expected as u64,
+            })
+        }
+
+        /// Multi-stage resident chain: every step is encoded into **one**
+        /// command encoder and covered by **one** submit and **one** poll.
+        ///
+        /// This is the B04/E06 requirement in one place: a chain of operators
+        /// over already-resident buffers no longer pays one submit and one
+        /// synchronization per operator, and no intermediate result is copied
+        /// back to host memory (`d2h_bytes: 0`).
+        pub fn dispatch_chain_resident(
+            &mut self,
+            steps: &[ChainDispatchStep],
+        ) -> Result<ChainDispatchReceipt, ComputeError> {
+            if steps.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            let mut pinned: Vec<u64> = Vec::new();
+            let result = self.chain_steps(steps, &mut pinned);
+            // One fence covers the whole chain, so every lease holder is
+            // released here whether the chain succeeded or not.
+            self.resident.release_holders_stale_ok(&pinned);
+            result
+        }
+
+        fn chain_steps(
+            &mut self,
+            steps: &[ChainDispatchStep],
+            pinned: &mut Vec<u64>,
+        ) -> Result<ChainDispatchReceipt, ComputeError> {
+            if self.device.is_lost() {
+                return Err(ComputeError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                ));
+            }
+            let owner = self.resource_owner();
+            let generation = self.handle_generation();
+            let mut fused_stages = 0usize;
+            let mut pixel_count = 0usize;
+            let mut read_bytes = 0u64;
+            let mut write_bytes = 0u64;
+            let mut pipeline_handles: Vec<PipelineHandle> = Vec::with_capacity(steps.len());
+            let mut pairs: Vec<(wgpu::Buffer, wgpu::Buffer)> = Vec::with_capacity(steps.len());
+            let mut uniforms: Vec<Vec<u8>> = Vec::with_capacity(steps.len());
+            let mut luts: Vec<Vec<u8>> = Vec::with_capacity(steps.len());
+            let mut grids: Vec<u32> = Vec::with_capacity(steps.len());
+
+            // Validate the whole chain before touching the device or pinning a
+            // lease, so a bad later step cannot leave a half-written chain.
+            for step in steps {
+                if step.width == 0 || step.height == 0 {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain dispatch dimensions must be non-zero",
+                    ));
+                }
+                if step.fusion.is_empty() {
+                    return Err(ComputeError::EmptyPipeline);
+                }
+                if step.src.id == step.dst.id {
+                    return Err(ComputeError::InvalidParameter(
+                        "chain source and destination buffers must differ",
+                    ));
+                }
+                let expected = (step.width as usize)
+                    .checked_mul(step.height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or(ComputeError::InvalidParameter(
+                        "chain dispatch byte length overflow",
+                    ))?;
+                for (handle, writable) in [(step.src, false), (step.dst, true)] {
+                    if handle.owner != owner {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain buffer handle belongs to another device",
+                        ));
+                    }
+                    if handle.generation != generation {
+                        return Err(ComputeError::StaleSubmission(format!(
+                            "chain buffer {} belongs to an older device generation",
+                            handle.id.0
+                        )));
+                    }
+                    let live = self
+                        .active
+                        .get(&handle.id)
+                        .ok_or(ComputeError::BufferNotFound(handle.id))?;
+                    if live.byte_len != expected || handle.byte_len != expected {
+                        return Err(ComputeError::BufferSizeMismatch {
+                            expected,
+                            actual: live.byte_len,
+                        });
+                    }
+                    if writable && !live.usage.is_writable() {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain destination buffer is not writable",
+                        ));
+                    }
+                    if !writable && !live.usage.is_readable() {
+                        return Err(ComputeError::InvalidParameter(
+                            "chain source buffer is not readable",
+                        ));
+                    }
+                }
+                self.resident.retain(&step.pinned)?;
+                // `retain` adds one holder per `(step, id)` pair. Record every
+                // retained id verbatim -- duplicates included -- so the single
+                // release pass after the chain is exactly symmetric and a lease
+                // shared by several steps does not leak holders.
+                pinned.extend(step.pinned.iter().copied());
+                let handle = self.get_or_compile_pipeline(&step.fusion)?;
+                let src = self
+                    .active
+                    .get(&step.src.id)
+                    .ok_or(ComputeError::BufferNotFound(step.src.id))?
+                    .buffer
+                    .clone();
+                let dst = self
+                    .active
+                    .get(&step.dst.id)
+                    .ok_or(ComputeError::BufferNotFound(step.dst.id))?
+                    .buffer
+                    .clone();
+                let workgroups = (expected / 4).div_ceil(256) as u32;
+                self.check_grid_1d(workgroups)?;
+                pipeline_handles.push(handle);
+                pairs.push((src, dst));
+                uniforms.push(fusion_uniform_bytes_for(
+                    &step.fusion,
+                    step.width,
+                    step.height,
+                ));
+                luts.push(fusion_lut_bytes(&step.fusion));
+                grids.push(workgroups);
+                fused_stages = fused_stages.saturating_add(step.fusion.len());
+                pixel_count = pixel_count.saturating_add(expected / 4);
+                read_bytes = read_bytes.saturating_add(expected as u64);
+                write_bytes = write_bytes.saturating_add(expected as u64);
+            }
+
+            let scope = self
+                .device
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let start = Instant::now();
+            let mut encoder = self
+                .device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("aurora-portrait-chain"),
+                });
+            // Every per-step resource lives until the submission completes.
+            let mut keep_uniform: Vec<wgpu::Buffer> = Vec::with_capacity(steps.len());
+            let mut keep_lut: Vec<wgpu::Buffer> = Vec::with_capacity(steps.len());
+            for index in 0..steps.len() {
+                let cached = self.pipelines.get(&pipeline_handles[index]).ok_or(
+                    ComputeError::BackendUnavailable("pipeline cache lost its compiled pipeline"),
+                )?;
+                let uniform = self
+                    .device
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("aurora-portrait-chain-uniform"),
+                        contents: &uniforms[index],
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    });
+                let lut = self
+                    .device
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("aurora-portrait-chain-lut"),
+                        contents: &luts[index],
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                let bind_group = self
+                    .device
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("aurora-portrait-chain-bind"),
+                        layout: &cached.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniform.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: pairs[index].0.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: pairs[index].1.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: lut.as_entire_binding(),
+                            },
+                        ],
+                    });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("aurora-portrait-chain-pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&cached.pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(grids[index], 1, 1);
+                }
+                keep_uniform.push(uniform);
+                keep_lut.push(lut);
+            }
+            // One submit for the whole chain, then one fence.
+            self.device.queue.submit(Some(encoder.finish()));
+            let submit_ns = start.elapsed().as_nanos() as u64;
+            if let Err(err) = self
+                .device
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(ComputeError::DeviceLost(fault.message));
+            }
+            if let Some(err) = futures_lite_block_on(scope.pop()) {
+                let fault = self.device.record_gpu_error(&err);
+                return Err(if fault.kind.requires_device_recreation() {
+                    ComputeError::DeviceLost(fault.message)
+                } else {
+                    ComputeError::BackendUnavailable(Box::leak(
+                        format!("GPU error: {}", fault.message).into_boxed_str(),
+                    ))
+                });
+            }
+            drop(keep_uniform);
+            drop(keep_lut);
+            let wall_ns = start.elapsed().as_nanos() as u64;
+            self.last_timing = Some(BackendTiming {
+                queue_submit_ns: submit_ns,
+                device_exec_ns: wall_ns.saturating_sub(submit_ns),
+                wall_ns,
+                h2d_bytes: 0,
+                d2h_bytes: 0,
+            });
+            let token_id = self.next_submission_id;
+            self.next_submission_id += 1;
+            self.completed_submissions.push(token_id);
+            if self.completed_submissions.len() > COMPLETED_TOKEN_HISTORY {
+                let excess = self.completed_submissions.len() - COMPLETED_TOKEN_HISTORY;
+                self.completed_submissions.drain(..excess);
+            }
+            let token = SubmissionToken::at_generation(
+                token_id,
+                owner,
+                crate::compute_backend::process_rel_ns(),
+                generation,
+            );
+            Ok(ChainDispatchReceipt {
+                backend: self.backend_identity(),
+                owner,
+                chain_len: steps.len(),
+                stages: steps.len(),
+                fused_stages,
+                pixel_count,
+                memory_passes: steps.len(),
+                bytes_read: read_bytes,
+                bytes_written: write_bytes,
+                d2h_bytes: 0,
+                readbacks: 0,
+                token: Some(token),
+                fallback_reason: None,
+            })
+        }
+    }
+
     impl ComputeBackend for WgpuComputeBackend {
         fn backend(&self) -> Backend {
             self.backend_identity()
@@ -1778,8 +2502,15 @@ mod imp {
             let buffer = self.create_buffer(byte_len, key).map_err(Self::to_compute_error)?;
             let id = BufferId(self.next_buffer_id);
             self.next_buffer_id += 1;
-            self.active
-                .insert(id, LiveBuffer { buffer, byte_len, key });
+            self.active.insert(
+                id,
+                LiveBuffer {
+                    buffer,
+                    byte_len,
+                    usage,
+                    key,
+                },
+            );
             Ok(id)
         }
 
@@ -1789,6 +2520,9 @@ mod imp {
                 .remove(&id)
                 .ok_or(ComputeError::BufferNotFound(id))?;
             self.pool.entry(live.key).or_default().push(live.buffer);
+            // A cache is a convenience, never a reason for the next allocation
+            // to fail on a low-VRAM part.
+            self.enforce_pool_budget();
             Ok(())
         }
 
@@ -1823,7 +2557,7 @@ mod imp {
             if fusion.is_empty() {
                 return Err(ComputeError::EmptyPipeline);
             }
-            let key = fusion.pipeline_key();
+            let key = fusion_pipeline_key(fusion);
             if let Some(&handle) = self.pipeline_cache.get(&key) {
                 self.cache_hits += 1;
                 return Ok(handle);
@@ -1904,6 +2638,482 @@ mod imp {
                 cached_pipelines: self.pipeline_cache.len(),
             }
         }
+
+        /// Native buffer-to-buffer dispatch: one pass, one submit, no host copy.
+        fn dispatch_pixel_fusion_buffer(
+            &mut self,
+            src: BufferId,
+            dst: BufferId,
+            width: u32,
+            height: u32,
+            fusion: &PixelStageFusion,
+        ) -> Result<ExecutionReceipt, ComputeError> {
+            self.dispatch_fusion_buffer_resident(src, dst, width, height, fusion)
+        }
+
+        /// Multi-stage continuous encoding: every step in one encoder, one
+        /// submit and one poll, with no intermediate readback.
+        fn dispatch_chain_buffer(
+            &mut self,
+            steps: &[ChainDispatchStep],
+        ) -> Result<ChainDispatchReceipt, ComputeError> {
+            self.dispatch_chain_resident(steps)
+        }
+
+        fn allocate_texture(
+            &mut self,
+            width: u32,
+            height: u32,
+            format: TextureFormat,
+        ) -> Result<DeviceTextureHandle, ComputeError> {
+            if width == 0 || height == 0 {
+                return Err(ComputeError::InvalidParameter(
+                    "texture dimensions must be non-zero",
+                ));
+            }
+            let max_dim = self.device.limits.max_texture_dimension_2d;
+            if width > max_dim || height > max_dim {
+                return Err(ComputeError::InvalidParameter(
+                    "texture dimensions exceed the backend maximum",
+                ));
+            }
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|texels| texels.checked_mul(format.bytes_per_pixel()))
+                .ok_or(ComputeError::InvalidParameter(
+                    "texture byte length overflow",
+                ))?;
+            if self.device.is_lost() {
+                return Err(ComputeError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                ));
+            }
+            let wgpu_format = texture_wgpu_format(format);
+            let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST;
+            // rgba8unorm is a core write-only storage format; the wider formats
+            // are not, so STORAGE_BINDING is requested only where it is valid.
+            if format == TextureFormat::Rgba8Unorm {
+                usage |= wgpu::TextureUsages::STORAGE_BINDING;
+            }
+            let texture = self
+                .device
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("aurora-portrait-texture"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu_format,
+                    usage,
+                    view_formats: &[],
+                });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let id = self.next_texture_id;
+            self.next_texture_id += 1;
+            self.textures.insert(
+                id,
+                LiveTexture {
+                    texture,
+                    view,
+                    width,
+                    height,
+                    format,
+                    byte_len,
+                },
+            );
+            Ok(DeviceTextureHandle {
+                id,
+                owner: self.resource_owner(),
+                width,
+                height,
+                format,
+                generation: self.handle_generation(),
+            })
+        }
+
+        fn release_texture(&mut self, handle: DeviceTextureHandle) -> Result<(), ComputeError> {
+            self.check_texture(&handle)?;
+            if self.textures.remove(&handle.id).is_some() {
+                Ok(())
+            } else {
+                Err(ComputeError::InvalidParameter("texture handle not found"))
+            }
+        }
+
+        fn upload_texture(
+            &mut self,
+            handle: &DeviceTextureHandle,
+            data: &[u8],
+        ) -> Result<(), ComputeError> {
+            self.check_texture(handle)?;
+            let live = self.texture(handle)?;
+            if data.len() != live.byte_len {
+                return Err(ComputeError::BufferSizeMismatch {
+                    expected: live.byte_len,
+                    actual: data.len(),
+                });
+            }
+            // `Queue::write_texture` shares the 256-byte row-stride rule with
+            // `copy_texture_to_buffer`, so build a padded staging view when the
+            // tightly packed row is not already aligned. This mirrors
+            // `download_texture`, which pads its readback the same way.
+            let row_bytes = live.width as usize * live.format.bytes_per_pixel();
+            let padded_row = row_bytes.next_multiple_of(256);
+            let padded: std::borrow::Cow<'_, [u8]> = if padded_row == row_bytes {
+                std::borrow::Cow::Borrowed(data)
+            } else {
+                let mut buffer = vec![0u8; padded_row * live.height as usize];
+                for (row, chunk) in data.chunks_exact(row_bytes).enumerate() {
+                    let start = row * padded_row;
+                    buffer[start..start + row_bytes].copy_from_slice(chunk);
+                }
+                std::borrow::Cow::Owned(buffer)
+            };
+            self.device.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &live.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                padded.as_ref(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(live.height),
+                },
+                wgpu::Extent3d {
+                    width: live.width,
+                    height: live.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            Ok(())
+        }
+
+        fn download_texture(&self, handle: &DeviceTextureHandle) -> Result<Vec<u8>, ComputeError> {
+            self.check_texture(handle)?;
+            let live = self.texture(handle)?;
+            // `copy_texture_to_buffer` requires a 256-byte row stride, so the
+            // staging buffer is padded and every row is compacted on the host.
+            let row_bytes = live.width as usize * live.format.bytes_per_pixel();
+            let padded_row = row_bytes.next_multiple_of(256) as u32;
+            let staging_size = padded_row as u64 * live.height as u64;
+            let staging = self.device.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("aurora-portrait-texture-readback"),
+                size: staging_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self
+                .device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("aurora-portrait-texture-copy"),
+                });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &live.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_row),
+                        rows_per_image: Some(live.height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: live.width,
+                    height: live.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.device.queue.submit(Some(encoder.finish()));
+            if let Err(err) = self
+                .device
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(ComputeError::DeviceLost(fault.message));
+            }
+            let (tx, rx) = mpsc::channel();
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+            self.device
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|err| {
+                    let fault = self.device.record_poll_error(&err);
+                    ComputeError::DeviceLost(fault.message)
+                })?;
+            rx.recv()
+                .map_err(|_| {
+                    let fault = self
+                        .device
+                        .record_map_error("texture map callback lost".to_string());
+                    ComputeError::BackendUnavailable(Box::leak(
+                        fault.message.into_boxed_str(),
+                    ))
+                })?
+                .map_err(|err| {
+                    let fault = self
+                        .device
+                        .record_map_error(format!("texture map_async: {err}"));
+                    ComputeError::BackendUnavailable(Box::leak(
+                        fault.message.into_boxed_str(),
+                    ))
+                })?;
+            let view = staging.get_mapped_range(..).map_err(|err| {
+                let fault = self
+                    .device
+                    .record_map_error(format!("texture get_mapped_range: {err}"));
+                ComputeError::BackendUnavailable(Box::leak(fault.message.into_boxed_str()))
+            })?;
+            let mut out = vec![0u8; row_bytes * live.height as usize];
+            for row in 0..live.height as usize {
+                let src = row * padded_row as usize;
+                let dst = row * row_bytes;
+                out[dst..dst + row_bytes].copy_from_slice(&view[src..src + row_bytes]);
+            }
+            drop(view);
+            staging.unmap();
+            Ok(out)
+        }
+
+        /// Texture-to-texture fused dispatch. The result stays in `dst`; nothing
+        /// is read back, so a caller can chain preview passes without a host
+        /// round trip.
+        fn dispatch_pixel_fusion_texture(
+            &mut self,
+            src: &DeviceTextureHandle,
+            dst: &DeviceTextureHandle,
+            fusion: &PixelStageFusion,
+        ) -> Result<ExecutionReceipt, ComputeError> {
+            if fusion.is_empty() {
+                return Err(ComputeError::EmptyPipeline);
+            }
+            self.check_texture(src)?;
+            self.check_texture(dst)?;
+            if src.format != TextureFormat::Rgba8Unorm || dst.format != TextureFormat::Rgba8Unorm {
+                return Err(ComputeError::InvalidParameter(
+                    "GPU texture fusion requires Rgba8Unorm textures",
+                ));
+            }
+            if src.width != dst.width || src.height != dst.height {
+                return Err(ComputeError::InvalidParameter(
+                    "source and destination texture dimensions differ",
+                ));
+            }
+            if src.id == dst.id {
+                return Err(ComputeError::InvalidParameter(
+                    "source and destination textures must differ",
+                ));
+            }
+            if self.device.is_lost() {
+                return Err(ComputeError::DeviceLost(
+                    self.device
+                        .lost_reason()
+                        .unwrap_or_else(|| "device marked lost".into()),
+                ));
+            }
+            let (width, height) = (src.width, src.height);
+            let key = fusion_texture_pipeline_key(fusion);
+            let wgsl = fusion_texture_wgsl(fusion);
+            let bindings = vec![
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            fusion_uniform_bytes(fusion).len() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                storage_entry(3, true),
+            ];
+            let pipeline_handle = self
+                .compile_with_layout(key, &wgsl, bindings)
+                .map_err(Self::to_compute_error)?;
+            let (layout, compute) = {
+                let cached = self.pipelines.get(&pipeline_handle).ok_or(
+                    ComputeError::BackendUnavailable("pipeline cache lost its compiled pipeline"),
+                )?;
+                (cached.layout.clone(), cached.pipeline.clone())
+            };
+            let uniform_data = fusion_uniform_bytes_for(fusion, width, height);
+            let uniform = self
+                .device
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("aurora-portrait-texture-uniform"),
+                    contents: &uniform_data,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let lut_data = fusion_lut_bytes(fusion);
+            let lut = self
+                .device
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("aurora-portrait-texture-lut"),
+                    contents: &lut_data,
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            // Own the views so no borrow of `self` outlives this statement: the
+            // dispatch path below needs `&mut self` for `last_timing`.
+            let src_view = self.texture(src)?.view.clone();
+            let dst_view = self.texture(dst)?.view.clone();
+            let bind_group = self
+                .device
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("aurora-portrait-texture-bind"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&dst_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: lut.as_entire_binding(),
+                        },
+                    ],
+                });
+            let scope = self
+                .device
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let start = Instant::now();
+            let mut encoder = self
+                .device
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("aurora-portrait-texture-dispatch"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("aurora-portrait-texture-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&compute);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            }
+            self.device.queue.submit(Some(encoder.finish()));
+            let submit_ns = start.elapsed().as_nanos() as u64;
+            if let Err(err) = self
+                .device
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+            {
+                let fault = self.device.record_poll_error(&err);
+                return Err(ComputeError::DeviceLost(fault.message));
+            }
+            if let Some(err) = futures_lite_block_on(scope.pop()) {
+                let fault = self.device.record_gpu_error(&err);
+                return Err(if fault.kind.requires_device_recreation() {
+                    ComputeError::DeviceLost(fault.message)
+                } else {
+                    ComputeError::BackendUnavailable(Box::leak(
+                        format!("GPU error: {}", fault.message).into_boxed_str(),
+                    ))
+                });
+            }
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|texels| texels.checked_mul(4))
+                .ok_or(ComputeError::InvalidParameter(
+                    "texture byte length overflow",
+                ))?;
+            let wall_ns = start.elapsed().as_nanos() as u64;
+            self.last_timing = Some(BackendTiming {
+                queue_submit_ns: submit_ns,
+                device_exec_ns: wall_ns.saturating_sub(submit_ns),
+                wall_ns,
+                h2d_bytes: 0,
+                d2h_bytes: 0,
+            });
+            Ok(ExecutionReceipt {
+                backend: self.backend_identity(),
+                pipeline: pipeline_handle,
+                fused_stages: fusion.len(),
+                pixel_count: byte_len / 4,
+                memory_passes: 1,
+                bytes_read: byte_len as u64,
+                bytes_written: byte_len as u64,
+            })
+        }
+
+        fn rebuild_after_device_loss(&mut self) -> Result<(), ComputeError> {
+            self.recreate_device_on_lost()
+                .map(|_| ())
+                .map_err(Self::to_compute_error)
+        }
+
+        /// Every chain submission this backend issues is completed by the time
+        /// it returns, so a recorded token polls as `Completed` until it falls
+        /// out of the bounded history.
+        fn poll_submission(&self, token: SubmissionToken) -> SubmissionState {
+            if token.owner != self.resource_owner() || token.generation != self.handle_generation()
+            {
+                return SubmissionState::Failed(
+                    "submission token belongs to another device context".into(),
+                );
+            }
+            if self.completed_submissions.contains(&token.id) {
+                SubmissionState::Completed
+            } else {
+                SubmissionState::Failed(format!("unknown submission token {}", token.id))
+            }
+        }
     }
 
     fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -1952,31 +3162,13 @@ mod imp {
         bytes
     }
 
-    /// Generate the full fused WGSL. The seven stage kernels mirror the CPU
-    /// `PixelOp::apply_pixel` expressions exactly; WGSL f32 is IEEE-754 binary32
-    /// and `q()` rounds half away from zero for non-negative values, matching
-    /// Rust's `f32::round()` used by `quantize_u8`.
-    fn fusion_wgsl(fusion: &PixelStageFusion) -> String {
-        let mut wgsl = String::from(
-            "struct Params { count: u32, _pad0: u32, _pad1: u32, _pad2: u32,\n\
-             slots: array<vec4<f32>, 16> };\n\
-             @group(0) @binding(0) var<uniform> params: Params;\n\
-             @group(0) @binding(1) var<storage, read> src: array<u32>;\n\
-             @group(0) @binding(2) var<storage, read_write> dst: array<u32>;\n\
-             @group(0) @binding(3) var<storage, read> luts: array<f32>;\n\
-             fn q(v: f32) -> u32 { return u32(clamp(clamp(v,0.0,1.0)*255.0,0.0,255.0)+0.5); }\n\
-             fn sf(i: u32, c: u32) -> f32 { return params.slots[i*2u+c/4u][c%4u]; }\n\
-             fn su(i: u32) -> u32 { return u32(params.slots[i*2u+1u].w); }\n\
-             @compute @workgroup_size(256,1,1)\n\
-             fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
-               let i = gid.x;\n\
-               if (i >= arrayLength(&dst)) { return; }\n\
-               let p = src[i];\n\
-               var r = f32(p & 255u);\n\
-               var g = f32((p >> 8u) & 255u);\n\
-               var b = f32((p >> 16u) & 255u);\n\
-               let a = (p >> 24u) & 255u;\n",
-        );
+    /// Per-stage WGSL statements shared by the buffer and texture kernels.
+    ///
+    /// Both callers declare `r`, `g`, `b` as f32 in `0..=255` and `a` as a u32
+    /// byte, so the generated math — and therefore the byte-exactness — is
+    /// identical no matter which storage the stage reads or writes.
+    fn fusion_stage_ops(fusion: &PixelStageFusion) -> String {
+        let mut wgsl = String::new();
         let mut slot = 0usize;
         for (stage_index, op) in fusion.stages().iter().enumerate() {
             if slot >= MAX_SLOTS {
@@ -2057,11 +3249,133 @@ mod imp {
             }
             slot += 1;
         }
+        wgsl
+    }
+
+    /// Generate the full buffer-backed fused WGSL. The seven stage kernels
+    /// mirror the CPU `PixelOp::apply_pixel` expressions exactly; WGSL f32 is
+    /// IEEE-754 binary32 and `q()` rounds half away from zero for non-negative
+    /// values, matching Rust's `f32::round()` used by `quantize_u8`.
+    ///
+    /// `params.width * params.height` bounds the dispatch when the host knows
+    /// the frame size (buffer-to-buffer and chain dispatch); a zero header
+    /// falls back to the storage array length, which is what the byte-slice
+    /// entry point relies on.
+    fn fusion_wgsl(fusion: &PixelStageFusion) -> String {
+        let mut wgsl = String::from(
+            "struct Params { count: u32, width: u32, height: u32, _pad2: u32,\n\
+             slots: array<vec4<f32>, 16> };\n\
+             @group(0) @binding(0) var<uniform> params: Params;\n\
+             @group(0) @binding(1) var<storage, read> src: array<u32>;\n\
+             @group(0) @binding(2) var<storage, read_write> dst: array<u32>;\n\
+             @group(0) @binding(3) var<storage, read> luts: array<f32>;\n\
+             fn q(v: f32) -> u32 { return u32(clamp(clamp(v,0.0,1.0)*255.0,0.0,255.0)+0.5); }\n\
+             fn sf(i: u32, c: u32) -> f32 { return params.slots[i*2u+c/4u][c%4u]; }\n\
+             fn su(i: u32) -> u32 { return u32(params.slots[i*2u+1u].w); }\n\
+             @compute @workgroup_size(256,1,1)\n\
+             fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+               let i = gid.x;\n\
+               let sized = params.width != 0u && params.height != 0u;\n\
+               let n = select(arrayLength(&dst), params.width * params.height, sized);\n\
+               if (i >= n) { return; }\n\
+               let p = src[i];\n\
+               var r = f32(p & 255u);\n\
+               var g = f32((p >> 8u) & 255u);\n\
+               var b = f32((p >> 16u) & 255u);\n\
+               let a = (p >> 24u) & 255u;\n",
+        );
+        wgsl.push_str(&fusion_stage_ops(fusion));
         wgsl.push_str(
             "let ri = u32(r) & 255u; let gi = u32(g) & 255u; let bi = u32(b) & 255u;\n\
              dst[i] = ri | (gi << 8u) | (bi << 16u) | (a << 24u);\n}\n",
         );
         wgsl
+    }
+
+    /// Generate the texture-to-texture fused WGSL.
+    ///
+    /// The source is sampled with `textureLoad` (no sampler needed) and the
+    /// destination is a write-only `rgba8unorm` storage texture. An 8-bit unorm
+    /// texel round-trips exactly through `round(v * 255.0)`, so the stage math
+    /// and the output bytes match the buffer kernel.
+    fn fusion_texture_wgsl(fusion: &PixelStageFusion) -> String {
+        let mut wgsl = String::from(
+            "struct Params { count: u32, width: u32, height: u32, _pad2: u32,\n\
+             slots: array<vec4<f32>, 16> };\n\
+             @group(0) @binding(0) var<uniform> params: Params;\n\
+             @group(0) @binding(1) var src_tex: texture_2d<f32>;\n\
+             @group(0) @binding(2) var dst_tex: texture_storage_2d<rgba8unorm, write>;\n\
+             @group(0) @binding(3) var<storage, read> luts: array<f32>;\n\
+             fn q(v: f32) -> u32 { return u32(clamp(clamp(v,0.0,1.0)*255.0,0.0,255.0)+0.5); }\n\
+             fn sf(i: u32, c: u32) -> f32 { return params.slots[i*2u+c/4u][c%4u]; }\n\
+             fn su(i: u32) -> u32 { return u32(params.slots[i*2u+1u].w); }\n\
+             @compute @workgroup_size(8,8,1)\n\
+             fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+               if (gid.x >= params.width || gid.y >= params.height) { return; }\n\
+               let coord = vec2<i32>(i32(gid.x), i32(gid.y));\n\
+               let texel = textureLoad(src_tex, coord, 0);\n\
+               var r = round(clamp(texel.r, 0.0, 1.0) * 255.0);\n\
+               var g = round(clamp(texel.g, 0.0, 1.0) * 255.0);\n\
+               var b = round(clamp(texel.b, 0.0, 1.0) * 255.0);\n\
+               let a = u32(round(clamp(texel.a, 0.0, 1.0) * 255.0));\n",
+        );
+        wgsl.push_str(&fusion_stage_ops(fusion));
+        wgsl.push_str(
+            "let ri = u32(r) & 255u; let gi = u32(g) & 255u; let bi = u32(b) & 255u;\n\
+             textureStore(dst_tex, coord, vec4<f32>(\n\
+               f32(ri) / 255.0, f32(gi) / 255.0, f32(bi) / 255.0, f32(a) / 255.0));\n}\n",
+        );
+        wgsl
+    }
+
+    /// Uniform bytes carrying the frame size for a sized dispatch.
+    fn fusion_uniform_bytes_for(
+        fusion: &PixelStageFusion,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let mut bytes = fusion_uniform_bytes(fusion);
+        bytes[4..8].copy_from_slice(&width.to_le_bytes());
+        bytes[8..12].copy_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    /// Cache key for the texture-to-texture pipeline: a distinct name keeps it
+    /// from colliding with the buffer pipeline of the same stage topology.
+    fn fusion_texture_pipeline_key(fusion: &PixelStageFusion) -> PipelineKey {
+        let base = fusion.pipeline_key();
+        PipelineKey {
+            name: format!("pixel_fusion_texture:{}", base.name),
+            stage_signature: base.stage_signature,
+        }
+    }
+
+    /// Cache key for the buffer pipeline.
+    ///
+    /// `PixelStageFusion::pipeline_key` hashes stage *kinds* only, but the
+    /// generated WGSL also bakes each LUT's base offset, which depends on the
+    /// sizes of the LUT stages before it. Mixing those sizes into the signature
+    /// keeps two same-kind chains with different LUT sizes from sharing a
+    /// pipeline compiled for the other layout.
+    fn fusion_pipeline_key(fusion: &PixelStageFusion) -> PipelineKey {
+        let base = fusion.pipeline_key();
+        let mut lut_sizes = 0u64;
+        let mut has_lut3d = false;
+        for op in fusion.stages() {
+            if let PixelOp::Lut3D { size, .. } = op {
+                has_lut3d = true;
+                lut_sizes = lut_sizes
+                    .wrapping_mul(0x0000_0100_0000_01b3)
+                    .wrapping_add(*size as u64);
+            }
+        }
+        if !has_lut3d {
+            return base;
+        }
+        PipelineKey {
+            name: base.name,
+            stage_signature: base.stage_signature ^ lut_sizes.rotate_left(17),
+        }
     }
 
     fn lut_offset(fusion: &PixelStageFusion, stage_index: usize) -> usize {
@@ -2288,7 +3602,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::compute_backend::{CpuComputeBackend, PixelOp};
+        use crate::compute_backend::{CpuComputeBackend, PixelOp, ResidentKind};
         use std::sync::OnceLock;
 
         fn backend() -> Option<&'static WgpuComputeBackend> {
@@ -2981,6 +4295,247 @@ mod imp {
                 !gpu.is_device_lost(),
                 "a validation error is a host bug, not device loss"
             );
+        }
+
+        /// Largest per-channel RGB delta between two same-sized images.
+        fn max_rgb_delta(a: &Image, b: &Image) -> u32 {
+            assert_eq!(a.width, b.width);
+            assert_eq!(a.height, b.height);
+            let mut worst = 0u32;
+            for (got, want) in a.pixels.chunks_exact(4).zip(b.pixels.chunks_exact(4)) {
+                for channel in 0..3 {
+                    worst = worst.max(got[channel].abs_diff(want[channel]) as u32);
+                }
+                assert_eq!(got[3], want[3], "alpha must be preserved");
+            }
+            worst
+        }
+
+        #[test]
+        fn buffer_to_buffer_fusion_matches_cpu_without_host_traffic() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; buffer-to-buffer dispatch not executed");
+                return;
+            };
+            let (width, height) = (13u32, 9u32);
+            let input = synthetic_rgba8(width, height);
+            let fusion = all_seven_ops();
+            let byte_len = input.pixels.len();
+            let src = gpu
+                .allocate_buffer(byte_len, BufferUsage::StorageRead)
+                .unwrap();
+            let dst = gpu
+                .allocate_buffer(byte_len, BufferUsage::StorageWrite)
+                .unwrap();
+            gpu.upload_buffer(src, &input.pixels).unwrap();
+
+            let receipt = gpu
+                .dispatch_pixel_fusion_buffer(src, dst, width, height, &fusion)
+                .expect("native buffer-to-buffer dispatch");
+            assert_eq!(receipt.fused_stages, 7);
+            assert_eq!(receipt.pixel_count, (width * height) as usize);
+            assert_eq!(receipt.bytes_read, byte_len as u64);
+            assert_eq!(receipt.bytes_written, byte_len as u64);
+            let timing = gpu.last_timing().expect("resident dispatch timing");
+            assert_eq!(timing.h2d_bytes, 0, "resident buffers need no upload");
+            assert_eq!(timing.d2h_bytes, 0, "resident buffers need no readback");
+
+            let expected = fusion.execute_fused(&input).unwrap();
+            let actual = gpu.download_buffer(dst).unwrap();
+            assert!(
+                max_rgb_delta(
+                    &Image {
+                        width,
+                        height,
+                        pixels: actual.clone(),
+                    },
+                    &expected
+                ) <= 1,
+                "buffer dispatch must stay within 1 ULP of the CPU oracle"
+            );
+            assert_eq!(
+                gpu.download_buffer(src).unwrap(),
+                input.pixels,
+                "source buffer must be untouched"
+            );
+
+            // A write-only source is refused rather than dispatched.
+            let write_only = gpu
+                .allocate_buffer(byte_len, BufferUsage::StorageWrite)
+                .unwrap();
+            assert!(matches!(
+                gpu.dispatch_pixel_fusion_buffer(write_only, dst, width, height, &fusion),
+                Err(ComputeError::InvalidParameter("source buffer is not readable"))
+            ));
+        }
+
+        #[test]
+        fn resident_chain_encodes_every_stage_into_one_submission() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; resident chain not executed");
+                return;
+            };
+            let (width, height) = (9u32, 7u32);
+            let input = synthetic_rgba8(width, height);
+            let byte_len = input.pixels.len();
+            let stage1 =
+                PixelStageFusion::from_stages(vec![PixelOp::Brightness { delta: 0.12 }]).unwrap();
+            let stage2 = PixelStageFusion::from_stages(vec![
+                PixelOp::Whiten { strength: 0.5 },
+                s_curve_lut1d(),
+            ])
+            .unwrap();
+
+            let b0 = gpu
+                .allocate_buffer(byte_len, BufferUsage::StorageReadWrite)
+                .unwrap();
+            let b1 = gpu
+                .allocate_buffer(byte_len, BufferUsage::StorageReadWrite)
+                .unwrap();
+            let b2 = gpu
+                .allocate_buffer(byte_len, BufferUsage::StorageWrite)
+                .unwrap();
+            gpu.upload_buffer(b0, &input.pixels).unwrap();
+            let h0 = gpu.buffer_handle(b0).expect("live source handle");
+            let h1 = gpu.buffer_handle(b1).expect("live intermediate handle");
+            let h2 = gpu.buffer_handle(b2).expect("live output handle");
+
+            let owner = gpu.resource_owner();
+            let lease = gpu
+                .resident_registry_mut()
+                .register(ResidentKind::Lut, owner, 768);
+            let steps = [
+                ChainDispatchStep::new(h0, h1, width, height, stage1.clone())
+                    .with_pinned(vec![lease]),
+                ChainDispatchStep::new(h1, h2, width, height, stage2.clone())
+                    .with_pinned(vec![lease]),
+            ];
+            let receipt = gpu.dispatch_chain_buffer(&steps).expect("resident chain");
+            assert!(receipt.is_resident(), "{receipt:?}");
+            assert_eq!(receipt.d2h_bytes, 0, "no per-operator readback");
+            assert_eq!(receipt.readbacks, 0);
+            assert_eq!(receipt.stages, 2);
+            assert_eq!(receipt.chain_len, 2);
+            assert_eq!(receipt.memory_passes, 2);
+            let token = receipt.token.expect("the chain records a submission token");
+            assert_eq!(gpu.poll_submission(token), SubmissionState::Completed);
+            assert_eq!(gpu.download_buffer(b0).unwrap(), input.pixels);
+
+            let expected = stage2
+                .execute_fused(&stage1.execute_fused(&input).unwrap())
+                .unwrap();
+            let actual = gpu.download_buffer(b2).unwrap();
+            assert!(
+                max_rgb_delta(
+                    &Image {
+                        width,
+                        height,
+                        pixels: actual,
+                    },
+                    &expected
+                ) <= 1,
+                "the chained result must match the CPU oracle"
+            );
+            assert!(
+                gpu.resident_registry().can_reclaim(lease),
+                "the chain releases its lease holders when it completes"
+            );
+
+            // A buffer from another device generation is refused.
+            let mut stale = h2;
+            stale.generation = DeviceGeneration(stale.generation.0 + 100);
+            let stale_steps =
+                [ChainDispatchStep::new(h0, stale, width, height, stage1.clone())];
+            assert!(matches!(
+                gpu.dispatch_chain_buffer(&stale_steps),
+                Err(ComputeError::StaleSubmission(_))
+            ));
+        }
+
+        #[test]
+        fn texture_round_trip_and_texture_fusion_match_the_cpu_oracle() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; texture-to-texture dispatch not executed");
+                return;
+            };
+            let (width, height) = (11u32, 7u32);
+            let input = synthetic_rgba8(width, height);
+            let fusion = all_seven_ops();
+            let src = gpu
+                .allocate_texture(width, height, TextureFormat::Rgba8Unorm)
+                .expect("source texture");
+            let dst = gpu
+                .allocate_texture(width, height, TextureFormat::Rgba8Unorm)
+                .expect("destination texture");
+            assert_eq!(src.byte_len(), Some(input.pixels.len()));
+
+            gpu.upload_texture(&src, &input.pixels).unwrap();
+            assert_eq!(
+                gpu.download_texture(&src).unwrap(),
+                input.pixels,
+                "upload/download must round-trip the exact bytes"
+            );
+
+            let receipt = gpu
+                .dispatch_pixel_fusion_texture(&src, &dst, &fusion)
+                .expect("texture-to-texture fusion");
+            assert_eq!(receipt.fused_stages, 7);
+            assert_eq!(receipt.pixel_count, (width * height) as usize);
+            assert_eq!(
+                gpu.last_timing().unwrap().d2h_bytes,
+                0,
+                "a texture dispatch keeps the result on device"
+            );
+
+            let expected = fusion.execute_fused(&input).unwrap();
+            let actual = gpu.download_texture(&dst).unwrap();
+            assert!(
+                max_rgb_delta(
+                    &Image {
+                        width,
+                        height,
+                        pixels: actual,
+                    },
+                    &expected
+                ) <= 1,
+                "texture fusion must stay within 1 ULP of the CPU oracle"
+            );
+
+            // Wider formats allocate but cannot be fused: the kernel is RGBA8.
+            let wide = gpu
+                .allocate_texture(width, height, TextureFormat::Rgba32Float)
+                .unwrap();
+            assert!(matches!(
+                gpu.dispatch_pixel_fusion_texture(&wide, &dst, &fusion),
+                Err(ComputeError::InvalidParameter(_))
+            ));
+
+            gpu.release_texture(src).unwrap();
+            gpu.release_texture(dst).unwrap();
+            gpu.release_texture(wide).unwrap();
+            assert_eq!(gpu.texture_count(), 0);
+        }
+
+        #[test]
+        fn pool_budget_evicts_idle_buffers_instead_of_holding_them() {
+            let Ok(mut gpu) = WgpuComputeBackend::new(WgpuBackendSelector::Primary) else {
+                eprintln!("SKIP: no wgpu adapter; pool budget test not executed");
+                return;
+            };
+            let buffer = gpu
+                .allocate_buffer(4096, BufferUsage::StorageRead)
+                .expect("pooled buffer");
+            gpu.release_buffer(buffer).unwrap();
+            assert!(gpu.pool_stats().pooled_buffers > 0);
+
+            gpu.set_pool_budget_bytes(0);
+            let stats = gpu.pool_stats();
+            assert_eq!(stats.pooled_buffers, 0, "a zero budget keeps no idle buffer");
+            assert_eq!(stats.pooled_bytes, 0);
+            assert!(gpu.pool_evictions() > 0);
+
+            gpu.set_pool_budget_bytes(DEFAULT_POOL_BUDGET_BYTES);
+            assert_eq!(gpu.pool_budget_bytes(), DEFAULT_POOL_BUDGET_BYTES);
         }
     }
 }

@@ -42,6 +42,7 @@ crc32fast = "1"
 flate2 = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 aurora-portrait.workspace = true
+aurora-performance-contracts.workspace = true
 wgpu = { version = "30.0.1", optional = true }
 
 # Metal compute runtime (Mac lane, M2). Only linked on macOS; the Windows

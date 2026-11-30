@@ -37,10 +37,17 @@
 //!   `supportsFamily:`. Unknown or simulator answers stay `Default`-like and
 //!   are never promoted; macOS and iOS/iPadOS capability answers are kept
 //!   separate.
-//! * Core ML is not executed by this module. [`CoreMlCandidateStatus`] exists
-//!   so a caller can report ANE placement honestly: a configuration that allows
-//!   the ANE is not proof that any layer ran there, and the default is
-//!   "placement unverified".
+//! * Core ML is **not executed** by this module. What this module owns is the
+//!   host-neutral Core ML pipeline contract — model discovery
+//!   ([`CoreMlModelSource`]), the compile request ([`CoreMlSession::compile`]),
+//!   input checking, prediction bookkeeping ([`CoreMlPrediction`]) and result
+//!   readback ([`CoreMlOutputs`]) — plus the strict execution-evidence model
+//!   ([`CoreMlExecutionEvidence`]). The only shipped [`CoreMlRuntime`] is
+//!   [`UnavailableCoreMlRuntime`], which refuses every request: there is no
+//!   CPU fallback behind this type, so a CPU result can never be presented as
+//!   an ANE (or Metal) result. ANE placement is only claimed when evidence
+//!   from a physical-device prediction trace says the layers ran there; a
+//!   configuration that merely *allows* the ANE stays "placement unverified".
 //!
 //! # Op coverage
 //!
@@ -53,12 +60,16 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
+use crate::metal_backend::MlComputeUnits;
 use crate::native_infer::arena::CUDA_DEFAULT_ALIGNMENT;
 use crate::native_infer::backend::{
     BackendKind, NamedInputs, NamedOutputs, NativeInferBackend, ShapeOverrides,
 };
-use crate::native_infer::cpu_shape_eval::{eval_op as cpu_eval_op, CpuShapeEvaluator, CpuTensor};
+use crate::native_infer::cpu_shape_eval::{
+    eval_op as cpu_eval_op, CpuShapeEvaluator, CpuTensor, NodeEval,
+};
 use crate::native_infer::graph::{IrNode, Op, TensorId};
 use crate::native_infer::onnx_proto::{DataType, TensorProto};
 use crate::native_infer::{load_and_plan_portable as load_and_plan, CompiledPlan};
@@ -645,6 +656,998 @@ impl AppleCapabilityProbe {
             }
             _ => AneHardwareEligibility::NotEligible,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core ML model pipeline: load -> compile -> predict -> read back
+//
+// Everything in this section is host neutral and unit-testable on Windows: the
+// file/bundle discovery, the input contract, the output decoder and the
+// execution-evidence rules are plain data. The runtime itself is a trait; the
+// only implementation shipped here is `UnavailableCoreMlRuntime`, which fails
+// every call. That is deliberate: a pipeline that cannot execute Core ML must
+// refuse, never fall back to a CPU result and label it ANE.
+// ---------------------------------------------------------------------------
+
+/// Result alias for the Core ML pipeline.
+pub type CoreMlResult<T> = std::result::Result<T, CoreMlError>;
+
+/// A refused Core ML pipeline stage. Every variant names the stage that
+/// refused, so a load or a configuration can never be mistaken for an
+/// execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreMlError {
+    /// The model file exists but is empty.
+    EmptyModel,
+    /// The path is neither `.mlmodel` nor `.mlmodelc`; the kind is never
+    /// guessed from the contents.
+    UnknownModelKind { path: String },
+    /// Reading or inspecting the model failed.
+    Load { path: String, detail: String },
+    /// `compile` was requested before any model was loaded.
+    NotLoaded,
+    /// `predict` was requested before a model was compiled.
+    NotCompiled,
+    /// The session state machine forbids this action in the current state.
+    IllegalTransition { from: CoreMlModelState, action: &'static str },
+    /// No Core ML runtime is linked on this host; nothing was executed.
+    RuntimeUnavailable { detail: String },
+    /// The runtime reported different compute units than the session asked
+    /// for, so its evidence cannot describe this session's configuration.
+    ComputeUnitsMismatch { requested: &'static str, reported: &'static str },
+    /// A named input is missing, duplicated, or differs from the model.
+    InputMismatch { name: String, detail: String },
+    /// A named output is missing or differs from the model / its own shape.
+    OutputMismatch { name: String, detail: String },
+    /// Two outputs share a name.
+    DuplicateOutput { name: String },
+    /// The evidence offered for a result is not an observed device run.
+    EvidenceInsufficient { detail: String },
+}
+
+impl fmt::Display for CoreMlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyModel => write!(f, "core ml model is empty"),
+            Self::UnknownModelKind { path } => write!(
+                f,
+                "core ml model kind of '{path}' is neither .mlmodel nor .mlmodelc"
+            ),
+            Self::Load { path, detail } => {
+                write!(f, "core ml could not load '{path}': {detail}")
+            }
+            Self::NotLoaded => write!(f, "core ml compile requested before a model was loaded"),
+            Self::NotCompiled => write!(f, "core ml predict requested before a model was compiled"),
+            Self::IllegalTransition { from, action } => {
+                write!(f, "core ml cannot {action} in state '{}'", from.label())
+            }
+            Self::RuntimeUnavailable { detail } => {
+                write!(f, "core ml runtime unavailable: {detail}")
+            }
+            Self::ComputeUnitsMismatch { requested, reported } => write!(
+                f,
+                "core ml compute units mismatch: session requested {requested}, runtime \
+                 reported {reported}"
+            ),
+            Self::InputMismatch { name, detail } => {
+                write!(f, "core ml input '{name}': {detail}")
+            }
+            Self::OutputMismatch { name, detail } => {
+                write!(f, "core ml output '{name}': {detail}")
+            }
+            Self::DuplicateOutput { name } => {
+                write!(f, "core ml output '{name}' was reported twice")
+            }
+            Self::EvidenceInsufficient { detail } => {
+                write!(f, "core ml execution evidence is insufficient: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CoreMlError {}
+
+/// Which kind of Core ML artifact a path names. The kind is derived from the
+/// extension only and is never guessed from file contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreMlModelKind {
+    /// A `.mlmodel` source package/file. Core ML must compile it before it can
+    /// be loaded.
+    SourceModel,
+    /// A `.mlmodelc` compiled model bundle (a directory). Loadable as-is.
+    CompiledModel,
+    /// Anything else. Refused instead of being treated as either kind.
+    Unknown,
+}
+
+impl CoreMlModelKind {
+    /// Classify a path by extension. Comparison is ASCII case-insensitive
+    /// because Apple's tooling preserves the caller's casing.
+    pub fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some(extension) if extension.eq_ignore_ascii_case("mlmodel") => Self::SourceModel,
+            Some(extension) if extension.eq_ignore_ascii_case("mlmodelc") => Self::CompiledModel,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Whether the artifact has to go through `MLModel.compileModelAtURL:`.
+    pub const fn needs_compilation(self) -> bool {
+        matches!(self, Self::SourceModel)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SourceModel => ".mlmodel source",
+            Self::CompiledModel => ".mlmodelc compiled bundle",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Metadata for a compiled `.mlmodelc` bundle. Core ML writes a
+/// `coremldata.bin` marker into every compiled model, so a directory without
+/// one is refused rather than passed to the framework.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreMlCompiledBundle {
+    /// Number of top-level entries in the bundle directory.
+    pub entries: usize,
+    /// Whether the `coremldata.bin` marker is present.
+    pub has_coreml_data: bool,
+    /// Sum of the top-level regular-file sizes, in bytes.
+    pub byte_len: u64,
+}
+
+impl CoreMlCompiledBundle {
+    /// Inspect a compiled model directory. Reading the directory is real file
+    /// I/O; nothing about Core ML execution is claimed here.
+    pub fn inspect(path: impl AsRef<Path>) -> CoreMlResult<Self> {
+        let path = path.as_ref();
+        let directory = std::fs::read_dir(path).map_err(|error| CoreMlError::Load {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+        let mut entries = 0usize;
+        let mut has_coreml_data = false;
+        let mut byte_len = 0u64;
+        for entry in directory {
+            let entry = entry.map_err(|error| CoreMlError::Load {
+                path: path.display().to_string(),
+                detail: error.to_string(),
+            })?;
+            entries += 1;
+            if entry.file_name().to_str() == Some("coremldata.bin") {
+                has_coreml_data = true;
+            }
+            if let Ok(metadata) = entry.metadata() {
+                if metadata.is_file() {
+                    byte_len = byte_len.saturating_add(metadata.len());
+                }
+            }
+        }
+        Ok(Self { entries, has_coreml_data, byte_len })
+    }
+}
+
+/// A Core ML artifact discovered on disk. Holding one proves only that a file
+/// or bundle was found and validated structurally; it never proves that Core ML
+/// accepted the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreMlModelSource {
+    path: PathBuf,
+    kind: CoreMlModelKind,
+    /// Size of a `.mlmodel` file; `None` for a compiled bundle directory.
+    byte_len: Option<u64>,
+    bundle: Option<CoreMlCompiledBundle>,
+}
+
+impl CoreMlModelSource {
+    /// Discover a model. `.mlmodel` must be a non-empty regular file;
+    /// `.mlmodelc` must be a directory containing `coremldata.bin`. A path
+    /// with any other extension is refused before the filesystem is touched.
+    pub fn load(path: impl AsRef<Path>) -> CoreMlResult<Self> {
+        let path = path.as_ref();
+        let kind = CoreMlModelKind::from_path(path);
+        if kind == CoreMlModelKind::Unknown {
+            return Err(CoreMlError::UnknownModelKind { path: path.display().to_string() });
+        }
+        let metadata = std::fs::metadata(path).map_err(|error| CoreMlError::Load {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        })?;
+        match kind {
+            CoreMlModelKind::SourceModel => {
+                if !metadata.is_file() {
+                    return Err(CoreMlError::Load {
+                        path: path.display().to_string(),
+                        detail: "a .mlmodel source must be a regular file".into(),
+                    });
+                }
+                if metadata.len() == 0 {
+                    return Err(CoreMlError::EmptyModel);
+                }
+                Ok(Self {
+                    path: path.to_path_buf(),
+                    kind,
+                    byte_len: Some(metadata.len()),
+                    bundle: None,
+                })
+            }
+            CoreMlModelKind::CompiledModel => {
+                if !metadata.is_dir() {
+                    return Err(CoreMlError::Load {
+                        path: path.display().to_string(),
+                        detail: "a .mlmodelc compiled model is a directory bundle".into(),
+                    });
+                }
+                let bundle = CoreMlCompiledBundle::inspect(path)?;
+                if !bundle.has_coreml_data {
+                    return Err(CoreMlError::Load {
+                        path: path.display().to_string(),
+                        detail: "the compiled bundle has no coremldata.bin marker".into(),
+                    });
+                }
+                Ok(Self { path: path.to_path_buf(), kind, byte_len: None, bundle: Some(bundle) })
+            }
+            CoreMlModelKind::Unknown => {
+                unreachable!("unknown kinds are refused before the filesystem is touched")
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub const fn kind(&self) -> CoreMlModelKind {
+        self.kind
+    }
+
+    /// Size of a `.mlmodel` source, or `None` for a compiled bundle.
+    pub const fn byte_len(&self) -> Option<u64> {
+        self.byte_len
+    }
+
+    /// Bundle metadata for a `.mlmodelc` source.
+    pub fn bundle(&self) -> Option<&CoreMlCompiledBundle> {
+        self.bundle.as_ref()
+    }
+
+    pub const fn needs_compilation(&self) -> bool {
+        self.kind.needs_compilation()
+    }
+}
+
+/// Where a Core ML run actually executed, as observed — never as requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreMlPlacement {
+    NeuralEngine,
+    Gpu,
+    Cpu,
+    /// Layers were split across engines: at least one layer did not run on the
+    /// ANE, so the run may not be reported as an ANE run.
+    Mixed,
+    /// The framework ran the model but did not report placement.
+    Unreported,
+}
+
+impl CoreMlPlacement {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NeuralEngine => "neural engine",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+            Self::Mixed => "mixed placement",
+            Self::Unreported => "placement unreported",
+        }
+    }
+}
+
+/// How an execution path was learned. Only a per-layer prediction trace is
+/// evidence; configuration and compile reports are not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreMlEvidenceSource {
+    /// `MLModelConfiguration.computeUnits` only — an allowance, not a run.
+    DeclaredConfig,
+    /// The framework compiled the model and reported a plan; still not a run.
+    CompileReport,
+    /// A per-layer trace captured while a prediction executed.
+    PredictionTrace,
+}
+
+/// The device class a trace was captured on. Simulator traces never verify
+/// hardware behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreMlDeviceClass {
+    Physical,
+    Simulator,
+}
+
+/// What a Core ML execution is allowed to claim, and on what evidence.
+///
+/// The fields are private: the only constructors are [`Self::declared`],
+/// [`Self::from_compile_report`] and [`Self::from_prediction_trace`], so
+/// promoting a configuration to an ANE claim requires an explicit, auditable
+/// assertion of a physical-device trace rather than a forgotten flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreMlExecutionEvidence {
+    units: MlComputeUnits,
+    placement: CoreMlPlacement,
+    source: CoreMlEvidenceSource,
+    device: Option<CoreMlDeviceClass>,
+}
+
+impl CoreMlExecutionEvidence {
+    /// Evidence from configuration alone. Always "placement unverified".
+    pub const fn declared(units: MlComputeUnits) -> Self {
+        Self {
+            units,
+            placement: CoreMlPlacement::Unreported,
+            source: CoreMlEvidenceSource::DeclaredConfig,
+            device: None,
+        }
+    }
+
+    /// Evidence from a compile report (a plan), not an execution.
+    pub const fn from_compile_report(units: MlComputeUnits, placement: CoreMlPlacement) -> Self {
+        Self { units, placement, source: CoreMlEvidenceSource::CompileReport, device: None }
+    }
+
+    /// Evidence from a prediction that actually ran on `device`.
+    pub const fn from_prediction_trace(
+        units: MlComputeUnits,
+        placement: CoreMlPlacement,
+        device: CoreMlDeviceClass,
+    ) -> Self {
+        Self { units, placement, source: CoreMlEvidenceSource::PredictionTrace, device: Some(device) }
+    }
+
+    pub const fn units(self) -> MlComputeUnits {
+        self.units
+    }
+
+    pub const fn placement(self) -> CoreMlPlacement {
+        self.placement
+    }
+
+    pub const fn source(self) -> CoreMlEvidenceSource {
+        self.source
+    }
+
+    pub const fn device(self) -> Option<CoreMlDeviceClass> {
+        self.device
+    }
+
+    /// A real prediction trace captured on physical hardware. Nothing weaker
+    /// counts as a run.
+    pub const fn is_observed_run(self) -> bool {
+        matches!(self.source, CoreMlEvidenceSource::PredictionTrace)
+            && matches!(self.device, Some(CoreMlDeviceClass::Physical))
+    }
+
+    /// The run was observed on the CPU although a GPU/ANE unit was requested:
+    /// a CPU fallback, which must be reported as such.
+    pub const fn is_cpu_fallback(self) -> bool {
+        self.is_observed_run()
+            && matches!(self.placement, CoreMlPlacement::Cpu)
+            && !matches!(self.units, MlComputeUnits::CpuOnly)
+    }
+
+    /// Whether the evidence supports claiming actual ANE execution. This
+    /// requires an observed physical-device run, all-layer ANE placement, and
+    /// a configuration that allowed the ANE to begin with.
+    pub const fn claims_neural_engine(self) -> bool {
+        self.is_observed_run()
+            && matches!(self.placement, CoreMlPlacement::NeuralEngine)
+            && self.units.allows_ane()
+    }
+
+    /// Reporting status derived strictly from this evidence.
+    pub const fn status(self) -> CoreMlCandidateStatus {
+        if self.claims_neural_engine() {
+            return CoreMlCandidateStatus::AneVerifiedOnDevice;
+        }
+        if self.is_observed_run()
+            && matches!(self.placement, CoreMlPlacement::Cpu | CoreMlPlacement::Gpu)
+        {
+            // The model demonstrably ran elsewhere; do not imply the ANE.
+            return CoreMlCandidateStatus::AneExcluded;
+        }
+        if self.units.allows_ane() {
+            CoreMlCandidateStatus::ConfigAllowsAne
+        } else {
+            CoreMlCandidateStatus::AnePlacementUnverified
+        }
+    }
+
+    /// One-line report for logs. Never prints a bare "ANE" claim.
+    pub fn describe(self) -> String {
+        format!(
+            "{} (requested {}, observed {}, evidence {:?}, device {:?})",
+            self.status().label(),
+            self.units.as_str(),
+            self.placement.label(),
+            self.source,
+            self.device
+        )
+    }
+}
+
+/// One named model input, in row-major order with f32 values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreMlInput {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub values: Vec<f32>,
+}
+
+/// Named inputs for one prediction. Duplicate names and value counts that do
+/// not match the shape are refused at insertion time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CoreMlInputs {
+    entries: Vec<CoreMlInput>,
+}
+
+impl CoreMlInputs {
+    pub const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub fn push(&mut self, input: CoreMlInput) -> CoreMlResult<()> {
+        if self.entries.iter().any(|existing| existing.name == input.name) {
+            return Err(CoreMlError::InputMismatch {
+                name: input.name,
+                detail: "duplicate input name".into(),
+            });
+        }
+        let expected: usize = input.shape.iter().copied().product();
+        if input.values.len() != expected {
+            return Err(CoreMlError::InputMismatch {
+                name: input.name,
+                detail: format!(
+                    "shape {:?} needs {expected} values, got {}",
+                    input.shape,
+                    input.values.len()
+                ),
+            });
+        }
+        self.entries.push(input);
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CoreMlInput> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &CoreMlInput> + '_ {
+        self.entries.iter()
+    }
+}
+
+/// One named model output with its decoded f32 values.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreMlOutput {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub values: Vec<f32>,
+}
+
+impl CoreMlOutput {
+    /// Decode an `MLMultiArray`'s data buffer into f32 values.
+    pub fn from_raw(
+        name: impl Into<String>,
+        shape: &[usize],
+        elem: Elem,
+        raw: &[u8],
+    ) -> CoreMlResult<Self> {
+        let name = name.into();
+        let values = decode_multiarray(&name, raw, elem, shape)?;
+        Ok(Self { name, shape: shape.to_vec(), values })
+    }
+}
+
+/// Named outputs of one prediction.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CoreMlOutputs {
+    entries: Vec<CoreMlOutput>,
+}
+
+impl CoreMlOutputs {
+    pub const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    pub fn insert(&mut self, output: CoreMlOutput) -> CoreMlResult<()> {
+        if self.entries.iter().any(|existing| existing.name == output.name) {
+            return Err(CoreMlError::DuplicateOutput { name: output.name });
+        }
+        let expected: usize = output.shape.iter().copied().product();
+        if output.values.len() != expected {
+            return Err(CoreMlError::OutputMismatch {
+                name: output.name,
+                detail: format!(
+                    "shape {:?} needs {expected} values, got {}",
+                    output.shape,
+                    output.values.len()
+                ),
+            });
+        }
+        self.entries.push(output);
+        Ok(())
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CoreMlOutput> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &CoreMlOutput> + '_ {
+        self.entries.iter()
+    }
+}
+
+/// Decode a little-endian `MLMultiArray` data buffer into f32. Core ML arrays
+/// are little-endian on every supported Apple target. `i64` values above 2^24
+/// lose precision in f32, which is documented rather than silently truncated
+/// differently per platform.
+pub fn decode_multiarray(
+    name: &str,
+    raw: &[u8],
+    elem: Elem,
+    shape: &[usize],
+) -> CoreMlResult<Vec<f32>> {
+    let count: usize = shape.iter().copied().product();
+    let width = elem.bytes();
+    let expected = count.checked_mul(width).ok_or_else(|| CoreMlError::OutputMismatch {
+        name: name.to_string(),
+        detail: "byte size overflows usize".into(),
+    })?;
+    if raw.len() != expected {
+        return Err(CoreMlError::OutputMismatch {
+            name: name.to_string(),
+            detail: format!(
+                "shape {shape:?} ({elem:?}) needs {expected} bytes, got {}",
+                raw.len()
+            ),
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    match elem {
+        Elem::F32 => {
+            for chunk in raw.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        Elem::F16 => {
+            for chunk in raw.chunks_exact(2) {
+                out.push(crate::native_infer::onnx_proto::f16_to_f32(u16::from_le_bytes([
+                    chunk[0], chunk[1],
+                ])));
+            }
+        }
+        Elem::I32 => {
+            for chunk in raw.chunks_exact(4) {
+                out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32);
+            }
+        }
+        Elem::I64 => {
+            for chunk in raw.chunks_exact(8) {
+                out.push(
+                    i64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]) as f32,
+                );
+            }
+        }
+        Elem::U8 | Elem::Bool => out.extend(raw.iter().map(|&value| value as f32)),
+        Elem::I8 => out.extend(raw.iter().map(|&value| value as i8 as f32)),
+    }
+    Ok(out)
+}
+
+/// One input/output declaration as reported by `MLModelDescription`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoreMlFeatureDescription {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub elem: Elem,
+}
+
+impl CoreMlFeatureDescription {
+    pub fn numel(&self) -> usize {
+        self.shape.iter().copied().product()
+    }
+}
+
+/// The compiled model's declared interface, kept as plain data so the
+/// name/shape contract is testable without Core ML.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoreMlModelDescription {
+    pub inputs: Vec<CoreMlFeatureDescription>,
+    pub outputs: Vec<CoreMlFeatureDescription>,
+}
+
+impl CoreMlModelDescription {
+    /// Check supplied inputs against the declared interface. Only f32 inputs
+    /// are fed by this bridge; anything else is refused rather than coerced.
+    pub fn validate_inputs(&self, inputs: &CoreMlInputs) -> CoreMlResult<()> {
+        if inputs.len() != self.inputs.len() {
+            return Err(CoreMlError::InputMismatch {
+                name: "<set>".into(),
+                detail: format!(
+                    "model expects {} inputs, {} were supplied",
+                    self.inputs.len(),
+                    inputs.len()
+                ),
+            });
+        }
+        for feature in &self.inputs {
+            let supplied =
+                inputs
+                    .get(&feature.name)
+                    .ok_or_else(|| CoreMlError::InputMismatch {
+                        name: feature.name.clone(),
+                        detail: "missing from the prediction request".into(),
+                    })?;
+            if feature.elem != Elem::F32 {
+                return Err(CoreMlError::InputMismatch {
+                    name: feature.name.clone(),
+                    detail: format!(
+                        "model input element {:?} is not f32; this bridge only feeds f32",
+                        feature.elem
+                    ),
+                });
+            }
+            if supplied.shape != feature.shape {
+                return Err(CoreMlError::InputMismatch {
+                    name: feature.name.clone(),
+                    detail: format!(
+                        "shape {:?} does not match the model shape {:?}",
+                        supplied.shape, feature.shape
+                    ),
+                });
+            }
+            if supplied.values.len() != feature.numel() {
+                return Err(CoreMlError::InputMismatch {
+                    name: feature.name.clone(),
+                    detail: format!(
+                        "shape {:?} needs {} values, got {}",
+                        feature.shape,
+                        feature.numel(),
+                        supplied.values.len()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Check a prediction's outputs against the declared interface.
+    pub fn validate_outputs(&self, outputs: &CoreMlOutputs) -> CoreMlResult<()> {
+        if outputs.len() != self.outputs.len() {
+            return Err(CoreMlError::OutputMismatch {
+                name: "<set>".into(),
+                detail: format!(
+                    "model declares {} outputs, the prediction returned {}",
+                    self.outputs.len(),
+                    outputs.len()
+                ),
+            });
+        }
+        for feature in &self.outputs {
+            let output =
+                outputs
+                    .get(&feature.name)
+                    .ok_or_else(|| CoreMlError::OutputMismatch {
+                        name: feature.name.clone(),
+                        detail: "missing from the prediction".into(),
+                    })?;
+            if output.shape != feature.shape {
+                return Err(CoreMlError::OutputMismatch {
+                    name: feature.name.clone(),
+                    detail: format!(
+                        "shape {:?} does not match the model shape {:?}",
+                        output.shape, feature.shape
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A model that a Core ML runtime compiled. The only constructor is
+/// crate-internal (`from_framework`), so public code can obtain one only
+/// through [`CoreMlRuntime::compile`]; holding one means a runtime was asked
+/// to compile, not that Core ML accepted it.
+#[derive(Clone, Debug)]
+pub struct CoreMlCompiledModel {
+    model_id: String,
+    compute_units: MlComputeUnits,
+    description: CoreMlModelDescription,
+}
+
+impl CoreMlCompiledModel {
+    /// The only constructor. It is crate-internal; a real Core ML bridge is
+    /// the intended caller. Deliberately not `pub`.
+    #[allow(dead_code)] // used by the (future) Core ML bridge and by tests
+    pub(crate) fn from_framework(
+        model_id: String,
+        compute_units: MlComputeUnits,
+        description: CoreMlModelDescription,
+    ) -> Self {
+        Self { model_id, compute_units, description }
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub const fn compute_units(&self) -> MlComputeUnits {
+        self.compute_units
+    }
+
+    pub fn description(&self) -> &CoreMlModelDescription {
+        &self.description
+    }
+}
+
+/// A prediction result plus the evidence that produced it. Constructing one
+/// requires an observed physical-device trace; configuration alone cannot
+/// create it, and a CPU fallback stays labelled as such.
+#[derive(Clone, Debug)]
+pub struct CoreMlPrediction {
+    outputs: CoreMlOutputs,
+    evidence: CoreMlExecutionEvidence,
+}
+
+impl CoreMlPrediction {
+    pub fn new(outputs: CoreMlOutputs, evidence: CoreMlExecutionEvidence) -> CoreMlResult<Self> {
+        if !evidence.is_observed_run() {
+            return Err(CoreMlError::EvidenceInsufficient {
+                detail: format!(
+                    "a prediction must carry a physical-device prediction trace; got evidence \
+                     source {:?} on {:?}",
+                    evidence.source(),
+                    evidence.device()
+                ),
+            });
+        }
+        Ok(Self { outputs, evidence })
+    }
+
+    pub fn outputs(&self) -> &CoreMlOutputs {
+        &self.outputs
+    }
+
+    pub const fn evidence(&self) -> CoreMlExecutionEvidence {
+        self.evidence
+    }
+
+    pub const fn status(&self) -> CoreMlCandidateStatus {
+        self.evidence.status()
+    }
+}
+
+/// The seam to a real Core ML implementation (`MLModel`,
+/// `MLModelConfiguration`, `MLDictionaryFeatureProvider`).
+///
+/// No implementation that can execute a model is shipped: the only one here is
+/// [`UnavailableCoreMlRuntime`], which fails every call. That is what keeps a
+/// CPU fallback from being reported as an ANE result — there is no code path
+/// that could produce one.
+pub trait CoreMlRuntime {
+    /// Compile (or load, for `.mlmodelc`) a model for the given compute units.
+    fn compile(
+        &self,
+        source: &CoreMlModelSource,
+        compute_units: MlComputeUnits,
+    ) -> CoreMlResult<CoreMlCompiledModel>;
+
+    /// Run one prediction. Implementations must attach evidence from the
+    /// actual run; a configuration flag is not acceptable evidence.
+    fn predict(
+        &self,
+        model: &CoreMlCompiledModel,
+        inputs: &CoreMlInputs,
+    ) -> CoreMlResult<CoreMlPrediction>;
+}
+
+/// The only shipped runtime: it refuses every request with a precise reason.
+#[derive(Clone, Debug, Default)]
+pub struct UnavailableCoreMlRuntime {
+    detail: Option<String>,
+}
+
+impl UnavailableCoreMlRuntime {
+    pub const fn new() -> Self {
+        Self { detail: None }
+    }
+
+    pub fn with_detail(detail: impl Into<String>) -> Self {
+        Self { detail: Some(detail.into()) }
+    }
+
+    fn message(&self) -> String {
+        self.detail.clone().unwrap_or_else(|| {
+            let apple_target =
+                cfg!(any(target_os = "macos", target_os = "ios", target_os = "tvos"));
+            if apple_target {
+                "the Core ML bridge is not linked into this build; no model was compiled or run"
+                    .to_string()
+            } else {
+                "Core ML is only available on Apple platforms; this host cannot compile or run a \
+                 Core ML model"
+                    .to_string()
+            }
+        })
+    }
+}
+
+impl CoreMlRuntime for UnavailableCoreMlRuntime {
+    fn compile(
+        &self,
+        _source: &CoreMlModelSource,
+        _compute_units: MlComputeUnits,
+    ) -> CoreMlResult<CoreMlCompiledModel> {
+        Err(CoreMlError::RuntimeUnavailable { detail: self.message() })
+    }
+
+    fn predict(
+        &self,
+        _model: &CoreMlCompiledModel,
+        _inputs: &CoreMlInputs,
+    ) -> CoreMlResult<CoreMlPrediction> {
+        Err(CoreMlError::RuntimeUnavailable { detail: self.message() })
+    }
+}
+
+/// Explicit load -> compile -> predict state. Transitions are checked so a
+/// prediction can only be requested against a compiled model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CoreMlModelState {
+    Empty,
+    Loaded,
+    Compiled,
+}
+
+impl CoreMlModelState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Loaded => "loaded",
+            Self::Compiled => "compiled",
+        }
+    }
+}
+
+/// One Core ML model across its load, compile and predict stages.
+///
+/// The session never falls back to a CPU implementation: [`Self::compile`] and
+/// [`Self::predict`] delegate to a [`CoreMlRuntime`], and the only runtime in
+/// this crate refuses. Evidence reported by a prediction is cross-checked
+/// against the session's compute units, so a runtime cannot silently answer
+/// with a different configuration.
+pub struct CoreMlSession {
+    compute_units: MlComputeUnits,
+    state: CoreMlModelState,
+    source: Option<CoreMlModelSource>,
+    model: Option<CoreMlCompiledModel>,
+}
+
+impl CoreMlSession {
+    pub const fn new(compute_units: MlComputeUnits) -> Self {
+        Self { compute_units, state: CoreMlModelState::Empty, source: None, model: None }
+    }
+
+    pub const fn compute_units(&self) -> MlComputeUnits {
+        self.compute_units
+    }
+
+    pub const fn state(&self) -> CoreMlModelState {
+        self.state
+    }
+
+    pub fn source(&self) -> Option<&CoreMlModelSource> {
+        self.source.as_ref()
+    }
+
+    pub fn model(&self) -> Option<&CoreMlCompiledModel> {
+        self.model.as_ref()
+    }
+
+    /// Attach a discovered model. Reloading is allowed while `Loaded`, but a
+    /// compiled session must be [`Self::reset`] first so stale evidence cannot
+    /// survive a model swap.
+    pub fn load(&mut self, source: CoreMlModelSource) -> CoreMlResult<()> {
+        if self.state == CoreMlModelState::Compiled {
+            return Err(CoreMlError::IllegalTransition { from: self.state, action: "load" });
+        }
+        self.source = Some(source);
+        self.model = None;
+        self.state = CoreMlModelState::Loaded;
+        Ok(())
+    }
+
+    pub fn load_path(&mut self, path: impl AsRef<Path>) -> CoreMlResult<()> {
+        let source = CoreMlModelSource::load(path)?;
+        self.load(source)
+    }
+
+    /// Compile the loaded model through `runtime`. On a host without a Core ML
+    /// runtime this fails and the session stays `Loaded`.
+    pub fn compile(&mut self, runtime: &dyn CoreMlRuntime) -> CoreMlResult<()> {
+        match self.state {
+            CoreMlModelState::Empty => return Err(CoreMlError::NotLoaded),
+            CoreMlModelState::Compiled => {
+                return Err(CoreMlError::IllegalTransition { from: self.state, action: "compile" });
+            }
+            CoreMlModelState::Loaded => {}
+        }
+        let source = self.source.as_ref().ok_or(CoreMlError::NotLoaded)?;
+        let model = runtime.compile(source, self.compute_units)?;
+        if model.compute_units() != self.compute_units {
+            return Err(CoreMlError::ComputeUnitsMismatch {
+                requested: self.compute_units.as_str(),
+                reported: model.compute_units().as_str(),
+            });
+        }
+        self.model = Some(model);
+        self.state = CoreMlModelState::Compiled;
+        Ok(())
+    }
+
+    /// Validate inputs, run the prediction and cross-check its evidence and
+    /// outputs against the compiled model.
+    pub fn predict(
+        &self,
+        runtime: &dyn CoreMlRuntime,
+        inputs: &CoreMlInputs,
+    ) -> CoreMlResult<CoreMlPrediction> {
+        let model = self.model.as_ref().ok_or(CoreMlError::NotCompiled)?;
+        model.description().validate_inputs(inputs)?;
+        let prediction = runtime.predict(model, inputs)?;
+        if prediction.evidence().units() != self.compute_units {
+            return Err(CoreMlError::ComputeUnitsMismatch {
+                requested: self.compute_units.as_str(),
+                reported: prediction.evidence().units().as_str(),
+            });
+        }
+        if prediction.status().claims_verified_ane() && !self.compute_units.allows_ane() {
+            return Err(CoreMlError::EvidenceInsufficient {
+                detail: format!(
+                    "the prediction claims ANE execution while the session compute units are \
+                     '{}', which do not allow the ANE",
+                    self.compute_units.as_str()
+                ),
+            });
+        }
+        model.description().validate_outputs(prediction.outputs())?;
+        Ok(prediction)
+    }
+
+    /// Return to `Empty`, dropping the loaded source and the compiled model.
+    pub fn reset(&mut self) {
+        self.source = None;
+        self.model = None;
+        self.state = CoreMlModelState::Empty;
     }
 }
 
@@ -1616,7 +2619,7 @@ impl Builder {
         // tensors and shape-only operators never reach the GPU.
         if self.wants_cpu(node) {
             match self.eval.try_eval_node(node) {
-                Ok(true) => {
+                Ok(NodeEval::Evaluated) => {
                     let tid = self.out_tid(node, 0)?;
                     if let Some(tensor) = self.eval.get_tensor(tid).cloned() {
                         if self.plan.graph.outputs.contains(&tid) {
@@ -1630,7 +2633,11 @@ impl Builder {
                     }
                     return Ok(());
                 }
-                Ok(false) => { /* fall through to the GPU encoders */ }
+                // Shape known, payload over the metadata budget: fall through so
+                // the GPU encoder materialises it.
+                Ok(NodeEval::ShapeOnly) | Ok(NodeEval::Pending) | Ok(NodeEval::RefusedDevice) => {
+                    /* fall through to the GPU encoders */
+                }
                 Err(e) => {
                     return Err(MetalError::InvalidGraph {
                         node: node.name.clone(),
@@ -3872,12 +4879,14 @@ mod host {
             }
             unsafe fn open(path: &str) -> Option<*mut c_void> {
                 let path = CString::new(path).ok()?;
-                let handle = dlopen(path.as_ptr(), 2 /* RTLD_NOW */);
+                // SAFETY: `path` is a NUL-terminated C string that outlives the call.
+                let handle = unsafe { dlopen(path.as_ptr(), 2 /* RTLD_NOW */) };
                 (!handle.is_null()).then_some(handle)
             }
             unsafe fn symbol(handle: *mut c_void, name: &str) -> Option<*mut c_void> {
                 let name = CString::new(name).ok()?;
-                let pointer = dlsym(handle, name.as_ptr());
+                // SAFETY: `handle` came from `dlopen`, and `name` is NUL-terminated.
+                let pointer = unsafe { dlsym(handle, name.as_ptr()) };
                 (!pointer.is_null()).then_some(pointer)
             }
             unsafe {
@@ -3905,12 +4914,14 @@ mod host {
 
         unsafe fn sel(&self, name: &str) -> *mut c_void {
             let name = CString::new(name).expect("selector has no interior NUL");
-            (self.register_sel)(name.as_ptr())
+            // SAFETY: `register_sel` is the Objective-C selector registrar.
+            unsafe { (self.register_sel)(name.as_ptr()) }
         }
 
         unsafe fn class(&self, name: &str) -> *mut c_void {
             let name = CString::new(name).expect("class name has no interior NUL");
-            (self.get_class)(name.as_ptr())
+            // SAFETY: `get_class` is `objc_getClass` with a NUL-terminated name.
+            unsafe { (self.get_class)(name.as_ptr()) }
         }
 
         unsafe fn nsstring(&self, value: &str) -> *mut c_void {
@@ -3918,48 +4929,78 @@ mod host {
                 Ok(v) => v,
                 Err(_) => return std::ptr::null_mut(),
             };
-            let cls = self.class("NSString");
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void =
-                std::mem::transmute(self.send);
-            send(cls, self.sel("stringWithUTF8String:"), value.as_ptr())
+            // SAFETY: class lookup and `objc_msgSend` with the `NSString`
+            // class-method ABI; the C string outlives the call.
+            unsafe {
+                let cls = self.class("NSString");
+                let send: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const c_char,
+                ) -> *mut c_void = std::mem::transmute(self.send);
+                send(cls, self.sel("stringWithUTF8String:"), value.as_ptr())
+            }
         }
 
         unsafe fn p0(&self, object: *mut c_void, selector: &str) -> *mut c_void {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(self.send);
-            send(object, self.sel(selector))
+            // SAFETY: `objc_msgSend` dispatched with the no-argument ABI.
+            unsafe {
+                let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(self.send);
+                send(object, self.sel(selector))
+            }
         }
 
         unsafe fn u0(&self, object: *mut c_void, selector: &str) -> usize {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
-                std::mem::transmute(self.send);
-            send(object, self.sel(selector))
+            // SAFETY: `objc_msgSend` dispatched with the no-argument ABI; the
+            // selector is expected to return `NSUInteger`.
+            unsafe {
+                let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+                    std::mem::transmute(self.send);
+                send(object, self.sel(selector))
+            }
         }
 
         /// Send a selector taking one `NSInteger` and return a C `BOOL`.
         /// `BOOL` is one byte on both Apple ABIs (`signed char` on x86_64,
         /// `bool` on arm64), so `i8` reads it correctly on either.
         unsafe fn bool1(&self, object: *mut c_void, selector: &str, arg: isize) -> bool {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
-                std::mem::transmute(self.send);
-            send(object, self.sel(selector), arg) != 0
+            // SAFETY: `objc_msgSend` with one integer argument, returning BOOL.
+            unsafe {
+                let send: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> i8 =
+                    std::mem::transmute(self.send);
+                send(object, self.sel(selector), arg) != 0
+            }
         }
 
         unsafe fn p1(&self, object: *mut c_void, selector: &str, arg: *mut c_void) -> *mut c_void {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(self.send);
-            send(object, self.sel(selector), arg)
+            // SAFETY: `objc_msgSend` with one object argument.
+            unsafe {
+                let send: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                ) -> *mut c_void = std::mem::transmute(self.send);
+                send(object, self.sel(selector), arg)
+            }
         }
 
         unsafe fn void0(&self, object: *mut c_void, selector: &str) {
-            let send:unsafe extern "C" fn(*mut c_void,*mut c_void)=std::mem::transmute(self.send);
-            send(object,self.sel(selector));
+            // SAFETY: `objc_msgSend` with no arguments and a void result.
+            unsafe {
+                let send: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(self.send);
+                send(object, self.sel(selector));
+            }
         }
 
         unsafe fn void1(&self, object: *mut c_void, selector: &str, arg: *mut c_void) {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                std::mem::transmute(self.send);
-            send(object, self.sel(selector), arg)
+            // SAFETY: `objc_msgSend` with one object argument and a void result.
+            unsafe {
+                let send: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(self.send);
+                send(object, self.sel(selector), arg)
+            }
         }
 
         unsafe fn err1(
@@ -3969,13 +5010,17 @@ mod host {
             arg: *mut c_void,
             error: *mut *mut c_void,
         ) -> *mut c_void {
-            let send: unsafe extern "C" fn(
-                *mut c_void,
-                *mut c_void,
-                *mut c_void,
-                *mut *mut c_void,
-            ) -> *mut c_void = std::mem::transmute(self.send);
-            send(object, self.sel(selector), arg, error)
+            // SAFETY: `objc_msgSend` with one object argument plus an
+            // `NSError **` out-parameter, which the caller owns.
+            unsafe {
+                let send: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> *mut c_void = std::mem::transmute(self.send);
+                send(object, self.sel(selector), arg, error)
+            }
         }
 
         unsafe fn err2(
@@ -3986,14 +5031,18 @@ mod host {
             second: *mut c_void,
             error: *mut *mut c_void,
         ) -> *mut c_void {
-            let send: unsafe extern "C" fn(
-                *mut c_void,
-                *mut c_void,
-                *mut c_void,
-                *mut c_void,
-                *mut *mut c_void,
-            ) -> *mut c_void = std::mem::transmute(self.send);
-            send(object, self.sel(selector), first, second, error)
+            // SAFETY: `objc_msgSend` with two object arguments plus an
+            // `NSError **` out-parameter, which the caller owns.
+            unsafe {
+                let send: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> *mut c_void = std::mem::transmute(self.send);
+                send(object, self.sel(selector), first, second, error)
+            }
         }
 
         unsafe fn bytes(
@@ -4004,14 +5053,18 @@ mod host {
             length: usize,
             options: usize,
         ) -> *mut c_void {
-            let send: unsafe extern "C" fn(
-                *mut c_void,
-                *mut c_void,
-                *const c_void,
-                usize,
-                usize,
-            ) -> *mut c_void = std::mem::transmute(self.send);
-            send(device, self.sel(selector), pointer, length, options)
+            // SAFETY: `objc_msgSend` with the buffer-creation ABI; the caller
+            // guarantees `pointer`/`length` describe readable memory.
+            unsafe {
+                let send: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const c_void,
+                    usize,
+                    usize,
+                ) -> *mut c_void = std::mem::transmute(self.send);
+                send(device, self.sel(selector), pointer, length, options)
+            }
         }
 
         unsafe fn length_options(
@@ -4021,9 +5074,16 @@ mod host {
             length: usize,
             options: usize,
         ) -> *mut c_void {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize) -> *mut c_void =
-                std::mem::transmute(self.send);
-            send(device, self.sel(selector), length, options)
+            // SAFETY: `objc_msgSend` with the length/options allocation ABI.
+            unsafe {
+                let send: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    usize,
+                    usize,
+                ) -> *mut c_void = std::mem::transmute(self.send);
+                send(device, self.sel(selector), length, options)
+            }
         }
 
         unsafe fn bind(
@@ -4034,14 +5094,18 @@ mod host {
             length: usize,
             index: usize,
         ) {
-            let send: unsafe extern "C" fn(
-                *mut c_void,
-                *mut c_void,
-                *const c_void,
-                usize,
-                usize,
-            ) = std::mem::transmute(self.send);
-            send(encoder, self.sel(selector), pointer, length, index)
+            // SAFETY: `objc_msgSend` with the `setBuffer:`/`setBytes:` ABI; the
+            // caller guarantees the pointer/length pair is valid for the call.
+            unsafe {
+                let send: unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const c_void,
+                    usize,
+                    usize,
+                ) = std::mem::transmute(self.send);
+                send(encoder, self.sel(selector), pointer, length, index)
+            }
         }
 
         unsafe fn dispatch(
@@ -4050,9 +5114,12 @@ mod host {
             threads: MTLSize,
             per_group: MTLSize,
         ) {
-            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, MTLSize, MTLSize) =
-                std::mem::transmute(self.send);
-            send(encoder, self.sel("dispatchThreads:threadsPerThreadgroup:"), threads, per_group)
+            // SAFETY: `objc_msgSend` with two by-value `MTLSize` arguments.
+            unsafe {
+                let send: unsafe extern "C" fn(*mut c_void, *mut c_void, MTLSize, MTLSize) =
+                    std::mem::transmute(self.send);
+                send(encoder, self.sel("dispatchThreads:threadsPerThreadgroup:"), threads, per_group)
+            }
         }
     }
 
@@ -4077,7 +5144,15 @@ mod host {
     struct RunObjects<'a> {bridge:&'a Bridge, objects:Vec<*mut c_void>}
     impl Drop for RunObjects<'_>{fn drop(&mut self){for &obj in &self.objects {unsafe{self.bridge.void0(obj,"release")}}}}
     struct AutoreleasePool<'a>(&'a Bridge,*mut c_void);
-    impl<'a> AutoreleasePool<'a>{unsafe fn new(b:&'a Bridge)->Self{Self(b,b.p0(b.class("NSAutoreleasePool"),"new"))}}
+    impl<'a> AutoreleasePool<'a> {
+        unsafe fn new(bridge: &'a Bridge) -> Self {
+            // SAFETY: class lookup plus `new` on `NSAutoreleasePool`.
+            unsafe {
+                let pool = bridge.p0(bridge.class("NSAutoreleasePool"), "new");
+                Self(bridge, pool)
+            }
+        }
+    }
     impl Drop for AutoreleasePool<'_>{fn drop(&mut self){unsafe{self.0.void0(self.1,"drain")}}}
 
     pub struct Device {
@@ -4183,15 +5258,22 @@ mod host {
         }
 
         unsafe fn upload(&mut self, bytes: &[u8]) -> std::result::Result<*mut c_void, String> {
-            if bytes.is_empty() {return self.empty(4);}
+            if bytes.is_empty() {
+                // SAFETY: `empty` only sends `newBufferWithLength:options:`.
+                return unsafe { self.empty(4) };
+            }
             let len = bytes.len();
-            let buffer = self.bridge.bytes(
-                self.device,
-                "newBufferWithBytes:length:options:",
-                bytes.as_ptr().cast::<c_void>(),
-                len,
-                STORAGE_SHARED,
-            );
+            // SAFETY: `bytes` is a live slice of exactly `len` bytes and the
+            // buffer copies them before returning.
+            let buffer = unsafe {
+                self.bridge.bytes(
+                    self.device,
+                    "newBufferWithBytes:length:options:",
+                    bytes.as_ptr().cast::<c_void>(),
+                    len,
+                    STORAGE_SHARED,
+                )
+            };
             if buffer.is_null() {
                 return Err(format!("the device refused a {len}-byte weight buffer"));
             }
@@ -4199,12 +5281,16 @@ mod host {
         }
 
         unsafe fn empty(&mut self, len: usize) -> std::result::Result<*mut c_void, String> {
-            let buffer = self.bridge.length_options(
-                self.device,
-                "newBufferWithLength:options:",
-                len,
-                STORAGE_SHARED,
-            );
+            // SAFETY: `newBufferWithLength:options:` allocates a fresh buffer;
+            // the returned object is owned by the caller (released in `Drop`).
+            let buffer = unsafe {
+                self.bridge.length_options(
+                    self.device,
+                    "newBufferWithLength:options:",
+                    len,
+                    STORAGE_SHARED,
+                )
+            };
             if buffer.is_null() {
                 return Err(format!("the device refused a {len}-byte shared buffer"));
             }
@@ -4212,52 +5298,65 @@ mod host {
         }
 
         unsafe fn compile(&mut self, source: &str) -> std::result::Result<*mut c_void, String> {
-            let text = self.bridge.nsstring(source);
-            if text.is_null() {
-                return Err("the MSL source could not be turned into an NSString".into());
+            // SAFETY: `nsstring` copies the source into an NSString; the
+            // remaining messages follow the documented Metal compile ABI.
+            unsafe {
+                let text = self.bridge.nsstring(source);
+                if text.is_null() {
+                    return Err("the MSL source could not be turned into an NSString".into());
+                }
+                let mut error: *mut c_void = std::ptr::null_mut();
+                let options = self.bridge.p0(self.bridge.class("MTLCompileOptions"), "new");
+                if options.is_null() {
+                    return Err("missing MTLCompileOptions".into());
+                }
+                let set: unsafe extern "C" fn(*mut c_void, *mut c_void, bool) =
+                    std::mem::transmute(self.bridge.send);
+                set(options, self.bridge.sel("setFastMathEnabled:"), false);
+                let library = self.bridge.err2(
+                    self.device,
+                    "newLibraryWithSource:options:error:",
+                    text,
+                    options,
+                    &mut error,
+                );
+                self.bridge.void0(options, "release");
+                // `stringWithUTF8String:` returns an autoreleased object owned
+                // by the pool, so it is deliberately not released here.
+                if library.is_null() {
+                    return Err(error_text(&self.bridge, error)
+                        .unwrap_or_else(|| "the Metal compiler rejected the MSL library".into()));
+                }
+                Ok(library)
             }
-            let mut error: *mut c_void = std::ptr::null_mut();
-            let options=self.bridge.p0(self.bridge.class("MTLCompileOptions"),"new");
-            if options.is_null(){return Err("missing MTLCompileOptions".into());}
-            let set:unsafe extern "C" fn(*mut c_void,*mut c_void,bool)=std::mem::transmute(self.bridge.send);
-            set(options,self.bridge.sel("setFastMathEnabled:"),false);
-            let library = self.bridge.err2(
-                self.device,
-                "newLibraryWithSource:options:error:",
-                text,
-                options,
-                &mut error,
-            );
-            self.bridge.void0(options,"release");
-            if library.is_null() {
-                return Err(error_text(&self.bridge, error)
-                    .unwrap_or_else(|| "the Metal compiler rejected the MSL library".into()));
-            }
-            Ok(library)
         }
 
         unsafe fn pipeline_state(
             &self,
             name: &'static str,
         ) -> std::result::Result<*mut c_void, String> {
-            let function_name = self.bridge.nsstring(name);
-            let function = self.bridge.p1(self.library, "newFunctionWithName:", function_name);
-            if function.is_null() {
-                return Err(format!("the MSL library has no function '{name}'"));
+            // SAFETY: `newFunctionWithName:` and the compute-pipeline ABI; the
+            // temporary function object is released before returning.
+            unsafe {
+                let function_name = self.bridge.nsstring(name);
+                let function = self.bridge.p1(self.library, "newFunctionWithName:", function_name);
+                if function.is_null() {
+                    return Err(format!("the MSL library has no function '{name}'"));
+                }
+                let mut error: *mut c_void = std::ptr::null_mut();
+                let pipeline = self.bridge.err1(
+                    self.device,
+                    "newComputePipelineStateWithFunction:error:",
+                    function,
+                    &mut error,
+                );
+                self.bridge.void0(function, "release");
+                if pipeline.is_null() {
+                    return Err(error_text(&self.bridge, error)
+                        .unwrap_or_else(|| format!("pipeline for '{name}' could not be built")));
+                }
+                Ok(pipeline)
             }
-            let mut error: *mut c_void = std::ptr::null_mut();
-            let pipeline = self.bridge.err1(
-                self.device,
-                "newComputePipelineStateWithFunction:error:",
-                function,
-                &mut error,
-            );
-            self.bridge.void0(function,"release");
-            if pipeline.is_null() {
-                return Err(error_text(&self.bridge, error)
-                    .unwrap_or_else(|| format!("pipeline for '{name}' could not be built")));
-            }
-            Ok(pipeline)
         }
 
         /// Capability tier probed from this live device. `Unknown`/simulator
@@ -4432,12 +5531,16 @@ mod host {
         }
 
         unsafe fn empty_for(&self, len: usize) -> Result<*mut c_void> {
-            let buffer = self.bridge.length_options(
-                self.device,
-                "newBufferWithLength:options:",
-                len,
-                STORAGE_SHARED,
-            );
+            // SAFETY: `newBufferWithLength:options:` allocates a buffer owned
+            // by the caller; it is released by the per-run object list.
+            let buffer = unsafe {
+                self.bridge.length_options(
+                    self.device,
+                    "newBufferWithLength:options:",
+                    len,
+                    STORAGE_SHARED,
+                )
+            };
             if buffer.is_null() {
                 return Err(MetalError::Runtime(format!(
                     "the device refused a {len}-byte output buffer"
@@ -4825,6 +5928,569 @@ mod tests {
             AneHardwareEligibility::Unknown
         );
         assert!(!CoreMlCandidateStatus::AnePlacementUnverified.claims_verified_ane());
+    }
+
+    // --- Core ML pipeline contract (F05) -----------------------------------
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "aurora-coreml-contract-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn coreml_description() -> CoreMlModelDescription {
+        CoreMlModelDescription {
+            inputs: vec![CoreMlFeatureDescription {
+                name: "x".into(),
+                shape: vec![1, 3, 2, 2],
+                elem: Elem::F32,
+            }],
+            outputs: vec![CoreMlFeatureDescription {
+                name: "y".into(),
+                shape: vec![1, 2],
+                elem: Elem::F32,
+            }],
+        }
+    }
+
+    fn coreml_inputs(values: usize) -> CoreMlInputs {
+        let mut inputs = CoreMlInputs::new();
+        inputs
+            .push(CoreMlInput { name: "x".into(), shape: vec![1, 3, 2, 2], values: vec![0.25; values] })
+            .expect("valid input");
+        inputs
+    }
+
+    #[test]
+    fn coreml_compute_units_vocabulary_is_explicit() {
+        assert_eq!(MlComputeUnits::CpuOnly.as_str(), "cpuOnly");
+        assert_eq!(MlComputeUnits::CpuAndGpu.as_str(), "cpuAndGPU");
+        assert_eq!(MlComputeUnits::CpuAndNeuralEngine.as_str(), "cpuAndNeuralEngine");
+        assert_eq!(MlComputeUnits::All.as_str(), "all");
+        assert!(!MlComputeUnits::CpuOnly.allows_gpu());
+        assert!(!MlComputeUnits::CpuOnly.allows_ane());
+        assert!(MlComputeUnits::CpuAndGpu.allows_gpu());
+        assert!(!MlComputeUnits::CpuAndGpu.allows_ane());
+        assert!(MlComputeUnits::CpuAndNeuralEngine.allows_ane());
+        assert!(!MlComputeUnits::CpuAndNeuralEngine.allows_gpu());
+        assert!(MlComputeUnits::All.allows_gpu() && MlComputeUnits::All.allows_ane());
+    }
+
+    #[test]
+    fn coreml_model_kind_is_never_guessed() {
+        assert_eq!(
+            CoreMlModelKind::from_path(Path::new("model.mlmodel")),
+            CoreMlModelKind::SourceModel
+        );
+        assert_eq!(
+            CoreMlModelKind::from_path(Path::new("Model.MLModelC")),
+            CoreMlModelKind::CompiledModel
+        );
+        assert_eq!(CoreMlModelKind::from_path(Path::new("model.onnx")), CoreMlModelKind::Unknown);
+        assert_eq!(CoreMlModelKind::from_path(Path::new("model")), CoreMlModelKind::Unknown);
+        assert!(CoreMlModelKind::SourceModel.needs_compilation());
+        assert!(!CoreMlModelKind::CompiledModel.needs_compilation());
+    }
+
+    #[test]
+    fn coreml_source_load_refuses_missing_empty_and_unknown() {
+        let temp = TempDir::new("source");
+
+        // An unknown extension is refused before the filesystem is touched.
+        assert!(matches!(
+            CoreMlModelSource::load(temp.join("model.onnx")),
+            Err(CoreMlError::UnknownModelKind { .. })
+        ));
+        assert!(matches!(
+            CoreMlModelSource::load(temp.join("missing.mlmodel")),
+            Err(CoreMlError::Load { .. })
+        ));
+
+        let empty = temp.join("empty.mlmodel");
+        std::fs::write(&empty, b"").expect("write empty model");
+        assert_eq!(CoreMlModelSource::load(&empty), Err(CoreMlError::EmptyModel));
+
+        let source_path = temp.join("model.mlmodel");
+        std::fs::write(&source_path, b"not-a-real-model").expect("write model");
+        let source = CoreMlModelSource::load(&source_path).expect("source model loads");
+        assert_eq!(source.kind(), CoreMlModelKind::SourceModel);
+        assert_eq!(source.path(), source_path.as_path());
+        assert!(source.byte_len().is_some());
+        assert!(source.bundle().is_none());
+        assert!(source.needs_compilation());
+
+        // A `.mlmodel` that is actually a directory is not a source file.
+        let directory_source = temp.join("directory.mlmodel");
+        std::fs::create_dir(&directory_source).expect("create dir");
+        assert!(matches!(
+            CoreMlModelSource::load(&directory_source),
+            Err(CoreMlError::Load { .. })
+        ));
+
+        // A compiled bundle needs Core ML's `coremldata.bin` marker.
+        let bundle_path = temp.join("model.mlmodelc");
+        std::fs::create_dir(&bundle_path).expect("create bundle");
+        assert!(matches!(
+            CoreMlModelSource::load(&bundle_path),
+            Err(CoreMlError::Load { .. })
+        ));
+        std::fs::write(bundle_path.join("coremldata.bin"), b"coreml").expect("write marker");
+        let compiled = CoreMlModelSource::load(&bundle_path).expect("compiled bundle loads");
+        assert_eq!(compiled.kind(), CoreMlModelKind::CompiledModel);
+        assert!(compiled.byte_len().is_none());
+        assert!(!compiled.needs_compilation());
+        assert_eq!(compiled.bundle().map(|bundle| bundle.has_coreml_data), Some(true));
+        assert_eq!(compiled.bundle().map(|bundle| bundle.entries), Some(1));
+    }
+
+    #[test]
+    fn coreml_evidence_never_promotes_configuration_to_ane() {
+        // Requesting the ANE is an allowance, not a run.
+        let declared = CoreMlExecutionEvidence::declared(MlComputeUnits::All);
+        assert_eq!(declared.status(), CoreMlCandidateStatus::ConfigAllowsAne);
+        assert!(!declared.claims_neural_engine());
+        assert!(!declared.is_observed_run());
+        assert!(!declared.is_cpu_fallback());
+        assert!(declared.describe().contains("unverified"));
+
+        // A compile plan that names the ANE is still not an execution.
+        let plan =
+            CoreMlExecutionEvidence::from_compile_report(MlComputeUnits::All, CoreMlPlacement::NeuralEngine);
+        assert_eq!(plan.status(), CoreMlCandidateStatus::ConfigAllowsAne);
+        assert!(!plan.claims_neural_engine());
+
+        // A CPU fallback while GPU/ANE units were requested is reported as
+        // excluded, never as an ANE success.
+        let cpu_fallback = CoreMlExecutionEvidence::from_prediction_trace(
+            MlComputeUnits::All,
+            CoreMlPlacement::Cpu,
+            CoreMlDeviceClass::Physical,
+        );
+        assert!(cpu_fallback.is_cpu_fallback());
+        assert_eq!(cpu_fallback.status(), CoreMlCandidateStatus::AneExcluded);
+        assert!(!cpu_fallback.claims_neural_engine());
+        assert!(!cpu_fallback.status().claims_verified_ane());
+
+        let gpu = CoreMlExecutionEvidence::from_prediction_trace(
+            MlComputeUnits::All,
+            CoreMlPlacement::Gpu,
+            CoreMlDeviceClass::Physical,
+        );
+        assert_eq!(gpu.status(), CoreMlCandidateStatus::AneExcluded);
+        assert!(!gpu.claims_neural_engine());
+
+        let mixed = CoreMlExecutionEvidence::from_prediction_trace(
+            MlComputeUnits::All,
+            CoreMlPlacement::Mixed,
+            CoreMlDeviceClass::Physical,
+        );
+        assert_eq!(mixed.status(), CoreMlCandidateStatus::ConfigAllowsAne);
+        assert!(!mixed.claims_neural_engine());
+
+        // Only a physical-device ANE trace upgrades the claim.
+        let ane = CoreMlExecutionEvidence::from_prediction_trace(
+            MlComputeUnits::All,
+            CoreMlPlacement::NeuralEngine,
+            CoreMlDeviceClass::Physical,
+        );
+        assert!(ane.claims_neural_engine());
+        assert_eq!(ane.status(), CoreMlCandidateStatus::AneVerifiedOnDevice);
+
+        // A simulator trace never verifies hardware behaviour.
+        let simulator = CoreMlExecutionEvidence::from_prediction_trace(
+            MlComputeUnits::All,
+            CoreMlPlacement::NeuralEngine,
+            CoreMlDeviceClass::Simulator,
+        );
+        assert!(!simulator.is_observed_run());
+        assert!(!simulator.claims_neural_engine());
+        assert_eq!(simulator.status(), CoreMlCandidateStatus::ConfigAllowsAne);
+
+        // ANE placement evidence under a configuration that never allowed the
+        // ANE is contradictory and must not become a verified claim.
+        let contradiction = CoreMlExecutionEvidence::from_prediction_trace(
+            MlComputeUnits::CpuAndGpu,
+            CoreMlPlacement::NeuralEngine,
+            CoreMlDeviceClass::Physical,
+        );
+        assert!(!contradiction.claims_neural_engine());
+        assert_eq!(contradiction.status(), CoreMlCandidateStatus::AnePlacementUnverified);
+
+        // CPU-only is not a "fallback": nothing else was ever requested.
+        let cpu_only = CoreMlExecutionEvidence::from_prediction_trace(
+            MlComputeUnits::CpuOnly,
+            CoreMlPlacement::Cpu,
+            CoreMlDeviceClass::Physical,
+        );
+        assert!(!cpu_only.is_cpu_fallback());
+        assert_eq!(cpu_only.status(), CoreMlCandidateStatus::AneExcluded);
+    }
+
+    #[test]
+    fn coreml_prediction_requires_observed_physical_trace() {
+        let mut outputs = CoreMlOutputs::new();
+        outputs
+            .insert(CoreMlOutput { name: "y".into(), shape: vec![2], values: vec![1.0, 2.0] })
+            .expect("output");
+
+        assert!(matches!(
+            CoreMlPrediction::new(
+                outputs.clone(),
+                CoreMlExecutionEvidence::declared(MlComputeUnits::All)
+            ),
+            Err(CoreMlError::EvidenceInsufficient { .. })
+        ));
+        assert!(matches!(
+            CoreMlPrediction::new(
+                outputs.clone(),
+                CoreMlExecutionEvidence::from_compile_report(
+                    MlComputeUnits::All,
+                    CoreMlPlacement::NeuralEngine
+                )
+            ),
+            Err(CoreMlError::EvidenceInsufficient { .. })
+        ));
+        assert!(matches!(
+            CoreMlPrediction::new(
+                outputs.clone(),
+                CoreMlExecutionEvidence::from_prediction_trace(
+                    MlComputeUnits::All,
+                    CoreMlPlacement::NeuralEngine,
+                    CoreMlDeviceClass::Simulator
+                )
+            ),
+            Err(CoreMlError::EvidenceInsufficient { .. })
+        ));
+
+        // A contradictory ANE trace on non-ANE units is still an observed run,
+        // but it cannot claim verified ANE execution.
+        let contradiction = CoreMlPrediction::new(
+            outputs.clone(),
+            CoreMlExecutionEvidence::from_prediction_trace(
+                MlComputeUnits::CpuAndGpu,
+                CoreMlPlacement::NeuralEngine,
+                CoreMlDeviceClass::Physical,
+            ),
+        )
+        .expect("an observed run is a valid result");
+        assert!(!contradiction.status().claims_verified_ane());
+
+        let fallback = CoreMlPrediction::new(
+            outputs.clone(),
+            CoreMlExecutionEvidence::from_prediction_trace(
+                MlComputeUnits::All,
+                CoreMlPlacement::Cpu,
+                CoreMlDeviceClass::Physical,
+            ),
+        )
+        .expect("observed cpu run");
+        assert_eq!(fallback.status(), CoreMlCandidateStatus::AneExcluded);
+
+        let verified = CoreMlPrediction::new(
+            outputs,
+            CoreMlExecutionEvidence::from_prediction_trace(
+                MlComputeUnits::All,
+                CoreMlPlacement::NeuralEngine,
+                CoreMlDeviceClass::Physical,
+            ),
+        )
+        .expect("observed ane run");
+        assert!(verified.status().claims_verified_ane());
+    }
+
+    #[test]
+    fn coreml_inputs_and_outputs_are_validated_against_the_description() {
+        let description = coreml_description();
+        let valid = coreml_inputs(12);
+        assert!(description.validate_inputs(&valid).is_ok());
+
+        // Missing input.
+        assert!(matches!(
+            description.validate_inputs(&CoreMlInputs::new()),
+            Err(CoreMlError::InputMismatch { .. })
+        ));
+
+        // Extra input.
+        let mut extra = coreml_inputs(12);
+        extra
+            .push(CoreMlInput { name: "z".into(), shape: vec![1], values: vec![0.0] })
+            .expect("extra input");
+        assert!(matches!(
+            description.validate_inputs(&extra),
+            Err(CoreMlError::InputMismatch { .. })
+        ));
+
+        // Wrong shape.
+        let mut wrong_shape = CoreMlInputs::new();
+        wrong_shape
+            .push(CoreMlInput { name: "x".into(), shape: vec![12], values: vec![0.0; 12] })
+            .expect("flat input");
+        assert!(matches!(
+            description.validate_inputs(&wrong_shape),
+            Err(CoreMlError::InputMismatch { .. })
+        ));
+
+        // A value count that cannot match its own shape is refused at insert.
+        assert!(matches!(
+            CoreMlInputs::new().push(CoreMlInput {
+                name: "x".into(),
+                shape: vec![2, 2],
+                values: vec![0.0; 3],
+            }),
+            Err(CoreMlError::InputMismatch { .. })
+        ));
+
+        // Duplicate input names.
+        let mut duplicate = coreml_inputs(12);
+        assert!(matches!(
+            duplicate.push(CoreMlInput { name: "x".into(), shape: vec![1], values: vec![0.0] }),
+            Err(CoreMlError::InputMismatch { .. })
+        ));
+
+        // Non-f32 model inputs are refused rather than coerced.
+        let f16_description = CoreMlModelDescription {
+            inputs: vec![CoreMlFeatureDescription {
+                name: "x".into(),
+                shape: vec![1, 3, 2, 2],
+                elem: Elem::F16,
+            }],
+            outputs: Vec::new(),
+        };
+        assert!(matches!(
+            f16_description.validate_inputs(&valid),
+            Err(CoreMlError::InputMismatch { .. })
+        ));
+
+        // Outputs.
+        let mut outputs = CoreMlOutputs::new();
+        outputs
+            .insert(CoreMlOutput { name: "y".into(), shape: vec![1, 2], values: vec![1.0, 2.0] })
+            .expect("output");
+        assert!(description.validate_outputs(&outputs).is_ok());
+        assert!(matches!(
+            description.validate_outputs(&CoreMlOutputs::new()),
+            Err(CoreMlError::OutputMismatch { .. })
+        ));
+        assert!(matches!(
+            CoreMlOutputs::new().insert(CoreMlOutput {
+                name: "y".into(),
+                shape: vec![1, 2],
+                values: vec![1.0],
+            }),
+            Err(CoreMlError::OutputMismatch { .. })
+        ));
+
+        // Wrong output shape against the model.
+        let mut wrong_output = CoreMlOutputs::new();
+        wrong_output
+            .insert(CoreMlOutput { name: "y".into(), shape: vec![2], values: vec![1.0, 2.0] })
+            .expect("flat output");
+        assert!(matches!(
+            description.validate_outputs(&wrong_output),
+            Err(CoreMlError::OutputMismatch { .. })
+        ));
+
+        // Duplicate output names.
+        let mut duplicate_outputs = CoreMlOutputs::new();
+        duplicate_outputs
+            .insert(CoreMlOutput { name: "y".into(), shape: vec![2], values: vec![0.0, 0.0] })
+            .expect("first output");
+        assert!(matches!(
+            duplicate_outputs.insert(CoreMlOutput {
+                name: "y".into(),
+                shape: vec![2],
+                values: vec![0.0, 0.0],
+            }),
+            Err(CoreMlError::DuplicateOutput { .. })
+        ));
+    }
+
+    #[test]
+    fn coreml_multiarray_readback_decodes_and_validates() {
+        // f32, little-endian.
+        let f32_bytes: Vec<u8> =
+            [1.0f32, -2.5f32].iter().flat_map(|value| value.to_le_bytes()).collect();
+        assert_eq!(
+            decode_multiarray("y", &f32_bytes, Elem::F32, &[2]).expect("f32 decode"),
+            vec![1.0, -2.5]
+        );
+
+        // i32.
+        let i32_bytes: Vec<u8> =
+            [7i32, -3].iter().flat_map(|value| value.to_le_bytes()).collect();
+        assert_eq!(
+            decode_multiarray("y", &i32_bytes, Elem::I32, &[1, 2]).expect("i32 decode"),
+            vec![7.0, -3.0]
+        );
+
+        // f16: 0x3C00 is 1.0.
+        assert_eq!(
+            decode_multiarray("y", &[0x00u8, 0x3C], Elem::F16, &[1]).expect("f16 decode"),
+            vec![1.0]
+        );
+
+        // u8.
+        assert_eq!(
+            decode_multiarray("y", &[0u8, 1, 255], Elem::U8, &[3]).expect("u8 decode"),
+            vec![0.0, 1.0, 255.0]
+        );
+
+        // Shape and byte count must agree.
+        assert!(matches!(
+            decode_multiarray("y", &[0u8; 3], Elem::F32, &[1]),
+            Err(CoreMlError::OutputMismatch { .. })
+        ));
+        assert!(matches!(
+            decode_multiarray("y", &[0u8; 4], Elem::F16, &[1]),
+            Err(CoreMlError::OutputMismatch { .. })
+        ));
+
+        // `from_raw` carries the output name into the error.
+        let error = CoreMlOutput::from_raw("logits", &[2], Elem::F32, &[0u8; 3])
+            .expect_err("short buffer is refused");
+        assert!(format!("{error}").contains("logits"));
+    }
+
+    struct FixedRuntime {
+        units: MlComputeUnits,
+        placement: CoreMlPlacement,
+        device: CoreMlDeviceClass,
+        description: CoreMlModelDescription,
+    }
+
+    impl CoreMlRuntime for FixedRuntime {
+        fn compile(
+            &self,
+            _source: &CoreMlModelSource,
+            compute_units: MlComputeUnits,
+        ) -> CoreMlResult<CoreMlCompiledModel> {
+            Ok(CoreMlCompiledModel::from_framework(
+                "fixed-model".to_string(),
+                compute_units,
+                self.description.clone(),
+            ))
+        }
+
+        fn predict(
+            &self,
+            model: &CoreMlCompiledModel,
+            _inputs: &CoreMlInputs,
+        ) -> CoreMlResult<CoreMlPrediction> {
+            let mut outputs = CoreMlOutputs::new();
+            for feature in &model.description().outputs {
+                outputs.insert(CoreMlOutput {
+                    name: feature.name.clone(),
+                    shape: feature.shape.clone(),
+                    values: vec![0.5; feature.numel()],
+                })?;
+            }
+            let evidence = CoreMlExecutionEvidence::from_prediction_trace(
+                self.units,
+                self.placement,
+                self.device,
+            );
+            CoreMlPrediction::new(outputs, evidence)
+        }
+    }
+
+    #[test]
+    fn coreml_session_state_machine_refuses_an_unavailable_runtime() {
+        let temp = TempDir::new("session");
+        let source_path = temp.join("model.mlmodel");
+        std::fs::write(&source_path, b"not-a-real-model").expect("write model");
+
+        let unavailable = UnavailableCoreMlRuntime::new();
+        let mut session = CoreMlSession::new(MlComputeUnits::All);
+        assert_eq!(session.state(), CoreMlModelState::Empty);
+        assert!(matches!(session.compile(&unavailable), Err(CoreMlError::NotLoaded)));
+        assert!(matches!(
+            session.predict(&unavailable, &CoreMlInputs::new()),
+            Err(CoreMlError::NotCompiled)
+        ));
+
+        session.load_path(&source_path).expect("load source");
+        assert_eq!(session.state(), CoreMlModelState::Loaded);
+        assert!(session.source().is_some());
+        assert!(session.model().is_none());
+
+        // No runtime means no compiled model: the session stays loaded.
+        assert!(matches!(
+            session.compile(&unavailable),
+            Err(CoreMlError::RuntimeUnavailable { .. })
+        ));
+        assert_eq!(session.state(), CoreMlModelState::Loaded);
+        assert!(session.model().is_none());
+
+        let description = coreml_description();
+        let runtime = FixedRuntime {
+            units: MlComputeUnits::All,
+            placement: CoreMlPlacement::Unreported,
+            device: CoreMlDeviceClass::Physical,
+            description: description.clone(),
+        };
+
+        // Reloading is still allowed while loaded.
+        session.load_path(&source_path).expect("reload source");
+        session.compile(&runtime).expect("compile");
+        assert_eq!(session.state(), CoreMlModelState::Compiled);
+        assert_eq!(session.model().map(|model| model.model_id()), Some("fixed-model"));
+
+        let prediction = session.predict(&runtime, &coreml_inputs(12)).expect("predict");
+        assert_eq!(prediction.status(), CoreMlCandidateStatus::ConfigAllowsAne);
+        assert_eq!(prediction.outputs().len(), 1);
+        assert_eq!(
+            prediction.outputs().get("y").map(|output| output.values.clone()),
+            Some(vec![0.5, 0.5])
+        );
+
+        // Loading over a compiled model is refused until reset.
+        assert!(matches!(
+            session.load_path(&source_path),
+            Err(CoreMlError::IllegalTransition { .. })
+        ));
+
+        // Evidence that names different compute units is refused.
+        let rogue = FixedRuntime {
+            units: MlComputeUnits::CpuAndGpu,
+            placement: CoreMlPlacement::Cpu,
+            device: CoreMlDeviceClass::Physical,
+            description,
+        };
+        assert!(matches!(
+            session.predict(&rogue, &coreml_inputs(12)),
+            Err(CoreMlError::ComputeUnitsMismatch { .. })
+        ));
+
+        session.reset();
+        assert_eq!(session.state(), CoreMlModelState::Empty);
+        assert!(session.source().is_none() && session.model().is_none());
+        assert!(matches!(
+            session.predict(&runtime, &coreml_inputs(12)),
+            Err(CoreMlError::NotCompiled)
+        ));
     }
 
     #[test]

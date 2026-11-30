@@ -308,7 +308,7 @@ mod replay {
     use super::*;
     use crate::cuda::{self, CudaError, DeviceBuffer, GraphExec, Nvidia, PinnedBuffer, Stream};
     use crate::Refusal;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     #[inline]
     fn f32_as_bytes(values: &[f32]) -> &[u8] {
@@ -391,7 +391,18 @@ mod replay {
             self.exec.node_count()
         }
 
+        /// E02: moves the executable's device work to the GPU before the first
+        /// replay. Optional; a driver without `cuGraphUpload` keeps the plain
+        /// replay, and a failure is reported but never fatal.
+        pub(crate) fn preupload(&mut self, gpu: &'static Nvidia) -> Result<bool, CudaError> {
+            gpu.graph_upload(&mut self.exec, &self.stream)
+        }
+
         /// H2D inputs, one `cuGraphLaunch`, stream sync, D2H outputs.
+        ///
+        /// E02: the pinned uploads are queued on the replay stream itself, so
+        /// they are ordered before the graph without a host round trip; the
+        /// single `stream_sync` before the readback is the only blocking wait.
         pub(crate) fn launch(
             &mut self,
             gpu: &'static Nvidia,
@@ -410,10 +421,10 @@ mod replay {
                     // Pageable legacy-stream cudaMemcpy may return after staging, before
                     // this non-blocking graph stream can see the fresh pixels.
                     input.upload.copy_from(f32_as_bytes(values));
-                    gpu.upload_async(&input.buffer, &input.upload.as_slice()[..input.bytes], &self.stream)?;
+                    gpu.upload_pinned_async(&input.buffer, &input.upload, &self.stream)?;
                 }
             }
-            gpu.graph_launch(&self.exec, &self.stream)?;
+            gpu.graph_launch(&mut self.exec, &self.stream)?;
             // The replay stream is non-blocking, so the legacy-stream copies
             // below are only ordered against it by this explicit wait.
             gpu.stream_sync(&self.stream)?;
@@ -490,6 +501,17 @@ mod replay {
     /// capture: after this many passes the session serves the plain path.
     const MAX_CAPTURE_ATTEMPTS: usize = 4;
 
+    /// Process-wide driver handle, for the pre-upload at install time.
+    ///
+    /// The session already holds one, but `GraphSlot::install` is called after
+    /// the borrow ends; the handle is the same cheap module handle the shared
+    /// domain hands out, so opening it again allocates nothing.
+    fn replay_gpu() -> Option<&'static Nvidia> {
+        static GPU: OnceLock<Option<Nvidia>> = OnceLock::new();
+        GPU.get_or_init(|| Nvidia::open_ptx(crate::native_infer_cuda::NATIVE_INFER_PTX).ok())
+            .as_ref()
+    }
+
     /// The session's graph slot: one installed graph plus the fallback state.
     pub(crate) struct GraphSlot {
         inner: Mutex<Slot>,
@@ -532,7 +554,13 @@ mod replay {
         }
 
         /// Installs a verified graph, replacing any previous one.
-        pub(crate) fn install(&self, graph: StaticGraph, verify_max_abs: f32) {
+        pub(crate) fn install(&self, mut graph: StaticGraph, verify_max_abs: f32) {
+            // E02: warm the executable before it serves its first call. A driver
+            // without `cuGraphUpload`, or a refused upload, only means the first
+            // replay pays for the transfer itself.
+            if let Some(gpu) = replay_gpu() {
+                let _ = graph.preupload(gpu);
+            }
             let mut slot = self.lock();
             slot.status.nodes = graph.nodes();
             slot.graph = Some(graph);

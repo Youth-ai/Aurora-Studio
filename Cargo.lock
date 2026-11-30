@@ -483,6 +483,7 @@ name = "aurora-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aurora-performance-contracts",
  "aurora-portrait",
  "base64 0.22.1",
  "block2 0.6.2",
@@ -4959,6 +4960,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aurora-engine",
+ "aurora-performance-contracts",
  "ely-core",
  "embed-resource",
  "gpui-kit",

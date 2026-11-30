@@ -12,8 +12,11 @@
 //! path helpers and their tests still live in `library_ops.rs`, and the
 //! `FileEngine` entry points remain one-line delegations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+// This module's own state uses `parking_lot` (through `super::*`); the preview
+// scheduler is plain `std` so its `Condvar` and `Mutex` are named explicitly.
+use std::sync::{Condvar as StdCondvar, Mutex as StdMutex, OnceLock};
 
 use anyhow::Context as _;
 use rayon::prelude::*;
@@ -29,6 +32,269 @@ use super::library_ops::{
     rollback, selected_paths, sidecars, validate_name,
 };
 use super::*;
+
+// ===========================================================================
+// I02/I03 — interactive preview scheduling
+// ===========================================================================
+//
+// The interface issues a `Draft` frame on every slider movement and a `Final`
+// one once the pointer is released. Three things keep that cheap:
+//
+// * **Draft(1280)/Final split** — the interface caps an interactive `Draft`
+//   frame at [`DRAFT_MAX_SIZE`] and lets a `Final` frame use the requested
+//   size. The engine keeps an explicit size untouched (so a Draft/Final parity
+//   probe can ask both qualities for the same size) and only fills in the
+//   quality's target when the caller left the size unspecified. `Draft` never
+//   takes the preview cache or the on-disk cache, so a drag cannot evict the
+//   settled frame.
+// * **Request merging** — two `Final` calls with identical inputs (image,
+//   adjustments, region, size, display/proof settings, scopes) share one
+//   render through a single-flight registry; each caller gets the frame
+//   stamped with its own generation. `Draft` calls are not merged: they take
+//   the direct render path and must not pay for a request hash on every tick.
+// * **Stale-request cancellation** — the engine records the newest generation
+//   requested per image. Speculative work for an older request (the embedded
+//   JPEG first frame, the on-disk placeholder, the optional scope/gamut pass,
+//   a cache publish) is dropped instead of computed. A stale `Draft` still
+//   returns its pixels because its caller owns them, but it never does
+//   optional work and never publishes into a cache.
+
+/// Longest side of an interactive `Draft` frame. Shared with the I06 benchmark
+/// gate so the measured cap and the scheduled cap cannot drift apart.
+pub(crate) const DRAFT_MAX_SIZE: u32 = crate::bench_suite::DRAFT_LONG_SIDE;
+
+/// Output long side the engine renders at.
+///
+/// An explicit size is honoured for both qualities: the Draft/Final parity
+/// probe deliberately asks for the same size on both. `0` means "not
+/// specified"; the engine then uses the quality's target (1280 px for a Draft,
+/// [`FINAL_LONG_SIDE`](crate::bench_suite::FINAL_LONG_SIDE) for a Final) instead
+/// of a one-pixel frame.
+pub(crate) fn effective_max_size(request: &PreviewRequest) -> u32 {
+    if request.max_size > 0 {
+        return request.max_size;
+    }
+    match request.quality {
+        RenderQuality::Draft => DRAFT_MAX_SIZE,
+        RenderQuality::Final => crate::bench_suite::FINAL_LONG_SIDE,
+    }
+}
+
+/// Bounded per-image generation book: the newest preview generation requested
+/// for each photo. Old images are evicted so a long session cannot grow it
+/// without bound.
+pub(crate) struct PreviewGenerations {
+    inner: StdMutex<PreviewGenerationBook>,
+}
+
+#[derive(Default)]
+struct PreviewGenerationBook {
+    slots: HashMap<ImageId, GenerationSlot>,
+    order: std::collections::VecDeque<ImageId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GenerationSlot {
+    /// Newest generation any caller asked for.
+    requested: u64,
+}
+
+/// Cap on images tracked by [`PreviewGenerations`].
+const PREVIEW_GENERATION_CAP: usize = 4096;
+
+impl PreviewGenerationBook {
+    fn note(&mut self, image: ImageId, generation: u64) {
+        if !self.slots.contains_key(&image) {
+            if self.slots.len() >= PREVIEW_GENERATION_CAP {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.slots.remove(&oldest);
+                }
+            }
+            self.order.push_back(image);
+            self.slots.insert(image, GenerationSlot::default());
+        }
+        if let Some(slot) = self.slots.get_mut(&image) {
+            slot.requested = slot.requested.max(generation);
+        }
+    }
+}
+
+impl PreviewGenerations {
+
+    /// Records that `generation` was requested for `image`.
+    pub(crate) fn observe(&self, image: ImageId, generation: u64) {
+        self.inner.lock().unwrap().note(image, generation);
+    }
+
+    /// Whether a newer generation was requested for this image after
+    /// `generation`. Speculative work for a superseded request is dropped.
+    pub(crate) fn is_superseded(&self, image: ImageId, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .slots
+            .get(&image)
+            .is_some_and(|slot| slot.requested > generation)
+    }
+
+    /// Newest generation requested for `image`, for tests and diagnostics.
+    #[cfg(test)]
+    pub(crate) fn requested(&self, image: ImageId) -> Option<u64> {
+        self.inner.lock().unwrap().slots.get(&image).map(|slot| slot.requested)
+    }
+}
+
+impl Default for PreviewGenerations {
+    fn default() -> Self {
+        Self { inner: StdMutex::new(PreviewGenerationBook::default()) }
+    }
+}
+
+static PREVIEW_GENERATIONS: OnceLock<PreviewGenerations> = OnceLock::new();
+
+pub(crate) fn preview_generations() -> &'static PreviewGenerations {
+    PREVIEW_GENERATIONS.get_or_init(PreviewGenerations::default)
+}
+
+/// Everything that can change the pixels of one preview render. `generation`
+/// is deliberately absent: two callers asking for the same frame at different
+/// generations share one render and each receives the frame stamped with its
+/// own generation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PreviewFlightKey {
+    image: ImageId,
+    adjustments: u64,
+    region: [u32; 4],
+    max_size: u32,
+    bypass: bool,
+    mask_overlay: Option<u64>,
+    fast: bool,
+    draft: bool,
+    display: Option<PathBuf>,
+    proof: Option<String>,
+    proof_paper_white: u32,
+    proof_black_point: u32,
+    rendering_intent: Option<u8>,
+    black_point_compensation: bool,
+    scopes: (bool, bool, bool),
+}
+
+impl PreviewFlightKey {
+    fn new(
+        request: &PreviewRequest,
+        fast: bool,
+        scopes: crate::scopes::ScopeWants,
+        max_size: u32,
+    ) -> Self {
+        Self {
+            image: request.image,
+            adjustments: crate::aurora_store::hash_adjustments(&request.adjustments),
+            region: [
+                request.region.x.to_bits(),
+                request.region.y.to_bits(),
+                request.region.width.to_bits(),
+                request.region.height.to_bits(),
+            ],
+            max_size,
+            bypass: request.bypass,
+            mask_overlay: request.mask_overlay,
+            fast,
+            draft: request.quality == RenderQuality::Draft,
+            display: request.display_profile.clone(),
+            proof: request.proof_profile.clone(),
+            proof_paper_white: request.proof_paper_white.to_bits(),
+            proof_black_point: request.proof_black_point.to_bits(),
+            rendering_intent: request.rendering_intent,
+            black_point_compensation: request.black_point_compensation,
+            scopes: (scopes.waveform, scopes.parade, scopes.vector),
+        }
+    }
+}
+
+/// One in-flight render that identical callers wait on.
+struct PreviewFlight {
+    result: StdMutex<Option<Result<PreviewFrame, String>>>,
+    done: StdCondvar,
+}
+
+impl PreviewFlight {
+    fn publish(&self, result: Result<PreviewFrame, String>) {
+        *self.result.lock().unwrap() = Some(result);
+        self.done.notify_all();
+    }
+
+    fn wait(&self) -> Result<PreviewFrame, String> {
+        let mut slot = self.result.lock().unwrap();
+        loop {
+            if let Some(result) = slot.as_ref() {
+                return result.clone();
+            }
+            slot = self.done.wait(slot).unwrap();
+        }
+    }
+}
+
+/// The rendering caller. Publishing and leaving the registry happen together,
+/// so a later caller either joins the flight and receives its result or starts
+/// a fresh render.
+struct PreviewFlightLeader {
+    key: PreviewFlightKey,
+    flight: Arc<PreviewFlight>,
+    finished: bool,
+}
+
+impl PreviewFlightLeader {
+    fn finish(mut self, result: Result<PreviewFrame, String>) {
+        self.flight.publish(result);
+        preview_flights().lock().unwrap().remove(&self.key);
+        self.finished = true;
+    }
+}
+
+impl Drop for PreviewFlightLeader {
+    fn drop(&mut self) {
+        if !self.finished {
+            // A panicking render must release its waiters, never hang them.
+            self.flight
+                .publish(Err("preview render aborted".to_owned()));
+            preview_flights().lock().unwrap().remove(&self.key);
+        }
+    }
+}
+
+enum PreviewFlightRole {
+    Leader(PreviewFlightLeader),
+    Waiter(Arc<PreviewFlight>),
+}
+
+fn preview_flights() -> &'static StdMutex<HashMap<PreviewFlightKey, Arc<PreviewFlight>>> {
+    static FLIGHTS: OnceLock<StdMutex<HashMap<PreviewFlightKey, Arc<PreviewFlight>>>> = OnceLock::new();
+    FLIGHTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn join_preview_flight(key: PreviewFlightKey) -> PreviewFlightRole {
+    let mut flights = preview_flights().lock().unwrap();
+    if let Some(flight) = flights.get(&key) {
+        return PreviewFlightRole::Waiter(Arc::clone(flight));
+    }
+    let flight = Arc::new(PreviewFlight {
+        result: StdMutex::new(None),
+        done: StdCondvar::new(),
+    });
+    flights.insert(key.clone(), Arc::clone(&flight));
+    PreviewFlightRole::Leader(PreviewFlightLeader {
+        key,
+        flight,
+        finished: false,
+    })
+}
+
+/// Stamps a shared frame with the generation of the caller receiving it, so
+/// the interface's generation guard keeps working for merged requests.
+fn frame_for_generation(mut frame: PreviewFrame, generation: u64) -> PreviewFrame {
+    frame.generation = generation;
+    frame
+}
 
 /// Read-only catalog and metadata queries.
 pub(crate) struct CatalogService<'a> {
@@ -426,6 +692,12 @@ impl<'a> RenderService<'a> {
         if request.region != NormRect::FULL {
             return None;
         }
+        // A newer generation for this photo already superseded this request:
+        // its placeholder would be discarded, so do not extract the embedded
+        // JPEG at all.
+        if preview_generations().is_superseded(request.image, request.generation) {
+            return None;
+        }
         let mut adj = crate::styles::resolve(&request.adjustments);
         let portrait = !request.bypass
             && (crate::portrait_registry::has_active_portrait_effect(&adj)
@@ -455,7 +727,7 @@ impl<'a> RenderService<'a> {
             return None;
         }
         let start = std::time::Instant::now();
-        let max_size = request.max_size.max(1);
+        let max_size = effective_max_size(request);
         let preview = crate::raw::quick_embedded_preview(&path, max_size).ok()?;
         let (pw, ph) = preview.dimensions();
         let long = pw.max(ph);
@@ -558,7 +830,7 @@ impl<'a> RenderService<'a> {
             path,
             &adj,
             request.region,
-            request.max_size,
+            effective_max_size(request),
             request.bypass,
             request.mask_overlay,
             false,
@@ -599,7 +871,7 @@ impl<'a> RenderService<'a> {
             &path,
             adj,
             request.region,
-            request.max_size,
+            effective_max_size(request),
             request.bypass,
             request.mask_overlay,
             false,
@@ -632,7 +904,7 @@ impl<'a> RenderService<'a> {
         }
         let jid = engine.preview_jobs.submit(JobScope::Preview, CancelToken::new());
         let _ = engine.preview_jobs.transition(jid, JobState::running(0.0));
-        let result = self.preview_frame_inner(request, fast, scopes);
+        let result = self.preview_frame_shared(request, fast, scopes);
         if std::env::var_os("AURORA_PERF_REPLAY").is_some() {
             eprintln!("AURORA_PERF {}", crate::compute::telemetry::perf_json());
         }
@@ -641,6 +913,46 @@ impl<'a> RenderService<'a> {
             Err(error) => engine.preview_jobs.transition(jid, JobState::failed(format!("{error:#}"))),
         };
         result
+    }
+
+    /// Scheduled render: records the requested generation, merges identical
+    /// `Final` requests onto one render, and stamps every returned frame with
+    /// the caller's own generation.
+    fn preview_frame_shared(
+        &self,
+        request: &PreviewRequest,
+        fast: bool,
+        scopes: crate::scopes::ScopeWants,
+    ) -> anyhow::Result<PreviewFrame> {
+        let generations = preview_generations();
+        generations.observe(request.image, request.generation);
+
+        // A plain `Draft` frame takes the direct render path. It must not pay
+        // for a request hash on every slider tick, and the interface already
+        // keeps only its newest pending value, so Draft frames are not merged.
+        if request.quality != RenderQuality::Final {
+            return self.preview_frame_inner(request, fast, scopes);
+        }
+
+        let max = effective_max_size(request);
+        let key = PreviewFlightKey::new(request, fast, scopes, max);
+        match join_preview_flight(key) {
+            // An identical render is already running: wait for its pixels
+            // instead of rendering the same frame a second time.
+            PreviewFlightRole::Waiter(flight) => {
+                let frame = flight.wait().map_err(|message| anyhow::anyhow!(message))?;
+                Ok(frame_for_generation(frame, request.generation))
+            }
+            PreviewFlightRole::Leader(leader) => {
+                let result = self.preview_frame_inner(request, fast, scopes);
+                let published = match &result {
+                    Ok(frame) => Ok(frame.clone()),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                leader.finish(published);
+                result
+            }
+        }
     }
 
     fn preview_frame_inner(
@@ -652,15 +964,25 @@ impl<'a> RenderService<'a> {
         let engine = self.engine;
         let start = Instant::now();
         let perf = std::env::var_os("AURORA_PERF_REPLAY").is_some();
+        // A batch export must not start new images while this interactive
+        // render runs; in-flight exports keep going.
+        let _foreground = crate::batch::begin_foreground_interaction();
         // Protect the currently previewed image from being evicted by concurrent
         // background thumbnail decodes so slider drags never trigger a full RAW
         // re-decode.
         {
             engine.state.lock().source_cache.active_preview = Some(request.image);
         }
+        // A newer generation for this photo means this speculative frame is no
+        // longer wanted: it still returns its pixels (the caller owns them) but
+        // skips optional work and never publishes into a cache.
+        let stale_draft = request.quality == RenderQuality::Draft
+            && preview_generations().is_superseded(request.image, request.generation);
         // UI priority never changes the sampling grid. Only channel order and
         // cache strategy may differ between an interactive and a settled frame.
-        let max = request.max_size;
+        // An explicit size is kept; an unspecified one defaults to the Draft or
+        // Final target.
+        let max = effective_max_size(request);
         let adj = crate::styles::resolve(&request.adjustments);
         let (src, source_kind) = match engine.native_raw_source(request.image, Some((&adj.geometry, request.region, max))) {
             Some(native) => (native, "native_raw"),
@@ -713,8 +1035,9 @@ impl<'a> RenderService<'a> {
             && request.proof_profile.is_none();
         // Scopes are only trusted when nothing downstream rewrites the pixels:
         // a display or proof conversion would make the device counts describe a
-        // frame the panel never shows.
-        let scopes = if display_is_noop && request.proof_profile.is_none() {
+        // frame the panel never shows. A superseded Draft also skips them: its
+        // caller discards the frame, so the extra pass is pure waste.
+        let scopes = if !stale_draft && display_is_noop && request.proof_profile.is_none() {
             scopes
         } else {
             crate::scopes::ScopeWants::default()
@@ -830,7 +1153,7 @@ impl<'a> RenderService<'a> {
             pixels: Arc::new(out.rgba),
             histogram: out.histogram.clone(),
         };
-        if !fallback_frame {
+        if !fallback_frame && !stale_draft {
             engine.state.lock().preview.insert(key, frame.clone());
             self.disk_store_final(request, &adj, fast, &frame);
         }
@@ -3051,3 +3374,211 @@ mod g095_preview_fallback_gate_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod preview_schedule_tests {
+    use super::*;
+
+    fn request(image: u64, generation: u64, quality: RenderQuality, max_size: u32) -> PreviewRequest {
+        PreviewRequest {
+            image: ImageId(image),
+            adjustments: AdjustmentSet::default(),
+            region: NormRect::FULL,
+            max_size,
+            quality,
+            bypass: false,
+            mask_overlay: None,
+            generation,
+            display_profile: None,
+            proof_profile: None,
+            proof_paper_white: 1.0,
+            proof_black_point: 0.0,
+            rendering_intent: None,
+            black_point_compensation: false,
+        }
+    }
+
+    fn frame() -> PreviewFrame {
+        PreviewFrame {
+            image: RgbaImage::new(1, 1, vec![0, 0, 0, 255]),
+            histogram: crate::Histogram::default(),
+            generation: 1,
+            elapsed_ms: 1.0,
+            degraded: None,
+            gamut_warning: None,
+            bgra: false,
+            scopes: None,
+        }
+    }
+
+    #[test]
+    fn unspecified_size_defaults_to_the_draft_and_final_targets() {
+        assert_eq!(DRAFT_MAX_SIZE, 1280);
+        assert_eq!(DRAFT_MAX_SIZE, crate::bench_suite::DRAFT_LONG_SIDE);
+
+        // "Not specified" means the quality's target, never a one-pixel frame.
+        assert_eq!(
+            effective_max_size(&request(1, 1, RenderQuality::Draft, 0)),
+            DRAFT_MAX_SIZE
+        );
+        assert_eq!(
+            effective_max_size(&request(1, 1, RenderQuality::Final, 0)),
+            crate::bench_suite::FINAL_LONG_SIDE
+        );
+
+        // An explicit size is honoured on both qualities: the Draft/Final
+        // parity probe asks for the same size on both, and a caller that wants
+        // a smaller Draft gets exactly that.
+        assert_eq!(effective_max_size(&request(1, 1, RenderQuality::Draft, 2137)), 2137);
+        assert_eq!(effective_max_size(&request(1, 1, RenderQuality::Final, 2137)), 2137);
+        assert_eq!(effective_max_size(&request(1, 1, RenderQuality::Draft, 640)), 640);
+    }
+
+    #[test]
+    fn generations_report_a_superseded_request() {
+        let board = PreviewGenerations::default();
+        let image = ImageId(1);
+        assert!(!board.is_superseded(image, 0), "nothing requested yet");
+        board.observe(image, 5);
+        assert_eq!(board.requested(image), Some(5));
+        assert!(board.is_superseded(image, 4));
+        assert!(!board.is_superseded(image, 5));
+        assert!(!board.is_superseded(image, 6));
+        assert!(!board.is_superseded(ImageId(2), 0), "an unseen image is never stale");
+
+        // The board is bounded: old images are evicted instead of growing.
+        for id in 0..(PREVIEW_GENERATION_CAP as u64 + 10) {
+            board.observe(ImageId(1_000 + id), 1);
+        }
+        assert!(board.requested(image).is_none(), "the oldest images are evicted");
+    }
+
+    #[test]
+    fn flight_key_separates_every_pixel_input() {
+        let base = request(1, 1, RenderQuality::Final, 1024);
+        let plain = |r: &PreviewRequest| {
+            PreviewFlightKey::new(r, false, crate::scopes::ScopeWants::default(), effective_max_size(r))
+        };
+        let key = plain(&base);
+        assert_eq!(key, plain(&base));
+
+        // The generation must never split a flight: two callers asking for the
+        // same frame at different generations share the render.
+        let mut newer = base.clone();
+        newer.generation = 9;
+        assert_eq!(key, plain(&newer));
+
+        let mut bypass = base.clone();
+        bypass.bypass = true;
+        assert_ne!(key, plain(&bypass));
+
+        let mut overlay = base.clone();
+        overlay.mask_overlay = Some(3);
+        assert_ne!(key, plain(&overlay));
+
+        let mut proof = base.clone();
+        proof.proof_profile = Some("proof.icc".to_owned());
+        assert_ne!(key, plain(&proof));
+
+        let mut display = base.clone();
+        display.display_profile = Some(PathBuf::from("display.icc"));
+        assert_ne!(key, plain(&display));
+
+        let mut scaled = base.clone();
+        scaled.max_size = 800;
+        assert_ne!(key, plain(&scaled));
+
+        assert_ne!(
+            key,
+            PreviewFlightKey::new(&base, true, crate::scopes::ScopeWants::default(), 1024),
+            "the fast flag selects a different render path"
+        );
+        assert_ne!(
+            key,
+            PreviewFlightKey::new(&base, false, crate::scopes::ScopeWants::WAVEFORM, 1024),
+            "requested scopes are part of the produced frame"
+        );
+    }
+
+    #[test]
+    fn identical_concurrent_renders_share_one_flight() {
+        let key = PreviewFlightKey::new(
+            &request(101, 1, RenderQuality::Final, 800),
+            false,
+            crate::scopes::ScopeWants::default(),
+            800,
+        );
+        let leader = match join_preview_flight(key.clone()) {
+            PreviewFlightRole::Leader(leader) => leader,
+            PreviewFlightRole::Waiter(_) => panic!("the first caller must lead the render"),
+        };
+
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let flight = match join_preview_flight(key) {
+                PreviewFlightRole::Waiter(flight) => flight,
+                PreviewFlightRole::Leader(_) => panic!("the second caller must wait"),
+            };
+            joined_tx.send(()).expect("signal join");
+            flight.wait()
+        });
+        joined_rx.recv().expect("the waiter joined the flight");
+
+        leader.finish(Ok(frame_for_generation(frame(), 1)));
+        let received = waiter
+            .join()
+            .expect("waiter thread")
+            .expect("the waiter receives the leader's frame");
+        assert_eq!(
+            (received.image.width, received.image.height),
+            (1, 1),
+            "a merged caller receives the leader's pixels"
+        );
+
+        // Once the leader has published, the registry is empty: the next
+        // caller starts a fresh render instead of joining a finished flight.
+        match join_preview_flight(PreviewFlightKey::new(
+            &request(101, 2, RenderQuality::Final, 800),
+            false,
+            crate::scopes::ScopeWants::default(),
+            800,
+        )) {
+            PreviewFlightRole::Leader(leader) => leader.finish(Err("test finished".to_owned())),
+            PreviewFlightRole::Waiter(_) => panic!("a finished flight must not be joined"),
+        }
+    }
+
+    #[test]
+    fn a_panicking_leader_releases_its_waiters() {
+        let key = PreviewFlightKey::new(
+            &request(102, 1, RenderQuality::Final, 640),
+            false,
+            crate::scopes::ScopeWants::default(),
+            640,
+        );
+        let leader = match join_preview_flight(key.clone()) {
+            PreviewFlightRole::Leader(leader) => leader,
+            PreviewFlightRole::Waiter(_) => panic!("the first caller must lead the render"),
+        };
+
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let flight = match join_preview_flight(key) {
+                PreviewFlightRole::Waiter(flight) => flight,
+                PreviewFlightRole::Leader(_) => panic!("the second caller must wait"),
+            };
+            joined_tx.send(()).expect("signal join");
+            flight.wait()
+        });
+        joined_rx.recv().expect("the waiter joined the flight");
+
+        // Dropping an unfinished leader is what an unwinding render does.
+        drop(leader);
+        let error = waiter
+            .join()
+            .expect("waiter thread")
+            .expect_err("a released waiter must not receive pixels");
+        assert!(error.contains("aborted"), "unexpected error: {error}");
+    }
+}
+

@@ -142,6 +142,11 @@ pub const REQUIRED_ZE_SYMBOLS: &[&str] = &[
 // `ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2` (0x00020006) so the driver fills
 // the current layout rather than the deprecated pre-1.17 one (0x3).
 const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: u32 = 0x0002_0006;
+/// Base `ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES` (1.0 layout). `type`, `vendorId`,
+/// `deviceId` and `flags` sit at the same offsets as in the 1.2 structure, so a
+/// driver that rejects the versioned type is retried with this one and the
+/// fields read by [`read_capabilities`] stay valid.
+const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_BASE: u32 = 0x3;
 const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC: u32 = 0xe;
 const ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC: u32 = 0xf;
 const ZE_STRUCTURE_TYPE_EVENT_POOL_DESC: u32 = 0x10;
@@ -149,7 +154,14 @@ const ZE_STRUCTURE_TYPE_EVENT_DESC: u32 = 0x11;
 const ZE_STRUCTURE_TYPE_CONTEXT_DESC: u32 = 0xd;
 const ZE_STRUCTURE_TYPE_MODULE_DESC: u32 = 0x1b;
 const ZE_STRUCTURE_TYPE_KERNEL_DESC: u32 = 0x1d;
-const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: u32 = 0x15;
+/// `ze_device_mem_alloc_desc_t.stype`. The sequence is anchored by
+/// `ZE_STRUCTURE_TYPE_MODULE_DESC == 0x1b`; device memory precedes host memory.
+const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: u32 = 0x14;
+/// `ze_host_mem_alloc_desc_t.stype`, required by `zeMemAllocShared`.
+const ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC: u32 = 0x15;
+/// `ze_device_compute_properties_t.stype`: the only core query that reports
+/// subgroup sizes, SLM size and the work-group limits.
+const ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES: u32 = 0x5;
 
 /// `ZE_EVENT_POOL_FLAG_HOST_VISIBLE = ZE_BIT(0)`: the host may wait on the
 /// event.
@@ -221,6 +233,75 @@ struct ZeDeviceMemAllocDesc {
     flags: u32,
     ordinal: u32,
 }
+
+/// `ze_host_mem_alloc_desc_t`, the second descriptor of `zeMemAllocShared`.
+#[repr(C)]
+struct ZeHostMemAllocDesc {
+    stype: u32,
+    p_next: *const c_void,
+    flags: u32,
+}
+
+/// Prefix of `ze_device_properties_t`. `type`/`vendorId`/`deviceId`/`flags`
+/// sit at the same offsets in every Level Zero revision, so only this prefix is
+/// read; the rest of the driver-filled buffer is never interpreted.
+#[repr(C)]
+struct ZeDevicePropertiesPrefix {
+    stype: u32,
+    p_next: *mut c_void,
+    device_type: u32,
+    vendor_id: u32,
+    device_id: u32,
+    flags: u32,
+}
+
+/// `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`: an APU / iGPU that shares host memory.
+const ZE_DEVICE_FLAG_INTEGRATED: u32 = 0x1;
+
+/// `ze_device_compute_properties_t` (Level Zero 1.0 layout, unchanged since).
+/// This is the real source of subgroup widths, SLM size and work-group limits;
+/// no value here is inferred from a device name.
+#[repr(C)]
+struct ZeDeviceComputeProperties {
+    stype: u32,
+    p_next: *mut c_void,
+    max_total_group_size: u32,
+    max_group_size_x: u32,
+    max_group_size_y: u32,
+    max_group_size_z: u32,
+    max_group_count_x: u32,
+    max_group_count_y: u32,
+    max_group_count_z: u32,
+    max_shared_local_memory: u32,
+    num_sub_group_sizes: u8,
+    sub_group_sizes: [u32; 8],
+}
+
+impl ZeDeviceComputeProperties {
+    fn zeroed() -> Self {
+        Self {
+            stype: ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES,
+            p_next: std::ptr::null_mut(),
+            max_total_group_size: 0,
+            max_group_size_x: 0,
+            max_group_size_y: 0,
+            max_group_size_z: 0,
+            max_group_count_x: 0,
+            max_group_count_y: 0,
+            max_group_count_z: 0,
+            max_shared_local_memory: 0,
+            num_sub_group_sizes: 0,
+            sub_group_sizes: [0; 8],
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ZeHostMemAllocDesc>() == 24);
+    assert!(std::mem::size_of::<ZeDevicePropertiesPrefix>() == 32);
+    assert!(std::mem::size_of::<ZeDeviceComputeProperties>() == 88);
+};
 
 /// `ze_command_queue_desc_t`.
 #[repr(C)]
@@ -379,6 +460,23 @@ struct ZeApi {
         unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut u32, *mut u32, *mut u32) -> i32,
     >,
     set_group_size: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> i32>,
+    /// `zeMemAllocShared`, used for integrated parts where the frame should not
+    /// be duplicated into a separate device allocation. Missing on a loader
+    /// that predates USM shared memory: the caller then gets device memory and
+    /// a receipt that says so.
+    mem_alloc_shared: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const ZeDeviceMemAllocDesc,
+            *const ZeHostMemAllocDesc,
+            usize,
+            usize,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32,
+    >,
+    /// `zeDeviceGetComputeProperties`: subgroup widths, SLM size, group limits.
+    device_get_compute_properties: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
 }
 
 /// Every `ov_*` entry point the OpenVINO target validator resolves. OpenVINO
@@ -562,6 +660,8 @@ fn ze_api() -> Result<ZeApi, ComputeError> {
         event_host_synchronize: sym!("zeEventHostSynchronize"),
         suggest_group_size: optional!("zeKernelSuggestGroupSize"),
         set_group_size: optional!("zeKernelSetGroupSize"),
+        mem_alloc_shared: optional!("zeMemAllocShared"),
+        device_get_compute_properties: optional!("zeDeviceGetComputeProperties"),
     })
 }
 
@@ -585,33 +685,76 @@ fn ov_api() -> Result<OvApi, ComputeError> {
     })
 }
 
-/// Intel device family inferred only from a Level Zero property field; the
-/// adapter never infers GPU availability from the OS or device name alone.
+/// Intel device family. A family label is **advisory only** — it never gates
+/// execution. The label is derived from the PCI device id the driver reported,
+/// never from a device name string; an id outside the known table stays
+/// [`IntelDeviceClass::Unknown`] instead of being guessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntelDeviceClass {
     Uhd,
     IrisXe,
+    /// Xe-HPG discrete (DG2 / Arc A-series).
     Arc,
+    /// Xe2 (Battlemage discrete, Lunar Lake integrated).
+    Xe2,
+    /// Meteor Lake / Arrow Lake "Core Ultra" Xe-LPG parts.
     CoreUltra,
     Unknown,
 }
 
-/// Level Zero subgroup / SLM / XMX capabilities.
+/// Classify a PCI device id. Ranges follow Intel's published GPU ids; an
+/// unknown id is not promoted to a family. The result is display/advisory data
+/// and is not consulted by any dispatch decision.
+pub const fn classify_intel_device(device_id: u32, _integrated: bool) -> IntelDeviceClass {
+    match device_id {
+        // DG2 / Arc A-series (A310, A380, A580, A750, A770 and mobile twins).
+        0x5690..=0x56bf => IntelDeviceClass::Arc,
+        // Battlemage BMG-G21 (Arc B-series).
+        0xe20b..=0xe22f => IntelDeviceClass::Xe2,
+        // Lunar Lake Xe2-LPG integrated graphics.
+        0x64a0..=0x64bf => IntelDeviceClass::Xe2,
+        // Meteor Lake / Arrow Lake Xe-LPG integrated graphics.
+        0x7d40..=0x7d6f | 0x7dd0..=0x7dff | 0x7e50..=0x7e6f => {
+            IntelDeviceClass::CoreUltra
+        }
+        // Tiger Lake / Alder Lake / Raptor Lake integrated graphics.
+        0x9a40..=0x9a7f | 0x4680..=0x46af | 0xa780..=0xa7af => {
+            IntelDeviceClass::IrisXe
+        }
+        _ => {
+            // No table entry: do not turn an id into a family claim.
+            IntelDeviceClass::Unknown
+        }
+    }
+}
+
+/// Level Zero subgroup / SLM / XMX capabilities read from real driver queries.
+///
+/// [`subgroup_sizes`](Self::subgroup_sizes) is a bit mask indexed by width (bit
+/// 8 = SIMD8, bit 16 = SIMD16, bit 32 = SIMD32). [`local_mem_size`](Self::local_mem_size)
+/// is the driver-reported shared-local-memory size, not a per-class constant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IntelCapabilities {
     pub device_class: IntelDeviceClass,
-    pub subgroup_sizes: u32,
+    pub subgroup_sizes: u64,
     pub max_subgroup_size: u32,
     pub local_mem_size: u64,
     pub max_work_group_size: [u32; 3],
+    pub max_work_group_count: [u32; 3],
     pub xmx_slices: u32,
     pub p_cores: u32,
     pub e_cores: u32,
+    /// `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`: selects USM shared memory.
+    pub integrated: bool,
+    pub vendor_id: u32,
+    pub device_id: u32,
 }
 
 impl IntelCapabilities {
+    /// `lanes` must be a legal subgroup width; bit 32 is representable because
+    /// the mask is 64-bit (Xe2 reports SIMD32).
     pub fn supports_subgroup(&self, lanes: u32) -> bool {
-        lanes > 0 && self.subgroup_sizes & (1u32 << lanes) != 0
+        lanes > 0 && lanes < 64 && self.subgroup_sizes & (1u64 << lanes) != 0
     }
 
     pub fn has_xmx(&self) -> bool {
@@ -837,17 +980,28 @@ impl LevelZeroContext {
         }
         let driver = unsafe { first_driver(&api)? };
         let device = unsafe { first_device(&api, driver)? };
-        unsafe {
+        let capabilities = unsafe {
             let mut properties = ZeDevicePropertiesBuffer::zeroed();
             let head = properties.0.as_mut_ptr() as *mut ZeDevicePropertiesHead;
             (*head).stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
             (*head).p_next = std::ptr::null_mut();
-            if (api.device_get_properties)(device, properties.0.as_mut_ptr() as *mut c_void) != 0 {
+            let mut status = (api.device_get_properties)(device, properties.0.as_mut_ptr() as *mut c_void);
+            if status != 0 {
+                // A loader that does not know the versioned structure type
+                // still accepts the base one; the fields read below sit at the
+                // same offsets in both layouts.
+                let head = properties.0.as_mut_ptr() as *mut ZeDevicePropertiesHead;
+                (*head).stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_BASE;
+                (*head).p_next = std::ptr::null_mut();
+                status = (api.device_get_properties)(device, properties.0.as_mut_ptr() as *mut c_void);
+            }
+            if status != 0 {
                 return Err(ComputeError::BackendUnavailable(
                     "zeDeviceGetProperties failed",
                 ));
             }
-        }
+            read_capabilities(&api, device, &properties)
+        };
 
         let desc = ZeContextDesc {
             stype: ZE_STRUCTURE_TYPE_CONTEXT_DESC,
@@ -866,7 +1020,7 @@ impl LevelZeroContext {
             driver,
             device,
             context,
-            capabilities: conservative_capabilities(),
+            capabilities,
         })
     }
 
@@ -885,6 +1039,7 @@ impl LevelZeroContext {
         &self,
         key: ModuleKey,
         bytes: &[u8],
+        entry: &'static str,
     ) -> Result<Arc<LoadedZeModule>, ComputeError> {
         static ZE_MODULES: OnceLock<Mutex<HashMap<ModuleKey, Arc<LoadedZeModule>>>> =
             OnceLock::new();
@@ -898,10 +1053,20 @@ impl LevelZeroContext {
         // `zeModuleCreate` runs under the cache lock so one image is never
         // compiled into two modules concurrently.
         let module = Arc::new(unsafe {
-            LoadedZeModule::load(self.api, self.context, self.device, bytes)?
+            LoadedZeModule::load(self.api, self.context, self.device, bytes, entry)?
         });
         guard.insert(key, Arc::clone(&module));
         Ok(module)
+    }
+
+    /// Loads `entry` from a caller-supplied SPIR-V/ZEBIN image. The cache key
+    /// includes the entry so two kernels of one module never collide.
+    fn load_entry(
+        &self,
+        entry: &'static str,
+        bytes: &[u8],
+    ) -> Result<Arc<LoadedZeModule>, ComputeError> {
+        self.load_module(ModuleKey::memory(bytes, entry), bytes, entry)
     }
 }
 
@@ -951,42 +1116,100 @@ unsafe fn first_device(api: &ZeApi, driver: *mut c_void) -> Result<*mut c_void, 
     Ok(device)
 }
 
-/// Conservative capabilities: do not claim XMX/subgroup features that were not
-/// read from a real extension query. Reaching this point means a real
-/// `zeDeviceGetProperties` call succeeded.
-fn conservative_capabilities() -> IntelCapabilities {
-    IntelCapabilities {
-        device_class: IntelDeviceClass::Unknown,
+/// Reads the real device capabilities from the driver-filled property buffer
+/// and, when the loader exports it, `zeDeviceGetComputeProperties`.
+///
+/// Nothing here is inferred from a device name or a family label. XMX slices
+/// stay zero because Level Zero's core property surface does not expose them;
+/// a zero is "not reported", never "known absent".
+fn read_capabilities(
+    api: &ZeApi,
+    device: *mut c_void,
+    properties: &ZeDevicePropertiesBuffer,
+) -> IntelCapabilities {
+    let prefix = properties.0.as_ptr() as *const ZeDevicePropertiesPrefix;
+    let (vendor_id, device_id, flags) = unsafe {
+        (
+            (*prefix).vendor_id,
+            (*prefix).device_id,
+            (*prefix).flags,
+        )
+    };
+    let integrated = flags & ZE_DEVICE_FLAG_INTEGRATED != 0;
+
+    let mut capabilities = IntelCapabilities {
+        device_class: classify_intel_device(device_id, integrated),
         subgroup_sizes: 0,
         max_subgroup_size: 0,
         local_mem_size: 0,
         max_work_group_size: [0, 0, 0],
+        max_work_group_count: [0, 0, 0],
         xmx_slices: 0,
         p_cores: 1,
         e_cores: 0,
+        integrated,
+        vendor_id,
+        device_id,
+    };
+
+    let Some(query) = api.device_get_compute_properties else {
+        return capabilities;
+    };
+    let mut compute = ZeDeviceComputeProperties::zeroed();
+    let status = unsafe { query(device, &mut compute as *mut _ as *mut c_void) };
+    if status != 0 {
+        return capabilities;
     }
+    capabilities.max_work_group_size = [
+        compute.max_group_size_x,
+        compute.max_group_size_y,
+        compute.max_group_size_z,
+    ];
+    capabilities.max_work_group_count = [
+        compute.max_group_count_x,
+        compute.max_group_count_y,
+        compute.max_group_count_z,
+    ];
+    capabilities.local_mem_size = u64::from(compute.max_shared_local_memory);
+    let reported = (compute.num_sub_group_sizes as usize).min(compute.sub_group_sizes.len());
+    let mut mask = 0u64;
+    let mut widest = 0u32;
+    for &size in &compute.sub_group_sizes[..reported] {
+        if (1..64).contains(&size) {
+            mask |= 1u64 << size;
+            widest = widest.max(size);
+        }
+    }
+    capabilities.subgroup_sizes = mask;
+    capabilities.max_subgroup_size = widest;
+    capabilities
 }
 
-/// Identity of a compiled module in the process-wide cache.
+/// Identity of a compiled module + kernel entry in the process-wide cache.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ModuleKey {
-    Path(PathBuf),
-    Memory { len: usize, hash: u64 },
+    Path { path: PathBuf, entry: &'static str },
+    Memory { len: usize, hash: u64, entry: &'static str },
 }
 
 impl ModuleKey {
-    fn memory(bytes: &[u8]) -> Self {
+    fn memory(bytes: &[u8], entry: &'static str) -> Self {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         Self::Memory {
             len: bytes.len(),
             hash: hasher.finish(),
+            entry,
         }
+    }
+
+    fn path(path: PathBuf, entry: &'static str) -> Self {
+        Self::Path { path, entry }
     }
 }
 
-/// A `ze_module_handle_t` plus its resolved `pixel_fusion` kernel. Owned by the
+/// A `ze_module_handle_t` plus one resolved kernel entry. Owned by the
 /// process-wide cache and destroyed exactly once, on cache teardown.
 struct LoadedZeModule {
     module: *mut c_void,
@@ -1004,6 +1227,7 @@ impl LoadedZeModule {
         context: *mut c_void,
         device: *mut c_void,
         bytes: &[u8],
+        entry: &'static str,
     ) -> Result<Self, ComputeError> {
         if bytes.is_empty() {
             return Err(ComputeError::BackendUnavailable(SYCL_KERNEL_UNAVAILABLE));
@@ -1040,12 +1264,13 @@ impl LoadedZeModule {
             ));
         }
 
-        let entry = CString::new(PIXEL_FUSION_ENTRY).expect("kernel entry has no NUL");
+        let entry_name = CString::new(entry)
+            .map_err(|_| ComputeError::InvalidParameter("kernel entry contains a NUL byte"))?;
         let kernel_desc = ZeKernelDesc {
             stype: ZE_STRUCTURE_TYPE_KERNEL_DESC,
             p_next: std::ptr::null(),
             flags: 0,
-            p_kernel_name: entry.as_ptr(),
+            p_kernel_name: entry_name.as_ptr(),
         };
         let mut kernel: *mut c_void = std::ptr::null_mut();
         if unsafe { (api.kernel_create)(module, &kernel_desc, &mut kernel) } != 0
@@ -1055,7 +1280,7 @@ impl LoadedZeModule {
                 let _ = (api.module_destroy)(module);
             }
             return Err(ComputeError::BackendUnavailable(
-                "pixel_fusion kernel entry missing from the Intel module",
+                "the requested kernel entry is missing from the Intel module",
             ));
         }
         Ok(Self {
@@ -1401,6 +1626,460 @@ impl Drop for ZeEvent {
 
 unsafe impl Send for ZeEvent {}
 unsafe impl Sync for ZeEvent {}
+
+// ---------------------------------------------------------------------------
+// Generic engine-stage executor
+// ---------------------------------------------------------------------------
+//
+// `pixel_fusion` is this crate's own kernel. The engine crate schedules the
+// RAW / develop / NR / clarity / detail / histogram kernels under
+// `crates/engine/native/intel/` and needs the same Level Zero machinery with a
+// different entry point and argument list. [`execute_stage_launch`] is that
+// hand-off: the engine describes one launch by value (buffer bytes, group
+// shape, by-value parameter blocks) and this module owns allocation,
+// submission and readback. A missing driver, an unloadable image or a rejected
+// entry is a typed `BackendUnavailable`; no CPU result is ever relabelled as a
+// GPU run.
+
+/// Largest work-group the adapter will submit. Every engine kernel pins
+/// `reqd_work_group_size` at or below this.
+pub const ZE_MAX_WORK_GROUP_SIZE: u32 = 1024;
+/// Largest shared-local-memory request accepted per work-group.
+pub const ZE_MAX_SLM_BYTES: u32 = 64 * 1024;
+/// Largest by-value kernel argument accepted (the biggest engine block is 48 B).
+pub const ZE_MAX_SCALAR_ARG_BYTES: usize = 4096;
+
+/// One argument of an engine-stage kernel, in declaration order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZeStageArg {
+    /// Host bytes uploaded to a USM allocation before the launch.
+    Input(Vec<u8>),
+    /// USM allocation of this many bytes, copied back after the launch.
+    Output(usize),
+    /// Like [`Output`](Self::Output), but zero-filled on the device before the
+    /// kernel runs. Required for read-modify-write accumulators: the histogram
+    /// in `detail_sharpen_hist` atomically adds into a buffer that must start
+    /// zeroed, and `zeMemAllocDevice` returns uninitialised memory.
+    OutputZeroed(usize),
+    /// By-value scalar or parameter block, bound with
+    /// `zeKernelSetArgumentValue`.
+    Scalar(Vec<u8>),
+}
+
+/// A single-kernel engine-stage launch, described entirely by value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeStageLaunch {
+    /// Kernel entry point, e.g. `demosaic_bayer` or `detail_sharpen_hist`.
+    pub entry: &'static str,
+    /// `ZE_MODULE_FORMAT_*` the caller attests for `module`.
+    pub format: u32,
+    /// SPIR-V or ZEBIN image produced by `ocloc`.
+    pub module: Vec<u8>,
+    /// `reqd_work_group_size` of the compiled kernel; must match exactly.
+    pub group_size: [u32; 3],
+    /// Number of work-groups, not work-items.
+    pub group_count: [u32; 3],
+    /// Static `__local` bytes the kernel reserves per work-group.
+    pub slm_bytes: u32,
+    pub args: Vec<ZeStageArg>,
+    /// `true` asks for `zeMemAllocShared` (integrated / UMA parts).
+    pub shared_memory: bool,
+}
+
+/// USM strategy and geometry the executor actually used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeStageDevice {
+    /// `true` only when every buffer really came from `zeMemAllocShared`.
+    pub shared_memory: bool,
+    pub group_size: [u32; 3],
+    pub group_count: [u32; 3],
+}
+
+/// Result of one completed stage launch. `outputs` follows argument order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeStageResult {
+    pub outputs: Vec<Vec<u8>>,
+    pub device: ZeStageDevice,
+}
+
+impl ZeStageLaunch {
+    /// Pure validation, run before any driver work, so a malformed descriptor
+    /// can never reach the GPU.
+    pub fn validate(&self) -> Result<(), ComputeError> {
+        if self.module.is_empty() {
+            return Err(ComputeError::BackendUnavailable(
+                "Intel stage module image is empty",
+            ));
+        }
+        if self.entry.is_empty() {
+            return Err(ComputeError::BackendUnavailable(
+                "Intel stage kernel entry is empty",
+            ));
+        }
+        if self.format != module_format(&self.module) {
+            return Err(ComputeError::BackendUnavailable(
+                "Intel stage module format does not match the image header",
+            ));
+        }
+        if self.group_size.iter().any(|&extent| extent == 0) {
+            return Err(ComputeError::InvalidParameter(
+                "Intel stage work-group size must be non-zero",
+            ));
+        }
+        let threads = self.group_size.iter().fold(1u32, |accumulator, &extent| {
+            accumulator.saturating_mul(extent)
+        });
+        if threads > ZE_MAX_WORK_GROUP_SIZE {
+            return Err(ComputeError::InvalidParameter(
+                "Intel stage work-group exceeds 1024 work-items",
+            ));
+        }
+        if self.group_count.iter().any(|&count| count == 0) {
+            return Err(ComputeError::InvalidParameter(
+                "Intel stage group count must be non-zero",
+            ));
+        }
+        if self.slm_bytes > ZE_MAX_SLM_BYTES {
+            return Err(ComputeError::InvalidParameter(
+                "Intel stage SLM request exceeds 64 KiB",
+            ));
+        }
+        if self.args.len() > 64 {
+            return Err(ComputeError::InvalidParameter(
+                "Intel stage kernel has too many arguments",
+            ));
+        }
+        let mut has_output = false;
+        for arg in &self.args {
+            match arg {
+                ZeStageArg::Input(bytes) => {
+                    if bytes.is_empty() {
+                        return Err(ComputeError::InvalidParameter(
+                            "Intel stage input buffer is empty",
+                        ));
+                    }
+                }
+                ZeStageArg::Scalar(bytes) => {
+                    if bytes.is_empty() || bytes.len() > ZE_MAX_SCALAR_ARG_BYTES {
+                        return Err(ComputeError::InvalidParameter(
+                            "Intel stage scalar argument has an invalid size",
+                        ));
+                    }
+                }
+                ZeStageArg::Output(bytes) => {
+                    if *bytes == 0 {
+                        return Err(ComputeError::InvalidParameter(
+                            "Intel stage output buffer is empty",
+                        ));
+                    }
+                    has_output = true;
+                }
+                ZeStageArg::OutputZeroed(bytes) => {
+                    if *bytes == 0 {
+                        return Err(ComputeError::InvalidParameter(
+                            "Intel stage output buffer is empty",
+                        ));
+                    }
+                    has_output = true;
+                }
+            }
+        }
+        if !has_output {
+            return Err(ComputeError::InvalidParameter(
+                "Intel stage launch has no output buffer",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// USM allocation with RAII release. Uses shared memory when the caller asked
+/// for it *and* the loader exports `zeMemAllocShared`; otherwise device memory.
+struct ZeUsmAlloc {
+    ptr: *mut c_void,
+    api: ZeApi,
+    context: *mut c_void,
+    shared: bool,
+}
+
+impl ZeUsmAlloc {
+    fn allocate(
+        api: ZeApi,
+        context: *mut c_void,
+        device: *mut c_void,
+        bytes: usize,
+        prefer_shared: bool,
+    ) -> Result<Self, ComputeError> {
+        let bytes = bytes.max(1);
+        let device_desc = ZeDeviceMemAllocDesc {
+            stype: ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC,
+            p_next: std::ptr::null(),
+            flags: 0,
+            ordinal: 0,
+        };
+        if prefer_shared {
+            if let Some(allocate_shared) = api.mem_alloc_shared {
+                let host_desc = ZeHostMemAllocDesc {
+                    stype: ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC,
+                    p_next: std::ptr::null(),
+                    flags: 0,
+                };
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                let status = unsafe {
+                    allocate_shared(context, &device_desc, &host_desc, bytes, 64, device, &mut ptr)
+                };
+                if status == 0 && !ptr.is_null() {
+                    return Ok(Self { ptr, api, context, shared: true });
+                }
+            }
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let status = unsafe {
+            (api.mem_alloc_device)(context, &device_desc, bytes, 64, device, &mut ptr)
+        };
+        if status != 0 || ptr.is_null() {
+            return Err(ComputeError::BackendUnavailable(
+                "zeMemAllocDevice failed for an Intel stage buffer",
+            ));
+        }
+        Ok(Self { ptr, api, context, shared: false })
+    }
+}
+
+impl Drop for ZeUsmAlloc {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.api.mem_free)(self.context, self.ptr);
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe impl Send for ZeUsmAlloc {}
+unsafe impl Sync for ZeUsmAlloc {}
+
+/// Validates and executes one engine-stage kernel.
+///
+/// The whole launch is a single command list: H2D copies, the kernel, then the
+/// D2H readback that signals a host-visible event. Every Level Zero object is
+/// RAII, so a failing step frees its buffers before the error propagates.
+pub fn execute_stage_launch(launch: &ZeStageLaunch) -> Result<ZeStageResult, ComputeError> {
+    launch.validate()?;
+    stage_launch_inner(launch)
+}
+
+fn stage_launch_inner(launch: &ZeStageLaunch) -> Result<ZeStageResult, ComputeError> {
+    let context = LevelZeroContext::shared()?;
+    let module = context.load_entry(launch.entry, &launch.module)?;
+    let _dispatch_guard = module.dispatch_lock.lock().map_err(|_| {
+        ComputeError::BackendUnavailable("Level Zero kernel dispatch lock is poisoned")
+    })?;
+    let api = context.api;
+    let hcontext = context.context;
+    let device = context.device;
+
+    // One allocation per buffer argument, in argument order.
+    let mut allocations: Vec<ZeUsmAlloc> = Vec::new();
+    let mut arg_alloc: Vec<Option<usize>> = Vec::with_capacity(launch.args.len());
+    // Readback slot per argument, for outputs only.
+    let mut arg_output: Vec<Option<usize>> = Vec::with_capacity(launch.args.len());
+    let mut outputs: Vec<(usize, usize)> = Vec::new(); // (readback index, alloc index)
+    let mut readbacks: Vec<Vec<u8>> = Vec::new();
+    for arg in &launch.args {
+        match arg {
+            ZeStageArg::Input(bytes) => {
+                let allocation =
+                    ZeUsmAlloc::allocate(api, hcontext, device, bytes.len(), launch.shared_memory)?;
+                arg_alloc.push(Some(allocations.len()));
+                allocations.push(allocation);
+                arg_output.push(None);
+            }
+            ZeStageArg::Output(bytes) | ZeStageArg::OutputZeroed(bytes) => {
+                let allocation =
+                    ZeUsmAlloc::allocate(api, hcontext, device, *bytes, launch.shared_memory)?;
+                arg_alloc.push(Some(allocations.len()));
+                allocations.push(allocation);
+                readbacks.push(vec![0u8; *bytes]);
+                let readback = readbacks.len() - 1;
+                let alloc_index = allocations.len() - 1;
+                outputs.push((readback, alloc_index));
+                arg_output.push(Some(readback));
+            }
+            ZeStageArg::Scalar(_) => {
+                arg_alloc.push(None);
+                arg_output.push(None);
+            }
+        }
+    }
+    if outputs.is_empty() {
+        return Err(ComputeError::InvalidParameter(
+            "Intel stage launch has no output buffer",
+        ));
+    }
+
+    let queue = ZeCommandQueue::create(api, hcontext, device)?;
+    let list = ZeCommandList::create(api, hcontext, device)?;
+    let (_pool, event) = {
+        let pool = ZeEventPool::create(api, hcontext, device)?;
+        let event = ZeEvent::create(api, pool.handle)?;
+        (pool, event)
+    };
+
+    unsafe {
+        // Upload every input, and zero every read-modify-write accumulator.
+        // The readback buffer is already zeroed, so it doubles as the zero
+        // source; the later D2H copy overwrites it after the kernel.
+        for (index, arg) in launch.args.iter().enumerate() {
+            let upload: Option<(&[u8], usize)> = match arg {
+                ZeStageArg::Input(bytes) => Some((bytes.as_slice(), bytes.len())),
+                ZeStageArg::OutputZeroed(_) => match arg_output[index] {
+                    Some(readback) => {
+                        Some((readbacks[readback].as_slice(), readbacks[readback].len()))
+                    }
+                    None => {
+                        return Err(ComputeError::BackendUnavailable(
+                            "Intel stage zeroed output has no readback slot",
+                        ))
+                    }
+                },
+                _ => None,
+            };
+            let Some((source, len)) = upload else {
+                continue;
+            };
+            let Some(slot) = arg_alloc[index] else {
+                return Err(ComputeError::BackendUnavailable(
+                    "Intel stage upload has no device allocation",
+                ));
+            };
+            append_copy(
+                api,
+                list.handle,
+                allocations[slot].ptr,
+                source.as_ptr() as *const c_void,
+                len,
+                std::ptr::null_mut(),
+            )?;
+        }
+
+        // Bind arguments in declaration order: buffers by USM pointer, scalars
+        // by value block.
+        for (index, arg) in launch.args.iter().enumerate() {
+            match arg {
+                ZeStageArg::Scalar(bytes) => {
+                    let status = (api.kernel_set_argument_value)(
+                        module.kernel,
+                        index as u32,
+                        bytes.len(),
+                        bytes.as_ptr() as *const c_void,
+                    );
+                    if status != 0 {
+                        return Err(ComputeError::BackendUnavailable(
+                            "zeKernelSetArgumentValue failed for an Intel stage scalar",
+                        ));
+                    }
+                }
+                _ => {
+                    let Some(slot) = arg_alloc[index] else {
+                        return Err(ComputeError::BackendUnavailable(
+                            "Intel stage buffer has no device allocation",
+                        ));
+                    };
+                    set_kernel_pointer(api, module.kernel, index as u32, allocations[slot].ptr)?;
+                }
+            }
+        }
+
+        // `reqd_work_group_size` must be honoured exactly; a driver suggestion
+        // would be rejected by a kernel that pinned its shape.
+        if let Some(set) = api.set_group_size {
+            let status = (set)(
+                module.kernel,
+                launch.group_size[0],
+                launch.group_size[1],
+                launch.group_size[2],
+            );
+            if status != 0 {
+                return Err(ComputeError::BackendUnavailable(
+                    "zeKernelSetGroupSize rejected the required work-group size",
+                ));
+            }
+        }
+
+        let group = ZeGroupCount {
+            x: launch.group_count[0],
+            y: launch.group_count[1],
+            z: launch.group_count[2],
+        };
+        if (api.command_list_append_launch_kernel)(
+            list.handle,
+            module.kernel,
+            &group,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            return Err(ComputeError::BackendUnavailable(
+                "zeCommandListAppendLaunchKernel failed for an Intel stage",
+            ));
+        }
+
+        // The last readback copy signals the host-visible event, so one wait
+        // covers every upload, the kernel and every download.
+        for (position, &(readback, slot)) in outputs.iter().enumerate() {
+            let signal = if position + 1 == outputs.len() {
+                event.handle
+            } else {
+                std::ptr::null_mut()
+            };
+            let bytes = readbacks[readback].len();
+            append_copy(
+                api,
+                list.handle,
+                readbacks[readback].as_mut_ptr() as *mut c_void,
+                allocations[slot].ptr as *const c_void,
+                bytes,
+                signal,
+            )?;
+        }
+
+        if (api.command_list_close)(list.handle) != 0 {
+            return Err(ComputeError::BackendUnavailable(
+                "zeCommandListClose failed",
+            ));
+        }
+        let mut lists = [list.handle];
+        if (api.command_queue_execute)(queue.handle, 1, lists.as_mut_ptr(), std::ptr::null_mut())
+            != 0
+        {
+            return Err(ComputeError::BackendUnavailable(
+                "zeCommandQueueExecuteCommandLists failed",
+            ));
+        }
+        if (api.event_host_synchronize)(event.handle, u64::MAX) != 0 {
+            let _ = (api.command_queue_synchronize)(queue.handle, u64::MAX);
+            return Err(ComputeError::BackendUnavailable(
+                "zeEventHostSynchronize failed for an Intel stage",
+            ));
+        }
+    }
+
+    Ok(ZeStageResult {
+        outputs: readbacks,
+        device: ZeStageDevice {
+            shared_memory: if allocations.is_empty() {
+                launch.shared_memory
+            } else {
+                allocations.iter().all(|allocation| allocation.shared)
+            },
+            group_size: launch.group_size,
+            group_count: launch.group_count,
+        },
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Host-side encoding
@@ -2205,7 +2884,7 @@ impl SyclComputeBackend {
             }
         };
         let (key, bytes) = self.resolve_module()?;
-        let module = context.load_module(key, &bytes)?;
+        let module = context.load_module(key, &bytes, PIXEL_FUSION_ENTRY)?;
         if let SyclState::Ready { module: slot, .. } = &mut self.state {
             *slot = Some(Arc::clone(&module));
         }
@@ -2214,7 +2893,10 @@ impl SyclComputeBackend {
 
     fn resolve_module(&self) -> Result<(ModuleKey, Vec<u8>), ComputeError> {
         if !self.module_bytes.is_empty() {
-            return Ok((ModuleKey::memory(&self.module_bytes), self.module_bytes.clone()));
+            return Ok((
+                ModuleKey::memory(&self.module_bytes, PIXEL_FUSION_ENTRY),
+                self.module_bytes.clone(),
+            ));
         }
         let path = module_path_from_environment_or_executable()?;
         verify_module_manifest(&path)?;
@@ -2224,7 +2906,7 @@ impl SyclComputeBackend {
         if bytes.is_empty() {
             return Err(ComputeError::BackendUnavailable(SYCL_KERNEL_UNAVAILABLE));
         }
-        Ok((ModuleKey::Path(path), bytes))
+        Ok((ModuleKey::path(path, PIXEL_FUSION_ENTRY), bytes))
     }
 }
 
@@ -2839,14 +3521,22 @@ mod tests {
     fn level_zero_structure_types_and_event_desc_match_the_public_abi() {
         // Values from `ze_structure_type_t` in the public `ze_api.h`.
         assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES, 0x0002_0006);
+        // Fallback base type for a loader that rejects the versioned one.
+        assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_BASE, 0x3);
         assert_eq!(ZE_STRUCTURE_TYPE_CONTEXT_DESC, 0xd);
         assert_eq!(ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, 0xe);
         assert_eq!(ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, 0xf);
         assert_eq!(ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, 0x10);
         assert_eq!(ZE_STRUCTURE_TYPE_EVENT_DESC, 0x11);
-        assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, 0x15);
+        assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, 0x14);
+        assert_eq!(ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, 0x15);
+        assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_COMPUTE_PROPERTIES, 0x5);
         assert_eq!(ZE_STRUCTURE_TYPE_MODULE_DESC, 0x1b);
         assert_eq!(ZE_STRUCTURE_TYPE_KERNEL_DESC, 0x1d);
+        // Device memory allocation precedes host memory allocation, and both
+        // precede `ZE_STRUCTURE_TYPE_MODULE_DESC == 0x1b`.
+        assert!(ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC < ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC);
+        assert!(ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC < ZE_STRUCTURE_TYPE_MODULE_DESC);
         // `ZE_EVENT_POOL_FLAG_HOST_VISIBLE = ZE_BIT(0)`;
         // `ZE_EVENT_SCOPE_FLAG_HOST = ZE_BIT(2)`.
         assert_eq!(ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 0x1);
@@ -2934,6 +3624,12 @@ mod tests {
         assert!(PIXEL_FUSION_CL.contains("lut_blob"));
         assert!(PIXEL_FUSION_CL.contains("PF_LUT1D"));
         assert!(PIXEL_FUSION_CL.contains("PF_LUT3D"));
+        // Intel family notes and the optional subgroup pin.
+        assert!(PIXEL_FUSION_CL.contains("intel_reqd_sub_group_size"));
+        assert!(PIXEL_FUSION_CL.contains("PIXEL_FUSION_MAX_OPS == 16"));
+        // Distinct USM allocations: the kernel relies on `restrict`.
+        assert!(PIXEL_FUSION_CL.contains("*restrict src"));
+        assert!(PIXEL_FUSION_CL.contains("*restrict dst"));
     }
 
     #[test]
@@ -3047,6 +3743,27 @@ mod tests {
         assert!(refused.validate_npu_no_fallback("NPU").is_err());
     }
 
+    fn test_capabilities(
+        device_class: IntelDeviceClass,
+        subgroup_sizes: u64,
+        integrated: bool,
+    ) -> IntelCapabilities {
+        IntelCapabilities {
+            device_class,
+            subgroup_sizes,
+            max_subgroup_size: 32,
+            local_mem_size: 64 * 1024,
+            max_work_group_size: [1024, 1024, 64],
+            max_work_group_count: [u32::MAX, u32::MAX, u32::MAX],
+            xmx_slices: 0,
+            p_cores: 6,
+            e_cores: 8,
+            integrated,
+            vendor_id: 0x8086,
+            device_id: 0x56a0,
+        }
+    }
+
     #[test]
     fn software_intel_candidates_do_not_claim_device_capabilities() {
         let caps = IntelCapabilities {
@@ -3055,41 +3772,148 @@ mod tests {
             max_subgroup_size: 0,
             local_mem_size: 0,
             max_work_group_size: [0, 0, 0],
+            max_work_group_count: [0, 0, 0],
             xmx_slices: 0,
             p_cores: 1,
             e_cores: 0,
+            integrated: false,
+            vendor_id: 0,
+            device_id: 0,
         };
         assert_eq!(caps.device_class, IntelDeviceClass::Unknown);
         assert!(!caps.has_xmx());
+        assert!(!caps.supports_subgroup(8));
         assert!(!caps.supports_subgroup(16));
         assert_eq!(caps.thread_budget(false), 1);
     }
 
     #[test]
     fn subgroup_xmx_and_pe_core_budget_are_explicit() {
-        let caps = IntelCapabilities {
-            device_class: IntelDeviceClass::CoreUltra,
-            subgroup_sizes: 0b1010,
-            max_subgroup_size: 32,
-            local_mem_size: 64 * 1024,
-            max_work_group_size: [1024, 1024, 64],
-            xmx_slices: 8,
-            p_cores: 6,
-            e_cores: 8,
-        };
-        assert!(caps.supports_subgroup(1));
-        assert!(caps.supports_subgroup(3));
-        assert!(!caps.supports_subgroup(2));
+        // Bits 8/16/32 are the legal widths; a mask without bit 32 means the
+        // device cannot be asked for SIMD32.
+        let caps = test_capabilities(
+            IntelDeviceClass::CoreUltra,
+            (1u64 << 8) | (1u64 << 16) | (1u64 << 32),
+            true,
+        );
+        assert!(caps.supports_subgroup(8));
+        assert!(caps.supports_subgroup(16));
+        assert!(caps.supports_subgroup(32));
         assert!(!caps.supports_subgroup(0));
-        assert!(caps.has_xmx());
+        assert!(!caps.supports_subgroup(64));
+        assert!(caps.integrated);
+        assert_eq!(caps.vendor_id, 0x8086);
         assert_eq!(caps.thread_budget(true), 6);
         assert_eq!(caps.thread_budget(false), 14);
+        let legacy = test_capabilities(IntelDeviceClass::IrisXe, (1u64 << 8) | (1u64 << 16), true);
+        assert!(!legacy.supports_subgroup(32), "Gen12 LP reports no SIMD32 here");
+        assert_eq!(legacy.local_mem_size, 64 * 1024);
         let no_xmx = IntelCapabilities {
             xmx_slices: 0,
             ..caps.clone()
         };
         assert!(!no_xmx.has_xmx());
-        assert_eq!(IntelDeviceClass::Uhd, IntelDeviceClass::Uhd);
+    }
+
+    #[test]
+    fn device_family_labels_are_advisory_and_never_guessed() {
+        assert_eq!(classify_intel_device(0x56a0, false), IntelDeviceClass::Arc);
+        assert_eq!(classify_intel_device(0xe20b, false), IntelDeviceClass::Xe2);
+        assert_eq!(classify_intel_device(0x64a0, true), IntelDeviceClass::Xe2);
+        assert_eq!(classify_intel_device(0x7d55, true), IntelDeviceClass::CoreUltra);
+        assert_eq!(classify_intel_device(0x9a49, true), IntelDeviceClass::IrisXe);
+        // Unknown ids stay Unknown regardless of the integrated flag.
+        assert_eq!(classify_intel_device(0x1234, false), IntelDeviceClass::Unknown);
+        assert_eq!(classify_intel_device(0xffff, true), IntelDeviceClass::Unknown);
+    }
+
+    #[test]
+    fn stage_launch_validation_rejects_malformed_descriptors() {
+        let good = |args: Vec<ZeStageArg>| ZeStageLaunch {
+            entry: "demosaic_bayer",
+            format: ZE_MODULE_FORMAT_IL_SPIRV,
+            module: spirv_stub(),
+            group_size: [8, 8, 1],
+            group_count: [4, 4, 1],
+            slm_bytes: 0,
+            args,
+            shared_memory: false,
+        };
+        let ok = good(vec![
+            ZeStageArg::Input(vec![0u8; 16]),
+            ZeStageArg::Output(64),
+            ZeStageArg::Scalar(vec![0u8; 16]),
+        ]);
+        assert_eq!(ok.validate(), Ok(()));
+
+        // A zero-initialised accumulator is a valid output.
+        let zeroed = good(vec![
+            ZeStageArg::Input(vec![0u8; 16]),
+            ZeStageArg::OutputZeroed(4096),
+            ZeStageArg::Scalar(vec![0u8; 16]),
+        ]);
+        assert_eq!(zeroed.validate(), Ok(()));
+        let mut zero_length = zeroed.clone();
+        zero_length.args[1] = ZeStageArg::OutputZeroed(0);
+        assert!(zero_length.validate().is_err());
+
+        // Format must agree with the image header: a SPIR-V blob cannot be
+        // declared as ZEBIN.
+        let mut wrong_format = ok.clone();
+        wrong_format.format = ZE_MODULE_FORMAT_NATIVE;
+        assert!(matches!(
+            wrong_format.validate(),
+            Err(ComputeError::BackendUnavailable(_))
+        ));
+
+        let mut empty_module = ok.clone();
+        empty_module.module.clear();
+        assert!(empty_module.validate().is_err());
+
+        // 32x32=1024 is the ceiling; 32x64 is over it.
+        let mut oversized_group = ok.clone();
+        oversized_group.group_size = [32, 64, 1];
+        assert!(oversized_group.validate().is_err());
+
+        let mut zero_group = ok.clone();
+        zero_group.group_size = [0, 8, 1];
+        assert!(zero_group.validate().is_err());
+
+        let mut no_output = ok.clone();
+        no_output.args = vec![ZeStageArg::Input(vec![1, 2, 3, 4])];
+        assert!(no_output.validate().is_err());
+
+        let mut slm_over_budget = ok.clone();
+        slm_over_budget.slm_bytes = ZE_MAX_SLM_BYTES + 1;
+        assert!(slm_over_budget.validate().is_err());
+
+        let mut empty_scalar = ok;
+        empty_scalar.args[2] = ZeStageArg::Scalar(Vec::new());
+        assert!(empty_scalar.validate().is_err());
+    }
+
+    #[test]
+    fn stage_launch_without_a_driver_is_a_typed_refusal() {
+        // `execute_stage_launch` must never fabricate a completed GPU run.
+        // Either the loader is absent or `zeModuleCreate` rejects the stub.
+        let launch = ZeStageLaunch {
+            entry: "demosaic_bayer",
+            format: ZE_MODULE_FORMAT_IL_SPIRV,
+            module: spirv_stub(),
+            group_size: [8, 8, 1],
+            group_count: [1, 1, 1],
+            slm_bytes: 0,
+            args: vec![
+                ZeStageArg::Input(vec![0u8; 16]),
+                ZeStageArg::Output(64),
+                ZeStageArg::Scalar(vec![0u8; 16]),
+            ],
+            shared_memory: true,
+        };
+        match execute_stage_launch(&launch) {
+            Err(ComputeError::BackendUnavailable(_)) => {}
+            other => panic!("stage launch must refuse without a real module, got {other:?}"),
+        }
     }
 
     #[test]

@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
 // AuroraStudio `PixelStageFusion` -- HarmonyOS NEXT core-Vulkan compute variant.
 //
-// One full-image pass: one RGBA8 read plus one RGBA8 write for the whole fused
-// point-op chain. The per-pixel law is a literal GLSL mirror of
+// One pass over the bound pixel range: one RGBA8 read plus one RGBA8 write for
+// the whole fused point-op chain. The per-pixel law is a literal GLSL mirror of
 // `compute_backend::PixelOp::apply_pixel` (the CPU oracle) and of the CUDA twin
 // `native/cuda/pixel_fusion.cu`, including the per-stage re-quantisation: every
 // stage writes back to RGBA8 before the next one runs instead of accumulating
@@ -10,11 +10,11 @@
 //
 // This source is strictly core Vulkan 1.0 + GLSL 450: no GLSL extension
 // directive, no vendor extension, no subgroup operation, no 16-bit storage
-// type, no Android external-memory header. The shader never knows whether the
-// host bound an
-// `OH_NativeBuffer` import or a bounded host staging buffer -- it only sees
-// `VkBuffer` ranges. The host decides that from reported device limits; the
-// device/SoC name never selects a path (`harmony_ohos::plan_ohos_vulkan`).
+// type, no Android external-memory header, no workgroup shared memory. The
+// shader never knows whether the host bound an `OH_NativeBuffer` import or a
+// bounded host staging buffer -- it only sees `VkBuffer` ranges. The host
+// decides that from reported device limits; the device/SoC name never selects a
+// path (`harmony_ohos::plan_ohos_vulkan`).
 //
 // Descriptor ABI (byte-identical to the CUDA/Metal/HIP/Adreno twins):
 //
@@ -41,12 +41,26 @@
 // addressed as `3 * (r + size * (g + size * b))`. The kernel never walks the blob
 // on its own: `cuda_backend::encode_stages` owns the layout.
 //
+// Extent contract: `width` is the frame width and `height` is the number of rows
+// this dispatch covers, so `width * height` is exactly the pixel count of the
+// bound `src_words`/`dst_words`. A bounded-staging host therefore records one
+// dispatch per row tile with tile-local buffers (the kernel is flat-addressed
+// from zero and never sees the frame's global row offset). `width * height` must
+// fit in a signed 32-bit int; `harmony_ohos::plan_vk_cmd_dispatch` refuses a
+// frame whose product would overflow, because the conversion below would turn a
+// negative product into a huge unsigned bound and the per-pixel check would no
+// longer protect the buffers.
+//
 // Launch geometry: `local_size_x = 64` is fixed and mirrored by
 // `harmony_ohos::OHOS_VK_LOCAL_SIZE_X`. A host that wants a different workgroup
 // width must build a different pipeline; the plan refuses a device whose
 // `maxComputeWorkGroupSize[0]`/`maxComputeWorkGroupInvocations` cannot hold 64.
+// The kernel declares no workgroup shared memory, so a plan never gates on
+// `maxComputeSharedMemorySize`. The host also refuses a frame whose workgroup
+// count exceeds `maxComputeWorkGroupCount[0]`.
 //
-// Build (source-level candidate; the Rust host embeds it, it does not compile):
+// Build (source-level candidate; the Rust host embeds it and the OHOS bridge
+// compiles it once with glslc, it does not compile GLSL at run time):
 //   glslc --target-env vulkan1.0 pixel_fusion_ohos.comp -o pixel_fusion_ohos.spv
 //   scripts/build_ohos_native.ps1 compiles and validates the SPIR-V header.
 //
@@ -307,6 +321,8 @@ void main() {
     if (uniforms.width <= 0 || uniforms.height <= 0) {
         return;
     }
+    // `width * height` is validated to fit in a signed int by the host plan, so
+    // the product cannot wrap and the unsigned bound below cannot go huge.
     int pixel_count = uniforms.width * uniforms.height;
     int op_count = clamp(uniforms.op_count, 0, PIXEL_FUSION_MAX_OPS);
 
