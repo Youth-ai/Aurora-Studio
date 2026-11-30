@@ -90,6 +90,19 @@
 //!   as render inputs need an explicit edge or an additional seed.
 //! * The plan is a pure compile. Execution scheduling, GPU/CPU dispatch and
 //!   pixel work stay in the renderer.
+//!
+//! # Fine-grained stages
+//!
+//! [`dirty_nodes`] answers "which nodes of the user's graph re-run" and is
+//! deliberately conservative: a geometry or topology change invalidates every
+//! node. [`dirty_stages`] is the stage-level companion the per-stage caches
+//! use. It models the imaging pipeline as [`ComputeStage`]s (RAW decode →
+//! demosaic → base colour → tone → local → portrait → denoise → sharpen →
+//! output) with [`ComputeStage::FaceAnalysis`] as a branch off the demosaiced
+//! frame. Comparing only the parameters each stage consumes gives the exact
+//! minimal downstream-closed [`StageMask`]: an exposure edit leaves the RAW
+//! decode and the face analysis valid, and a whitening (`pc:*`) edit leaves
+//! the face analysis valid too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -579,6 +592,388 @@ fn topology_changed(previous: &AdjustmentSet, next: &AdjustmentSet) -> bool {
         })
     }
     signature(previous.nodes.as_ref()) != signature(next.nodes.as_ref())
+}
+
+// ───────────────────────── fine-grained stage graph ─────────────────────────
+
+/// One stage of the imaging pipeline whose output can be cached separately.
+///
+/// The pipeline is the one the renderer runs: RAW decode, demosaic, base
+/// colour, tone, local pixel work, portrait, noise reduction, sharpening and
+/// the final output. [`Self::FaceAnalysis`] is the one deliberate branch: the
+/// base portrait inference (face detection, landmarks, segmentation and depth)
+/// reads the decoded frame, **not** the toned or locally edited one. It is an
+/// explicit node in the graph so that a colour or whitening slider cannot name
+/// it as dirty — see [`dirty_stages`].
+///
+/// `ALL` is ordered so every stage appears after its direct dependencies, which
+/// is what lets [`StageMask::for_stage`] propagate a change downstream in one
+/// forward pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ComputeStage {
+    /// The decoded RAW bytes. No document slider reaches this stage; only the
+    /// source identity or a topology change does.
+    RawDecode = 0,
+    /// Demosaic and the optical (lens/moiré) corrections applied to it.
+    Demosaic = 1,
+    /// Input profile, film curve and white balance.
+    BaseColor = 2,
+    /// Exposure, HDR, levels, curves, colour balance/editor, black & white.
+    Tone = 3,
+    /// Spots, reflection removal, local adjustment layers and masks.
+    Local = 4,
+    /// Base face/body analysis: detection, landmarks, segmentation and depth.
+    /// Reads the demosaiced frame only, so grading and local work leave it
+    /// valid.
+    FaceAnalysis = 5,
+    /// The portrait composite: retouch, portrait contract parameters (`pc:*`)
+    /// and every effect that consumes [`Self::FaceAnalysis`].
+    Portrait = 6,
+    /// Noise reduction.
+    Denoise = 7,
+    /// Sharpening.
+    Sharpen = 8,
+    /// Final composite, film grain and output encoding.
+    Output = 9,
+}
+
+impl ComputeStage {
+    /// Number of stages. Fits in the `u16` [`StageMask`].
+    pub const COUNT: usize = 10;
+
+    /// Every stage, dependencies before dependents.
+    pub const ALL: [Self; 10] = [
+        Self::RawDecode,
+        Self::Demosaic,
+        Self::BaseColor,
+        Self::Tone,
+        Self::Local,
+        Self::FaceAnalysis,
+        Self::Portrait,
+        Self::Denoise,
+        Self::Sharpen,
+        Self::Output,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RawDecode => "raw_decode",
+            Self::Demosaic => "demosaic",
+            Self::BaseColor => "base_color",
+            Self::Tone => "tone",
+            Self::Local => "local",
+            Self::FaceAnalysis => "face_analysis",
+            Self::Portrait => "portrait",
+            Self::Denoise => "denoise",
+            Self::Sharpen => "sharpen",
+            Self::Output => "output",
+        }
+    }
+
+    /// The stages this stage reads directly. Every entry has a lower
+    /// [`Self::index`] than `self`; the `stage_graph_is_topological` test pins
+    /// that invariant, and [`StageMask::for_stage`] relies on it.
+    pub const fn direct_dependencies(self) -> &'static [Self] {
+        match self {
+            Self::RawDecode => &[],
+            Self::Demosaic => &[Self::RawDecode],
+            Self::BaseColor => &[Self::Demosaic],
+            Self::Tone => &[Self::BaseColor],
+            Self::Local => &[Self::Tone],
+            // Analysis reads the decoded, geometry-aligned frame. It must not
+            // depend on BaseColor/Tone/Local, or a white-balance or whitening
+            // slider would throw away the face detection result.
+            Self::FaceAnalysis => &[Self::Demosaic],
+            Self::Portrait => &[Self::Local, Self::FaceAnalysis],
+            Self::Denoise => &[Self::Portrait],
+            Self::Sharpen => &[Self::Denoise],
+            Self::Output => &[Self::Sharpen],
+        }
+    }
+}
+
+/// The set of [`ComputeStage`]s a document change invalidates.
+///
+/// A change always names its own stage plus every stage that transitively
+/// depends on it, never an upstream stage. So an exposure edit invalidates
+/// [`ComputeStage::Tone`] downward but leaves [`ComputeStage::RawDecode`],
+/// [`ComputeStage::Demosaic`] and [`ComputeStage::FaceAnalysis`] valid, and a
+/// whitening (`pc:*`) edit invalidates [`ComputeStage::Portrait`] downward but
+/// leaves the face analysis valid.
+///
+/// This is the stage-level companion to [`DirtySet`]: [`dirty_nodes`] stays
+/// deliberately conservative for the user's node graph (a geometry change
+/// invalidates every node), while this mask is what per-stage caches should
+/// consult. Over-invalidating costs work; under-invalidating would show stale
+/// pixels, so changes whose reach cannot be proven are mapped conservatively.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StageMask(u16);
+
+impl StageMask {
+    /// Nothing changed.
+    pub const NONE: Self = Self(0);
+
+    /// Every stage, including the RAW decode and the face analysis.
+    pub const ALL: Self = Self((1u16 << ComputeStage::COUNT) - 1);
+
+    pub const fn bit(stage: ComputeStage) -> Self {
+        Self(1u16 << stage.index())
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, stage: ComputeStage) -> bool {
+        self.0 & Self::bit(stage).0 != 0
+    }
+
+    /// The union of two masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// `self` plus `stage` and every stage downstream of it.
+    pub fn with_stage(self, stage: ComputeStage) -> Self {
+        self.union(Self::for_stage(stage))
+    }
+
+    /// `stage` and every stage that transitively depends on it.
+    ///
+    /// One forward pass over [`ComputeStage::ALL`] suffices because a
+    /// dependency always has a lower index than its dependents: by the time a
+    /// dirty stage is visited, every stage that made it dirty has already
+    /// contributed its own dependents.
+    pub fn for_stage(stage: ComputeStage) -> Self {
+        let mut mask = Self::bit(stage);
+        for candidate in ComputeStage::ALL {
+            if !mask.contains(candidate) {
+                continue;
+            }
+            for dependent in ComputeStage::ALL {
+                if dependent.direct_dependencies().contains(&candidate) {
+                    mask = mask.union(Self::bit(dependent));
+                }
+            }
+        }
+        mask
+    }
+
+    /// The invalidated stages, in pipeline order.
+    pub fn stages(self) -> impl Iterator<Item = ComputeStage> {
+        ComputeStage::ALL
+            .into_iter()
+            .filter(move |stage| self.contains(*stage))
+    }
+
+    /// The cached RAW decode is stale. True only for a source/topology change.
+    pub const fn invalidates_raw_decode(self) -> bool {
+        self.contains(ComputeStage::RawDecode)
+    }
+
+    /// The demosaiced/optically corrected frame is stale.
+    pub const fn invalidates_demosaic(self) -> bool {
+        self.contains(ComputeStage::Demosaic)
+    }
+
+    /// The base face analysis must run again.
+    pub const fn invalidates_face_analysis(self) -> bool {
+        self.contains(ComputeStage::FaceAnalysis)
+    }
+
+    /// The final output must be produced again.
+    pub const fn invalidates_output(self) -> bool {
+        self.contains(ComputeStage::Output)
+    }
+}
+
+/// The pipeline stage that consumes one `extra` key.
+///
+/// Portrait contract parameters carry the `pc:` prefix used by the registry
+/// (`pc:90005` is whitening, `pc:30026` the local mouth ROI gate, and so on).
+/// Every other `extra` key is a local repair parameter
+/// (`BlemishRemovalAmount`), which belongs to the local pixel stage.
+pub fn stage_for_extra_key(key: &str) -> ComputeStage {
+    if key.starts_with("pc:") {
+        ComputeStage::Portrait
+    } else {
+        ComputeStage::Local
+    }
+}
+
+/// The exact minimal set of pipeline stages a `previous -> next` document
+/// change invalidates.
+///
+/// Only the parameters each stage actually consumes are compared, so a slider
+/// edit names the smallest downstream-closed set:
+///
+/// * exposure/HDR/levels/curves/colour → [`ComputeStage::Tone`] onward;
+/// * white balance/base profile → [`ComputeStage::BaseColor`] onward;
+/// * whitening and the other `pc:*` portrait parameters, and retouch faces →
+///   [`ComputeStage::Portrait`] onward, **without** the face analysis;
+/// * spots, reflection removal and layer rows → [`ComputeStage::Local`] onward;
+/// * noise reduction → [`ComputeStage::Denoise`] onward;
+/// * sharpening → [`ComputeStage::Sharpen`] onward;
+/// * film grain → [`ComputeStage::Output`] only;
+/// * moiré → [`ComputeStage::Denoise`] onward;
+/// * lens distortion/CA → [`ComputeStage::Demosaic`] onward (RAW decode stays);
+/// * crop/rotation/keystone → the sampling stages onward, plus the face
+///   analysis only when the display orientation (quarter turns, mirror) or the
+///   flip changes what the analysis sees;
+/// * a topology change → every stage.
+///
+/// Fields marked `#[serde(skip)]` on the document (a hydrated LCC grid, the
+/// lens distortion curve, `engine_version`) are runtime/display inputs, not
+/// document edits, and are excluded exactly as [`dirty_nodes`] excludes them.
+/// `extensions` are foreign keys the engines ignore, so changing one dirties
+/// nothing.
+pub fn dirty_stages(previous: &AdjustmentSet, next: &AdjustmentSet) -> StageMask {
+    // A rewire changes where every stage applies; the decoded bytes are the
+    // only thing a topology edit cannot alter, but the stage caches are keyed
+    // on the compiled topology too, so the conservative answer is everything.
+    if topology_changed(previous, next) {
+        return StageMask::ALL;
+    }
+
+    let mut mask = StageMask::NONE;
+
+    // Base characteristics: `engine_version` is a human-readable build tag no
+    // render path reads, so it is not a pixel dependency.
+    if previous.base.icc_profile != next.base.icc_profile
+        || previous.base.curve != next.base.curve
+        || previous.base.processing_method != next.base.processing_method
+        || previous.base.film_curve != next.base.film_curve
+        || previous.white_balance != next.white_balance
+    {
+        mask = mask.with_stage(ComputeStage::BaseColor);
+    }
+
+    if previous.exposure != next.exposure
+        || previous.hdr != next.hdr
+        || previous.levels != next.levels
+        || previous.curves != next.curves
+        || previous.clarity != next.clarity
+        || previous.dehaze != next.dehaze
+        || previous.vignetting != next.vignetting
+        || previous.color_balance != next.color_balance
+        || previous.color_balance_gains != next.color_balance_gains
+        || previous.color_editor != next.color_editor
+        || previous.black_white != next.black_white
+    {
+        mask = mask.with_stage(ComputeStage::Tone);
+    }
+
+    if previous.spots != next.spots
+        || previous.dereflect != next.dereflect
+        || layers_changed(previous, next)
+    {
+        mask = mask.with_stage(ComputeStage::Local);
+    }
+
+    // Retouch faces is a portrait composite operation over stored masks; it
+    // consumes the analysis but does not change the analysed pixels. This
+    // matches `preview_cache`'s grouping of retouch with the portrait params.
+    if previous.retouch != next.retouch {
+        mask = mask.with_stage(ComputeStage::Portrait);
+    }
+
+    // `extra` is a map, so compare key by key: a changed `pc:*` key is a
+    // portrait composite edit, every other key is local repair.
+    for (key, value) in &next.extra {
+        if previous.extra.get(key) != Some(value) {
+            mask = mask.with_stage(stage_for_extra_key(key));
+        }
+    }
+    for key in previous.extra.keys() {
+        if !next.extra.contains_key(key) {
+            mask = mask.with_stage(stage_for_extra_key(key));
+        }
+    }
+
+    if previous.noise_reduction != next.noise_reduction {
+        mask = mask.with_stage(ComputeStage::Denoise);
+    }
+    if previous.sharpening != next.sharpening {
+        mask = mask.with_stage(ComputeStage::Sharpen);
+    }
+    if previous.film_grain != next.film_grain {
+        mask = mask.with_stage(ComputeStage::Output);
+    }
+    if previous.moire != next.moire {
+        // Moiré removal is a detail-stage filter over the toned frame; it does
+        // not touch the decoded source the analysis reads.
+        mask = mask.with_stage(ComputeStage::Denoise);
+    }
+    if previous.lens != next.lens {
+        // Lens distortion/CA resamples the demosaiced frame (and the rendered
+        // stage frame the analysis fallback reads), so it starts at demosaic
+        // and conservatively re-runs the analysis. The RAW decode is unaffected.
+        mask = mask.with_stage(ComputeStage::Demosaic);
+    }
+
+    // The engine owns what a named style contains, so a style selector change
+    // cannot be proven to touch only one stage. Keep the RAW decode, invalidate
+    // every processing stage (including the face analysis).
+    if previous.style != next.style {
+        mask = mask.with_stage(ComputeStage::Demosaic);
+    }
+
+    let (sampling, orientation) = geometry_change(&previous.geometry, &next.geometry);
+    if sampling || orientation {
+        // Crop, rotation, keystone, canvas, quarter turns and mirroring change
+        // which source pixel feeds every post-demosaic stage.
+        mask = mask.with_stage(ComputeStage::BaseColor);
+    }
+    if orientation {
+        // Quarter turns and mirroring change what the analysis sees; the
+        // decoded pixels are still the same bytes.
+        mask = mask.with_stage(ComputeStage::FaceAnalysis);
+    }
+
+    mask
+}
+
+/// Whether any layer row's consumed subset changed.
+///
+/// Reuses [`layer_params`], the one encoding of "what a layer node consumes",
+/// so a rename or a `select_point` edit is not a pixel change — exactly the
+/// rule [`dirty_nodes`] applies per node. Row order and row identity are part
+/// of the topology (`topology_changed` handles those), so here only the
+/// per-row content matters, keyed by id.
+fn layers_changed(previous: &AdjustmentSet, next: &AdjustmentSet) -> bool {
+    if previous.layers.len() != next.layers.len() {
+        return true;
+    }
+    previous.layers.iter().any(|row| {
+        let other = next.layers.iter().find(|candidate| candidate.id == row.id);
+        layer_params(Some(row)) != layer_params(other)
+    })
+}
+
+/// The two independent parts of a [`Geometry`] edit: the sampling transform
+/// and the display orientation. `distortion`/`optical_center` are rehydrated
+/// lens calibration (`#[serde(skip)]`), not document edits, and are ignored.
+fn geometry_change(previous: &Geometry, next: &Geometry) -> (bool, bool) {
+    let sampling = previous.rotation != next.rotation
+        || previous.crop != next.crop
+        || previous.canvas != next.canvas
+        || previous.aspect != next.aspect
+        || previous.portrait != next.portrait
+        || previous.keystone != next.keystone
+        || previous.crop_outside_image != next.crop_outside_image;
+    let orientation = previous.orientation != next.orientation
+        || previous.flip_horizontal != next.flip_horizontal
+        || previous.flip_vertical != next.flip_vertical;
+    (sampling, orientation)
 }
 
 // ───────────────────────────── cache identity ─────────────────────────────
@@ -1115,5 +1510,337 @@ mod tests {
         let plan = RenderPlan::compile_document(&document).unwrap();
         assert_eq!(plan.order, vec![I, 1, 2, 3, O]);
         assert!(plan.warnings.is_empty());
+    }
+
+    // ─────────────────── fine-grained stage graph (D01) ───────────────────
+
+    fn stage_list(previous: &AdjustmentSet, next: &AdjustmentSet) -> Vec<ComputeStage> {
+        dirty_stages(previous, next).stages().collect()
+    }
+
+    fn edited(mutate: impl FnOnce(&mut AdjustmentSet)) -> AdjustmentSet {
+        let mut document = AdjustmentSet::default();
+        mutate(&mut document);
+        document
+    }
+
+    #[test]
+    fn stage_graph_is_topological_and_downstream_closure_is_exact() {
+        for stage in ComputeStage::ALL {
+            for dependency in stage.direct_dependencies() {
+                assert!(
+                    dependency.index() < stage.index(),
+                    "{} depends on later stage {}",
+                    stage.label(),
+                    dependency.label()
+                );
+            }
+        }
+        assert_eq!(
+            StageMask::for_stage(ComputeStage::Tone).stages().collect::<Vec<_>>(),
+            vec![
+                ComputeStage::Tone,
+                ComputeStage::Local,
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ],
+            "a tone edit reruns the serial tail and not the face analysis"
+        );
+        assert_eq!(
+            StageMask::for_stage(ComputeStage::FaceAnalysis)
+                .stages()
+                .collect::<Vec<_>>(),
+            vec![
+                ComputeStage::FaceAnalysis,
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ],
+            "analysis only feeds the portrait composite"
+        );
+        assert_eq!(
+            StageMask::for_stage(ComputeStage::Output)
+                .stages()
+                .collect::<Vec<_>>(),
+            vec![ComputeStage::Output]
+        );
+        assert!(!StageMask::for_stage(ComputeStage::Demosaic).invalidates_raw_decode());
+        assert!(StageMask::for_stage(ComputeStage::RawDecode).invalidates_output());
+    }
+
+    #[test]
+    fn no_change_invalidates_no_stage() {
+        let document = AdjustmentSet::default();
+        assert!(dirty_stages(&document, &document).is_empty());
+    }
+
+    #[test]
+    fn exposure_change_keeps_raw_decode_demosaic_and_face_analysis_valid() {
+        let before = AdjustmentSet::default();
+        let after = edited(|document| document.exposure.exposure = 1.25);
+
+        let mask = dirty_stages(&before, &after);
+        assert!(!mask.invalidates_raw_decode(), "RAW decode must stay cached");
+        assert!(!mask.invalidates_demosaic(), "demosaic must stay cached");
+        assert!(
+            !mask.invalidates_face_analysis(),
+            "a tone slider must not throw away face detection"
+        );
+        assert_eq!(
+            stage_list(&before, &after),
+            vec![
+                ComputeStage::Tone,
+                ComputeStage::Local,
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ]
+        );
+    }
+
+    #[test]
+    fn white_balance_starts_at_base_color_and_leaves_face_analysis_valid() {
+        let before = AdjustmentSet::default();
+        let after = edited(|document| document.white_balance.kelvin = 4200.0);
+
+        assert_eq!(
+            stage_list(&before, &after),
+            vec![
+                ComputeStage::BaseColor,
+                ComputeStage::Tone,
+                ComputeStage::Local,
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ]
+        );
+        assert!(!dirty_stages(&before, &after).invalidates_raw_decode());
+        assert!(!dirty_stages(&before, &after).invalidates_face_analysis());
+    }
+
+    #[test]
+    fn whitening_invalidates_portrait_but_not_the_face_analysis() {
+        // `pc:90005` is whitening; it consumes the analysis result, it does not
+        // change the analysed pixels.
+        let before = AdjustmentSet::default();
+        let after = edited(|document| {
+            document.extra.insert("pc:90005".into(), 0.8);
+        });
+
+        let mask = dirty_stages(&before, &after);
+        assert!(!mask.invalidates_raw_decode());
+        assert!(!mask.invalidates_demosaic());
+        assert!(
+            !mask.invalidates_face_analysis(),
+            "whitening must not re-run face detection/landmarks/segmentation"
+        );
+        assert_eq!(
+            stage_list(&before, &after),
+            vec![
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ]
+        );
+    }
+
+    #[test]
+    fn removing_a_portrait_key_has_the_same_precision_as_adding_one() {
+        let before = edited(|document| {
+            document.extra.insert("pc:30210".into(), 2.0);
+        });
+        let after = AdjustmentSet::default();
+        assert_eq!(
+            stage_list(&before, &after),
+            vec![
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ]
+        );
+    }
+
+    #[test]
+    fn non_portrait_extra_keys_seed_the_local_stage() {
+        let before = AdjustmentSet::default();
+        let after = edited(|document| {
+            document.extra.insert("BlemishRemovalAmount".into(), 40.0);
+        });
+        let mask = dirty_stages(&before, &after);
+        assert_eq!(stage_for_extra_key("BlemishRemovalAmount"), ComputeStage::Local);
+        // A local seed propagates through the serial tail, so the portrait
+        // composite re-runs, but the base analysis does not.
+        assert_eq!(
+            stage_list(&before, &after),
+            vec![
+                ComputeStage::Local,
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ]
+        );
+        assert!(!mask.invalidates_face_analysis());
+        assert_eq!(stage_for_extra_key("pc:90005"), ComputeStage::Portrait);
+    }
+
+    #[test]
+    fn noise_reduction_sharpening_and_grain_start_exactly_where_they_are_consumed() {
+        let before = AdjustmentSet::default();
+
+        let noise = edited(|document| document.noise_reduction.luminance = 30.0);
+        assert_eq!(
+            stage_list(&before, &noise),
+            vec![
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ]
+        );
+
+        let sharpen = edited(|document| document.sharpening.amount = 120.0);
+        assert_eq!(
+            stage_list(&before, &sharpen),
+            vec![ComputeStage::Sharpen, ComputeStage::Output]
+        );
+
+        let grain = edited(|document| document.film_grain.impact = 25.0);
+        assert_eq!(stage_list(&before, &grain), vec![ComputeStage::Output]);
+    }
+
+    #[test]
+    fn layer_edits_start_at_local_and_retouch_starts_at_portrait() {
+        let before = AdjustmentSet::default();
+
+        let layer = edited(|document| {
+            document.layers.push(Layer { id: 7, ..Default::default() });
+        });
+        assert_eq!(
+            stage_list(&before, &layer),
+            vec![
+                ComputeStage::Local,
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ]
+        );
+
+        let retouch = edited(|document| {
+            document.retouch.push(RetouchFace { impact: 80.0, ..Default::default() });
+        });
+        assert_eq!(
+            stage_list(&before, &retouch),
+            vec![
+                ComputeStage::Portrait,
+                ComputeStage::Denoise,
+                ComputeStage::Sharpen,
+                ComputeStage::Output,
+            ],
+            "retouch consumes the analysis and does not re-run it"
+        );
+        assert!(!dirty_stages(&before, &retouch).invalidates_face_analysis());
+    }
+
+    #[test]
+    fn renaming_a_layer_is_not_a_pixel_change_but_its_mask_is() {
+        let before = AdjustmentSet {
+            layers: vec![Layer { id: 3, ..Default::default() }],
+            ..Default::default()
+        };
+        let renamed = {
+            let mut next = before.clone();
+            next.layers[0].name = "Renamed".into();
+            next
+        };
+        assert!(
+            dirty_stages(&before, &renamed).is_empty(),
+            "a layer name is identity, not pixels"
+        );
+
+        let masked = {
+            let mut next = before.clone();
+            next.layers[0].adjustments.exposure.exposure = 0.5;
+            next
+        };
+        assert!(dirty_stages(&before, &masked).contains(ComputeStage::Local));
+        assert!(!dirty_stages(&before, &masked).invalidates_face_analysis());
+    }
+
+    #[test]
+    fn moire_and_lens_keep_the_raw_decode_and_lens_reruns_analysis() {
+        let before = AdjustmentSet::default();
+        let moire = edited(|document| document.moire.amount = 20.0);
+        let mask = dirty_stages(&before, &moire);
+        assert!(mask.contains(ComputeStage::Denoise));
+        assert!(!mask.contains(ComputeStage::Demosaic));
+        assert!(!mask.invalidates_raw_decode());
+        // Moiré is applied after the analysis branch, so the analysis is not
+        // re-run: it only feeds the portrait composite downstream of it.
+        assert!(!mask.invalidates_face_analysis());
+
+        let lens = edited(|document| document.lens.distortion = 50.0);
+        let lens_mask = dirty_stages(&before, &lens);
+        assert!(lens_mask.invalidates_demosaic());
+        assert!(!lens_mask.invalidates_raw_decode());
+        assert!(lens_mask.invalidates_face_analysis());
+    }
+
+    #[test]
+    fn orientation_change_reruns_face_analysis_but_rotation_does_not() {
+        let before = AdjustmentSet::default();
+
+        // A display quarter-turn / mirror changes what the analysis sees.
+        let mirrored = edited(|document| document.geometry.flip_horizontal = true);
+        let mask = dirty_stages(&before, &mirrored);
+        assert!(mask.invalidates_face_analysis());
+        assert!(!mask.invalidates_raw_decode());
+        assert!(
+            mask.contains(ComputeStage::BaseColor),
+            "the display frame changed for every post-demosaic stage"
+        );
+        assert!(
+            !mask.contains(ComputeStage::Demosaic),
+            "re-orienting does not re-demosaic the source"
+        );
+
+        // A fine rotation/crop is a sampling change on the same oriented frame;
+        // the full-frame face analysis stays valid.
+        let rotated = edited(|document| document.geometry.rotation = 2.0);
+        let mask = dirty_stages(&before, &rotated);
+        assert!(mask.contains(ComputeStage::BaseColor));
+        assert!(!mask.invalidates_face_analysis());
+        assert!(!mask.invalidates_raw_decode());
+    }
+
+    #[test]
+    fn topology_change_invalidates_every_stage() {
+        let before = AdjustmentSet::default();
+        let after = document(
+            &[1],
+            graph(&[(I, 1, 0), (1, O, 0)], &[1], &[]),
+        );
+        assert_eq!(dirty_stages(&before, &after), StageMask::ALL);
+    }
+
+    #[test]
+    fn engine_version_and_foreign_extensions_are_not_pixel_dependencies() {
+        let before = AdjustmentSet::default();
+        let versioned = edited(|document| document.base.engine_version = "Portrait 2".into());
+        assert!(dirty_stages(&before, &versioned).is_empty());
+
+        let extended = edited(|document| {
+            document
+                .extensions
+                .insert("vendor-note".into(), serde_json::json!("ignored"));
+        });
+        assert!(dirty_stages(&before, &extended).is_empty());
     }
 }

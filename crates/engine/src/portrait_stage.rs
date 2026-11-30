@@ -14158,9 +14158,700 @@ fn apply_skin_radiance(
     .image)
 }
 
+// ── Portrait stage cache (P78-D03) ─────────────────────────────────────
+//
+// The portrait chain is not one kernel. Face/skin analysis, the parser masks in
+// source image space, the mesh/body warp, the material/lighting passes and the
+// final pixel composite each have their own lifetime. A lipstick slider must
+// not discard the analysis result or the warp; moving the jaw must not re-run
+// face detection. The types below name those stages, chain their version keys so
+// a downstream artifact can never outlive an upstream input, and provide a
+// bounded per-stage cache keyed by the effective version.
+//
+// `PortraitStageVersions::cache_key(stage)` is the *version key* of one stage.
+// It folds the job/frame identity, the render region and the stage's own chained
+// version, so:
+// * the same job and region at the same version always name the same artifact;
+// * a different region or pre-effect frame never aliases one;
+// * changing a material parameter moves only `MaterialLighting` and
+//   `FinalPixels`, leaving `BaseAnalysis`, `SourceMasks` and `Geometry` valid.
+//
+// Over-invalidation is always allowed; under-invalidation is not. A parameter id
+// this build cannot classify therefore maps to `Geometry` (the earliest stage a
+// parameter edit can reach), never to a later one.
+pub(crate) mod stage_cache {
+    //! Stage/version keys and a bounded cache for the portrait effect chain.
+    #![allow(dead_code)] // the render path opts in separately; tests pin the contract
+    use super::*;
+    use std::sync::Arc;
+
+    /// One cacheable stage of the portrait chain, dependencies first.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(u8)]
+    pub(crate) enum PortraitStageKind {
+        /// Face/skin/landmark/parsing results derived from the pre-effect frame.
+        BaseAnalysis = 0,
+        /// Parser mask planes keyed in the source (pre-warp) image space.
+        SourceMasks = 1,
+        /// Mesh/body warp fields and the frame they reproject.
+        Geometry = 2,
+        /// Material LUTs, makeup layers and lighting/radiance fields.
+        MaterialLighting = 3,
+        /// The composited pixel effect handed back to the develop pipeline.
+        FinalPixels = 4,
+    }
+
+    impl PortraitStageKind {
+        /// Every stage, dependencies before dependents.
+        pub(crate) const ALL: [Self; 5] = [
+            Self::BaseAnalysis,
+            Self::SourceMasks,
+            Self::Geometry,
+            Self::MaterialLighting,
+            Self::FinalPixels,
+        ];
+
+        pub(crate) const COUNT: usize = Self::ALL.len();
+
+        pub(crate) const fn index(self) -> usize {
+            self as usize
+        }
+
+        pub(crate) const fn as_str(self) -> &'static str {
+            match self {
+                Self::BaseAnalysis => "base_analysis",
+                Self::SourceMasks => "source_masks",
+                Self::Geometry => "geometry",
+                Self::MaterialLighting => "material_lighting",
+                Self::FinalPixels => "final_pixels",
+            }
+        }
+
+        /// The stages this stage reads directly. Every entry has a lower
+        /// [`Self::index`]; `tests::portrait_stage_graph_is_topological` pins
+        /// that and it is what lets [`PortraitStageSet::for_stage`] run one
+        /// forward pass.
+        pub(crate) fn direct_dependencies(self) -> &'static [Self] {
+            match self {
+                Self::BaseAnalysis => &[],
+                Self::SourceMasks => &[Self::BaseAnalysis],
+                Self::Geometry => &[Self::BaseAnalysis, Self::SourceMasks],
+                Self::MaterialLighting => &[Self::Geometry],
+                Self::FinalPixels => &[Self::MaterialLighting],
+            }
+        }
+    }
+
+    /// Bit set of [`PortraitStageKind`]s invalidated by a change.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub(crate) struct PortraitStageSet(u8);
+
+    impl PortraitStageSet {
+        pub(crate) const NONE: Self = Self(0);
+        pub(crate) const ALL: Self = Self((1u8 << PortraitStageKind::COUNT) - 1);
+
+        pub(crate) const fn bit(stage: PortraitStageKind) -> Self {
+            Self(1u8 << (stage as u8))
+        }
+
+        pub(crate) const fn bits(self) -> u8 {
+            self.0
+        }
+
+        pub(crate) const fn is_empty(self) -> bool {
+            self.0 == 0
+        }
+
+        pub(crate) const fn contains(self, stage: PortraitStageKind) -> bool {
+            self.0 & Self::bit(stage).0 != 0
+        }
+
+        const fn with_bit(self, stage: PortraitStageKind) -> Self {
+            Self(self.0 | Self::bit(stage).0)
+        }
+
+        /// `stage` and every stage downstream of it.
+        pub(crate) fn for_stage(stage: PortraitStageKind) -> Self {
+            let mut set = Self::NONE;
+            // `ALL` is topological (a dependency always has a lower index), so
+            // one pass over it reaches every dependent of the seeded stage.
+            for candidate in PortraitStageKind::ALL {
+                if candidate == stage
+                    || candidate
+                        .direct_dependencies()
+                        .iter()
+                        .any(|dependency| set.contains(*dependency))
+                {
+                    set = set.with_bit(candidate);
+                }
+            }
+            set
+        }
+
+        /// `self` plus `stage` and every stage downstream of it.
+        pub(crate) fn with_stage(self, stage: PortraitStageKind) -> Self {
+            Self(self.0 | Self::for_stage(stage).0)
+        }
+
+        /// The invalidated stages, in pipeline order.
+        pub(crate) fn stages(self) -> impl Iterator<Item = PortraitStageKind> {
+            PortraitStageKind::ALL
+                .into_iter()
+                .filter(move |stage| self.contains(*stage))
+        }
+    }
+
+    /// The stage a `pc:<id>` parameter belongs to.
+    ///
+    /// Geometry is the only class that reprojects the frame (mesh, body warp,
+    /// slim, plump). Material/lighting is the LUT/makeup/lighting family. Every
+    /// other id the dispatcher knows is a final-pixel pass. An unknown id can
+    /// only be classified conservatively: treating it as final pixels could let
+    /// a warp or material effect reuse a stale upstream artifact, so it maps to
+    /// `Geometry`, which over-invalidates but never serves a stale pixel.
+    pub(crate) fn portrait_param_stage(pf: u32) -> PortraitStageKind {
+        if is_geometry_effect(pf) {
+            PortraitStageKind::Geometry
+        } else if is_material_lighting_effect(pf) {
+            PortraitStageKind::MaterialLighting
+        } else if is_known_pixel_effect(pf) {
+            PortraitStageKind::FinalPixels
+        } else {
+            PortraitStageKind::Geometry
+        }
+    }
+
+    fn is_geometry_effect(pf: u32) -> bool {
+        effect_reprojects_frame(pf)
+            || portrait_plump_stage::supports(pf)
+            || matches!(pf, 30010 | 30011 | 30012 | 30092 | 30093 | 30188 | 30189 | 30209)
+    }
+
+    fn is_material_lighting_effect(pf: u32) -> bool {
+        B3_MAKEUP_ROWS.contains(&pf)
+            || matches!(
+                pf,
+                101 | 112
+                    | 114
+                    | 119
+                    | 8068
+                    | 90003
+                    | 90004
+                    | 90005
+                    | 90007
+                    | 90021
+                    | 90033
+                    | 90085
+                    | 90119
+                    | 90150
+                    | 90151
+                    | 90160
+                    | 30013
+                    | 30096
+                    | 21015
+            )
+            || (8057..=8067).contains(&pf)
+            // Historical skin/tone and repair rows are material/lighting
+            // passes: they read a stored table or producer payload, never the
+            // geometry field, so they must not force a warp recompute.
+            || portrait_historical_skin::PFS.contains(&pf)
+            || portrait_historical_tone::supports(pf)
+            || repair_stage::PFS.contains(&pf)
+    }
+
+    /// Every row the dispatcher can route. This is exactly
+    /// [`supports_effect`], the gate the effect loop itself uses, so no routed
+    /// row can rely on the conservative unknown-id fallback.
+    pub(crate) fn is_known_pixel_effect(pf: u32) -> bool {
+        supports_effect(pf)
+    }
+
+    /// `pc:<id>` key to the ParamFlag it drives. `pc:109`/`pc:110` are inputs
+    /// to the PF108 family, not effects of their own.
+    ///
+    /// Compound sub-parameter keys (`pc:<id>:<suffix>`, e.g. `pc:90033:preset`
+    /// or `pc:111:catchlight_style`) drive their base effect, so they map to the
+    /// leading id. A `pc:` key whose leading segment is not a numeric id returns
+    /// `None`; callers treat that as the conservative [`PortraitStageKind::Geometry`]
+    /// rather than dropping it (see [`portrait_param_stage_set`]).
+    pub(crate) fn portrait_param_pf(key: &str) -> Option<u32> {
+        if key == PF108_BRIGHT_KEY || key == PF108_DEYELLOW_KEY {
+            return Some(PF108_COMMON_PC);
+        }
+        let rest = key.strip_prefix("pc:")?;
+        // `pc:90033:preset` -> "90033"; a leading segment that is not a number
+        // has no ParamFlag to name and is left to the caller's fallback.
+        rest.split(':').next().unwrap_or(rest).parse().ok()
+    }
+
+    /// The stage a `pc:` parameter key invalidates.
+    ///
+    /// [`portrait_param_pf`] resolves every key that names a ParamFlag. A `pc:`
+    /// key it cannot resolve (a non-numeric id) still reaches a portrait pass,
+    /// so it maps to the earliest conservative stage, [`PortraitStageKind::Geometry`],
+    /// instead of being skipped: over-invalidation is allowed, under-invalidation
+    /// is not.
+    pub(crate) fn portrait_param_key_stage(key: &str) -> Option<PortraitStageKind> {
+        match portrait_param_pf(key) {
+            Some(pf) => Some(portrait_param_stage(pf)),
+            None if key.starts_with("pc:") => Some(PortraitStageKind::Geometry),
+            None => None,
+        }
+    }
+
+    /// The stage set invalidated by a document edit, never narrower than the
+    /// stages that actually read a changed parameter.
+    pub(crate) fn portrait_param_stage_set(
+        before: &BTreeMap<String, f32>,
+        after: &BTreeMap<String, f32>,
+    ) -> PortraitStageSet {
+        let mut keys: BTreeSet<&str> = BTreeSet::new();
+        keys.extend(before.keys().map(String::as_str));
+        keys.extend(after.keys().map(String::as_str));
+        let mut set = PortraitStageSet::NONE;
+        for key in keys {
+            let before_value = before.get(key).map(|value| value.to_bits());
+            let after_value = after.get(key).map(|value| value.to_bits());
+            if before_value == after_value {
+                continue;
+            }
+            if let Some(stage) = portrait_param_key_stage(key) {
+                set = set.with_stage(stage);
+            }
+        }
+        set
+    }
+
+    /// Per-stage fingerprints over the `pc:` parameters that stage owns.
+    ///
+    /// `BaseAnalysis` and `SourceMasks` own no parameters: they change only when
+    /// the frame, the analysis bundle or the parser masks change, which the
+    /// caller supplies through [`PortraitStageVersions::with_analysis`] and
+    /// [`PortraitStageVersions::with_source_masks`].
+    fn portrait_stage_param_fingerprints(
+        extra: &BTreeMap<String, f32>,
+    ) -> [u64; PortraitStageKind::COUNT] {
+        let mut hashes = [
+            fnv1a64(FNV1A64_OFFSET_BASIS, b"portrait-stage-params/base-analysis-v1"),
+            fnv1a64(FNV1A64_OFFSET_BASIS, b"portrait-stage-params/source-masks-v1"),
+            fnv1a64(FNV1A64_OFFSET_BASIS, b"portrait-stage-params/geometry-v1"),
+            fnv1a64(
+                FNV1A64_OFFSET_BASIS,
+                b"portrait-stage-params/material-lighting-v1",
+            ),
+            fnv1a64(FNV1A64_OFFSET_BASIS, b"portrait-stage-params/final-pixels-v1"),
+        ];
+        let mut rows: Vec<(&str, f32)> = extra.iter().map(|(key, value)| (key.as_str(), *value)).collect();
+        // `BTreeMap` iteration is ordered, but sort the borrowed rows too so a
+        // future map type cannot make the fingerprint depend on insertion order.
+        rows.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in rows {
+            // The same classifier as [`portrait_param_stage_set`], so a key the
+            // invalidation set sees also moves the stage fingerprint it names
+            // (and a compound `pc:` key cannot be skipped by both).
+            let Some(stage) = portrait_param_key_stage(key) else {
+                continue;
+            };
+            let index = stage.index();
+            hashes[index] = fnv1a64(hashes[index], key.as_bytes());
+            hashes[index] = fnv_u64(hashes[index], u64::from(value.to_bits()));
+        }
+        hashes
+    }
+
+    fn region_bits(region: NormRect) -> [u32; 4] {
+        [
+            region.x.to_bits(),
+            region.y.to_bits(),
+            region.width.to_bits(),
+            region.height.to_bits(),
+        ]
+    }
+
+    /// Chained version keys for the five portrait stages of one job.
+    ///
+    /// Each stage version folds the previous stage's version, so an upstream
+    /// change necessarily moves every downstream key. The raw inputs are kept
+    /// separately so a caller can replace one producer fingerprint without
+    /// rebuilding the whole chain (for example a new material bundle).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct PortraitStageVersions {
+        job: u64,
+        region: [u32; 4],
+        analysis: u64,
+        source_masks: u64,
+        geometry_params: u64,
+        geometry_data: u64,
+        material_params: u64,
+        material_data: u64,
+        final_params: u64,
+        versions: [u64; PortraitStageKind::COUNT],
+    }
+
+    impl PortraitStageVersions {
+        /// Versions for `job` at `region` with no analysis or mask input yet.
+        pub(crate) fn new(job: u64, region: NormRect) -> Self {
+            Self::with_inputs(job, region, 0, 0)
+        }
+
+        /// Versions for one job. `analysis`/`source_masks` are the producer
+        /// fingerprints of the face/skin analysis bundle and of the
+        /// source-space mask planes (use [`source_mask_fingerprint`]).
+        pub(crate) fn with_inputs(
+            job: u64,
+            region: NormRect,
+            analysis: u64,
+            source_masks: u64,
+        ) -> Self {
+            let params = portrait_stage_param_fingerprints(&BTreeMap::new());
+            let mut versions = Self {
+                job,
+                region: region_bits(region),
+                analysis,
+                source_masks,
+                geometry_params: params[PortraitStageKind::Geometry.index()],
+                geometry_data: 0,
+                material_params: params[PortraitStageKind::MaterialLighting.index()],
+                material_data: 0,
+                final_params: params[PortraitStageKind::FinalPixels.index()],
+                versions: [0; PortraitStageKind::COUNT],
+            };
+            versions.rechain();
+            versions
+        }
+
+        /// Rebuilds the chained versions from `extra` without changing the job,
+        /// region or producer fingerprints.
+        pub(crate) fn with_params(mut self, extra: &BTreeMap<String, f32>) -> Self {
+            self.set_params(extra);
+            self
+        }
+
+        /// In-place [`Self::with_params`], for an edit on a live version set.
+        pub(crate) fn apply_param_delta(&mut self, extra: &BTreeMap<String, f32>) {
+            self.set_params(extra);
+        }
+
+        fn set_params(&mut self, extra: &BTreeMap<String, f32>) {
+            let params = portrait_stage_param_fingerprints(extra);
+            self.geometry_params = params[PortraitStageKind::Geometry.index()];
+            self.material_params = params[PortraitStageKind::MaterialLighting.index()];
+            self.final_params = params[PortraitStageKind::FinalPixels.index()];
+            self.rechain();
+        }
+
+        /// A different analysis bundle (frame/landmarks/parsing/model output).
+        pub(crate) fn with_analysis(mut self, fingerprint: u64) -> Self {
+            self.analysis = fingerprint;
+            self.rechain();
+            self
+        }
+
+        /// Different source-space mask planes.
+        pub(crate) fn with_source_masks(mut self, fingerprint: u64) -> Self {
+            self.source_masks = fingerprint;
+            self.rechain();
+            self
+        }
+
+        /// A different mesh/body-warp producer payload.
+        pub(crate) fn with_geometry_data(mut self, fingerprint: u64) -> Self {
+            self.geometry_data = fingerprint;
+            self.rechain();
+            self
+        }
+
+        /// A different material/LUT/lighting bundle.
+        pub(crate) fn with_material_data(mut self, fingerprint: u64) -> Self {
+            self.material_data = fingerprint;
+            self.rechain();
+            self
+        }
+
+        /// The effective version of `stage`.
+        pub(crate) fn version(&self, stage: PortraitStageKind) -> u64 {
+            self.versions[stage.index()]
+        }
+
+        /// The version key of `stage` for this job and region.
+        pub(crate) fn cache_key(&self, stage: PortraitStageKind) -> PortraitStageCacheKey {
+            PortraitStageCacheKey {
+                stage,
+                job: self.job,
+                region: self.region,
+                version: self.version(stage),
+            }
+        }
+
+        /// Stages whose version moved between two snapshots, with everything
+        /// downstream of the earliest change.
+        pub(crate) fn changed_stages(&self, other: &Self) -> PortraitStageSet {
+            let mut set = PortraitStageSet::NONE;
+            for stage in PortraitStageKind::ALL {
+                if self.version(stage) != other.version(stage) {
+                    set = set.with_stage(stage);
+                }
+            }
+            set
+        }
+
+        fn rechain(&mut self) {
+            let base = fold_region(
+                fnv_u64(stage_seed(b"portrait-stage/base-analysis-v1"), self.job),
+                self.region,
+            );
+            let base = fnv_u64(base, self.analysis);
+            let source_masks = fnv_u64(
+                fnv_u64(stage_seed(b"portrait-stage/source-masks-v1"), base),
+                self.source_masks,
+            );
+            let geometry = fnv_u64(
+                fnv_u64(
+                    fnv_u64(stage_seed(b"portrait-stage/geometry-v1"), source_masks),
+                    self.geometry_params,
+                ),
+                self.geometry_data,
+            );
+            let material = fnv_u64(
+                fnv_u64(
+                    fnv_u64(
+                        stage_seed(b"portrait-stage/material-lighting-v1"),
+                        geometry,
+                    ),
+                    self.material_params,
+                ),
+                self.material_data,
+            );
+            let final_pixels = fnv_u64(
+                fnv_u64(stage_seed(b"portrait-stage/final-pixels-v1"), material),
+                self.final_params,
+            );
+            self.versions = [base, source_masks, geometry, material, final_pixels];
+        }
+    }
+
+    fn stage_seed(tag: &[u8]) -> u64 {
+        fnv1a64(FNV1A64_OFFSET_BASIS, tag)
+    }
+
+    fn fold_region(mut hash: u64, region: [u32; 4]) -> u64 {
+        for bits in region {
+            hash = fnv_u64(hash, u64::from(bits));
+        }
+        hash
+    }
+
+    /// Producer fingerprint of the source-space mask planes. A cropped or
+    /// re-projected [`PortraitMasks`] has a different fingerprint, so a cached
+    /// stage can never be served against a different local mask.
+    pub(crate) fn source_mask_fingerprint(masks: &PortraitMasks) -> u64 {
+        masks.receipt_fingerprint()
+    }
+
+    /// A rectangle in source (pre-warp) mask space, in pixels.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SourceMaskRect {
+        pub x: u32,
+        pub y: u32,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    /// Crop one source-space mask plane to `rect` expanded by `halo` pixels and
+    /// clamped to the plane bounds.
+    ///
+    /// The halo is not optional bookkeeping: a spatial mask filter (blur, warp
+    /// support) reads neighbours, so a tile rendered from a core-only crop would
+    /// darken or bleed at the tile seam. The returned rect is the *padded* rect,
+    /// so the caller can place the crop back with a known offset.
+    pub(crate) fn crop_mask_with_halo(
+        plane: &[f32],
+        width: u32,
+        height: u32,
+        rect: SourceMaskRect,
+        halo: u32,
+    ) -> Option<(SourceMaskRect, Vec<f32>)> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?;
+        if plane.len() != expected {
+            return None;
+        }
+        let x0 = rect.x.min(width);
+        let y0 = rect.y.min(height);
+        let x1 = rect.x.saturating_add(rect.width).min(width);
+        let y1 = rect.y.saturating_add(rect.height).min(height);
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let px0 = x0.saturating_sub(halo);
+        let py0 = y0.saturating_sub(halo);
+        let px1 = x1.saturating_add(halo).min(width);
+        let py1 = y1.saturating_add(halo).min(height);
+        let out_w = px1 - px0;
+        let out_h = py1 - py0;
+        let mut out = Vec::with_capacity((out_w as usize) * (out_h as usize));
+        for y in py0..py1 {
+            let row = (y as usize) * (width as usize);
+            out.extend_from_slice(&plane[row + px0 as usize..row + px1 as usize]);
+        }
+        Some((
+            SourceMaskRect { x: px0, y: py0, width: out_w, height: out_h },
+            out,
+        ))
+    }
+
+    /// Version key of one cached portrait artifact.
+    ///
+    /// The job, region and chained version are all part of equality, so a
+    /// different frame, a sub-region request or an upstream input change can
+    /// never alias an entry produced for another one.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct PortraitStageCacheKey {
+        stage: PortraitStageKind,
+        job: u64,
+        region: [u32; 4],
+        version: u64,
+    }
+
+    impl PortraitStageCacheKey {
+        pub(crate) fn stage(&self) -> PortraitStageKind {
+            self.stage
+        }
+
+        pub(crate) fn version(&self) -> u64 {
+            self.version
+        }
+    }
+
+    struct StageEntry<T> {
+        key: PortraitStageCacheKey,
+        value: Arc<T>,
+        bytes: usize,
+    }
+
+    /// Bounded LRU of one stage's artifacts, most recently used last.
+    pub(crate) struct PortraitStageCache<T> {
+        entries: Vec<StageEntry<T>>,
+        capacity: usize,
+        max_bytes: usize,
+        bytes: usize,
+    }
+
+    impl<T> PortraitStageCache<T> {
+        pub(crate) fn new(capacity: usize, max_bytes: usize) -> Self {
+            Self {
+                entries: Vec::with_capacity(capacity.min(64)),
+                capacity,
+                max_bytes,
+                bytes: 0,
+            }
+        }
+
+        pub(crate) fn get(&mut self, key: PortraitStageCacheKey) -> Option<Arc<T>> {
+            let position = self.entries.iter().position(|entry| entry.key == key)?;
+            let entry = self.entries.remove(position);
+            let value = Arc::clone(&entry.value);
+            self.entries.push(entry);
+            Some(value)
+        }
+
+        pub(crate) fn insert(&mut self, key: PortraitStageCacheKey, value: Arc<T>, bytes: usize) {
+            if let Some(position) = self.entries.iter().position(|entry| entry.key == key) {
+                let removed = self.entries.remove(position);
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.entries.push(StageEntry { key, value, bytes });
+            while self.entries.len() > self.capacity
+                || (self.bytes > self.max_bytes && self.entries.len() > 1)
+            {
+                let removed = self.entries.remove(0);
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        pub(crate) fn bytes(&self) -> usize {
+            self.bytes
+        }
+
+        pub(crate) fn clear(&mut self) {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+
+        /// Drop entries whose version is no longer current. The old key can
+        /// never be requested again, so this is eviction, not invalidation of a
+        /// live result.
+        pub(crate) fn retain_current(&mut self, versions: &PortraitStageVersions) {
+            let mut bytes = 0usize;
+            self.entries.retain(|entry| {
+                let keep = entry.key.version == versions.version(entry.key.stage);
+                if keep {
+                    bytes = bytes.saturating_add(entry.bytes);
+                }
+                keep
+            });
+            self.bytes = bytes;
+        }
+    }
+
+    /// One cache per stage, so changing a material slider leaves the analysis,
+    /// mask and geometry caches untouched.
+    pub(crate) struct PortraitStageCaches<T> {
+        caches: [PortraitStageCache<T>; PortraitStageKind::COUNT],
+    }
+
+    impl<T> PortraitStageCaches<T> {
+        pub(crate) fn new(per_stage_capacity: usize, per_stage_max_bytes: usize) -> Self {
+            Self {
+                caches: std::array::from_fn(|_| {
+                    PortraitStageCache::new(per_stage_capacity, per_stage_max_bytes)
+                }),
+            }
+        }
+
+        pub(crate) fn get(&mut self, key: PortraitStageCacheKey) -> Option<Arc<T>> {
+            self.caches[key.stage.index()].get(key)
+        }
+
+        pub(crate) fn insert(
+            &mut self,
+            key: PortraitStageCacheKey,
+            value: Arc<T>,
+            bytes: usize,
+        ) {
+            self.caches[key.stage.index()].insert(key, value, bytes)
+        }
+
+        pub(crate) fn len(&self, stage: PortraitStageKind) -> usize {
+            self.caches[stage.index()].len()
+        }
+
+        pub(crate) fn retain_current(&mut self, versions: &PortraitStageVersions) {
+            for cache in &mut self.caches {
+                cache.retain_current(versions);
+            }
+        }
+
+        pub(crate) fn clear(&mut self) {
+            for cache in &mut self.caches {
+                cache.clear();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::stage_cache::*;
+    use std::sync::Arc;
     // The re-exported helpers come in through the glob above; naming the two
     // parity enums explicitly keeps the matrix assertions readable.
     use super::{CpuGpuParity, VendorSameImage};
@@ -21310,5 +22001,581 @@ mod tests {
                 assert!(!test.is_empty(), "PF{} byte-exact row has no test name", row.pf);
             }
         }
+    }
+
+    // ── Portrait stage cache (P78-D03) ──────────────────────────────────
+
+    fn stage_params(rows: &[(&str, f32)]) -> BTreeMap<String, f32> {
+        rows.iter().map(|(key, value)| ((*key).to_owned(), *value)).collect()
+    }
+
+    fn edited(mut base: BTreeMap<String, f32>, key: &str, value: f32) -> BTreeMap<String, f32> {
+        base.insert(key.to_owned(), value);
+        base
+    }
+
+    /// Every dependency edge points at a lower index, which is what lets
+    /// [`PortraitStageSet::for_stage`] propagate downstream in one pass.
+    #[test]
+    fn portrait_stage_graph_is_topological() {
+        assert_eq!(PortraitStageKind::ALL.len(), PortraitStageKind::COUNT);
+        for (index, stage) in PortraitStageKind::ALL.into_iter().enumerate() {
+            assert_eq!(stage.index(), index, "{stage:?} must sit at its index");
+            for dependency in stage.direct_dependencies() {
+                assert!(
+                    dependency.index() < stage.index(),
+                    "{stage:?} depends on {dependency:?}, which is not upstream"
+                );
+            }
+        }
+        assert!(PortraitStageKind::BaseAnalysis.direct_dependencies().is_empty());
+        assert_eq!(
+            PortraitStageKind::FinalPixels.direct_dependencies(),
+            &[PortraitStageKind::MaterialLighting]
+        );
+    }
+
+    /// The stage set is exactly the transitive closure of the dependency edges.
+    #[test]
+    fn invalidating_a_portrait_stage_reaches_exactly_its_dependents() {
+        for stage in PortraitStageKind::ALL {
+            let mut expected = vec![stage];
+            let mut cursor = 0;
+            while cursor < expected.len() {
+                let current = expected[cursor];
+                cursor += 1;
+                for candidate in PortraitStageKind::ALL {
+                    if candidate.direct_dependencies().contains(&current)
+                        && !expected.contains(&candidate)
+                    {
+                        expected.push(candidate);
+                    }
+                }
+            }
+            let set = PortraitStageSet::for_stage(stage);
+            for candidate in PortraitStageKind::ALL {
+                assert_eq!(
+                    set.contains(candidate),
+                    expected.contains(&candidate),
+                    "invalidating {stage:?}: {candidate:?}"
+                );
+            }
+            assert!(!set.is_empty());
+        }
+    }
+
+    /// A parameter maps to the earliest stage whose output it can change, and
+    /// an id this build cannot classify falls back to `Geometry` (never later).
+    #[test]
+    fn parameter_classes_match_the_chain() {
+        // Mesh/body/slim/plump reproject the frame.
+        assert_eq!(portrait_param_stage(205), PortraitStageKind::Geometry);
+        assert_eq!(portrait_param_stage(8025), PortraitStageKind::Geometry);
+        assert_eq!(portrait_param_stage(401), PortraitStageKind::Geometry);
+        assert_eq!(portrait_param_stage(30191), PortraitStageKind::Geometry);
+
+        // LUT/makeup/lighting family.
+        assert_eq!(portrait_param_stage(107), PortraitStageKind::MaterialLighting); // lipstick
+        assert_eq!(portrait_param_stage(90005), PortraitStageKind::MaterialLighting); // whiten
+        assert_eq!(portrait_param_stage(30096), PortraitStageKind::MaterialLighting); // temp
+
+        // Pixel-only passes.
+        assert_eq!(portrait_param_stage(108), PortraitStageKind::FinalPixels); // teeth
+        assert_eq!(portrait_param_stage(30025), PortraitStageKind::FinalPixels); // tooth repair
+        assert_eq!(portrait_param_stage(90088), PortraitStageKind::FinalPixels); // stray hair
+
+        // Unclassified ids over-invalidate rather than under-invalidate.
+        assert_eq!(portrait_param_stage(4_000_000), PortraitStageKind::Geometry);
+    }
+
+    /// `pc:109`/`pc:110` are PF108 inputs, not effects of their own.
+    #[test]
+    fn pf108_sibling_keys_share_the_family_stage() {
+        assert_eq!(portrait_param_pf(PF108_BRIGHT_KEY), Some(PF108_COMMON_PC));
+        assert_eq!(portrait_param_pf(PF108_DEYELLOW_KEY), Some(PF108_COMMON_PC));
+        assert_eq!(portrait_param_pf("pc:108"), Some(108));
+        assert_eq!(portrait_param_pf("not-a-pc-key"), None);
+    }
+
+    /// D03-1: compound `pc:<id>:<suffix>` keys drive their base effect, so they
+    /// resolve to the leading id instead of being dropped.
+    #[test]
+    fn compound_pc_keys_resolve_to_their_base_effect() {
+        assert_eq!(portrait_param_pf("pc:90033:preset"), Some(90033));
+        assert_eq!(portrait_param_pf("pc:111:catchlight_amount"), Some(111));
+        assert_eq!(portrait_param_pf("pc:111:catchlight_style"), Some(111));
+        assert_eq!(portrait_param_pf("pc:111:catchlight_rgb"), Some(111));
+        assert_eq!(
+            portrait_param_stage(portrait_param_pf("pc:90033:preset").unwrap()),
+            PortraitStageKind::MaterialLighting
+        );
+        assert_eq!(
+            portrait_param_stage(portrait_param_pf("pc:111:catchlight_style").unwrap()),
+            PortraitStageKind::MaterialLighting
+        );
+
+        // A `pc:` key whose leading segment is not a numeric id has no effect
+        // to name and falls back to the conservative earliest stage.
+        assert_eq!(portrait_param_pf("pc:preset:90033"), None);
+        assert_eq!(
+            portrait_param_key_stage("pc:preset:90033"),
+            Some(PortraitStageKind::Geometry)
+        );
+        // A key outside the `pc:` namespace is not a portrait parameter.
+        assert_eq!(portrait_param_key_stage("vendor:probe"), None);
+    }
+
+    /// D03-1 regression: changing only a compound material key must invalidate
+    /// the material stage and everything downstream, and must move those cache
+    /// keys, while the analysis/mask/geometry keys stay byte-identical.
+    #[test]
+    fn compound_material_key_invalidates_material_and_final_stages() {
+        let before = stage_params(&[
+            ("pc:90033:preset", 1.0),
+            ("pc:111:catchlight_amount", 0.0),
+            ("pc:107", 0.2),
+        ]);
+        let after = edited(before.clone(), "pc:90033:preset", 2.0);
+
+        let mask_set = portrait_param_stage_set(&before, &after);
+        assert_eq!(
+            mask_set,
+            PortraitStageSet::for_stage(PortraitStageKind::MaterialLighting)
+        );
+        assert!(mask_set.contains(PortraitStageKind::FinalPixels));
+        assert!(!mask_set.contains(PortraitStageKind::BaseAnalysis));
+        assert!(!mask_set.contains(PortraitStageKind::SourceMasks));
+        assert!(!mask_set.contains(PortraitStageKind::Geometry));
+
+        let region = NormRect::FULL;
+        let v0 = PortraitStageVersions::new(7, region).with_params(&before);
+        let v1 = PortraitStageVersions::new(7, region).with_params(&after);
+        assert_eq!(v0.changed_stages(&v1), mask_set);
+        for stage in [
+            PortraitStageKind::BaseAnalysis,
+            PortraitStageKind::SourceMasks,
+            PortraitStageKind::Geometry,
+        ] {
+            assert_eq!(
+                v0.cache_key(stage),
+                v1.cache_key(stage),
+                "{stage:?} must survive a compound material edit"
+            );
+        }
+        assert_ne!(
+            v0.cache_key(PortraitStageKind::MaterialLighting),
+            v1.cache_key(PortraitStageKind::MaterialLighting)
+        );
+        assert_ne!(
+            v0.cache_key(PortraitStageKind::FinalPixels),
+            v1.cache_key(PortraitStageKind::FinalPixels)
+        );
+
+        // The catchlight sub-keys are the same kind of material input.
+        let catchlight = edited(before.clone(), "pc:111:catchlight_style", 1.0);
+        assert_eq!(
+            portrait_param_stage_set(&before, &catchlight),
+            PortraitStageSet::for_stage(PortraitStageKind::MaterialLighting)
+        );
+        assert_ne!(
+            PortraitStageVersions::new(7, region)
+                .with_params(&before)
+                .cache_key(PortraitStageKind::MaterialLighting),
+            PortraitStageVersions::new(7, region)
+                .with_params(&catchlight)
+                .cache_key(PortraitStageKind::MaterialLighting)
+        );
+    }
+
+    /// D03-1: a `pc:` key with a non-numeric id is still a portrait input, so
+    /// it over-invalidates from `Geometry` rather than vanishing from both the
+    /// stage set and the version fingerprints.
+    #[test]
+    fn unknown_compound_pc_key_falls_back_to_geometry() {
+        let before = stage_params(&[("pc:107", 0.2)]);
+        let after = edited(before.clone(), "pc:preset:90033", 1.0);
+        assert_eq!(
+            portrait_param_stage_set(&before, &after),
+            PortraitStageSet::for_stage(PortraitStageKind::Geometry)
+        );
+
+        let region = NormRect::FULL;
+        let v0 = PortraitStageVersions::new(7, region).with_params(&before);
+        let v1 = PortraitStageVersions::new(7, region).with_params(&after);
+        assert_eq!(v0.cache_key(PortraitStageKind::BaseAnalysis), v1.cache_key(PortraitStageKind::BaseAnalysis));
+        assert_eq!(v0.cache_key(PortraitStageKind::SourceMasks), v1.cache_key(PortraitStageKind::SourceMasks));
+        assert_ne!(v0.cache_key(PortraitStageKind::Geometry), v1.cache_key(PortraitStageKind::Geometry));
+        assert_ne!(
+            v0.cache_key(PortraitStageKind::MaterialLighting),
+            v1.cache_key(PortraitStageKind::MaterialLighting)
+        );
+    }
+
+    /// The core D03 requirement: editing one material slider moves only the
+    /// material and final-pixel stages, so the analysis, mask and geometry
+    /// version keys stay byte-identical and their caches keep their entries.
+    #[test]
+    fn one_material_slider_only_invalidates_downstream_stages() {
+        let before = stage_params(&[("pc:107", 0.2), ("pc:205", 0.0)]);
+        let after = edited(before.clone(), "pc:107", 0.4);
+
+        let mask_set = portrait_param_stage_set(&before, &after);
+        assert_eq!(
+            mask_set,
+            PortraitStageSet::for_stage(PortraitStageKind::MaterialLighting)
+        );
+        assert!(mask_set.contains(PortraitStageKind::FinalPixels));
+        assert!(!mask_set.contains(PortraitStageKind::BaseAnalysis));
+        assert!(!mask_set.contains(PortraitStageKind::SourceMasks));
+        assert!(!mask_set.contains(PortraitStageKind::Geometry));
+
+        let region = NormRect::FULL;
+        let v0 = PortraitStageVersions::new(7, region).with_params(&before);
+        let v1 = PortraitStageVersions::new(7, region).with_params(&after);
+        assert_eq!(v0.changed_stages(&v1), mask_set);
+        for stage in [
+            PortraitStageKind::BaseAnalysis,
+            PortraitStageKind::SourceMasks,
+            PortraitStageKind::Geometry,
+        ] {
+            assert_eq!(
+                v0.cache_key(stage),
+                v1.cache_key(stage),
+                "{stage:?} must survive a material edit"
+            );
+        }
+        assert_ne!(
+            v0.cache_key(PortraitStageKind::MaterialLighting),
+            v1.cache_key(PortraitStageKind::MaterialLighting)
+        );
+        assert_ne!(
+            v0.cache_key(PortraitStageKind::FinalPixels),
+            v1.cache_key(PortraitStageKind::FinalPixels)
+        );
+    }
+
+    /// A geometry edit must move the geometry stage and everything downstream,
+    /// including the material and final-pixel keys.
+    #[test]
+    fn one_geometry_slider_invalidates_geometry_and_downstream() {
+        let before = stage_params(&[("pc:107", 0.2), ("pc:205", 0.0)]);
+        let after = edited(before.clone(), "pc:205", 0.1);
+        let set = portrait_param_stage_set(&before, &after);
+        assert_eq!(set, PortraitStageSet::for_stage(PortraitStageKind::Geometry));
+        assert!(!set.contains(PortraitStageKind::BaseAnalysis));
+        assert!(!set.contains(PortraitStageKind::SourceMasks));
+
+        let region = NormRect::FULL;
+        let v0 = PortraitStageVersions::new(7, region).with_params(&before);
+        let v1 = PortraitStageVersions::new(7, region).with_params(&after);
+        assert_ne!(v0.cache_key(PortraitStageKind::Geometry), v1.cache_key(PortraitStageKind::Geometry));
+        assert_ne!(
+            v0.cache_key(PortraitStageKind::MaterialLighting),
+            v1.cache_key(PortraitStageKind::MaterialLighting),
+            "material reads the warped frame"
+        );
+        assert_eq!(
+            v0.cache_key(PortraitStageKind::BaseAnalysis),
+            v1.cache_key(PortraitStageKind::BaseAnalysis)
+        );
+    }
+
+    /// A pixel-only edit must not touch geometry or material keys.
+    #[test]
+    fn one_pixel_effect_invalidates_only_the_final_stage() {
+        let before = stage_params(&[("pc:108", 0.0)]);
+        let after = edited(before.clone(), "pc:108", 0.5);
+        assert_eq!(
+            portrait_param_stage_set(&before, &after),
+            PortraitStageSet::for_stage(PortraitStageKind::FinalPixels)
+        );
+        let region = NormRect::FULL;
+        let v0 = PortraitStageVersions::new(7, region).with_params(&before);
+        let v1 = PortraitStageVersions::new(7, region).with_params(&after);
+        assert_eq!(v0.version(PortraitStageKind::Geometry), v1.version(PortraitStageKind::Geometry));
+        assert_eq!(
+            v0.version(PortraitStageKind::MaterialLighting),
+            v1.version(PortraitStageKind::MaterialLighting)
+        );
+        assert_ne!(v0.version(PortraitStageKind::FinalPixels), v1.version(PortraitStageKind::FinalPixels));
+    }
+
+    /// A neutral (unchanged) document invalidates nothing.
+    #[test]
+    fn an_unchanged_document_moves_no_stage() {
+        let params = stage_params(&[("pc:107", 0.2), ("pc:205", 0.0), ("pc:108", 0.3)]);
+        assert!(portrait_param_stage_set(&params, &params).is_empty());
+        let region = NormRect::FULL;
+        let v0 = PortraitStageVersions::new(9, region).with_params(&params);
+        let v1 = PortraitStageVersions::new(9, region).with_params(&params);
+        assert!(v0.changed_stages(&v1).is_empty());
+        for stage in PortraitStageKind::ALL {
+            assert_eq!(v0.cache_key(stage), v1.cache_key(stage));
+        }
+    }
+
+    /// The analysis bundle and source masks are separate inputs: changing one
+    /// must move its stage and every downstream key, and the region must be
+    /// part of every key so a sub-region request cannot alias a full frame.
+    #[test]
+    fn analysis_mask_and_region_are_part_of_the_version_key() {
+        let region = NormRect::FULL;
+        let base = PortraitStageVersions::with_inputs(3, region, 0xAA, 0xBB);
+
+        let new_analysis = base.with_analysis(0xAC);
+        let set = base.changed_stages(&new_analysis);
+        assert!(set.contains(PortraitStageKind::BaseAnalysis));
+        assert!(set.contains(PortraitStageKind::SourceMasks));
+        assert!(set.contains(PortraitStageKind::Geometry));
+        assert!(set.contains(PortraitStageKind::FinalPixels));
+        assert_ne!(
+            base.cache_key(PortraitStageKind::BaseAnalysis),
+            new_analysis.cache_key(PortraitStageKind::BaseAnalysis)
+        );
+
+        // Changing only the source masks moves SourceMasks downstream but leaves
+        // BaseAnalysis alone.
+        let new_masks = base.with_source_masks(0xBC);
+        let set = base.changed_stages(&new_masks);
+        assert!(!set.contains(PortraitStageKind::BaseAnalysis));
+        assert!(set.contains(PortraitStageKind::SourceMasks));
+        assert!(set.contains(PortraitStageKind::Geometry));
+
+        // A different local mask fingerprint changes the key even at the same
+        // job and version.
+        let masks = PortraitMasks::solid(1.0);
+        let other = PortraitMasks::solid(0.5);
+        assert_ne!(source_mask_fingerprint(&masks), source_mask_fingerprint(&other));
+
+        // A sub-region request has a different key at every stage.
+        let sub = PortraitStageVersions::with_inputs(
+            3,
+            NormRect { x: 0.25, y: 0.25, width: 0.5, height: 0.5 },
+            0xAA,
+            0xBB,
+        );
+        for stage in PortraitStageKind::ALL {
+            assert_ne!(
+                base.cache_key(stage),
+                sub.cache_key(stage),
+                "{stage:?} must not alias another region"
+            );
+        }
+
+        // A different job never aliases.
+        let other_job = PortraitStageVersions::with_inputs(4, region, 0xAA, 0xBB);
+        for stage in PortraitStageKind::ALL {
+            assert_ne!(base.cache_key(stage), other_job.cache_key(stage));
+        }
+    }
+
+    /// Geometry/material producer payloads are their own version inputs.
+    #[test]
+    fn geometry_and_material_payloads_move_their_stage() {
+        let base = PortraitStageVersions::with_inputs(1, NormRect::FULL, 0, 0);
+
+        let geometry = base.with_geometry_data(0x11);
+        assert_eq!(base.version(PortraitStageKind::SourceMasks), geometry.version(PortraitStageKind::SourceMasks));
+        assert_ne!(base.version(PortraitStageKind::Geometry), geometry.version(PortraitStageKind::Geometry));
+        assert_ne!(
+            base.version(PortraitStageKind::MaterialLighting),
+            geometry.version(PortraitStageKind::MaterialLighting)
+        );
+
+        let material = base.with_material_data(0x22);
+        assert_eq!(base.version(PortraitStageKind::Geometry), material.version(PortraitStageKind::Geometry));
+        assert_ne!(
+            base.version(PortraitStageKind::MaterialLighting),
+            material.version(PortraitStageKind::MaterialLighting)
+        );
+        assert_ne!(
+            base.version(PortraitStageKind::FinalPixels),
+            material.version(PortraitStageKind::FinalPixels)
+        );
+    }
+
+    /// The per-stage caches keep an entry through an edit that does not touch
+    /// their stage, and `retain_current` drops the entries whose version moved.
+    #[test]
+    fn per_stage_caches_survive_unrelated_edits_and_evict_stale_versions() {
+        let before = stage_params(&[("pc:107", 0.2)]);
+        let after = edited(before.clone(), "pc:107", 0.4);
+        let region = NormRect::FULL;
+        let v0 = PortraitStageVersions::new(7, region).with_params(&before);
+        let v1 = PortraitStageVersions::new(7, region).with_params(&after);
+
+        let mut caches: PortraitStageCaches<u32> = PortraitStageCaches::new(4, 1 << 20);
+        for stage in PortraitStageKind::ALL {
+            caches.insert(v0.cache_key(stage), Arc::new(stage.index() as u32), 4);
+        }
+
+        // A material edit: analysis, mask and geometry caches keep their entry.
+        for stage in [
+            PortraitStageKind::BaseAnalysis,
+            PortraitStageKind::SourceMasks,
+            PortraitStageKind::Geometry,
+        ] {
+            assert_eq!(
+                caches.get(v1.cache_key(stage)).map(|value| *value),
+                Some(stage.index() as u32),
+                "{stage:?} must hit after a material edit"
+            );
+        }
+        assert!(caches.get(v1.cache_key(PortraitStageKind::MaterialLighting)).is_none());
+
+        // `retain_current` evicts exactly the entries whose version moved.
+        caches.retain_current(&v1);
+        assert_eq!(caches.len(PortraitStageKind::BaseAnalysis), 1);
+        assert_eq!(caches.len(PortraitStageKind::SourceMasks), 1);
+        assert_eq!(caches.len(PortraitStageKind::Geometry), 1);
+        assert_eq!(caches.len(PortraitStageKind::MaterialLighting), 0);
+        assert_eq!(caches.len(PortraitStageKind::FinalPixels), 0);
+
+        // Re-inserting under the new version serves the new artifact, never the
+        // old one.
+        caches.insert(v1.cache_key(PortraitStageKind::MaterialLighting), Arc::new(99), 4);
+        assert_eq!(
+            caches
+                .get(v1.cache_key(PortraitStageKind::MaterialLighting))
+                .map(|value| *value),
+            Some(99)
+        );
+        assert!(caches.get(v0.cache_key(PortraitStageKind::MaterialLighting)).is_none());
+    }
+
+    /// The per-stage cache is bounded by entry count and by bytes, and a
+    /// replaced key never double-counts its bytes.
+    #[test]
+    fn stage_cache_is_bounded_and_replacement_does_not_double_count() {
+        let region = NormRect::FULL;
+        let versions = PortraitStageVersions::new(1, region);
+        let mut cache: PortraitStageCache<u32> = PortraitStageCache::new(2, 12);
+
+        let key_a = versions.cache_key(PortraitStageKind::FinalPixels);
+        let key_b = PortraitStageVersions::new(2, region).cache_key(PortraitStageKind::FinalPixels);
+        let key_c = PortraitStageVersions::new(3, region).cache_key(PortraitStageKind::FinalPixels);
+
+        cache.insert(key_a, Arc::new(1), 4);
+        cache.insert(key_b, Arc::new(2), 4);
+        // Replace A: bytes must stay 8, not 12.
+        cache.insert(key_a, Arc::new(10), 4);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 8);
+        assert_eq!(cache.get(key_a).map(|value| *value), Some(10));
+
+        // A third entry evicts the least recently used (B).
+        cache.insert(key_c, Arc::new(3), 4);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(key_b).is_none());
+        assert!(cache.get(key_a).is_some());
+        assert!(cache.get(key_c).is_some());
+
+        // The byte budget alone can evict below the entry limit.
+        let mut small: PortraitStageCache<u32> = PortraitStageCache::new(8, 6);
+        small.insert(key_a, Arc::new(1), 4);
+        small.insert(key_b, Arc::new(2), 4);
+        assert_eq!(small.len(), 1);
+        assert!(small.get(key_a).is_none());
+        assert!(small.get(key_b).is_some());
+    }
+
+    /// Every supported effect is classified, and the LUT/material family is a
+    /// subset of the material/lighting stage rather than the conservative
+    /// fallback.
+    #[test]
+    fn every_supported_effect_is_classified() {
+        for &pf in SUPPORTED_EFFECTS {
+            assert!(
+                is_known_pixel_effect(pf),
+                "PF{pf} is a supported effect but the stage table does not know it"
+            );
+            let stage = portrait_param_stage(pf);
+            assert!(
+                matches!(stage, PortraitStageKind::Geometry
+                    | PortraitStageKind::MaterialLighting
+                    | PortraitStageKind::FinalPixels),
+                "PF{pf} classified as the analysis/mask stage"
+            );
+        }
+        for &pf in &B3_MAKEUP_ROWS {
+            assert!(is_known_pixel_effect(pf), "makeup PF{pf} unclassified");
+            assert_eq!(
+                portrait_param_stage(pf),
+                PortraitStageKind::MaterialLighting,
+                "makeup PF{pf} must read the material stage"
+            );
+        }
+    }
+
+    /// A cropped mask keeps a halo on every side, is clamped to the plane, and
+    /// its fingerprint moves with the crop, so a cached stage cannot reuse a
+    /// plane sampled from another region.
+    #[test]
+    fn mask_crop_preserves_halo_and_bounds() {
+        // 8x6 plane with value = y*8 + x so every sample is identifiable.
+        let width = 8u32;
+        let height = 6u32;
+        let plane: Vec<f32> = (0..(width * height)).map(|i| i as f32).collect();
+
+        // Core (2,1) 2x2 with halo 1 -> padded (1,0) 4x4.
+        let (rect, cropped) = crop_mask_with_halo(
+            &plane,
+            width,
+            height,
+            SourceMaskRect { x: 2, y: 1, width: 2, height: 2 },
+            1,
+        )
+        .expect("crop");
+        assert_eq!(rect, SourceMaskRect { x: 1, y: 0, width: 4, height: 4 });
+        assert_eq!(cropped.len(), 16);
+        // Top-left sample is plane[0*8 + 1] = 1; the row stride is 4.
+        assert_eq!(cropped[0], 1.0);
+        assert_eq!(cropped[3], 4.0);
+        assert_eq!(cropped[4], 9.0);
+        assert_eq!(*cropped.last().unwrap(), plane[3 * 8 + 4]);
+
+        // A crop at the edge is clamped, not extended with zeroes.
+        let (rect, cropped) = crop_mask_with_halo(
+            &plane,
+            width,
+            height,
+            SourceMaskRect { x: 0, y: 0, width: 2, height: 2 },
+            4,
+        )
+        .expect("edge crop");
+        assert_eq!(rect, SourceMaskRect { x: 0, y: 0, width: 6, height: 6 });
+        assert_eq!(cropped.len(), 36);
+
+        // A rect fully outside, an empty rect, or a wrongly sized plane is a
+        // typed `None`, never a silent zero fill.
+        assert!(crop_mask_with_halo(
+            &plane,
+            width,
+            height,
+            SourceMaskRect { x: 8, y: 0, width: 4, height: 4 },
+            1
+        )
+        .is_none());
+        assert!(crop_mask_with_halo(
+            &plane,
+            width,
+            height,
+            SourceMaskRect { x: 1, y: 1, width: 0, height: 0 },
+            1
+        )
+        .is_none());
+        assert!(crop_mask_with_halo(
+            &plane[..plane.len() - 1],
+            width,
+            height,
+            SourceMaskRect { x: 1, y: 1, width: 2, height: 2 },
+            1
+        )
+        .is_none());
+
+        // A different crop names a different local mask.
+        let masks = PortraitMasks::solid(1.0);
+        let other = PortraitMasks::solid(0.75);
+        assert_ne!(source_mask_fingerprint(&masks), source_mask_fingerprint(&other));
     }
 }

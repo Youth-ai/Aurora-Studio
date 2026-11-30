@@ -69,6 +69,17 @@
 //! pixels it produced. Violations (latency, memory, backend, thermal) are
 //! retained rather than collapsed into a pass/fail bit.
 //!
+//! ## A03 — real benchmark executors
+//!
+//! [`RealEngineBenchExecutor`] and [`RealEngineScenarioExecutor`] drive a live
+//! [`crate::ImageEngine`] instead of synthesising numbers: every step issues a
+//! real `render_preview` call (decode, develop, portrait stage, viewport) and
+//! times it with a monotonic clock. [`SimulationReplayExecutor`] and
+//! [`SimulatedScenarioExecutor`] remain, but only for framework self-tests;
+//! every measurement carries a [`MeasurementSource`] and the report records
+//! whether it is a real, product-eligible measurement or a simulation, so a
+//! simulated run can never be published as product performance.
+//!
 //! ## Determinism
 //!
 //! All pseudo-random material comes from [`SplitMix64`]; all hashes from the
@@ -92,6 +103,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+use crate::{AdjustmentSet, ImageEngine, ImageId, NormRect, PreviewRequest, RenderQuality};
 
 // ===========================================================================
 // SHA-256 (dependency-free, used for asset/reference/checkpoint identity)
@@ -312,6 +325,11 @@ pub enum BenchRefusal {
     StepMutatesSource {
         step: String,
     },
+    /// A real engine call made by a benchmark executor failed.
+    EngineCall {
+        step: String,
+        reason: String,
+    },
     TimingContract {
         boundary: String,
         reason: String,
@@ -446,6 +464,9 @@ impl fmt::Display for BenchRefusal {
             }
             Self::StepMutatesSource { step } => {
                 write!(formatter, "replay step {step} attempts to write the source photo")
+            }
+            Self::EngineCall { step, reason } => {
+                write!(formatter, "real engine benchmark step {step} failed: {reason}")
             }
             Self::TimingContract { boundary, reason } => {
                 write!(formatter, "timing boundary {boundary} violates its contract: {reason}")
@@ -2491,6 +2512,52 @@ pub enum PresentPath {
 pub const HEADLESS_PRESENT_NOTE: &str =
     "headless replay host: no window surface is attached, so present_ms is not measurable";
 
+/// Where a timing boundary came from.
+///
+/// A simulated number must never be published as product performance. Only
+/// [`Self::EngineCall`] and [`Self::DeviceFence`] describe real work; the
+/// former measures a synchronous engine call end to end, the latter a device
+/// fence timestamp supplied by a backend adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementSource {
+    /// Fixed or synthetic numbers produced without calling an engine.
+    /// Framework self-test only.
+    #[default]
+    Simulated,
+    /// A real engine/preview call measured end to end. Boundaries the engine
+    /// does not expose (for example a per-kernel fence) stay unmeasured.
+    EngineCall,
+    /// A backend adapter supplied real device-fence timestamps.
+    DeviceFence,
+}
+
+impl MeasurementSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Simulated => "simulated",
+            Self::EngineCall => "engine_call",
+            Self::DeviceFence => "device_fence",
+        }
+    }
+
+    pub const fn is_simulated(self) -> bool {
+        matches!(self, Self::Simulated)
+    }
+
+    /// True for real measured work. It says nothing about whether the engine is
+    /// the shipping product engine; see `product_eligible` on the executor.
+    pub const fn is_real(self) -> bool {
+        !self.is_simulated()
+    }
+}
+
+impl fmt::Display for MeasurementSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The four timing boundaries of one replay step, kept strictly separate.
 ///
 /// * `kernel_execution_ms` — dispatch to fence completion.
@@ -2505,6 +2572,10 @@ pub struct TimingBreakdown {
     pub present_ms: Option<f64>,
     pub present_path: PresentPath,
     pub present_note: Option<String>,
+    /// Where these numbers came from. Defaults to `simulated` so a hand-built
+    /// or legacy breakdown is never mistaken for a real measurement.
+    #[serde(default)]
+    pub measurement: MeasurementSource,
 }
 
 impl TimingBreakdown {
@@ -2516,6 +2587,7 @@ impl TimingBreakdown {
             present_ms: None,
             present_path: PresentPath::Headless,
             present_note: Some(HEADLESS_PRESENT_NOTE.to_owned()),
+            measurement: MeasurementSource::Simulated,
         }
     }
 
@@ -2532,7 +2604,19 @@ impl TimingBreakdown {
             present_ms: Some(present_ms),
             present_path: PresentPath::WindowSurface,
             present_note: None,
+            measurement: MeasurementSource::Simulated,
         }
+    }
+
+    /// Attach the measurement provenance (builder style).
+    pub fn with_measurement(mut self, measurement: MeasurementSource) -> Self {
+        self.measurement = measurement;
+        self
+    }
+
+    /// True only for a breakdown produced by real measured work.
+    pub fn is_real_measurement(&self) -> bool {
+        self.measurement.is_real()
     }
 
     /// Step end-to-end time: from submit to screen (or to viewer receive when
@@ -2871,6 +2955,20 @@ pub trait ReplayExecutor {
         step: &WorkflowStep,
         state: &ReplayState,
     ) -> Result<TimingBreakdown, BenchRefusal>;
+
+    /// Provenance stamped onto every [`TimingBreakdown`] this executor returns.
+    /// Defaults to [`MeasurementSource::Simulated`] so an executor that forgets
+    /// to declare itself is never reported as real.
+    fn measurement_source(&self) -> MeasurementSource {
+        MeasurementSource::Simulated
+    }
+
+    /// Whether this executor drives the shipping product engine on real assets.
+    /// A real measurement through a mock/demo engine is honest about its
+    /// numbers but must not be published as product performance.
+    fn product_eligible(&self) -> bool {
+        false
+    }
 }
 
 /// Deterministic simulated executor: proves the replay plumbing and the timing
@@ -2917,6 +3015,488 @@ impl ReplayExecutor for SimulationReplayExecutor {
             }
             PresentPath::Headless => TimingBreakdown::headless(kernel, output_ready, viewer_receive),
         })
+    }
+
+    fn measurement_source(&self) -> MeasurementSource {
+        MeasurementSource::Simulated
+    }
+}
+
+/// A real benchmark executor that drives a live [`ImageEngine`].
+///
+/// Unlike [`SimulationReplayExecutor`], which exists only to self-test the
+/// replay plumbing, this executor issues real `ImageEngine` work for each step
+/// and times it with a monotonic clock:
+///
+/// | step | real work |
+/// |---|---|
+/// | `OpenRaw` / `SwitchPhoto` | decode + first develop/preview via `render_preview` |
+/// | exposure / temperature / denoise | `render_preview` with that adjustment applied |
+/// | portrait | `render_preview` with the active portrait `pc:*` controls |
+/// | pan/zoom | `render_preview` over the zoomed/panned region (Draft) |
+/// | batch export | one `render_preview` per requested photo (Final, export size) |
+///
+/// # What is and is not measured
+///
+/// `ImageEngine` exposes a synchronous, whole-call API. This executor therefore
+/// measures the **engine call end to end** and reports it as
+/// `output_ready_ms` with [`MeasurementSource::EngineCall`]. It does **not**
+/// have a per-kernel fence, so `kernel_execution_ms` is set equal to the engine
+/// call and documented as such — it is the whole call, not a device-only
+/// number — and `viewer_receive_ms` is the hand-off of the returned frame,
+/// which is near zero because the pixels are already in memory. `present_ms` is
+/// never invented: a real executor has no window surface, so it stays `None`
+/// with the headless note.
+///
+/// # Sizes
+///
+/// Interactive steps render at [`Self::preview_long_side`] (Draft/1280 px by
+/// default) and the batch-export step renders at [`Self::export_long_side`]
+/// (Final/8192 px by default). The two are independent so an export is never
+/// measured at the cheaper drag size. Override them with
+/// [`Self::with_preview_long_side`] / [`Self::with_export_long_side`].
+///
+/// # Product eligibility
+///
+/// Real numbers through a demo/mock engine are honest measurements of *that*
+/// engine, but they are not shipping-product performance.
+/// [`Self::new`] reports `product_eligible() == false`; wrap the shipping
+/// engine with [`Self::product`] (or [`Self::new`] plus
+/// [`Self::with_product_engine`]) to mark it product-eligible. Only a
+/// product-eligible report may be labelled product performance.
+pub struct RealEngineBenchExecutor {
+    engine: Arc<dyn ImageEngine>,
+    /// Engine image used for the first `OpenRaw` step.
+    primary: Option<ImageId>,
+    /// Engine image used for `SwitchPhoto`.
+    secondary: Option<ImageId>,
+    /// Current asset, so exposure/denoise/portrait/zoom all target one photo.
+    current: Option<ImageId>,
+    /// Longest side of an interactive preview.
+    preview_long_side: u32,
+    /// Longest side of an export frame. Kept separate from the interactive size
+    /// so a batch export is measured at the size it actually ships at, not the
+    /// cheaper drag size.
+    export_long_side: u32,
+    /// Portrait controls applied when the script enables portrait.
+    portrait_controls: Vec<(String, f32)>,
+    /// Whether the wrapped engine is the shipping product engine.
+    product_engine: bool,
+    /// Set when the script asks for an asset the engine does not contain.
+    last_error: Option<String>,
+}
+
+impl RealEngineBenchExecutor {
+    /// Longest side used for interactive steps. Matches [`DRAFT_LONG_SIDE`] so a
+    /// benchmark drag renders the same size the product drags at.
+    pub const DEFAULT_PREVIEW_LONG_SIDE: u32 = DRAFT_LONG_SIDE;
+
+    /// Longest side used for the batch-export step. An export is a Final render,
+    /// so it is measured at the full preview size, not the interactive one.
+    pub const DEFAULT_EXPORT_LONG_SIDE: u32 = FINAL_LONG_SIDE;
+
+    /// Default portrait controls, mirroring the replay script's intent: skin
+    /// smoothing (PF90002 / PF90115 share the luminance-noise lane) and eye-bag
+    /// removal (PF90116). Stored as the document's `pc:*` keys, which is what a
+    /// real engine reads.
+    pub const DEFAULT_PORTRAIT_CONTROLS: [(&'static str, f32); 2] =
+        [("pc:90002", 0.6), ("pc:90116", 0.5)];
+
+    /// Wrap an engine without claiming it is the shipping product engine.
+    pub fn new(engine: Arc<dyn ImageEngine>) -> Self {
+        let (primary, secondary) = Self::first_two_images(engine.as_ref());
+        Self {
+            engine,
+            primary,
+            secondary,
+            current: primary,
+            preview_long_side: Self::DEFAULT_PREVIEW_LONG_SIDE,
+            export_long_side: Self::DEFAULT_EXPORT_LONG_SIDE,
+            portrait_controls: Self::default_portrait_controls(),
+            product_engine: false,
+            last_error: None,
+        }
+    }
+
+    /// Wrap the shipping product engine, so a real run is product-eligible.
+    pub fn product(engine: Arc<dyn ImageEngine>) -> Self {
+        let mut executor = Self::new(engine);
+        executor.product_engine = true;
+        executor
+    }
+
+    fn first_two_images(engine: &dyn ImageEngine) -> (Option<ImageId>, Option<ImageId>) {
+        let images = engine.images();
+        let mut iter = images.into_iter().map(|info| info.id);
+        (iter.next(), iter.next())
+    }
+
+    /// Override the interactive preview size. Clamped to `1..=FINAL_LONG_SIDE`.
+    pub fn with_preview_long_side(mut self, long_side: u32) -> Self {
+        self.preview_long_side = long_side.clamp(1, FINAL_LONG_SIDE);
+        self
+    }
+
+    /// Override the batch-export size. Clamped to `1..=FINAL_LONG_SIDE`.
+    pub fn with_export_long_side(mut self, long_side: u32) -> Self {
+        self.export_long_side = long_side.clamp(1, FINAL_LONG_SIDE);
+        self
+    }
+
+    /// Replace the portrait controls applied by the `EnablePortrait` step.
+    pub fn with_portrait_controls(mut self, controls: Vec<(String, f32)>) -> Self {
+        self.portrait_controls = controls;
+        self
+    }
+
+    /// Mark or unmark the wrapped engine as the shipping product engine.
+    pub fn with_product_engine(mut self, product: bool) -> Self {
+        self.product_engine = product;
+        self
+    }
+
+    pub fn default_portrait_controls() -> Vec<(String, f32)> {
+        Self::DEFAULT_PORTRAIT_CONTROLS
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), *value))
+            .collect()
+    }
+
+    /// The engine image the next render will target.
+    pub fn current_image(&self) -> Option<ImageId> {
+        self.current
+    }
+
+    /// Longest side interactive steps render at.
+    pub fn preview_long_side(&self) -> u32 {
+        self.preview_long_side
+    }
+
+    /// Longest side the batch-export step renders at.
+    pub fn export_long_side(&self) -> u32 {
+        self.export_long_side
+    }
+
+    /// The last error the executor recorded, for diagnostics.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn resolve_asset(
+        &self,
+        asset_id: &str,
+        open_raw: bool,
+    ) -> Result<ImageId, BenchRefusal> {
+        let images = self.engine.images();
+        // The replay script uses synthetic asset ids; map them deterministically
+        // onto real engine images by file name, falling back to ordinal.
+        let by_name = images
+            .iter()
+            .find(|info| info.file_name == asset_id)
+            .map(|info| info.id);
+        if let Some(id) = by_name {
+            return Ok(id);
+        }
+        let fallback = if open_raw { self.primary } else { self.secondary.or(self.primary) };
+        fallback.ok_or_else(|| BenchRefusal::EngineCall {
+            step: if open_raw { "open_raw" } else { "switch_photo" }.to_owned(),
+            reason: format!(
+                "engine exposes no image for asset `{asset_id}` and has no fallback image"
+            ),
+        })
+    }
+
+    /// Build the request an engine step will render, then time the real call.
+    fn render(
+        &mut self,
+        image: ImageId,
+        adjustments: &AdjustmentSet,
+        region: NormRect,
+        quality: RenderQuality,
+        max_size: u32,
+        step: &'static str,
+    ) -> Result<TimingBreakdown, BenchRefusal> {
+        let request = PreviewRequest {
+            image,
+            adjustments: adjustments.clone(),
+            region,
+            max_size,
+            quality,
+            bypass: false,
+            mask_overlay: None,
+            generation: 0,
+            display_profile: None,
+            proof_profile: None,
+            proof_paper_white: 1.0,
+            proof_black_point: 0.0,
+            rendering_intent: None,
+            black_point_compensation: false,
+        };
+
+        let started = Instant::now();
+        let result = self.engine.render_preview(&request);
+        let engine_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let frame = match result {
+            Ok(frame) => frame,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                self.last_error = Some(reason.clone());
+                return Err(BenchRefusal::EngineCall {
+                    step: step.to_owned(),
+                    reason,
+                });
+            }
+        };
+
+        if frame.image.width == 0 || frame.image.height == 0 {
+            let reason = "engine returned an empty frame".to_string();
+            self.last_error = Some(reason.clone());
+            return Err(BenchRefusal::EngineCall {
+                step: step.to_owned(),
+                reason,
+            });
+        }
+        if !engine_ms.is_finite() || engine_ms < 0.0 {
+            let reason = format!("engine elapsed time is not finite: {engine_ms}");
+            self.last_error = Some(reason.clone());
+            return Err(BenchRefusal::EngineCall {
+                step: step.to_owned(),
+                reason,
+            });
+        }
+
+        // The engine call is synchronous: pixels are already in host memory
+        // when it returns, so the hand-off is the returned frame itself. Report
+        // the whole call as `output_ready_ms`; without a device fence the
+        // "kernel" boundary is the same whole call and is documented as such.
+        // `viewer_receive_ms` is the (near-zero) cost of accepting the frame we
+        // already hold — measured, not invented.
+        let receive_started = Instant::now();
+        let handoff_ms = {
+            // Read the frame's length so the hand-off is a real observation.
+            let pixels = frame.image.pixels.len();
+            if pixels == 0 {
+                let reason = "engine returned a zero-length pixel buffer".to_string();
+                self.last_error = Some(reason.clone());
+                return Err(BenchRefusal::EngineCall {
+                    step: step.to_owned(),
+                    reason,
+                });
+            }
+            receive_started.elapsed().as_secs_f64() * 1000.0
+        };
+
+        Ok(TimingBreakdown::headless(engine_ms, engine_ms, handoff_ms)
+            .with_measurement(MeasurementSource::EngineCall))
+    }
+
+    fn adjustments_for(
+        state: &ReplayState,
+        portrait: Option<&[(String, f32)]>,
+    ) -> AdjustmentSet {
+        let mut adjustments = AdjustmentSet::default();
+        adjustments.exposure.exposure = state.exposure_ev().clamp(-4.0, 4.0);
+        adjustments.white_balance.kelvin = f32::from(state.temperature_k()).clamp(2000.0, 50_000.0);
+        if let Some(strength) = state.denoise_strength() {
+            adjustments.noise_reduction.luminance = (strength.clamp(0.0, 1.0) * 100.0).round();
+        }
+        if let Some(controls) = portrait {
+            for (key, value) in controls {
+                adjustments.extra.insert(key.clone(), *value);
+            }
+        }
+        adjustments
+    }
+
+    /// Portrait controls to keep applying while portrait is enabled, so a
+    /// later exposure/zoom step still pays the portrait cost the user sees.
+    fn active_portrait_controls<'a>(
+        &'a self,
+        state: &ReplayState,
+    ) -> Option<&'a [(String, f32)]> {
+        state
+            .portrait_enabled()
+            .then_some(self.portrait_controls.as_slice())
+    }
+}
+
+impl ReplayExecutor for RealEngineBenchExecutor {
+    fn execute(
+        &mut self,
+        step: &WorkflowStep,
+        state: &ReplayState,
+    ) -> Result<TimingBreakdown, BenchRefusal> {
+        let max_size = self.preview_long_side;
+        match step {
+            WorkflowStep::OpenRaw { asset_id } | WorkflowStep::SwitchPhoto { asset_id } => {
+                let open_raw = matches!(step, WorkflowStep::OpenRaw { .. });
+                let image = self.resolve_asset(asset_id, open_raw)?;
+                self.current = Some(image);
+                let controls = self.active_portrait_controls(state);
+                let adjustments = Self::adjustments_for(state, controls);
+                self.render(
+                    image,
+                    &adjustments,
+                    NormRect::FULL,
+                    RenderQuality::Final,
+                    max_size,
+                    if open_raw { "open_raw" } else { "switch_photo" },
+                )
+            }
+            WorkflowStep::AdjustExposure { ev } => {
+                let image = self.current.ok_or_else(|| BenchRefusal::EngineCall {
+                    step: "adjust_exposure".to_owned(),
+                    reason: "no photo is open".to_owned(),
+                })?;
+                let mut adjustments =
+                    Self::adjustments_for(state, self.active_portrait_controls(state));
+                adjustments.exposure.exposure = ev.clamp(-4.0, 4.0);
+                self.render(
+                    image,
+                    &adjustments,
+                    NormRect::FULL,
+                    RenderQuality::Draft,
+                    max_size,
+                    "adjust_exposure",
+                )
+            }
+            WorkflowStep::AdjustTemperature { kelvin } => {
+                let image = self.current.ok_or_else(|| BenchRefusal::EngineCall {
+                    step: "adjust_temperature".to_owned(),
+                    reason: "no photo is open".to_owned(),
+                })?;
+                let mut adjustments =
+                    Self::adjustments_for(state, self.active_portrait_controls(state));
+                adjustments.white_balance.kelvin = f32::from(*kelvin).clamp(2000.0, 50_000.0);
+                self.render(
+                    image,
+                    &adjustments,
+                    NormRect::FULL,
+                    RenderQuality::Draft,
+                    max_size,
+                    "adjust_temperature",
+                )
+            }
+            WorkflowStep::EnableDenoise { strength } => {
+                let image = self.current.ok_or_else(|| BenchRefusal::EngineCall {
+                    step: "enable_denoise".to_owned(),
+                    reason: "no photo is open".to_owned(),
+                })?;
+                let mut adjustments =
+                    Self::adjustments_for(state, self.active_portrait_controls(state));
+                adjustments.noise_reduction.luminance =
+                    (strength.clamp(0.0, 1.0) * 100.0).round();
+                self.render(
+                    image,
+                    &adjustments,
+                    NormRect::FULL,
+                    RenderQuality::Draft,
+                    max_size,
+                    "enable_denoise",
+                )
+            }
+            WorkflowStep::EnablePortrait { effects } => {
+                let image = self.current.ok_or_else(|| BenchRefusal::EngineCall {
+                    step: "enable_portrait".to_owned(),
+                    reason: "no photo is open".to_owned(),
+                })?;
+                // Empty effects means "no portrait work"; render the develop
+                // path so the step still costs a real engine call.
+                let controls: Option<Vec<(String, f32)>> = if effects.is_empty() {
+                    None
+                } else {
+                    Some(self.portrait_controls.clone())
+                };
+                let adjustments = Self::adjustments_for(state, controls.as_deref());
+                self.render(
+                    image,
+                    &adjustments,
+                    NormRect::FULL,
+                    RenderQuality::Draft,
+                    max_size,
+                    "enable_portrait",
+                )
+            }
+            WorkflowStep::PanZoom {
+                pan_x,
+                pan_y,
+                zoom,
+            } => {
+                let image = self.current.ok_or_else(|| BenchRefusal::EngineCall {
+                    step: "pan_zoom".to_owned(),
+                    reason: "no photo is open".to_owned(),
+                })?;
+                let adjustments =
+                    Self::adjustments_for(state, self.active_portrait_controls(state));
+                let region = viewport_region(*pan_x, *pan_y, *zoom);
+                self.render(
+                    image,
+                    &adjustments,
+                    region,
+                    RenderQuality::Draft,
+                    max_size,
+                    "pan_zoom",
+                )
+            }
+            WorkflowStep::BatchExport { photos, .. } => {
+                let image = self.current.or(self.primary).ok_or_else(|| {
+                    BenchRefusal::EngineCall {
+                        step: "batch_export".to_owned(),
+                        reason: "no photo is open".to_owned(),
+                    }
+                })?;
+                let adjustments = Self::adjustments_for(state, self.active_portrait_controls(state));
+                let count = (*photos).max(1);
+                let mut total_ms = 0.0;
+                for _ in 0..count {
+                    let timing = self.render(
+                        image,
+                        &adjustments,
+                        NormRect::FULL,
+                        RenderQuality::Final,
+                        self.export_long_side,
+                        "batch_export",
+                    )?;
+                    total_ms += timing.output_ready_ms;
+                }
+                // One engine call per photo; the step's cost is their sum.
+                Ok(TimingBreakdown::headless(total_ms, total_ms, 0.0)
+                    .with_measurement(MeasurementSource::EngineCall))
+            }
+        }
+    }
+
+    fn measurement_source(&self) -> MeasurementSource {
+        MeasurementSource::EngineCall
+    }
+
+    fn product_eligible(&self) -> bool {
+        self.product_engine
+    }
+}
+
+/// Normalized viewport region for a pan/zoom step.
+///
+/// `zoom` scales the visible fraction of the frame (2.0 shows a quarter of the
+/// area), and `pan` shifts that window within `[0, 1]` without leaving the
+/// frame. The result is always a valid [`NormRect`] inside the image.
+fn viewport_region(pan_x: f32, pan_y: f32, zoom: f32) -> NormRect {
+    let zoom = if zoom.is_finite() { zoom.max(1.0) } else { 1.0 };
+    let width = (1.0 / zoom).clamp(0.001, 1.0);
+    let height = (1.0 / zoom).clamp(0.001, 1.0);
+    let free_x = 1.0 - width;
+    let free_y = 1.0 - height;
+    let pan_x = if pan_x.is_finite() { pan_x } else { 0.0 };
+    let pan_y = if pan_y.is_finite() { pan_y } else { 0.0 };
+    // `pan` is a normalized offset in [-0.5, 0.5] of the visible window; map it
+    // onto the free span and centre when it is zero.
+    let x = free_x * 0.5 + pan_x * free_x;
+    let y = free_y * 0.5 + pan_y * free_y;
+    NormRect {
+        x: x.clamp(0.0, free_x),
+        y: y.clamp(0.0, free_y),
+        width,
+        height,
     }
 }
 
@@ -2975,11 +3555,29 @@ pub struct WorkflowReplayReport {
     /// `None` when no [`ReadOnlyGuard`] was attached; otherwise whether the
     /// guarded tree was unchanged after every step.
     pub source_untouched: Option<bool>,
+    /// Provenance of the numbers in this report. `simulated` reports are
+    /// framework self-tests, never product performance.
+    #[serde(default)]
+    pub measurement: MeasurementSource,
+    /// Whether the executor drove the shipping product engine on real assets.
+    #[serde(default)]
+    pub product_eligible: bool,
 }
 
 impl WorkflowReplayReport {
     pub fn is_clean(&self) -> bool {
         self.completed && self.violations.is_empty()
+    }
+
+    /// Real measured work through the shipping product engine. Only such a
+    /// report may be labelled product performance.
+    pub fn is_product_measurement(&self) -> bool {
+        self.measurement.is_real() && self.product_eligible
+    }
+
+    /// True when these numbers came from a simulation.
+    pub fn is_simulated(&self) -> bool {
+        self.measurement.is_simulated()
     }
 
     /// Pan/zoom was actually exercised and never invalidated inference.
@@ -3112,6 +3710,8 @@ impl WorkflowReplayRunner {
         let mut violations = Vec::new();
         let mut source_untouched = guard.as_ref().map(|_| true);
         let mut completed = true;
+        let measurement = executor.measurement_source();
+        let product_eligible = executor.product_eligible();
 
         for (index, step) in self.script.iter().enumerate() {
             let inference_before = self.state.inference_generation();
@@ -3119,6 +3719,10 @@ impl WorkflowReplayRunner {
 
             let executed = executor.execute(step, &self.state);
             let trace = self.state.apply(step);
+
+            // Stamp the executor's provenance onto the measured boundaries so a
+            // consumer can never mistake a simulated run for product data.
+            let executed = executed.map(|timing| timing.with_measurement(measurement));
 
             if step.is_viewport() {
                 let generation_changed = self.state.inference_generation() != inference_before;
@@ -3215,6 +3819,8 @@ impl WorkflowReplayRunner {
             violations,
             completed,
             source_untouched,
+            measurement,
+            product_eligible,
         }
     }
 }
@@ -4747,6 +5353,10 @@ pub struct ScenarioIteration {
     /// Digest of the pixels that backend produced.
     pub output_sha256: String,
     pub output_bytes: u64,
+    /// Where this iteration's numbers came from. Defaults to `simulated` so a
+    /// hand-built iteration is never mistaken for a real measurement.
+    #[serde(default)]
+    pub measurement: MeasurementSource,
 }
 
 /// Per-iteration evidence retained in a [`ScenarioRun`].
@@ -4773,6 +5383,17 @@ pub trait ScenarioExecutor {
     /// thermal ceiling.
     fn temperature_c(&self) -> Option<f32> {
         None
+    }
+
+    /// Provenance of the numbers this executor returns. Defaults to
+    /// [`MeasurementSource::Simulated`].
+    fn measurement_source(&self) -> MeasurementSource {
+        MeasurementSource::Simulated
+    }
+
+    /// Whether this executor drives the shipping product engine on real assets.
+    fn product_eligible(&self) -> bool {
+        false
     }
 }
 
@@ -4860,11 +5481,219 @@ impl ScenarioExecutor for SimulatedScenarioExecutor {
             backend,
             output_sha256,
             output_bytes: definition.resolution.pixel_count().saturating_mul(4),
+            measurement: MeasurementSource::Simulated,
         })
     }
 
     fn temperature_c(&self) -> Option<f32> {
         self.temperature_c
+    }
+}
+
+/// A real scenario executor that drives a live [`ImageEngine`].
+///
+/// This is the product-gate counterpart of [`SimulatedScenarioExecutor`]: every
+/// measured iteration issues a real `ImageEngine::render_preview` call at the
+/// scenario's quality and resolution, times it with a monotonic clock, and
+/// digests the pixels the engine actually produced.
+///
+/// # Backend honesty
+///
+/// The backend is **not** assumed. The engine only exposes a synchronous
+/// preview API, so the pixels this executor receives were produced on the host
+/// CPU; it therefore reports [`ExecutedBackend::Cpu`] regardless of what the
+/// scenario *expects*. A scenario whose `expected_backend` is a device will
+/// then record a `BackendMismatch` violation — which is the honest outcome
+/// until a device-resident executor exists. It never copies the scenario's
+/// expected backend into the report.
+///
+/// # Memory and transfer
+///
+/// `peak_memory_bytes` is the size of the returned frame plus the source image
+/// footprint, a lower bound on what the iteration needed, not a process-wide
+/// peak. `transferred_bytes` counts host<->device movement; a CPU-only path
+/// moves nothing, so it is zero. Both are real observations, never the
+/// scenario's budget echoed back.
+pub struct RealEngineScenarioExecutor {
+    engine: Arc<dyn ImageEngine>,
+    image: Option<ImageId>,
+    /// Controls applied for portrait scenarios.
+    portrait_controls: Vec<(String, f32)>,
+    /// Whether the wrapped engine is the shipping product engine.
+    product_engine: bool,
+    /// Host temperature source, if the harness has one.
+    temperature_c: Option<f32>,
+}
+
+impl RealEngineScenarioExecutor {
+    pub fn new(engine: Arc<dyn ImageEngine>) -> Self {
+        let image = engine.images().into_iter().next().map(|info| info.id);
+        Self {
+            engine,
+            image,
+            portrait_controls: RealEngineBenchExecutor::default_portrait_controls(),
+            product_engine: false,
+            temperature_c: None,
+        }
+    }
+
+    /// Wrap the shipping product engine.
+    pub fn product(engine: Arc<dyn ImageEngine>) -> Self {
+        let mut executor = Self::new(engine);
+        executor.product_engine = true;
+        executor
+    }
+
+    pub fn with_temperature(mut self, celsius: Option<f32>) -> Self {
+        self.temperature_c = celsius;
+        self
+    }
+
+    pub fn with_portrait_controls(mut self, controls: Vec<(String, f32)>) -> Self {
+        self.portrait_controls = controls;
+        self
+    }
+
+    pub fn with_product_engine(mut self, product: bool) -> Self {
+        self.product_engine = product;
+        self
+    }
+
+    /// Whether the wrapped engine is the shipping product engine.
+    pub fn is_product_engine(&self) -> bool {
+        self.product_engine
+    }
+
+    fn adjustments(&self, definition: &ProductScenarioDef, iteration: u32) -> AdjustmentSet {
+        let mut adjustments = AdjustmentSet::default();
+        // A moving exposure gives each iteration a genuinely different request;
+        // a cached identical frame would understate the cost.
+        let phase = (iteration % 16) as f32 / 16.0;
+        adjustments.exposure.exposure = (phase * 1.2 - 0.6).clamp(-4.0, 4.0);
+        if definition.scenario.uses_portrait() {
+            for (key, value) in &self.portrait_controls {
+                adjustments.extra.insert(key.clone(), *value);
+            }
+        }
+        adjustments
+    }
+
+    fn region(&self, definition: &ProductScenarioDef, iteration: u32) -> NormRect {
+        match definition.scenario {
+            ProductScenario::Zoom100 => {
+                let zoom = 2.0 + (iteration % 4) as f32 * 0.5;
+                viewport_region(0.0, 0.0, zoom)
+            }
+            ProductScenario::PortraitPanZoom => {
+                let pan = (iteration % 8) as f32 / 8.0 - 0.5;
+                viewport_region(pan, -pan, 2.0)
+            }
+            _ => NormRect::FULL,
+        }
+    }
+}
+
+impl ScenarioExecutor for RealEngineScenarioExecutor {
+    fn run_iteration(
+        &mut self,
+        definition: &ProductScenarioDef,
+        quality: ScenarioQuality,
+        iteration: u32,
+    ) -> Result<ScenarioIteration, BenchRefusal> {
+        let image = self.image.ok_or_else(|| BenchRefusal::EngineCall {
+            step: definition.scenario.as_str().to_owned(),
+            reason: "engine exposes no image to render".to_owned(),
+        })?;
+
+        // Draft frames are capped at 1280 px, Final keeps the scenario's size.
+        let scenario_long_side = definition
+            .resolution
+            .width()
+            .max(definition.resolution.height());
+        let max_size = match quality {
+            ScenarioQuality::Draft => scenario_long_side.min(DRAFT_LONG_SIDE),
+            ScenarioQuality::Final => scenario_long_side,
+        }
+        .max(1);
+
+        let request = PreviewRequest {
+            image,
+            adjustments: self.adjustments(definition, iteration),
+            region: self.region(definition, iteration),
+            max_size,
+            quality: match quality {
+                ScenarioQuality::Draft => RenderQuality::Draft,
+                ScenarioQuality::Final => RenderQuality::Final,
+            },
+            bypass: false,
+            mask_overlay: None,
+            generation: u64::from(iteration),
+            display_profile: None,
+            proof_profile: None,
+            proof_paper_white: 1.0,
+            proof_black_point: 0.0,
+            rendering_intent: None,
+            black_point_compensation: false,
+        };
+
+        let started = Instant::now();
+        let frame = self.engine.render_preview(&request).map_err(|error| {
+            BenchRefusal::EngineCall {
+                step: definition.scenario.as_str().to_owned(),
+                reason: format!("{error:#}"),
+            }
+        })?;
+        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if !latency_ms.is_finite() || latency_ms < 0.0 {
+            return Err(BenchRefusal::EngineCall {
+                step: definition.scenario.as_str().to_owned(),
+                reason: format!("elapsed time is not finite: {latency_ms}"),
+            });
+        }
+
+        let output_bytes = frame.image.pixels.len() as u64;
+        if output_bytes == 0 || frame.image.width == 0 || frame.image.height == 0 {
+            return Err(BenchRefusal::EngineCall {
+                step: definition.scenario.as_str().to_owned(),
+                reason: "engine returned an empty frame".to_owned(),
+            });
+        }
+        let output_sha256 = sha256_hex(frame.image.pixels.as_slice());
+
+        // Real observations, not the scenario's budget echoed back:
+        // * the CPU path moves nothing across a device boundary;
+        // * the peak is the output plane plus a source-sized input plane.
+        let transferred_bytes = 0;
+        let source_bytes = definition
+            .resolution
+            .pixel_count()
+            .saturating_mul(3)
+            .saturating_mul(2); // 16-bit Bayer source plane
+        let peak_memory_bytes = output_bytes.saturating_add(source_bytes);
+
+        Ok(ScenarioIteration {
+            latency_ms,
+            peak_memory_bytes,
+            transferred_bytes,
+            // The synchronous preview API produces host pixels; never claim a
+            // device backend the engine did not expose.
+            backend: ExecutedBackend::Cpu,
+            output_sha256,
+            output_bytes,
+            measurement: MeasurementSource::EngineCall,
+        })
+    }
+
+    fn temperature_c(&self) -> Option<f32> {
+        self.temperature_c
+    }
+
+    fn measurement_source(&self) -> MeasurementSource {
+        MeasurementSource::EngineCall
+    }
+
+    fn product_eligible(&self) -> bool {
+        self.product_engine
     }
 }
 
@@ -4927,11 +5756,23 @@ pub struct ScenarioRun {
     pub outputs: Vec<ScenarioOutput>,
     pub failures: Vec<String>,
     pub thermal_holds: u32,
+    /// Where this scenario's numbers came from. `simulated` runs are
+    /// framework self-tests, never product performance.
+    #[serde(default)]
+    pub measurement: MeasurementSource,
+    /// Whether the executor drove the shipping product engine on real assets.
+    #[serde(default)]
+    pub product_eligible: bool,
 }
 
 impl ScenarioRun {
     pub fn scenario(&self) -> ProductScenario {
         self.definition.scenario
+    }
+
+    /// Real measured work through the shipping product engine.
+    pub fn is_product_measurement(&self) -> bool {
+        self.measurement.is_real() && self.product_eligible
     }
 
     /// Measured iterations that produced evidence.
@@ -4945,11 +5786,28 @@ impl ScenarioRun {
 pub struct ProductBenchReport {
     pub runs: Vec<ScenarioRun>,
     pub violations: Vec<ScenarioViolation>,
+    /// Provenance of the whole run.
+    #[serde(default)]
+    pub measurement: MeasurementSource,
+    /// Whether the executor drove the shipping product engine on real assets.
+    #[serde(default)]
+    pub product_eligible: bool,
 }
 
 impl ProductBenchReport {
     pub fn is_clean(&self) -> bool {
         self.violations.is_empty() && self.runs.iter().all(|run| run.timing.is_some())
+    }
+
+    /// Real measured work through the shipping product engine. Only such a
+    /// report may be labelled product performance.
+    pub fn is_product_measurement(&self) -> bool {
+        self.measurement.is_real() && self.product_eligible
+    }
+
+    /// True when these numbers came from a simulation.
+    pub fn is_simulated(&self) -> bool {
+        self.measurement.is_simulated()
     }
 
     pub fn run(&self, scenario: ProductScenario) -> Option<&ScenarioRun> {
@@ -5034,11 +5892,18 @@ impl ProductBenchRunner {
     pub fn run(&self, executor: &mut dyn ScenarioExecutor) -> ProductBenchReport {
         let mut runs = Vec::with_capacity(self.defs.len());
         let mut violations = Vec::new();
+        let measurement = executor.measurement_source();
+        let product_eligible = executor.product_eligible();
         for def in &self.defs {
             let run = self.run_scenario(def, &mut *executor, &mut violations);
             runs.push(run);
         }
-        ProductBenchReport { runs, violations }
+        ProductBenchReport {
+            runs,
+            violations,
+            measurement,
+            product_eligible,
+        }
     }
 
     fn run_scenario(
@@ -5061,6 +5926,8 @@ impl ProductBenchRunner {
                 resume_c: (ceiling - 10.0).max(1.0),
             })
         });
+        let measurement = executor.measurement_source();
+        let product_eligible = executor.product_eligible();
 
         let total = def.warmup_iterations.saturating_add(def.measured_iterations);
         for step in 0..total {
@@ -5186,6 +6053,8 @@ impl ProductBenchRunner {
             outputs,
             failures,
             thermal_holds,
+            measurement,
+            product_eligible,
         }
     }
 }
@@ -6644,6 +7513,7 @@ mod scenario_tests {
                 backend: ExecutedBackend::Software,
                 output_sha256: sha256_hex(b"hostile"),
                 output_bytes: 1,
+                measurement: MeasurementSource::Simulated,
             })
         }
     }
@@ -6975,3 +7845,217 @@ mod scenario_tests {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// A03 — real benchmark executors (drive a live ImageEngine)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod real_executor_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn mock_engine() -> Arc<dyn ImageEngine> {
+        Arc::new(crate::mock::MockEngine::new())
+    }
+
+    #[test]
+    fn real_replay_executor_runs_the_default_script_and_marks_itself_real() {
+        let mut runner = WorkflowReplayRunner::new();
+        // Small preview keeps the test fast while still driving the real pipeline.
+        let mut executor = RealEngineBenchExecutor::new(mock_engine())
+            .with_preview_long_side(256)
+            .with_export_long_side(320);
+        let report = runner.run(&mut executor);
+
+        assert!(report.completed, "every step must complete: {:?}", report.violations);
+        assert!(report.violations.is_empty(), "{:?}", report.violations);
+        assert_eq!(report.steps.len(), WorkflowReplayRunner::default_script().len());
+
+        // The report is real but not product-eligible (a mock engine ran it).
+        assert_eq!(report.measurement, MeasurementSource::EngineCall);
+        assert!(!report.is_simulated());
+        assert!(!report.is_product_measurement());
+        assert!(!report.product_eligible);
+
+        for record in &report.steps {
+            let timing = record.timing.as_ref().expect("timing recorded");
+            assert_eq!(record.status, StepStatus::Ok);
+            assert_eq!(timing.measurement, MeasurementSource::EngineCall);
+            assert!(timing.is_real_measurement());
+            // A real engine call produces a finite, non-negative measurement.
+            assert!(timing.output_ready_ms.is_finite());
+            assert!(timing.output_ready_ms >= 0.0);
+            // No window surface: present must stay unmeasured with a note.
+            assert!(timing.present_ms.is_none());
+            assert!(timing.present_note.is_some());
+            assert_eq!(timing.present_path, PresentPath::Headless);
+            timing.validate().expect("real timing still satisfies the contract");
+        }
+        assert!(report.totals.present_ms.is_none());
+        assert_eq!(report.totals.present_steps, 0);
+        // The real run still proves the viewport/inference decoupling.
+        assert!(report.inference_decoupled_from_viewport());
+    }
+
+    #[test]
+    fn real_replay_executor_does_not_invent_a_present_time() {
+        let mut runner = WorkflowReplayRunner::new();
+        let mut executor = RealEngineBenchExecutor::new(mock_engine())
+            .with_preview_long_side(256)
+            .with_export_long_side(320);
+        let report = runner.run(&mut executor);
+        for record in &report.steps {
+            let timing = record.timing.as_ref().unwrap();
+            assert_eq!(
+                timing.present_ms, None,
+                "a headless real executor must never fabricate present_ms"
+            );
+        }
+    }
+
+    #[test]
+    fn product_eligibility_is_explicit_and_never_inferred() {
+        let plain = RealEngineBenchExecutor::new(mock_engine());
+        assert!(!plain.product_eligible());
+        assert_eq!(plain.measurement_source(), MeasurementSource::EngineCall);
+
+        let product = RealEngineBenchExecutor::product(mock_engine());
+        assert!(product.product_eligible());
+
+        let mut runner = WorkflowReplayRunner::new();
+        let mut executor = RealEngineBenchExecutor::product(mock_engine());
+        let report = runner.run(&mut executor);
+        assert!(report.product_eligible);
+        assert!(report.is_product_measurement());
+    }
+
+    #[test]
+    fn simulation_is_flagged_as_simulated_not_product_data() {
+        let mut runner = WorkflowReplayRunner::new();
+        let mut executor = SimulationReplayExecutor::headless();
+        let report = runner.run(&mut executor);
+
+        assert!(report.is_simulated());
+        assert!(!report.is_product_measurement());
+        assert_eq!(report.measurement, MeasurementSource::Simulated);
+        for record in &report.steps {
+            let timing = record.timing.as_ref().unwrap();
+            assert_eq!(timing.measurement, MeasurementSource::Simulated);
+            assert!(!timing.is_real_measurement());
+        }
+    }
+
+    #[test]
+    fn real_scenario_executor_reports_real_observations() {
+        let mut executor = RealEngineScenarioExecutor::new(mock_engine());
+        // Keep the test small and fast: one measured iteration per scenario.
+        let mut defs = product_scenario_defs().to_vec();
+        for def in &mut defs {
+            def.warmup_iterations = 0;
+            def.measured_iterations = 1;
+            // Shrink the frame so the test stays fast; it still renders real
+            // pixels through the engine.
+            def.resolution = Resolution::Custom {
+                width: 320,
+                height: 240,
+            };
+        }
+        let runner = ProductBenchRunner::new(defs).expect("valid scenario table");
+        let report = runner.run(&mut executor);
+
+        assert_eq!(report.measurement, MeasurementSource::EngineCall);
+        assert!(!report.is_simulated());
+        assert!(!report.is_product_measurement());
+        assert_eq!(report.runs.len(), PRODUCT_SCENARIO_COUNT);
+
+        for run in &report.runs {
+            let timing = run.timing.as_ref().expect("real iteration produced a sample");
+            assert!(timing.is_finite());
+            assert!(timing.p50_ms() >= 0.0);
+            // The synchronous preview API yields host pixels: the backend must
+            // be CPU, never the scenario's expected device backend.
+            assert_eq!(run.backend, Some(ExecutedBackend::Cpu));
+            // A CPU path moves nothing across a device boundary.
+            assert_eq!(run.transferred_bytes, 0);
+            // Real observations: the digest and size come from the frame.
+            assert_eq!(run.outputs.len(), 1);
+            assert_eq!(run.outputs[0].output_sha256.len(), 64);
+            assert!(run.outputs[0].output_bytes > 0);
+            // Peak memory is a real lower bound, not the budget echoed back.
+            assert!(run.peak_memory_bytes > 0);
+        }
+
+        // Every device scenario must surface an honest BackendMismatch rather
+        // than silently claiming the device ran.
+        let device_scenarios: Vec<&ScenarioRun> = report
+            .runs
+            .iter()
+            .filter(|run| run.definition.expected_backend.is_device())
+            .collect();
+        assert!(!device_scenarios.is_empty());
+        for run in device_scenarios {
+            assert!(
+                report.violations.iter().any(|violation| matches!(
+                    violation,
+                    ScenarioViolation::BackendMismatch { scenario, actual, .. }
+                        if *scenario == run.definition.scenario.as_str()
+                            && *actual == ExecutedBackend::Cpu
+                )),
+                "scenario {} must record a backend mismatch",
+                run.definition.scenario
+            );
+        }
+    }
+
+    #[test]
+    fn real_scenario_executor_is_product_eligible_only_when_declared() {
+        let executor = RealEngineScenarioExecutor::new(mock_engine());
+        assert!(!executor.is_product_engine());
+        assert!(!executor.product_eligible());
+
+        let executor = RealEngineScenarioExecutor::product(mock_engine());
+        assert!(executor.is_product_engine());
+        assert!(executor.product_eligible());
+    }
+
+    #[test]
+    fn export_is_measured_at_the_final_size_not_the_drag_size() {
+        let executor = RealEngineBenchExecutor::new(mock_engine());
+        assert_eq!(executor.preview_long_side(), DRAFT_LONG_SIDE);
+        assert_eq!(executor.export_long_side(), FINAL_LONG_SIDE);
+
+        // The two knobs are independent, so an interactive override must not
+        // shrink the export measurement (and vice versa).
+        let executor = RealEngineBenchExecutor::new(mock_engine())
+            .with_preview_long_side(256)
+            .with_export_long_side(320);
+        assert_eq!(executor.preview_long_side(), 256);
+        assert_eq!(executor.export_long_side(), 320);
+
+        // Both clamp to the Final ceiling.
+        let executor = RealEngineBenchExecutor::new(mock_engine())
+            .with_preview_long_side(u32::MAX)
+            .with_export_long_side(0);
+        assert_eq!(executor.preview_long_side(), FINAL_LONG_SIDE);
+        assert_eq!(executor.export_long_side(), 1);
+    }
+
+    #[test]
+    fn viewport_region_stays_inside_the_frame() {
+        let cases = [
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 2.0),
+            (0.5, -0.5, 4.0),
+            (-0.5, 0.5, 8.0),
+            (f32::NAN, f32::INFINITY, f32::NAN),
+        ];
+        for (pan_x, pan_y, zoom) in cases {
+            let rect = viewport_region(pan_x, pan_y, zoom);
+            assert!(rect.width > 0.0 && rect.width <= 1.0);
+            assert!(rect.height > 0.0 && rect.height <= 1.0);
+            assert!(rect.x >= 0.0 && rect.x + rect.width <= 1.0 + 1e-6);
+            assert!(rect.y >= 0.0 && rect.y + rect.height <= 1.0 + 1e-6);
+        }
+    }
+}

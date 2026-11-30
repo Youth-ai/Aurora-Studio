@@ -1847,6 +1847,11 @@ unsafe fn activation_sse41(values: &mut [f32], kind: Activation) {
 
 /// Linear-light RGB to sRGB 8-bit RGBA, matching the common piecewise transfer
 /// and round-to-nearest quantisation. Alpha is copied unchanged.
+///
+/// This is the display/upload-back conversion. The AVX2 kernel handles two
+/// pixels per iteration, SSE4.1 and NEON one, and every tail uses
+/// [`encode_srgb`]. Only the vector arithmetic is widened; the `powf` term and
+/// the byte rounding stay exactly the scalar operations.
 pub fn linear_to_srgb_rgba8_simd(linear: &[f32], rgba8: &mut [u8]) {
     assert_eq!(
         linear.len() % 4,
@@ -1859,6 +1864,14 @@ pub fn linear_to_srgb_rgba8_simd(linear: &[f32], rgba8: &mut [u8]) {
         "linear and RGBA8 lengths must match"
     );
     let caps = SimdCapabilities::detect();
+    let pixels = linear.len() / 4;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if caps.avx2 && pixels >= AVX2_SRGB_MIN_PIXELS {
+        // SAFETY: AVX2 was runtime-detected; the helper processes whole pixels
+        // and finishes the tail with `encode_srgb`.
+        unsafe { linear_to_srgb_avx2(linear, rgba8) };
+        return;
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if caps.sse4_1 {
         // SAFETY: SSE4.1 was runtime-detected; the helper writes exactly four
@@ -1866,7 +1879,14 @@ pub fn linear_to_srgb_rgba8_simd(linear: &[f32], rgba8: &mut [u8]) {
         unsafe { linear_to_srgb_sse(linear, rgba8) };
         return;
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    if caps.neon {
+        // SAFETY: NEON is baseline on aarch64 and runtime-probed here; each
+        // iteration writes exactly four bytes.
+        unsafe { linear_to_srgb_neon(linear, rgba8) };
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = caps;
     for (chunk, out) in linear.chunks_exact(4).zip(rgba8.chunks_exact_mut(4)) {
         out[0] = encode_srgb(chunk[0]);
@@ -1907,6 +1927,123 @@ unsafe fn linear_to_srgb_sse(linear: &[f32], rgba8: &mut [u8]) {
         let v = _mm_cvtsi32_si128(packed);
         let back = _mm_cvtsi128_si32(v);
         out.copy_from_slice(&back.to_ne_bytes());
+    }
+}
+
+/// Eight-lane AVX2 sRGB encode: two RGBA pixels per iteration.
+///
+/// The clamp, the linear/curved select, `*255` and the round are done in
+/// vectors; only the `powf` term is evaluated per lane. The final integer is
+/// `trunc(s * 255 + 0.5)`, which equals `(s * 255).round()` for the non-negative
+/// range `s * 255` occupies, and the alpha lanes reproduce `chunk[3] as u8`
+/// (saturating truncation) exactly.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn linear_to_srgb_avx2(linear: &[f32], rgba8: &mut [u8]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    // SAFETY: AVX2 was runtime-detected; the loop reads two whole pixels
+    // (8 floats) and stores exactly 8 bytes, both bounded by the slices.
+    unsafe {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let knee = _mm256_set1_ps(0.003_130_8);
+        let slope = _mm256_set1_ps(12.92);
+        let gain = _mm256_set1_ps(1.055);
+        let offset = _mm256_set1_ps(0.055);
+        let half = _mm256_set1_ps(0.5);
+        let scale = _mm256_set1_ps(255.0);
+        // Lanes 3 and 7 are alpha: they bypass the transfer and use `v` itself.
+        let alpha_mask = _mm256_setr_epi32(0, 0, 0, -1, 0, 0, 0, -1);
+        let pixels = linear.len() / 4;
+        let mut powered = [0.0f32; 8];
+        let mut i = 0usize;
+        while i + 2 <= pixels {
+            let v = _mm256_loadu_ps(linear.as_ptr().add(i * 4));
+            // NaN clamps to zero on both operations, matching `encode_srgb`'s
+            // `NaN -> 0` cast result.
+            let c = _mm256_min_ps(_mm256_max_ps(v, zero), one);
+            let low = _mm256_mul_ps(c, slope);
+            // `encode_srgb` applies the OETF `1.055 * c^(1/2.4) - 0.055` to `c`
+            // itself (not the EOTF's `((c+0.055)/1.055)`), so the power is taken
+            // on `c` directly.
+            _mm256_storeu_ps(powered.as_mut_ptr(), c);
+            for lane in &mut powered {
+                *lane = lane.powf(1.0f32 / 2.4f32);
+            }
+            let powed = _mm256_loadu_ps(powered.as_ptr());
+            let high = _mm256_sub_ps(_mm256_mul_ps(powed, gain), offset);
+            let s = _mm256_blendv_ps(high, low, _mm256_cmp_ps::<_CMP_LE_OQ>(c, knee));
+            let rgb = _mm256_mul_ps(s, scale);
+            let rounded = _mm256_floor_ps(_mm256_add_ps(rgb, half));
+            let rgb_int = _mm256_cvttps_epi32(rounded);
+            // Alpha uses the saturating `f32 as u8` cast, not the transfer.
+            let alpha_v = _mm256_min_ps(_mm256_max_ps(v, zero), scale);
+            let alpha_int = _mm256_cvttps_epi32(alpha_v);
+            let ints = _mm256_blendv_epi8(rgb_int, alpha_int, alpha_mask);
+            let lo = _mm256_castsi256_si128(ints);
+            let hi = _mm256_extracti128_si256::<1>(ints);
+            let words = _mm_packus_epi32(lo, hi);
+            let bytes = _mm_packus_epi16(words, words);
+            _mm_storel_epi64(rgba8.as_mut_ptr().add(i * 4) as *mut __m128i, bytes);
+            i += 2;
+        }
+        for (chunk, out) in linear[i * 4..]
+            .chunks_exact(4)
+            .zip(rgba8[i * 4..].chunks_exact_mut(4))
+        {
+            out[0] = encode_srgb(chunk[0]);
+            out[1] = encode_srgb(chunk[1]);
+            out[2] = encode_srgb(chunk[2]);
+            out[3] = chunk[3] as u8;
+        }
+    }
+}
+
+/// aarch64 NEON sRGB encode: one RGBA pixel per iteration, same vector
+/// arithmetic as the AVX2 form, with the `powf` term per lane. Before this
+/// kernel, Apple M2 ran the scalar fallback for the whole conversion.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn linear_to_srgb_neon(linear: &[f32], rgba8: &mut [u8]) {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64; each iteration reads four floats and
+    // writes exactly four bytes.
+    unsafe {
+        let zero = vdupq_n_f32(0.0);
+        let one = vdupq_n_f32(1.0);
+        let knee = vdupq_n_f32(0.003_130_8);
+        let slope = vdupq_n_f32(12.92);
+        let gain = vdupq_n_f32(1.055);
+        let offset = vdupq_n_f32(0.055);
+        let half = vdupq_n_f32(0.5);
+        let scale = vdupq_n_f32(255.0);
+        let alpha_bits = vreinterpretq_u32_s32(vsetq_lane_s32::<3>(-1, vdupq_n_s32(0)));
+        let mut powered = [0.0f32; 4];
+        for (chunk, out) in linear.chunks_exact(4).zip(rgba8.chunks_exact_mut(4)) {
+            let v = vld1q_f32(chunk.as_ptr());
+            let c = vminq_f32(vmaxq_f32(v, zero), one);
+            let low = vmulq_f32(c, slope);
+            // Same OETF as `encode_srgb`: the power is taken on `c` directly.
+            vst1q_f32(powered.as_mut_ptr(), c);
+            for lane in &mut powered {
+                *lane = lane.powf(1.0f32 / 2.4f32);
+            }
+            let powed = vld1q_f32(powered.as_ptr());
+            let high = vsubq_f32(vmulq_f32(powed, gain), offset);
+            let s = vbslq_f32(vcleq_f32(c, knee), low, high);
+            let rgb = vmulq_f32(s, scale);
+            // `rgb` is non-negative, so truncating `rgb + 0.5` is `floor`, the
+            // same result as `(rgb).round()`.
+            let rgb_int = vcvtq_s32_f32(vaddq_f32(rgb, half));
+            let alpha_int = vcvtq_s32_f32(vminq_f32(vmaxq_f32(v, zero), scale));
+            let ints = vbslq_s32(alpha_bits, alpha_int, rgb_int);
+            let words = vcombine_s16(vqmovn_s32(ints), vqmovn_s32(ints));
+            let bytes = vqmovun_s16(words);
+            vst1_lane_u32::<0>(out.as_mut_ptr() as *mut u32, vreinterpret_u32_u8(bytes));
+        }
     }
 }
 
@@ -2430,29 +2567,43 @@ unsafe fn resize_row_avx2(
         let omay = _mm256_set1_ps(1.0 - ay);
         let mut lanes = [[0.0f32; LANES]; 4];
         let mut i = 0usize;
+        // One eight-lane block, written as a macro so the steady-state loop can
+        // issue two independent blocks per iteration without duplicating the
+        // gather and the unfused MUL/ADD sequence. Results are per-lane
+        // independent, so unrolling cannot change a single bit.
+        macro_rules! one_block {
+            ($at:expr) => {{
+                for lane in 0..LANES {
+                    let x0 = x0s[$at + lane];
+                    let x1 = x1s[$at + lane];
+                    lanes[0][lane] = src[row0 + x0];
+                    lanes[1][lane] = src[row0 + x1];
+                    lanes[2][lane] = src[row1 + x0];
+                    lanes[3][lane] = src[row1 + x1];
+                }
+                let ax = _mm256_loadu_ps(axs.as_ptr().add($at));
+                let iax = _mm256_sub_ps(ones, ax);
+                // Unfused MUL+ADD, horizontal first, then vertical: the
+                // reference order, so no rounding differs from the scalar row.
+                let h0 = _mm256_add_ps(
+                    _mm256_mul_ps(iax, _mm256_loadu_ps(lanes[0].as_ptr())),
+                    _mm256_mul_ps(ax, _mm256_loadu_ps(lanes[1].as_ptr())),
+                );
+                let h1 = _mm256_add_ps(
+                    _mm256_mul_ps(iax, _mm256_loadu_ps(lanes[2].as_ptr())),
+                    _mm256_mul_ps(ax, _mm256_loadu_ps(lanes[3].as_ptr())),
+                );
+                let v = _mm256_add_ps(_mm256_mul_ps(omay, h0), _mm256_mul_ps(ayv, h1));
+                _mm256_storeu_ps(dst.as_mut_ptr().add($at), v);
+            }};
+        }
+        while i + 2 * LANES <= dst.len() {
+            one_block!(i);
+            one_block!(i + LANES);
+            i += 2 * LANES;
+        }
         while i + LANES <= dst.len() {
-            for lane in 0..LANES {
-                let x0 = x0s[i + lane];
-                let x1 = x1s[i + lane];
-                lanes[0][lane] = src[row0 + x0];
-                lanes[1][lane] = src[row0 + x1];
-                lanes[2][lane] = src[row1 + x0];
-                lanes[3][lane] = src[row1 + x1];
-            }
-            let ax = _mm256_loadu_ps(axs.as_ptr().add(i));
-            let iax = _mm256_sub_ps(ones, ax);
-            // Unfused MUL+ADD, horizontal first, then vertical: the reference
-            // order, so no rounding differs from the scalar row.
-            let h0 = _mm256_add_ps(
-                _mm256_mul_ps(iax, _mm256_loadu_ps(lanes[0].as_ptr())),
-                _mm256_mul_ps(ax, _mm256_loadu_ps(lanes[1].as_ptr())),
-            );
-            let h1 = _mm256_add_ps(
-                _mm256_mul_ps(iax, _mm256_loadu_ps(lanes[2].as_ptr())),
-                _mm256_mul_ps(ax, _mm256_loadu_ps(lanes[3].as_ptr())),
-            );
-            let v = _mm256_add_ps(_mm256_mul_ps(omay, h0), _mm256_mul_ps(ayv, h1));
-            _mm256_storeu_ps(dst.as_mut_ptr().add(i), v);
+            one_block!(i);
             i += LANES;
         }
         if i < dst.len() {
@@ -2555,27 +2706,40 @@ unsafe fn resize_row_neon(
         let omay = vdupq_n_f32(1.0 - ay);
         let mut lanes = [[0.0f32; LANES]; 4];
         let mut i = 0usize;
+        // Two four-lane blocks per iteration: Apple M2 has one 128-bit load
+        // pipe per lane group, and the gathered source values are independent,
+        // so the second block fills the vector pipe while the first issues.
+        macro_rules! one_block {
+            ($at:expr) => {{
+                for lane in 0..LANES {
+                    let x0 = x0s[$at + lane];
+                    let x1 = x1s[$at + lane];
+                    lanes[0][lane] = src[row0 + x0];
+                    lanes[1][lane] = src[row0 + x1];
+                    lanes[2][lane] = src[row1 + x0];
+                    lanes[3][lane] = src[row1 + x1];
+                }
+                let ax = vld1q_f32(axs.as_ptr().add($at));
+                let iax = vsubq_f32(ones, ax);
+                let h0 = vaddq_f32(
+                    vmulq_f32(iax, vld1q_f32(lanes[0].as_ptr())),
+                    vmulq_f32(ax, vld1q_f32(lanes[1].as_ptr())),
+                );
+                let h1 = vaddq_f32(
+                    vmulq_f32(iax, vld1q_f32(lanes[2].as_ptr())),
+                    vmulq_f32(ax, vld1q_f32(lanes[3].as_ptr())),
+                );
+                let v = vaddq_f32(vmulq_f32(omay, h0), vmulq_f32(ayv, h1));
+                vst1q_f32(dst.as_mut_ptr().add($at), v);
+            }};
+        }
+        while i + 2 * LANES <= dst.len() {
+            one_block!(i);
+            one_block!(i + LANES);
+            i += 2 * LANES;
+        }
         while i + LANES <= dst.len() {
-            for lane in 0..LANES {
-                let x0 = x0s[i + lane];
-                let x1 = x1s[i + lane];
-                lanes[0][lane] = src[row0 + x0];
-                lanes[1][lane] = src[row0 + x1];
-                lanes[2][lane] = src[row1 + x0];
-                lanes[3][lane] = src[row1 + x1];
-            }
-            let ax = vld1q_f32(axs.as_ptr().add(i));
-            let iax = vsubq_f32(ones, ax);
-            let h0 = vaddq_f32(
-                vmulq_f32(iax, vld1q_f32(lanes[0].as_ptr())),
-                vmulq_f32(ax, vld1q_f32(lanes[1].as_ptr())),
-            );
-            let h1 = vaddq_f32(
-                vmulq_f32(iax, vld1q_f32(lanes[2].as_ptr())),
-                vmulq_f32(ax, vld1q_f32(lanes[3].as_ptr())),
-            );
-            let v = vaddq_f32(vmulq_f32(omay, h0), vmulq_f32(ayv, h1));
-            vst1q_f32(dst.as_mut_ptr().add(i), v);
+            one_block!(i);
             i += LANES;
         }
         if i < dst.len() {
@@ -2597,6 +2761,15 @@ unsafe fn resize_row_neon(
 // sRGB 8-bit -> linear FP32 (inverse of `linear_to_srgb_rgba8_simd`)
 // ---------------------------------------------------------------------------
 
+/// Pixel count below which the 256-bit sRGB kernels are skipped in favour of
+/// the 128-bit path (or scalar). A handful of pixels cannot amortise the wider
+/// vector state transition, mirroring the fused-pixel threshold above.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+const AVX2_SRGB_MIN_PIXELS: usize = 8;
+
 /// sRGB-encoded 8-bit RGBA to linear-light FP32 RGBA.
 ///
 /// `rgba8` holds four bytes per pixel with the sRGB transfer function applied;
@@ -2605,8 +2778,11 @@ unsafe fn resize_row_neon(
 /// Alpha is linear already, so it is stored as `a as f32 / 255.0` — the value
 /// [`linear_to_srgb_rgba8_simd`] maps back to the same byte.
 ///
-/// Both buffers must contain whole RGBA pixels and have equal lengths; the AVX2
-/// kernel decodes two pixels per iteration and the tail uses the scalar formula.
+/// Both buffers must contain whole RGBA pixels and have equal lengths. The
+/// AVX2 kernel decodes two pixels per iteration, the SSE4.1 kernel one, and the
+/// aarch64 NEON kernel one; every tail uses the scalar formula. This is the
+/// pre-upload conversion: the linear FP32 frame is what a device texture or NN
+/// tensor consumes, so it runs on every image before the first dispatch.
 pub fn srgb_to_linear_rgba8_simd(rgba8: &[u8], linear: &mut [f32]) {
     assert_eq!(
         rgba8.len() % 4,
@@ -2619,8 +2795,9 @@ pub fn srgb_to_linear_rgba8_simd(rgba8: &[u8], linear: &mut [f32]) {
         "rgba8 and linear lengths must match"
     );
     let caps = SimdCapabilities::detect();
+    let pixels = rgba8.len() / 4;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if caps.avx2 {
+    if caps.avx2 && pixels >= AVX2_SRGB_MIN_PIXELS {
         // SAFETY: AVX2 was runtime-detected; the helper handles whole pixels
         // only and finishes the tail with the scalar formula.
         unsafe { srgb_to_linear_avx2(rgba8, linear) };
@@ -2633,7 +2810,14 @@ pub fn srgb_to_linear_rgba8_simd(rgba8: &[u8], linear: &mut [f32]) {
         unsafe { srgb_to_linear_sse41(rgba8, linear) };
         return;
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(target_arch = "aarch64")]
+    if caps.neon {
+        // SAFETY: NEON is baseline on aarch64 and runtime-probed here; the
+        // helper processes one whole pixel per iteration.
+        unsafe { srgb_to_linear_neon(rgba8, linear) };
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = caps;
     srgb_to_linear_scalar(rgba8, linear);
 }
@@ -2730,6 +2914,46 @@ unsafe fn srgb_to_linear_sse41(rgba8: &[u8], linear: &mut [f32]) {
                 px[3] as f32 / 255.0,
             );
             _mm_storeu_ps(out.as_mut_ptr(), values);
+        }
+    }
+}
+
+/// aarch64 NEON decode: one RGBA pixel per iteration, same vector arithmetic as
+/// the AVX2 form (`div`, `add`, `div`, per-lane `powf`, select) and therefore
+/// bit-identical to [`decode_srgb`]. Apple M2 previously fell through to the
+/// scalar loop here because only the x86 kernels existed.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn srgb_to_linear_neon(rgba8: &[u8], linear: &mut [f32]) {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline on aarch64; each iteration loads exactly four
+    // bytes (via one 32-bit lane load) and stores exactly four floats.
+    unsafe {
+        let scale = vdupq_n_f32(255.0);
+        let knee = vdupq_n_f32(0.040_45);
+        let slope = vdupq_n_f32(12.92);
+        let gain = vdupq_n_f32(1.055);
+        let offset = vdupq_n_f32(0.055);
+        // Lane 3 is alpha; it keeps `c` (= a / 255) instead of the transfer.
+        let alpha_mask = vreinterpretq_u32_s32(vsetq_lane_s32::<3>(-1, vdupq_n_s32(0)));
+        let mut powered = [0.0f32; 4];
+        for (px, out) in rgba8.chunks_exact(4).zip(linear.chunks_exact_mut(4)) {
+            let packed = vld1_lane_u32::<0>(px.as_ptr() as *const u32, vdup_n_u32(0));
+            let bytes = vreinterpret_u8_u32(packed);
+            let words = vmovl_u8(bytes);
+            let ints = vmovl_u16(vget_low_u16(words));
+            let c = vdivq_f32(vcvtq_f32_u32(ints), scale);
+            let low = vdivq_f32(c, slope);
+            let curved = vdivq_f32(vaddq_f32(c, offset), gain);
+            // `powf` has no vector form; per-lane evaluation keeps the same
+            // libm bits as the scalar reference instead of a polynomial.
+            vst1q_f32(powered.as_mut_ptr(), curved);
+            for lane in &mut powered {
+                *lane = lane.powf(2.4);
+            }
+            let high = vld1q_f32(powered.as_ptr());
+            let decoded = vbslq_f32(vcleq_f32(c, knee), low, high);
+            vst1q_f32(out.as_mut_ptr(), vbslq_f32(alpha_mask, c, decoded));
         }
     }
 }
@@ -3170,6 +3394,174 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn srgb_decode_neon_matches_the_scalar_formula() {
+        if !SimdCapabilities::detect().neon {
+            return;
+        }
+        let rgba: Vec<u8> = (0..(256 * 4))
+            .map(|i| match i % 4 {
+                0 => i as u8,
+                1 => (255 - i / 4) as u8,
+                2 => ((i * 37) % 256) as u8,
+                _ => (i / 4) as u8,
+            })
+            .collect();
+        for pixels in [1usize, 3, 256] {
+            let rgba = &rgba[..pixels * 4];
+            let mut reference = vec![0.0f32; rgba.len()];
+            srgb_to_linear_scalar(rgba, &mut reference);
+            let mut out = vec![0.0f32; rgba.len()];
+            // SAFETY: NEON was runtime-probed above.
+            unsafe { srgb_to_linear_neon(rgba, &mut out) };
+            assert_f32_bits_or_nan(&out, &reference, "neon srgb decode");
+        }
+    }
+
+    #[test]
+    fn srgb_encode_every_kernel_matches_the_scalar_formula() {
+        // Boundaries of both branches, both clamp ends, and non-finite inputs
+        // whose `as u8` result must stay saturating.
+        let mut linear = Vec::new();
+        for value in [
+            0.0f32,
+            0.003_130_8,
+            0.003_130_9,
+            0.02,
+            0.5,
+            0.99,
+            1.0,
+            -1.0,
+            1.5,
+            2.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.25,
+        ] {
+            // Repeat as an RGBA pixel with distinct alpha cases.
+            linear.extend_from_slice(&[value, 1.0 - value, value * 0.5, value]);
+        }
+        let mut reference = vec![0u8; linear.len()];
+        for (chunk, out) in linear.chunks_exact(4).zip(reference.chunks_exact_mut(4)) {
+            out[0] = encode_srgb(chunk[0]);
+            out[1] = encode_srgb(chunk[1]);
+            out[2] = encode_srgb(chunk[2]);
+            out[3] = chunk[3] as u8;
+        }
+        let mut dispatched = vec![0u8; linear.len()];
+        linear_to_srgb_rgba8_simd(&linear, &mut dispatched);
+        assert_eq!(dispatched, reference, "dispatched srgb encode");
+
+        // One buffer per kernel so an SSE4.1 host never leaves the AVX2 `out`
+        // binding unused.
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let caps = SimdCapabilities::detect();
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if caps.sse4_1 {
+            let mut out = vec![0u8; linear.len()];
+            // SAFETY: SSE4.1 was runtime-detected just above.
+            unsafe { linear_to_srgb_sse(&linear, &mut out) };
+            assert_eq!(out, reference, "sse4.1 srgb encode");
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if caps.avx2 {
+            let mut out = vec![0u8; linear.len()];
+            // SAFETY: AVX2 was runtime-detected just above.
+            unsafe { linear_to_srgb_avx2(&linear, &mut out) };
+            assert_eq!(out, reference, "avx2 srgb encode");
+        }
+        #[cfg(target_arch = "aarch64")]
+        if SimdCapabilities::detect().neon {
+            let mut out = vec![0u8; linear.len()];
+            // SAFETY: NEON was runtime-probed just above.
+            unsafe { linear_to_srgb_neon(&linear, &mut out) };
+            assert_eq!(out, reference, "neon srgb encode");
+        }
+    }
+
+    #[test]
+    fn dispatch_never_selects_an_unprobed_isa() {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            let none = SimdCapabilities {
+                sse4_1: false,
+                avx2: false,
+                avx512f: false,
+                avxvnni: false,
+                fma: false,
+                neon: false,
+                dotprod: false,
+                i8mm: false,
+                sve2: false,
+                sme: false,
+            };
+            // Intel i5-13600KF class: AVX2 and FMA, no AVX-512, no VNNI.
+            let intel = SimdCapabilities {
+                sse4_1: true,
+                avx2: true,
+                avx512f: false,
+                avxvnni: false,
+                fma: true,
+                ..none
+            };
+            assert_eq!(
+                select_pixel_kernel(intel, usize::MAX / 8).name(),
+                "simd_avx2",
+                "AVX-512 must never be selected when the probe says it is absent"
+            );
+            assert_eq!(
+                select_activation_kernel(intel, usize::MAX / 8).name(),
+                "activation_avx2"
+            );
+            assert_eq!(select_dot_kind(intel), DotKind::Avx2);
+            assert_eq!(resolve_i8_kind(intel), DotKindI8::Avx2);
+            assert_eq!(intel.int8_dot_path(), "x86_avx2");
+            // VNNI without AVX2 must stay scalar rather than execute VPDPUSD.
+            let vnni_only = SimdCapabilities {
+                avxvnni: true,
+                ..none
+            };
+            assert_eq!(resolve_i8_kind(vnni_only), DotKindI8::Scalar);
+            assert_eq!(select_pixel_kernel(none, 1 << 20), PixelKernel::Scalar);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let none = SimdCapabilities {
+                sse4_1: false,
+                avx2: false,
+                avx512f: false,
+                avxvnni: false,
+                fma: false,
+                neon: false,
+                dotprod: false,
+                i8mm: false,
+                sve2: false,
+                sme: false,
+            };
+            // Apple M2 class: NEON + DotProd + I8MM, no SVE2/SME adoption.
+            let apple = SimdCapabilities {
+                neon: true,
+                dotprod: true,
+                i8mm: true,
+                ..none
+            };
+            assert_eq!(select_pixel_kernel(apple, 1 << 20).name(), "simd_neon");
+            assert_eq!(resolve_i8_kind(apple), DotKindI8::NeonDot);
+            assert_eq!(apple.int8_dot_path(), "aarch64_dot");
+            assert_eq!(apple.adoption("sve2"), SimdAdoption::Unsupported);
+            assert_eq!(apple.adoption("sme"), SimdAdoption::Unsupported);
+            // I8MM alone must not license the int8 path without DotProd.
+            let i8mm_only = SimdCapabilities {
+                neon: true,
+                i8mm: true,
+                ..none
+            };
+            assert_eq!(resolve_i8_kind(i8mm_only), DotKindI8::Scalar);
+        }
+    }
+
+    #[test]
     fn fused_pixel_kernel_for_a_real_image_size_matches_the_oracle() {
         // A real preview size (640x360 = 230,400 px) is far above every
         // dispatch threshold, so this exercises the large-image path end to end.
@@ -3187,6 +3579,76 @@ mod tests {
             let caps = SimdCapabilities::detect();
             if caps.avx512f {
                 assert_eq!(caps.pixel_kernel(n), "simd_avx512");
+            }
+        }
+    }
+
+    #[test]
+    fn srgb_encode_short_buffers_stay_on_the_narrow_path() {
+        // Below `AVX2_SRGB_MIN_PIXELS` the dispatched encoder must still match
+        // the scalar formula; this covers the size-aware branch that keeps a
+        // handful of pixels off the 256-bit kernel.
+        let linear: Vec<f32> = (0..(AVX2_SRGB_MIN_PIXELS + 2) * 4)
+            .map(|i| ((i * 37) % 1000) as f32 / 1000.0)
+            .collect();
+        for pixels in 0..=AVX2_SRGB_MIN_PIXELS + 2 {
+            let linear = &linear[..pixels * 4];
+            let mut reference = vec![0u8; linear.len()];
+            for (chunk, out) in linear.chunks_exact(4).zip(reference.chunks_exact_mut(4)) {
+                out[0] = encode_srgb(chunk[0]);
+                out[1] = encode_srgb(chunk[1]);
+                out[2] = encode_srgb(chunk[2]);
+                out[3] = chunk[3] as u8;
+            }
+            let mut dispatched = vec![0u8; linear.len()];
+            linear_to_srgb_rgba8_simd(linear, &mut dispatched);
+            assert_eq!(dispatched, reference, "srgb encode dispatch at {pixels} px");
+        }
+    }
+
+    #[test]
+    fn resize_row_unrolled_blocks_match_scalar_for_odd_lengths() {
+        // The AVX2/NEON row kernels now issue two blocks per steady-state
+        // iteration; these lengths leave a single-block remainder, a scalar tail,
+        // or both, so every branch of the unrolled loop is compared to the
+        // reference row. Results are per-lane independent, so no bit may differ.
+        let src: Vec<f32> = (0..96).map(|i| (i as f32 * 0.13).sin() * 0.9).collect();
+        for len in [0usize, 1, 3, 4, 5, 7, 8, 9, 11, 15, 16, 17, 23, 24, 31, 33, 40, 43] {
+            let x0s: Vec<usize> = (0..len).map(|i| i % 32).collect();
+            let x1s: Vec<usize> = (0..len).map(|i| (i % 32) + 1).collect();
+            let axs: Vec<f32> = (0..len).map(|i| (i as f32 * 0.07).fract()).collect();
+            let ay = 0.43f32;
+            let mut reference = vec![0.0f32; len];
+            resize_row_scalar(&src, 0, 32, &mut reference, &x0s, &x1s, &axs, ay);
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                let caps = SimdCapabilities::detect();
+                if caps.sse4_1 {
+                    let mut out = vec![0.0f32; len];
+                    // SAFETY: SSE4.1 was runtime-detected just above.
+                    unsafe { resize_row_sse41(&src, 0, 32, &mut out, &x0s, &x1s, &axs, ay) };
+                    assert_f32_bits_or_nan(&out, &reference, &format!("sse4.1 resize row {len}"));
+                }
+                if caps.avx2 {
+                    let mut out = vec![0.0f32; len];
+                    // SAFETY: AVX2 was runtime-detected just above.
+                    unsafe { resize_row_avx2(&src, 0, 32, &mut out, &x0s, &x1s, &axs, ay) };
+                    assert_f32_bits_or_nan(&out, &reference, &format!("avx2 resize row {len}"));
+                }
+                if caps.avx512f {
+                    let mut out = vec![0.0f32; len];
+                    // SAFETY: AVX-512F was runtime-detected just above.
+                    unsafe { resize_row_avx512f(&src, 0, 32, &mut out, &x0s, &x1s, &axs, ay) };
+                    assert_f32_bits_or_nan(&out, &reference, &format!("avx512f resize row {len}"));
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            if SimdCapabilities::detect().neon {
+                let mut out = vec![0.0f32; len];
+                // SAFETY: NEON was runtime-detected just above.
+                unsafe { resize_row_neon(&src, 0, 32, &mut out, &x0s, &x1s, &axs, ay) };
+                assert_f32_bits_or_nan(&out, &reference, &format!("neon resize row {len}"));
             }
         }
     }

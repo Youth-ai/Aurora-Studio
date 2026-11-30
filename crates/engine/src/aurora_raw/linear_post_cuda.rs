@@ -27,9 +27,102 @@ fn parse_enabled_env(value: Option<&str>) -> bool {
     }
 }
 
+/// One selectable stage of the linear finish chain.
+///
+/// The named variants are deliberately not `PixelOp`s: this is the RAW linear
+/// finish chain, whose stages are highlight recovery / AA and colour noise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+// Matched by the split wrapper and constructed by callers of the staged path;
+// `ColorNoise` has no production constructor yet, so the variant is allowed to
+// be unconstructed on hosts that build the Windows wrapper.
+#[allow(dead_code)]
+pub(crate) enum StagedFinish {
+    /// Highlight recovery + clamped 5x5 anti-aliasing, guarded exactly like
+    /// `linear_finish_cuda`'s `recovery` option.
+    Highlight { black: u32, wb: [f32; 3] },
+    /// `ColorNoise2012(iso, noise)`.
+    ColorNoise,
+}
+
+/// Device-slot layout of one staged linear-finish pass.
+///
+/// The named buffer pool caches on the *exact* `&[usize]` shape. Without a
+/// shared declaration the single-stage callers (`recover_and_antialias_cuda`,
+/// `color_noise_2012_cuda`) and the `linear_finish_cuda` caller would request
+/// the same three sizes from three different pool keys and keep three
+/// duplicate allocation sets alive. B01 gives them one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // consumed by the Windows CUDA wrapper
+pub(crate) struct LinearFinishSlots {
+    /// Slot holding tightly packed `[f32; 3]`, in and out.
+    pub rgb3: usize,
+    /// First float4 ping-pong plane.
+    pub a: usize,
+    /// Second float4 ping-pong plane.
+    pub b: usize,
+}
+
+/// The only layout allowed by the CUDA wrapper.
+#[cfg_attr(not(windows), allow(dead_code))] // consumed by the Windows CUDA wrapper
+pub(crate) const LINEAR_FINISH_SLOTS: LinearFinishSlots = LinearFinishSlots {
+    rgb3: 0,
+    a: 1,
+    b: 2,
+};
+
+/// Test-only host-copy census for the staged wrapper.
+#[cfg(test)]
+thread_local! {
+    static STAGED_HOST_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Records one of the two copies of a staged host entry.
+#[cfg(test)]
+pub(crate) fn count_staged_host_copy() {
+    STAGED_HOST_COPIES.with(|copies| copies.set(copies.get() + 1));
+}
+
+/// Host copies performed by staged wrappers on this thread.
+#[cfg(test)]
+pub(crate) fn staged_host_copies() -> usize {
+    STAGED_HOST_COPIES.with(|copies| copies.get())
+}
+
+/// Whether one staged finish is safe to launch at this geometry.
+///
+/// Mirrors the guard `linear_finish_cuda` applies to its `recovery` argument:
+/// highlight recovery needs at least 4x4 pixels and a sane black level and
+/// white balance, while colour noise has no geometry precondition. Kept as a
+/// free function so the guard is testable on every platform, not only where
+/// the CUDA driver exists.
+#[cfg_attr(not(windows), allow(dead_code))] // consumed by the Windows CUDA wrapper
+pub(crate) fn staged_finish_runs(stage: StagedFinish, width: usize, height: usize) -> bool {
+    match stage {
+        StagedFinish::Highlight { black, wb } => {
+            width >= 4
+                && height >= 4
+                && black < 65_535
+                && wb.into_iter().all(|gain| gain.is_finite() && gain > 0.0)
+        }
+        StagedFinish::ColorNoise => true,
+    }
+}
+
+/// Sizes of the three linear-finish device slots for `pixels` pixels.
+///
+/// `rgb3` is `pixels * 12` bytes; the two float4 planes are `pixels * 16`
+/// bytes each. This is the single source of truth for every staged caller.
+#[cfg_attr(not(windows), allow(dead_code))] // consumed by the Windows CUDA wrapper
+pub(crate) fn linear_finish_slot_bytes(pixels: usize) -> [usize; 3] {
+    [pixels * 12, pixels * 16, pixels * 16]
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::linear_post_cuda_enabled;
+    use super::{
+        linear_finish_slot_bytes, linear_post_cuda_enabled, staged_finish_runs, StagedFinish,
+        LINEAR_FINISH_SLOTS,
+    };
     use aurora_portrait::cuda::{CudaError, Nvidia, BufferSession};
     use std::ffi::c_void;
     use std::slice;
@@ -392,21 +485,20 @@ mod imp {
         }
 
         let gpu = Nvidia::open_ptx(PTX).map_err(|e| format!("CUDA open_ptx: {e:?}"))?;
-        let rgb3_bytes = rgb.len() * 12;
-        let f4_bytes = rgb.len() * 16;
-        let sizes = [rgb3_bytes, f4_bytes, f4_bytes];
+        let sizes = linear_finish_slot_bytes(rgb.len());
+        let slots = LINEAR_FINISH_SLOTS;
 
         gpu.with_reusable_buffers("raw-linear-post", &sizes, |session| {
-            session.upload(0, unsafe { bytes_of(rgb) })?;
-            let buf_rgb3 = session.handle(0);
-            let buf_a = session.handle(1);
-            let buf_b = session.handle(2);
+            session.upload(slots.rgb3, unsafe { bytes_of(rgb) })?;
+            let buf_rgb3 = session.handle(slots.rgb3);
+            let buf_a = session.handle(slots.a);
+            let buf_b = session.handle(slots.b);
 
             launch_pack(session, buf_rgb3, buf_a, n)?;
             launch_recover_and_aa_in_place(session, buf_a, buf_b, w, h, black, wb, iso)?;
             launch_unpack(session, buf_a, buf_rgb3, n)?;
 
-            session.download(0, unsafe { bytes_of_mut(rgb) })?;
+            session.download(slots.rgb3, unsafe { bytes_of_mut(rgb) })?;
             session.mark_consumed();
             Ok(())
         })
@@ -431,21 +523,20 @@ mod imp {
         let (w, h, n) = validate_dims(rgb, width, height)?;
 
         let gpu = Nvidia::open_ptx(PTX).map_err(|e| format!("CUDA open_ptx: {e:?}"))?;
-        let rgb3_bytes = rgb.len() * 12;
-        let f4_bytes = rgb.len() * 16;
-        let sizes = [rgb3_bytes, f4_bytes, f4_bytes];
+        let sizes = linear_finish_slot_bytes(rgb.len());
+        let slots = LINEAR_FINISH_SLOTS;
 
         gpu.with_reusable_buffers("raw-linear-post", &sizes, |session| {
-            session.upload(0, unsafe { bytes_of(rgb) })?;
-            let buf_rgb3 = session.handle(0);
-            let buf_a = session.handle(1);
-            let buf_b = session.handle(2);
+            session.upload(slots.rgb3, unsafe { bytes_of(rgb) })?;
+            let buf_rgb3 = session.handle(slots.rgb3);
+            let buf_a = session.handle(slots.a);
+            let buf_b = session.handle(slots.b);
 
             launch_pack(session, buf_rgb3, buf_a, n)?;
             launch_color_noise_2012_in_place(session, buf_a, buf_b, w, h, iso, noise)?;
             launch_unpack(session, buf_a, buf_rgb3, n)?;
 
-            session.download(0, unsafe { bytes_of_mut(rgb) })?;
+            session.download(slots.rgb3, unsafe { bytes_of_mut(rgb) })?;
             session.mark_consumed();
             Ok(())
         })
@@ -513,31 +604,106 @@ mod imp {
         }
         let (w, h, n) = validate_dims(rgb, width, height)?;
 
-        let run_recovery = recovery.filter(|&(black, wb)| {
-            width >= 4
-                && height >= 4
-                && black < 65_535
-                && wb.into_iter().all(|g| g.is_finite() && g > 0.0)
-        });
+        // Same guard the split wrapper applies to its staged highlight pass;
+        // one function keeps the two entries from drifting apart.
+        let run_recovery = recovery
+            .filter(|&(black, wb)| staged_finish_runs(StagedFinish::Highlight { black, wb }, width, height));
 
         let gpu = Nvidia::open_ptx(PTX).map_err(|e| format!("CUDA open_ptx: {e:?}"))?;
-        let rgb3_bytes = rgb.len() * 12;
-        let f4_bytes = rgb.len() * 16;
-        let sizes = [rgb3_bytes, f4_bytes, f4_bytes];
+        let sizes = linear_finish_slot_bytes(rgb.len());
+        let slots = LINEAR_FINISH_SLOTS;
 
         gpu.with_reusable_buffers("raw-linear-post", &sizes, |session| {
-            session.upload(0, unsafe { bytes_of(rgb) })?;
-            let buf_rgb3 = session.handle(0);
-            let buf_a = session.handle(1);
-            let buf_b = session.handle(2);
+            session.upload(slots.rgb3, unsafe { bytes_of(rgb) })?;
+            let buf_rgb3 = session.handle(slots.rgb3);
+            let buf_a = session.handle(slots.a);
+            let buf_b = session.handle(slots.b);
 
             launch_finish_chain(session, buf_rgb3, buf_a, buf_b, w, h, n, run_recovery, iso, noise)?;
 
-            session.download(0, unsafe { bytes_of_mut(rgb) })?;
+            session.download(slots.rgb3, unsafe { bytes_of_mut(rgb) })?;
             session.mark_consumed();
             Ok(())
         })
         .map_err(|e| format!("CUDA linear_finish: {e:?}"))
+    }
+
+    /// Runs two finish stages back-to-back in one reusable buffer session.
+    ///
+    /// This is for the case where both stages are device work: the RGB3 slot
+    /// is uploaded once, packed once, both stages run between the same two
+    /// float4 planes, and the frame is unpacked and downloaded once. It is not
+    /// a substitute for a caller that needs the pixels on the host between the
+    /// stages (a CPU chromatic-aberration warp); such a caller must keep the
+    /// two-segment path, because this function never hands the frame back in
+    /// the middle.
+    ///
+    /// It currently has no production caller: the RAW finish path in
+    /// `aurora_raw::finish_linear_stages` still interleaves the CPU warp, so
+    /// wiring this in is a follow-up, not something this change claims.
+    /// `split_finish_matches_the_single_session_chain` proves it agrees with
+    /// [`linear_finish_cuda`] whenever it is used.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn linear_finish_split_cuda(
+        rgb: &mut [[f32; 3]],
+        width: usize,
+        height: usize,
+        first: StagedFinish,
+        second: StagedFinish,
+        iso: u32,
+        noise: [f32; 2],
+    ) -> Result<(), String> {
+        if !linear_post_cuda_enabled() {
+            return Err("disabled via AURORA_LINEAR_POST_CUDA=0".to_string());
+        }
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let (w, h, n) = validate_dims(rgb, width, height)?;
+        let run_first = staged_finish_runs(first, width, height);
+        let run_second = staged_finish_runs(second, width, height);
+
+        let gpu = Nvidia::open_ptx(PTX).map_err(|e| format!("CUDA open_ptx: {e:?}"))?;
+        let sizes = linear_finish_slot_bytes(rgb.len());
+        let slots = LINEAR_FINISH_SLOTS;
+
+        gpu.with_reusable_buffers("raw-linear-post", &sizes, |session| {
+            session.upload(slots.rgb3, unsafe { bytes_of(rgb) })?;
+            #[cfg(test)]
+            super::count_staged_host_copy();
+            let buf_rgb3 = session.handle(slots.rgb3);
+            let buf_a = session.handle(slots.a);
+            let buf_b = session.handle(slots.b);
+
+            launch_pack(session, buf_rgb3, buf_a, n)?;
+            if run_first {
+                match first {
+                    StagedFinish::Highlight { black, wb } => {
+                        launch_recover_and_aa_in_place(session, buf_a, buf_b, w, h, black, wb, iso)?;
+                    }
+                    StagedFinish::ColorNoise => {
+                        launch_color_noise_2012_in_place(session, buf_a, buf_b, w, h, iso, noise)?;
+                    }
+                }
+            }
+            if run_second {
+                match second {
+                    StagedFinish::Highlight { black, wb } => {
+                        launch_recover_and_aa_in_place(session, buf_a, buf_b, w, h, black, wb, iso)?;
+                    }
+                    StagedFinish::ColorNoise => {
+                        launch_color_noise_2012_in_place(session, buf_a, buf_b, w, h, iso, noise)?;
+                    }
+                }
+            }
+            launch_unpack(session, buf_a, buf_rgb3, n)?;
+            session.download(slots.rgb3, unsafe { bytes_of_mut(rgb) })?;
+            #[cfg(test)]
+            super::count_staged_host_copy();
+            session.mark_consumed();
+            Ok(())
+        })
+        .map_err(|e| format!("CUDA linear_finish_split: {e:?}"))
     }
 }
 
@@ -547,6 +713,15 @@ pub(crate) use imp::{
     launch_recover_and_aa_in_place, launch_unpack, linear_finish_cuda,
     ptx_image as linear_post_ptx_image, recover_and_antialias_cuda,
 };
+
+/// Two-stage finish over one buffer session, re-exported for the staged path.
+///
+/// No production caller yet: the RAW finish path still interleaves a CPU
+/// chromatic-aberration warp between the stages. Kept exported so wiring it in
+/// is a call-site change, not a new module.
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub(crate) use imp::linear_finish_split_cuda;
 
 #[cfg(not(windows))]
 pub(crate) fn recover_and_antialias_cuda(
@@ -583,6 +758,20 @@ pub(crate) fn linear_finish_cuda(
     Err("linear_post_cuda is only available on Windows".to_string())
 }
 
+#[cfg(not(windows))]
+#[allow(dead_code)] // no production caller yet; the Windows path is the real one
+pub(crate) fn linear_finish_split_cuda(
+    _rgb: &mut [[f32; 3]],
+    _width: usize,
+    _height: usize,
+    _first: StagedFinish,
+    _second: StagedFinish,
+    _iso: u32,
+    _noise: [f32; 2],
+) -> Result<(), String> {
+    Err("linear_post_cuda is only available on Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +785,82 @@ mod tests {
         assert!(!parse_enabled_env(Some(" 0 ")));
         assert!(!parse_enabled_env(Some("false")));
         assert!(!parse_enabled_env(Some("OFF")));
+    }
+
+    #[test]
+    fn staged_callers_share_one_device_slot_layout() {
+        let slots = LINEAR_FINISH_SLOTS;
+        assert_eq!(slots.rgb3, 0);
+        assert_eq!(slots.a, 1);
+        assert_eq!(slots.b, 2);
+        assert_ne!(slots.a, slots.b);
+        for pixels in [1usize, 4096, 1_000_000] {
+            assert_eq!(linear_finish_slot_bytes(pixels), [pixels * 12, pixels * 16, pixels * 16]);
+        }
+    }
+
+    /// The staged guard must match `linear_finish_cuda`'s `recovery` filter, so
+    /// a caller cannot run a highlight pass the single-session path refuses.
+    #[test]
+    fn staged_finish_guard_matches_the_single_session_filter() {
+        let sane = StagedFinish::Highlight {
+            black: 1008,
+            wb: [1.85, 1.0, 1.55],
+        };
+        assert!(staged_finish_runs(sane, 4, 4));
+        assert!(!staged_finish_runs(sane, 3, 4));
+        assert!(!staged_finish_runs(sane, 4, 3));
+        // Black level at or above 65535 is refused, exactly like the filter.
+        let over_black = StagedFinish::Highlight {
+            black: 65_535,
+            wb: [1.0, 1.0, 1.0],
+        };
+        assert!(!staged_finish_runs(over_black, 64, 64));
+        for bad in [[0.0f32, 1.0, 1.0], [f32::NAN, 1.0, 1.0], [1.0, -0.5, 1.0]] {
+            let stage = StagedFinish::Highlight { black: 1008, wb: bad };
+            assert!(!staged_finish_runs(stage, 64, 64), "wb {bad:?} must be refused");
+        }
+        // Colour noise has no geometry precondition.
+        assert!(staged_finish_runs(StagedFinish::ColorNoise, 1, 1));
+        assert!(staged_finish_runs(StagedFinish::ColorNoise, 0, 0));
+    }
+
+    /// The split wrapper is the two-segment path with the frame kept on the
+    /// device between the stages, so its output must equal `linear_finish_cuda`
+    /// bit-for-bit for the same stage order.
+    #[cfg(windows)]
+    #[test]
+    fn split_finish_matches_the_single_session_chain() {
+        let (width, height) = (32usize, 28usize);
+        let source: Vec<[f32; 3]> = (0..width * height)
+            .map(|i| {
+                let v = ((i * 37 + i / width * 101) % 60_000) as f32;
+                [v, v * 0.75 + 500.0, v * 0.5 + 1200.0]
+            })
+            .collect();
+        let black = 1008u32;
+        let wb = [1.85f32, 1.0, 1.55];
+        let (iso, noise) = (800u32, [4.0f32, 16.0]);
+
+        let mut reference = source.clone();
+        if linear_finish_cuda(&mut reference, width, height, Some((black, wb)), iso, noise).is_err() {
+            eprintln!("skipping split parity (no CUDA device)");
+            return;
+        }
+        let mut split = source.clone();
+        let before = super::staged_host_copies();
+        linear_finish_split_cuda(
+            &mut split,
+            width,
+            height,
+            StagedFinish::Highlight { black, wb },
+            StagedFinish::ColorNoise,
+            iso,
+            noise,
+        )
+        .expect("split finish");
+        assert_eq!(super::staged_host_copies() - before, 2);
+        assert_eq!(split, reference, "split finish diverged from the one-session chain");
     }
 
     #[cfg(all(windows, feature = "z6iii-raw-export"))]

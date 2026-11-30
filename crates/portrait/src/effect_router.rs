@@ -1654,4 +1654,726 @@ mod tests {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // D05 quality protection: zero-value endpoints, direction, mask extent and
+    // multi-effect stacking for the rows whose regression surface is the pixel
+    // law, not the CUDA dispatch. None of these tests promote an approximation
+    // to a vendor-equivalence claim.
+    // -----------------------------------------------------------------------
+
+    use crate::kernels::face_detail::Rect;
+    use crate::kernels::face_geometry::{self, Point};
+    use crate::kernels::hair_body;
+    use crate::kernels::makeup_material::{self, BlendMode, MaskChannel as MakeupChannel};
+    use crate::kernels::moisture::MaskChannel as MoistureChannel;
+    use crate::kernels::spotless::{self, SpotlessBlurParams, SpotlessParams};
+    use crate::kernels::suit_makeup::{self, SuitPass, SuitPassKind};
+    use crate::kernels::teeth_blend;
+
+    fn pixel(image: &Image, index: usize) -> [u8; 4] {
+        let o = index * 4;
+        [
+            image.pixels[o],
+            image.pixels[o + 1],
+            image.pixels[o + 2],
+            image.pixels[o + 3],
+        ]
+    }
+
+    /// PF0 Spotless's zero endpoint is `degree <= 0.01`: the recovered draw gate
+    /// must return the source exactly, and the bilateral approximation must be
+    /// labelled as an approximation, never as a vendor-equivalent result.
+    #[test]
+    fn pf0_spotless_zero_degree_is_identity_and_approximation_is_not_vendor_equivalent() {
+        // Gate boundaries of the recovered vendor draw gate.
+        assert!(!spotless::passes_draw_gate(0.0));
+        assert!(!spotless::passes_draw_gate(spotless::DRAW_DEGREE_GATE));
+        assert!(spotless::passes_draw_gate(0.02));
+
+        let source = varied(6, 4);
+        let face = Image::solid(6, 4, [255, 0, 0, 255]);
+        let blur = SpotlessBlurParams {
+            offset_pixels: 7.0,
+            color_dist_factor: 5.24,
+            scale: 0.5,
+        };
+        // A degree at or below the gate is gated out before the filter runs, so
+        // the returned frame must equal the source for *any* remaining params.
+        let valid = |degree: f32| SpotlessParams {
+            dist_factor: 28.87,
+            dist_threshold: 0.5,
+            dark_diff_min_threshold: 0.0,
+            dark_diff_max_threshold: 0.3,
+            white_diff_factor: 0.7,
+            degree,
+        };
+        for degree in [0.0f32, spotless::DRAW_DEGREE_GATE] {
+            let out = spotless::apply_bilateral_difference(
+                &source,
+                &source,
+                &face,
+                None,
+                blur,
+                valid(degree),
+            )
+            .unwrap();
+            assert_eq!(out, source, "PF0 degree {degree} must be an exact identity");
+        }
+
+        // Above the gate the blur-difference path is an approximation, so it is
+        // allowed to move pixels but must preserve alpha.
+        let out = spotless::apply_bilateral_difference(
+            &source,
+            &source,
+            &face,
+            None,
+            blur,
+            valid(1.0),
+        )
+        .unwrap();
+        for index in 0..source.pixel_count() {
+            assert_eq!(
+                pixel(&out, index)[3],
+                pixel(&source, index)[3],
+                "PF0 alpha must be copied at {index}"
+            );
+        }
+    }
+
+    /// PF0 mask extent: a zero face mask keeps the source even at full degree,
+    /// and the blur only acts inside the mask support.
+    #[test]
+    fn pf0_zero_face_mask_keeps_source_and_mask_limits_the_blur() {
+        let source = Image::solid(5, 5, [120, 100, 90, 200]);
+        let blur_source = Image::solid(5, 5, [30, 30, 30, 200]);
+        let params = SpotlessParams {
+            dist_factor: 28.87,
+            dist_threshold: 0.5,
+            dark_diff_min_threshold: 0.0,
+            dark_diff_max_threshold: 0.3,
+            white_diff_factor: 0.7,
+            degree: 1.0,
+        };
+        let blur = SpotlessBlurParams {
+            offset_pixels: 7.0,
+            color_dist_factor: 5.24,
+            scale: 0.5,
+        };
+        let empty = Image::solid(5, 5, [0, 0, 0, 255]);
+        let out = spotless::apply_bilateral_difference(
+            &source, &blur_source, &empty, None, blur, params,
+        )
+        .unwrap();
+        assert_eq!(out, source, "a zero face mask must not retouch anything");
+
+        // A face mask with an all-zero skin mask also keeps the source, because
+        // the product `face * skin * degree` is zero (the WithSkinMask path).
+        let face_full = Image::solid(5, 5, [255, 0, 0, 255]);
+        let skin_zero = Image::solid(5, 5, [0, 0, 0, 255]);
+        let out = spotless::apply_bilateral_difference(
+            &source,
+            &blur_source,
+            &face_full,
+            Some(&skin_zero),
+            blur,
+            params,
+        )
+        .unwrap();
+        assert_eq!(out, source, "a zero skin mask must not retouch anything");
+
+        // A non-empty mask must not turn into a silent no-op: the source and
+        // blur differ, so at least one pixel inside the face must move.
+        let out = spotless::apply_bilateral_difference(
+            &source,
+            &blur_source,
+            &face_full,
+            None,
+            blur,
+            params,
+        )
+        .unwrap();
+        assert_ne!(out, source, "PF0 must act when the face mask is set");
+        for index in 0..25 {
+            assert_eq!(pixel(&out, index)[3], 200, "PF0 alpha copied at {index}");
+        }
+    }
+
+    /// PF205 chin length: the slider midpoint is the zero endpoint and both
+    /// halves are one-sided (shrink below 50, stretch above), so `map` never
+    /// returns both non-zero at once.
+    #[test]
+    fn pf205_chin_length_zero_endpoint_is_one_sided() {
+        let mid = face_geometry::chin_length_degrees(50.0).unwrap();
+        assert_eq!(mid, [0.0, 0.0], "slider 50 is the identity");
+        let shrink = face_geometry::chin_length_degrees(0.0).unwrap();
+        assert_eq!(shrink, [-1.0, 0.0], "full shrink drives only the first part");
+        let stretch = face_geometry::chin_length_degrees(100.0).unwrap();
+        assert_eq!(stretch, [0.0, 1.0], "full stretch drives only the second part");
+        for ui in [10.0f32, 30.0, 70.0, 90.0] {
+            let [a, b] = face_geometry::chin_length_degrees(ui).unwrap();
+            assert!(
+                a == 0.0 || b == 0.0,
+                "PF205 ui {ui} must be one-sided, got [{a}, {b}]"
+            );
+        }
+        assert_eq!(
+            face_geometry::chin_length_degrees(f32::NAN),
+            Err(Refusal::ValueOutOfRange("chin_length_ui"))
+        );
+        assert_eq!(
+            face_geometry::chin_length_degrees(-1.0),
+            Err(Refusal::ValueOutOfRange("chin_length_ui"))
+        );
+    }
+
+    /// PF8050/PF8051 eye size: the zero endpoint is slider 0 (signed ui maps
+    /// -100..100 onto 0..1, so 0 is neutral), the pair is independent, and the
+    /// degree range tops out at 1.3.
+    #[test]
+    fn pf8050_8051_eye_size_zero_endpoint_and_independent_sides() {
+        let eyes: Vec<Point> = (0..6).map(|i| Point::new(i as f32, 0.0)).collect();
+        let patch: Vec<Point> = (0..72).map(|i| Point::new(i as f32, 10.0)).collect();
+
+        // Slider 0 -> signed ui 0.5 -> degree 0: both sides are the identity.
+        let neutral = face_geometry::overall_size(0.0, 0.0, &eyes, &patch, &patch).unwrap();
+        assert_eq!(neutral.parts.len(), 2);
+        for part in &neutral.parts {
+            assert_eq!(part.degree, 0.0, "PF{} at slider 0 must be neutral", part.pf);
+            for delta in &part.deltas {
+                assert_eq!(delta.target, delta.source, "PF{} delta must be zero", part.pf);
+            }
+        }
+
+        // Left at +100, right neutral: only PF8050 moves.
+        let left = face_geometry::overall_size(100.0, 0.0, &eyes, &patch, &patch).unwrap();
+        assert_eq!(left.parts[0].pf, 8050);
+        assert_eq!(left.parts[0].degree, 1.3);
+        assert_eq!(left.parts[1].pf, 8051);
+        assert_eq!(left.parts[1].degree, 0.0);
+
+        // Right at -100: only PF8051 moves, in the opposite direction.
+        let right = face_geometry::overall_size(0.0, -100.0, &eyes, &patch, &patch).unwrap();
+        assert_eq!(right.parts[0].degree, 0.0);
+        assert_eq!(right.parts[1].degree, -1.0);
+
+        // Out-of-range sliders and short inputs are refused, not clamped.
+        assert!(matches!(
+            face_geometry::overall_size(101.0, 0.0, &eyes, &patch, &patch),
+            Err(Refusal::ValueOutOfRange("overall_ui_left"))
+        ));
+        assert!(matches!(
+            face_geometry::overall_size(0.0, f32::NAN, &eyes, &patch, &patch),
+            Err(Refusal::ValueOutOfRange("overall_ui_right"))
+        ));
+        assert!(matches!(
+            face_geometry::overall_size(0.0, 0.0, &eyes[..5], &patch, &patch),
+            Err(Refusal::MissingInput("overall size 6 landmarks + two 72 patches"))
+        ));
+    }
+
+    /// PF5 eye bag final add uses the recovered `-80` bias. At the zero endpoint
+    /// (residual 0) a pixel below the bias clamps to 0, a pixel above it keeps
+    /// `src - 80`; the ExplicitLinear form is the plain source + residual.
+    #[test]
+    fn pf5_eye_bag_zero_residual_applies_the_recovered_bias() {
+        let source = Image::new(3, 1, vec![0, 128, 255, 7, 10, 200, 250, 9, 80, 81, 79, 11]).unwrap();
+        let zeros = vec![0.0f32; 3 * 3];
+
+        let vendor = eye_bag::compose_image_pf5(&source, &zeros, eye_bag::BlendMode::Vendor).unwrap();
+        // src + 0 - 80, clamped at 0.
+        assert_eq!(pixel(&vendor, 0), [0, 48, 175, 7]);
+        assert_eq!(pixel(&vendor, 1), [0, 120, 170, 9]);
+        assert_eq!(pixel(&vendor, 2), [0, 1, 0, 11]);
+
+        let linear = eye_bag::compose_image_pf5(&source, &zeros, eye_bag::BlendMode::ExplicitLinear).unwrap();
+        for index in 0..3 {
+            let mut want = pixel(&source, index);
+            for c in 0..3 {
+                want[c] = source.pixels[index * 4 + c];
+            }
+            assert_eq!(pixel(&linear, index), want, "PF5 zero residual linear at {index}");
+        }
+
+        // A wrong-length residual plane is a shape error, never silently padded.
+        assert_eq!(
+            eye_bag::compose_image_pf5(&source, &zeros[..8], eye_bag::BlendMode::Vendor),
+            Err(Refusal::ShapeMismatch("residual"))
+        );
+    }
+
+    /// PF30025 tooth repair: `gate == 0` (or `ui == 0`) is the identity, the
+    /// gate weight is `gate * ui/100`, and pixels outside the ROI never move.
+    #[test]
+    fn pf30025_zero_gate_and_ui_are_identity_and_roi_is_respected() {
+        let source = Image::new(
+            4,
+            2,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+                130, 140, 150, 255, 160, 170, 180, 255, 190, 200, 210, 255, 220, 230, 240, 255,
+            ],
+        )
+        .unwrap();
+        let repair = Image::solid(4, 2, [0, 0, 0, 255]);
+        let roi = Rect { x: 1, y: 0, width: 2, height: 2 };
+
+        // ui 0 -> degree 0 -> every weight 0.
+        let gate_full = vec![1.0f32; 8];
+        let out = crate::kernels::face_detail::tooth_repair(&source, &repair, &gate_full, roi, 0.0).unwrap();
+        assert_eq!(out, source, "PF30025 ui 0 must be an identity");
+
+        // gate all zero -> weight 0 even at full ui.
+        let gate_zero = vec![0.0f32; 8];
+        let out = crate::kernels::face_detail::tooth_repair(&source, &repair, &gate_zero, roi, 100.0).unwrap();
+        assert_eq!(out, source, "PF30025 gate 0 must be an identity");
+
+        // Full gate + full ui inside the ROI blends to the repair (black); the
+        // pixels outside the ROI stay exactly the source.
+        let out = crate::kernels::face_detail::tooth_repair(&source, &repair, &gate_full, roi, 100.0).unwrap();
+        for index in 0..8 {
+            let (x, y) = (index % 4, index / 4);
+            let inside = (1..3).contains(&x) && y < 2;
+            if inside {
+                assert_eq!(&pixel(&out, index)[..3], &[0, 0, 0], "PF30025 ROI ({x},{y})");
+            } else {
+                assert_eq!(pixel(&out, index), pixel(&source, index), "PF30025 outside ROI ({x},{y})");
+            }
+        }
+
+        // A non-finite gate inside the ROI is refused, not treated as zero.
+        let mut bad = gate_full.clone();
+        bad[1] = f32::NAN; // (x=1, y=0) lies inside the ROI
+        assert_eq!(
+            crate::kernels::face_detail::tooth_repair(&source, &repair, &bad, roi, 50.0),
+            Err(Refusal::ValueOutOfRange("pf30025 gate"))
+        );
+    }
+
+    /// PF30026 teeth blend: mask 0 keeps the original, mask 255 copies the
+    /// effect, and intermediate masks truncate the exact vendor blend.
+    #[test]
+    fn pf30026_mask_endpoints_are_exact() {
+        let original = Image::solid(2, 1, [10, 20, 30, 111]);
+        let effect = Image::solid(2, 1, [200, 210, 220, 222]);
+
+        let keep = teeth_blend::apply(&original, &effect, &[0, 0]).unwrap();
+        assert_eq!(keep, original, "mask 0 must copy the original");
+
+        let full = teeth_blend::apply(&original, &effect, &[255, 255]).unwrap();
+        for index in 0..2 {
+            let p = pixel(&full, index);
+            assert_eq!(&p[..3], &[200, 210, 220], "mask 255 copies effect RGB");
+            assert_eq!(p[3], 111, "alpha is always the original");
+        }
+
+        // Intermediate mask: m = 128 * 0x3B807BBB, trunc(high + low).
+        let out = teeth_blend::apply(&original, &effect, &[128, 128]).unwrap();
+        let m = 128u8 as f32 * teeth_blend::VENDOR_MASK_SCALE;
+        let want = ((m * 200.0 + 10.0 * (1.0 - m)).trunc()) as u8;
+        assert_eq!(pixel(&out, 0)[0], want);
+
+        assert_eq!(
+            teeth_blend::apply(&original, &effect, &[0]),
+            Err(Refusal::ShapeMismatch("teeth blend mask"))
+        );
+    }
+
+    /// PF90033 makeup materials: degree 0 and an all-zero mask are identities,
+    /// the mask channel selects the documented component, the ordered pass list
+    /// is deterministic, and the suit path calls the dual-layer law unchanged.
+    #[test]
+    fn pf90033_makeup_zero_endpoints_and_stacking_order() {
+        let source = Image::solid(3, 2, [40, 50, 60, 200]);
+        let material = Image::solid(3, 2, [240, 20, 20, 255]);
+        let owner = Image::solid(3, 2, [255, 0, 0, 255]);
+        let uv: Vec<[f32; 2]> = (0..6).map(|i| [(i % 3) as f32 / 2.0, (i / 3) as f32]).collect();
+        let params = makeup_material::ColorMaterialParams {
+            mix_color: [255, 0, 0, 255],
+            opacity_percent: 100.0,
+            degree01: 0.0,
+            blend_mode: BlendMode::Normal,
+            mask_channel: MakeupChannel::R,
+            blend_alpha: false,
+        };
+        // degree 0 -> identity even with a full mask.
+        let out = makeup_material::apply_image_layer_dual(&source, &material, &owner, &uv, &uv, params).unwrap();
+        assert_eq!(out, source, "PF90033 degree 0 must be an identity");
+
+        // Full degree but a zero mask channel (R) -> identity.
+        let zero_mask = Image::solid(3, 2, [0, 0, 0, 255]);
+        let full = makeup_material::ColorMaterialParams { degree01: 1.0, ..params };
+        let out = makeup_material::apply_image_layer_dual(&source, &material, &zero_mask, &uv, &uv, full).unwrap();
+        assert_eq!(out, source, "an all-zero mask must be an identity");
+
+        // Full degree with the R mask reaches the material.
+        let out = makeup_material::apply_image_layer_dual(&source, &material, &owner, &uv, &uv, full).unwrap();
+        assert_ne!(out, source, "a full mask at full degree must change pixels");
+
+        // Stacking: the ordered pass list is deterministic, and every pass sees
+        // the previous pass's output (two materials must not collapse to one).
+        let blue = Image::solid(3, 2, [0, 0, 255, 255]);
+        let layer = makeup_material::MakeupLayer {
+            mix_color: [255, 255, 255, 255],
+            opacity_percent: 100.0,
+            degree01: 0.5,
+            filter_type: 10, // Normal
+            mask_channel: MakeupChannel::R,
+        };
+        // The `half` params and the suit `layer` must describe the same factor
+        // for the last assertion below to compare like with like.
+        assert_eq!(
+            layer.params_of().unwrap(),
+            makeup_material::ColorMaterialParams {
+                mix_color: [255, 255, 255, 255],
+                opacity_percent: 100.0,
+                degree01: 0.5,
+                blend_mode: BlendMode::Normal,
+                mask_channel: MakeupChannel::R,
+                blend_alpha: false,
+            }
+        );
+        let half = layer.params_of().unwrap();
+        // `SuitPass` is not `Copy`, so build a fresh one per `compose` call.
+        fn image_pass<'a>(
+            material: &'a Image,
+            owner: &'a Image,
+            uv: &'a [[f32; 2]],
+            layer: makeup_material::MakeupLayer,
+        ) -> SuitPass<'a> {
+            SuitPass {
+                kind: SuitPassKind::Image { material, material_uv: uv },
+                mask: owner,
+                mask_uv: uv,
+                layer,
+                shelter: 1.0,
+                region: 1.0,
+            }
+        }
+        let ab = suit_makeup::compose(
+            &source,
+            &[
+                image_pass(&material, &owner, &uv, layer),
+                image_pass(&blue, &owner, &uv, layer),
+            ],
+        )
+        .unwrap();
+        let again = suit_makeup::compose(
+            &source,
+            &[
+                image_pass(&material, &owner, &uv, layer),
+                image_pass(&blue, &owner, &uv, layer),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ab, again, "PF90033 compose must be deterministic");
+        // The second pass really ran: the composite differs from pass A alone.
+        let only_a = suit_makeup::compose(&source, &[image_pass(&material, &owner, &uv, layer)]).unwrap();
+        assert_ne!(ab, only_a, "the second ordered pass must affect the frame");
+        // An empty pass list is the identity.
+        assert_eq!(suit_makeup::compose(&source, &[]).unwrap(), source);
+        // The single-pass route and the dual-layer entry agree on the first pass.
+        let single = makeup_material::apply_image_layer_dual(
+            &source, &material, &owner, &uv, &uv, half,
+        )
+        .unwrap();
+        assert_eq!(
+            only_a,
+            single,
+            "PF90033 suit compose must call the dual-layer law unchanged"
+        );
+    }
+
+    /// PF90131 white hair: mask direction is `0 = full repair`, `255 =
+    /// identity`, degree 0 is an identity, and alpha is copied.
+    #[test]
+    fn pf90131_hair_mask_direction_and_zero_endpoints() {
+        let source = Image::solid(3, 1, [200, 200, 200, 100]);
+        let repair = Image::solid(3, 1, [20, 20, 20, 255]);
+
+        // ui 0 -> identity.
+        assert_eq!(
+            hair_body::white_hair(&source, 0.0, &[0, 0, 0], &repair).unwrap(),
+            source,
+            "PF90131 ui 0 must be an identity"
+        );
+
+        // Raw mask 255 is identity (the complement is 0), raw mask 0 is full
+        // repair. One pixel per endpoint plus a midpoint.
+        let out = hair_body::white_hair(&source, 100.0, &[0, 128, 255], &repair).unwrap();
+        // raw 0 -> complement 1 -> full repair colour.
+        assert_eq!(&pixel(&out, 0)[..3], &[20, 20, 20], "PF90131 raw mask 0 = full repair");
+        // raw 255 -> complement 0 -> unchanged.
+        assert_eq!(pixel(&out, 2), pixel(&source, 2), "PF90131 raw mask 255 = identity");
+        // raw 128 -> complement ~0.498 -> between the two.
+        let mid = pixel(&out, 1)[0];
+        assert!(mid > 20 && mid < 200, "PF90131 midpoint {mid} must blend");
+        for index in 0..3 {
+            assert_eq!(pixel(&out, index)[3], 100, "PF90131 alpha copied at {index}");
+        }
+
+        assert_eq!(
+            hair_body::white_hair(&source, 100.0, &[0, 0], &repair),
+            Err(Refusal::ShapeMismatch("PF90131_RAW_HAIR_MASK"))
+        );
+        assert_eq!(
+            hair_body::white_hair(&source, 101.0, &[0, 0, 0], &repair),
+            Err(Refusal::ValueOutOfRange("PF90131_UI"))
+        );
+    }
+
+    /// PF90005/PF90007 skin whitening/rosy and PF30096 temperature: zero mix /
+    /// zero mask / zero ui are identities, alpha is preserved, and the two
+    /// skin-adjust PFs share one fixed-point law while temperature is separate.
+    #[test]
+    fn skin_lut_zero_endpoints_and_alpha_are_shared_across_90005_90007_30096() {
+        let source = varied(5, 4);
+        let lut = flat_lut(200);
+        let mask_full = vec![255u8; source.pixel_count()];
+        let mask_zero = vec![0u8; source.pixel_count()];
+
+        for pf in SKIN_ADJUST_PFS.iter().copied() {
+            // mix 0 is identity.
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask_full,
+                lut_rgb512: &lut,
+                mix: 0.0,
+                pf,
+            };
+            assert_eq!(
+                route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap().output,
+                source,
+                "PF{pf} mix 0 must be identity"
+            );
+            // zero mask is identity at any mix.
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask_zero,
+                lut_rgb512: &lut,
+                mix: 1.0,
+                pf,
+            };
+            assert_eq!(
+                route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap().output,
+                source,
+                "PF{pf} zero mask must be identity"
+            );
+            // full mix changes RGB but never alpha.
+            let input = SkinLutInput {
+                source: &source,
+                mask_r: &mask_full,
+                lut_rgb512: &lut,
+                mix: 1.0,
+                pf,
+            };
+            let out = route::<SkinAdjustLut>(&input, Backend::Cpu).unwrap().output;
+            for index in 0..source.pixel_count() {
+                assert_eq!(pixel(&out, index)[3], pixel(&source, index)[3], "PF{pf} alpha at {index}");
+            }
+        }
+
+        // PF30096: ui 0 identity, and it is refused by the fixed-point adapter.
+        let cold = flat_lut(0);
+        let warm = flat_lut(255);
+        assert_eq!(
+            route::<SkinTemperature>(
+                &temperature_input(&source, &mask_full, &cold, &warm, 0.0),
+                Backend::Cpu,
+            )
+            .unwrap()
+            .output,
+            source,
+            "PF30096 ui 0 must be identity"
+        );
+        assert_eq!(
+            route::<SkinTemperature>(
+                &temperature_input(&source, &mask_zero, &cold, &warm, 75.0),
+                Backend::Cpu,
+            )
+            .unwrap()
+            .output,
+            source,
+            "PF30096 zero mask must be identity"
+        );
+        let temp_as_adjust = SkinLutInput {
+            source: &source,
+            mask_r: &mask_full,
+            lut_rgb512: &lut,
+            mix: 0.5,
+            pf: PF_SKIN_TEMPERATURE,
+        };
+        assert_eq!(
+            route::<SkinAdjustLut>(&temp_as_adjust, Backend::Cpu),
+            Err(RouteError::Cpu(Refusal::UnknownEffect(PF_SKIN_TEMPERATURE))),
+            "PF30096 must never run through the PF90005/90007 fixed-point law"
+        );
+        // The two fixed-point PFs are distinct identities, not aliases.
+        assert_eq!(SKIN_ADJUST_PFS, &[PF_SKIN_WHITEN, PF_SKIN_ROSY]);
+        assert_ne!(PF_SKIN_WHITEN, PF_SKIN_ROSY);
+    }
+
+    /// PF90116 eye-bag composition gate: degree below 0.001 is an identity and
+    /// the alpha channel survives the RGB composition.
+    #[test]
+    fn pf90116_eye_bag_degree_gate_and_alpha() {
+        let source = varied(4, 3);
+        let pixels = source.pixel_count();
+        let repair: Vec<f32> = (0..pixels * 3).map(|i| (i % 255) as f32).collect();
+        let response = vec![1.0f32; pixels];
+
+        let gated = eye_bag::compose_field_image_pf90116(&source, &repair, &response, 0.0).unwrap();
+        assert_eq!(gated, source, "PF90116 degree 0 must be an identity");
+
+        let out = eye_bag::compose_field_image_pf90116(&source, &repair, &response, 1.0).unwrap();
+        for index in 0..pixels {
+            assert_eq!(pixel(&out, index)[3], pixel(&source, index)[3], "PF90116 alpha at {index}");
+        }
+        assert_eq!(
+            eye_bag::compose_field_image_pf90116(&source, &repair, &response[..pixels - 1], 1.0),
+            Err(Refusal::ShapeMismatch("pf90116 planes"))
+        );
+    }
+
+    /// PF21015 skin tint is the same `skin_adjust` law as PF30096 but with a
+    /// Green/Magenta pair; the zero endpoint (`ui == 0` -> degree 0) and a zero
+    /// mask are identities and alpha is copied.
+    #[test]
+    fn pf21015_skin_tint_zero_endpoints_and_alpha() {
+        let source = varied(5, 4);
+        let pixels = source.pixel_count();
+        let green = flat_lut(0);
+        let magenta = flat_lut(255);
+        let full = vec![255u8; pixels];
+        let zero = vec![0u8; pixels];
+
+        let out = crate::kernels::face_detail::skin_tint(&source, &full, &green, &magenta, 0.0).unwrap();
+        assert_eq!(out, source, "PF21015 ui 0 must be an identity");
+
+        let out = crate::kernels::face_detail::skin_tint(&source, &zero, &green, &magenta, 80.0).unwrap();
+        assert_eq!(out, source, "PF21015 zero mask must be an identity");
+
+        let out = crate::kernels::face_detail::skin_tint(&source, &full, &green, &magenta, 80.0).unwrap();
+        for index in 0..pixels {
+            assert_eq!(pixel(&out, index)[3], pixel(&source, index)[3], "PF21015 alpha at {index}");
+        }
+    }
+
+    /// PF90002 moisture face: `ui == 0` is an identity and the mask channel
+    /// selects one component of the RGBA mask, never the whole frame.
+    #[test]
+    fn pf90002_moisture_face_zero_ui_is_identity() {
+        use crate::kernels::moisture::{FaceParams, Lut1D, SkinMap};
+        let source = varied(4, 3);
+        let pixels = source.pixel_count();
+        let mask = Image::solid(4, 3, [255, 255, 255, 255]);
+        let blur = vec![128u8; pixels];
+        let skin_map = SkinMap { width: 1, height: 1, samples: &[1.0f32] };
+        let curve = [0.0f32, 1.0];
+        let lut = Lut1D { samples: &curve };
+        let out = crate::kernels::moisture::face_apply(
+            &source,
+            &mask.pixels,
+            &blur,
+            &FaceParams { ui: 0.0, pivot: 0.5, gain: 1.0 },
+            MoistureChannel::R,
+            &skin_map,
+            &lut,
+            &lut,
+        )
+        .unwrap();
+        assert_eq!(out, source, "PF90002 ui 0 must be an identity");
+
+        // A zero mask keeps the source even at full ui.
+        let zero_mask = Image::solid(4, 3, [0, 0, 0, 0]);
+        let out = crate::kernels::moisture::face_apply(
+            &source,
+            &zero_mask.pixels,
+            &blur,
+            &FaceParams { ui: 100.0, pivot: 0.5, gain: 1.0 },
+            MoistureChannel::R,
+            &skin_map,
+            &lut,
+            &lut,
+        )
+        .unwrap();
+        assert_eq!(out, source, "PF90002 zero mask must be an identity");
+
+        // Full ui, full mask: alpha is still copied.
+        let out = crate::kernels::moisture::face_apply(
+            &source,
+            &mask.pixels,
+            &blur,
+            &FaceParams { ui: 100.0, pivot: 0.5, gain: 1.0 },
+            MoistureChannel::R,
+            &skin_map,
+            &lut,
+            &lut,
+        )
+        .unwrap();
+        for index in 0..pixels {
+            assert_eq!(pixel(&out, index)[3], pixel(&source, index)[3], "PF90002 alpha at {index}");
+        }
+    }
+
+    /// PF8068 gloss: a neutral percent produces zero per-pass degree (identity),
+    /// a zero mask is identity even at an extreme percent, and alpha is copied.
+    #[test]
+    fn pf8068_gloss_zero_endpoints_and_alpha() {
+        use crate::kernels::skin_models;
+        let source = varied(5, 4);
+        let pixels = source.pixel_count();
+        let zero = vec![0u8; pixels];
+        let full = vec![255u8; pixels];
+
+        // native_percent 50 -> u = 0.5 -> positive and negative degrees are 0.
+        let out = skin_models::gloss_apply(
+            &source,
+            [&full, &full, &full],
+            [&full, &full, &full],
+            50.0,
+        )
+        .unwrap();
+        assert_eq!(out, source, "PF8068 neutral percent 50 must be an identity");
+
+        // Extreme percent but a zero mask keeps the source.
+        let out = skin_models::gloss_apply(
+            &source,
+            [&zero, &zero, &zero],
+            [&zero, &zero, &zero],
+            100.0,
+        )
+        .unwrap();
+        assert_eq!(out, source, "PF8068 zero mask must be an identity");
+
+        // Extreme percent with a full mask changes RGB but never alpha.
+        let out = skin_models::gloss_apply(
+            &source,
+            [&full, &full, &full],
+            [&full, &full, &full],
+            100.0,
+        )
+        .unwrap();
+        for index in 0..pixels {
+            assert_eq!(pixel(&out, index)[3], pixel(&source, index)[3], "PF8068 alpha at {index}");
+        }
+    }
+
+    /// PF0 bilateral approximation is a CPU approximation, not a proven vendor
+    /// equivalent; its zero degree is an identity and the module makes no
+    /// vendor-equivalence claim in the public documentation.
+    #[test]
+    fn pf0_bilateral_module_documents_approximation_not_vendor_equivalence() {
+        // The spotless module header states the CPU path is an f32 reference and
+        // "makes no claim of byte-identity with a specific GPU".
+        const DOC: &str = include_str!("kernels/spotless.rs");
+        assert!(DOC.contains("f32 reference"));
+        assert!(DOC.contains("no claim of byte-identity"));
+        // The blur-difference path is named an approximation in the engine
+        // route, not a vendor law.
+        const STAGE: &str = include_str!("../../engine/src/portrait_stage.rs");
+        assert!(STAGE.contains("apply_pf0_bilateral_approximation"));
+        assert!(STAGE.contains("route=bilateral_approximation"));
+    }
 }
+

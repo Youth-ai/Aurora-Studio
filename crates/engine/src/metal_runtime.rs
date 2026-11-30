@@ -14,9 +14,12 @@
 //!   waits once and reads several outputs (display frame + histogram) in that
 //!   single completion.
 //!
-//! The runtime is not wired into `ImageEngine` or `mock::process` yet; that is
-//! Mac-C's next step. It also does not create a scheduler or a second VRAM
-//! ledger. The per-runtime counters are for proving the batching contract.
+//! The runtime is available to the preview path through
+//! [`crate::metal_host::MetalEngineHost::process_production_frame`]. It does not
+//! create a scheduler or a second VRAM ledger: [`StoragePolicy::charge`] and
+//! [`crate::metal_host::UmaMemoryUse`] split each frame's bytes across the
+//! physical pools so one Shared allocation is never charged to both RAM and
+//! VRAM. The per-runtime counters are for proving the batching contract.
 //!
 //! # Apple Silicon storage policy (F02/F03)
 //!
@@ -63,6 +66,7 @@ use crate::metal::encode::{CommandBatch, ResolvedBinding};
 use crate::metal::library::{LibraryCache, PipelineCache};
 use crate::metal::pool::BufferPool;
 use crate::metal::residency::FrameBuffers;
+use crate::metal_host::{UmaMemoryUse, FramePoll, frame_poll_from_status};
 
 pub use crate::metal::library::PipelineLimits;
 pub use crate::metal::pool::MetalBuffer;
@@ -168,6 +172,18 @@ impl StoragePolicy {
     pub const fn role_mode(self, role: BufferRole) -> u64 {
         role.storage_mode()
     }
+
+    /// Frame bytes split so the ledger never charges a Shared allocation to
+    /// both RAM and VRAM. On UMA every role lands in the single shared pool;
+    /// on a discrete GPU only `Scratch` (Private) is device-local.
+    pub const fn charge(self, staging_bytes: u64, scratch_bytes: u64, readback_bytes: u64) -> UmaMemoryUse {
+        UmaMemoryUse::classify(
+            self.unified_memory,
+            staging_bytes,
+            scratch_bytes,
+            readback_bytes,
+        )
+    }
 }
 
 /// One kernel binding, in MSL `[[buffer(n)]]` order starting at 0.
@@ -234,6 +250,7 @@ impl MetalRuntime {
             runtime: self,
             batch,
             buffers: Vec::new(),
+            roles: Vec::new(),
             generation,
         })
     }
@@ -276,6 +293,9 @@ pub struct MetalWorkspace {
     runtime: &'static MetalRuntime,
     batch: CommandBatch,
     buffers: Vec<MetalBuffer>,
+    /// Role of each buffer, so `buffer_storage_mode` and the ledger view are
+    /// truthful instead of reporting every workspace buffer as readback.
+    roles: Vec<BufferRole>,
     generation: u64,
 }
 
@@ -284,6 +304,7 @@ impl MetalWorkspace {
     pub fn upload(&mut self, bytes: &[u8]) -> Result<BufferId, MetalError> {
         let buffer = self.runtime.pool.upload(bytes)?;
         self.buffers.push(buffer);
+        self.roles.push(BufferRole::Staging);
         Ok(BufferId(self.buffers.len() - 1))
     }
 
@@ -291,17 +312,42 @@ impl MetalWorkspace {
     pub fn alloc(&mut self, bytes: usize) -> Result<BufferId, MetalError> {
         let buffer = self.runtime.pool.alloc(bytes)?;
         self.buffers.push(buffer);
+        self.roles.push(BufferRole::Readback);
         Ok(BufferId(self.buffers.len() - 1))
     }
 
-    /// Storage role every workspace buffer has: CPU-visible readback.
-    pub const fn buffer_role(&self, _id: BufferId) -> BufferRole {
-        BufferRole::Readback
+    /// Storage role of one workspace buffer.
+    pub fn buffer_role(&self, id: BufferId) -> BufferRole {
+        self.roles
+            .get(id.0)
+            .copied()
+            .unwrap_or(BufferRole::Readback)
     }
 
-    /// Storage mode every workspace buffer uses: `MTLStorageModeShared`.
-    pub const fn buffer_storage_mode(&self, _id: BufferId) -> u64 {
-        BufferRole::Readback.storage_mode()
+    /// Storage mode of one workspace buffer: `MTLStorageModeShared` for the
+    /// runtime's pool, which is what every workspace allocation uses.
+    pub fn buffer_storage_mode(&self, id: BufferId) -> u64 {
+        self.buffer_role(id).storage_mode()
+    }
+
+    /// Frame bytes split so a shared allocation is charged to exactly one pool.
+    ///
+    /// The workspace pool is Shared-only, so `scratch` is always zero; on UMA
+    /// the whole frame is one shared-pool charge and `vram_bytes()` is zero.
+    pub fn memory_use(&self) -> UmaMemoryUse {
+        let mut staging = 0u64;
+        let mut readback = 0u64;
+        for (buffer, role) in self.buffers.iter().zip(self.roles.iter()) {
+            let bytes = buffer.requested_len() as u64;
+            match role {
+                BufferRole::Staging => staging = staging.saturating_add(bytes),
+                BufferRole::Readback => readback = readback.saturating_add(bytes),
+                BufferRole::Scratch => {}
+            }
+        }
+        self.runtime
+            .storage_policy()
+            .charge(staging, 0, readback)
     }
 
     /// Borrows a workspace buffer (diagnostics; bindings use handles).
@@ -356,6 +402,7 @@ impl MetalWorkspace {
             runtime,
             batch,
             buffers,
+            roles: _,
             generation,
         } = self;
         let output_len = buffers
@@ -395,6 +442,7 @@ impl MetalWorkspace {
             runtime,
             batch,
             buffers,
+            roles: _,
             generation,
         } = self;
         let mut output_specs = Vec::with_capacity(outputs.len());
@@ -449,6 +497,32 @@ impl MetalMultiFrame {
         self.outputs.get(index).map(|(_, len)| *len)
     }
 
+    /// Non-blocking frame state. Never calls `waitUntilCompleted`, so a UI loop
+    /// can poll a committed frame and keep servicing newer generations.
+    pub fn poll(&self) -> FramePoll {
+        frame_poll_from_status(self.command_buffer.status().0 as usize, false)
+    }
+
+    /// Whether every output is safe to copy.
+    pub fn is_complete(&self) -> bool {
+        self.poll() == FramePoll::Completed
+    }
+
+    /// Abandons the frame without waiting or recycling.
+    ///
+    /// Metal has no command-buffer cancel; the GPU work still finishes. Dropping
+    /// our `MTLBuffer` handles is safe because the committed command buffer
+    /// retains the resources it references, and refusing pool reuse prevents a
+    /// later frame from overwriting memory the GPU may still read.
+    pub fn cancel(self) {
+        let taken = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        drop(taken);
+    }
+
     /// Waits once, checks the status and copies output 0 into `dst`.
     pub fn read_into(self, dst: &mut [u8]) -> Result<(), MetalError> {
         self.read_all_into(&mut [dst])
@@ -492,9 +566,14 @@ impl MetalMultiFrame {
             }
         }
 
-        counters.waits.fetch_add(1, Ordering::Relaxed);
+        // Only block when the GPU has not already finished; polling apps that
+        // arrive late must not pay a second wait.
+        let status = command_buffer.status();
+        if status != MTLCommandBufferStatus::Completed && status != MTLCommandBufferStatus::Error {
+            counters.waits.fetch_add(1, Ordering::Relaxed);
+            objc2::rc::autoreleasepool(|_| command_buffer.waitUntilCompleted());
+        }
         let outcome = objc2::rc::autoreleasepool(|_| {
-            command_buffer.waitUntilCompleted();
             let status = command_buffer.status();
             if status == MTLCommandBufferStatus::Error {
                 Err(command_buffer
@@ -548,6 +627,26 @@ mod tests {
             assert_eq!(entries[1], (BufferRole::Scratch, 2));
             assert_eq!(entries[2], (BufferRole::Readback, 0));
         }
+    }
+
+    #[test]
+    fn storage_policy_charges_shared_bytes_once_on_uma() {
+        let uma = StoragePolicy::for_device(true).charge(100, 700, 200);
+        assert_eq!(uma.shared_pool_bytes, 1_000);
+        assert_eq!(uma.total_bytes(), 1_000);
+        assert_eq!(uma.ram_bytes(), 1_000);
+        assert_eq!(uma.vram_bytes(), 0, "UMA has no separate VRAM charge");
+        assert!(uma.charges_each_byte_once());
+
+        let discrete = StoragePolicy::for_device(false).charge(100, 700, 200);
+        assert_eq!(discrete.host_pool_bytes, 300);
+        assert_eq!(discrete.device_local_bytes, 700);
+        assert_eq!(discrete.total_bytes(), 1_000);
+        assert_eq!(
+            discrete.ram_bytes() + discrete.vram_bytes(),
+            discrete.total_bytes()
+        );
+        assert!(discrete.charges_each_byte_once());
     }
 
     #[test]

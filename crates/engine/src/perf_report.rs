@@ -64,6 +64,15 @@
 //! [`LATENCY_CHAIN_SCHEMA_VERSION`] envelope is versioned separately so a
 //! renderer can publish frame latency without fabricating a device record.
 //! Chains carry only numbers: no paths, pixels or identity data.
+//!
+//! The frame-level extension ([`FrameTrace`], [`FrameLatencyRecorder`],
+//! [`FrameInteractionSummary`]) widens that to the whole interaction pipeline —
+//! input, queue/coalesce, CPU prepare, GPU submit/complete, transfer, output,
+//! texture upload, compositor submit and (only when really observable) present
+//! — and joins every stage by one [`FrameId`]. Request input/coalesce/cancel/
+//! drop counters are part of the ledger, and an unobservable present is marked
+//! [`PresentSource::PresentProxy`] instead of being reported as presentation
+//! latency.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -1942,6 +1951,1033 @@ pub fn validate_latency_summary(summary: &LatencySummary) -> Result<(), Vec<Stri
     }
 }
 
+// ───────────────── frame-level interaction chain (A04) ──────────────────────
+//
+// [`LatencyChain`] above is the original seven-boundary viewer probe. The
+// product interaction path needs more: one gesture may be coalesced with newer
+// input, prepared on the CPU, submitted to and completed on the GPU, copied
+// between CPU and GPU, handed off as an output plane, uploaded as a texture,
+// submitted to the compositor and only then actually presented. This section
+// models that full path, ties every frame to a [`FrameId`], and keeps the
+// request accounting (input / coalesce / cancel / drop) explicit so a low P95
+// cannot be manufactured by silently throwing requests away.
+//
+// A host that cannot observe the real screen-presentation timestamp must leave
+// [`FrameStage::Present`] unmarked and declare a [`PresentSource::PresentProxy`]
+// with a note. Proxy frames are summarised separately in
+// [`FrameInteractionSummary::perceived_proxy_ms`]; they never enter
+// `present_ms` or `perceived_measured_ms`.
+
+/// Current wire schema identifier for the frame-level interaction trace.
+pub const INTERACTION_FRAME_SCHEMA_VERSION: &str = "aurora.interaction_frame.v1";
+
+/// Stable identity of one interactive frame.
+///
+/// The id is assigned when the input event that will produce the frame arrives
+/// and is carried through every stage, so CPU, GPU, transfer, upload and
+/// compositor records can be joined without matching on timestamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FrameId(pub u64);
+
+impl FrameId {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for FrameId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "frame#{}", self.0)
+    }
+}
+
+/// The ordered boundaries of one interactive frame.
+///
+/// Declaration order is chronological order. A stage the current path does not
+/// have (for example [`FrameStage::GpuSubmit`] on a CPU-only render) stays
+/// `None`; nothing is estimated. Coalescing and cancellation are *counts*, not
+/// timestamps, and live in [`RequestAccounting`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum FrameStage {
+    /// The pointer/key event that produced this frame.
+    UserInput = 0,
+    /// The request entered the engine queue.
+    RequestQueued = 1,
+    /// The worker began CPU-side preparation (decode, develop setup, uniforms).
+    CpuPrepare = 2,
+    /// Work was submitted to the GPU.
+    GpuSubmit = 3,
+    /// The GPU signalled completion.
+    GpuComplete = 4,
+    /// CPU<->GPU transfer finished (readback of the output plane).
+    TransferComplete = 5,
+    /// The engine handed the finished output plane back to the caller.
+    OutputReady = 6,
+    /// The output plane reached a GPU texture.
+    TextureUpload = 7,
+    /// The compositor accepted the frame for the next display cycle.
+    CompositorSubmit = 8,
+    /// The frame was actually presented on screen. Only valid when the host can
+    /// observe the real presentation timestamp; otherwise the chain stays at
+    /// [`FrameStage::CompositorSubmit`] and uses a proxy.
+    Present = 9,
+}
+
+impl FrameStage {
+    /// Every boundary, in chronological order.
+    pub const ALL: [Self; 10] = [
+        Self::UserInput,
+        Self::RequestQueued,
+        Self::CpuPrepare,
+        Self::GpuSubmit,
+        Self::GpuComplete,
+        Self::TransferComplete,
+        Self::OutputReady,
+        Self::TextureUpload,
+        Self::CompositorSubmit,
+        Self::Present,
+    ];
+
+    /// Number of boundaries in a frame chain.
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserInput => "user_input",
+            Self::RequestQueued => "request_queued",
+            Self::CpuPrepare => "cpu_prepare",
+            Self::GpuSubmit => "gpu_submit",
+            Self::GpuComplete => "gpu_complete",
+            Self::TransferComplete => "transfer_complete",
+            Self::OutputReady => "output_ready",
+            Self::TextureUpload => "texture_upload",
+            Self::CompositorSubmit => "compositor_submit",
+            Self::Present => "present",
+        }
+    }
+
+    /// The next boundary, or `None` after [`Self::Present`].
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::UserInput => Some(Self::RequestQueued),
+            Self::RequestQueued => Some(Self::CpuPrepare),
+            Self::CpuPrepare => Some(Self::GpuSubmit),
+            Self::GpuSubmit => Some(Self::GpuComplete),
+            Self::GpuComplete => Some(Self::TransferComplete),
+            Self::TransferComplete => Some(Self::OutputReady),
+            Self::OutputReady => Some(Self::TextureUpload),
+            Self::TextureUpload => Some(Self::CompositorSubmit),
+            Self::CompositorSubmit => Some(Self::Present),
+            Self::Present => None,
+        }
+    }
+}
+
+/// How the end of the chain was observed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresentSource {
+    /// A real on-screen presentation timestamp was observed.
+    Measured,
+    /// The host can only observe the compositor hand-off. This is explicitly
+    /// *not* a presentation latency and must be reported separately.
+    PresentProxy,
+    /// No presentation boundary was observed at all.
+    #[default]
+    NotPresented,
+}
+
+impl PresentSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::PresentProxy => "present_proxy",
+            Self::NotPresented => "not_presented",
+        }
+    }
+
+    pub const fn is_measured(self) -> bool {
+        matches!(self, Self::Measured)
+    }
+
+    pub const fn is_proxy(self) -> bool {
+        matches!(self, Self::PresentProxy)
+    }
+}
+
+/// Per-frame request accounting.
+///
+/// These counters are the anti-cheat half of the chain: a producer that
+/// discards inputs or in-flight requests to make the latency look small has to
+/// leave the evidence here, and [`InteractionCounters`] surfaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestAccounting {
+    /// Raw input events folded into this frame (at least one).
+    pub input_events: u32,
+    /// Of `input_events`, how many arrived while the request was already queued
+    /// and were merged into it (newest value wins).
+    pub coalesced_inputs: u32,
+    /// Requests cancelled/superseded while this frame was being produced.
+    pub cancelled_requests: u32,
+    /// Input events that belonged to those cancelled requests.
+    pub cancelled_input_events: u32,
+    /// Queue insertions this frame went through (normally one).
+    pub queue_entries: u32,
+}
+
+impl Default for RequestAccounting {
+    fn default() -> Self {
+        Self {
+            input_events: 1,
+            coalesced_inputs: 0,
+            cancelled_requests: 0,
+            cancelled_input_events: 0,
+            queue_entries: 1,
+        }
+    }
+}
+
+impl RequestAccounting {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Turn one input event into a request: `input_events = 1`, one queue entry.
+    pub const fn single_input() -> Self {
+        Self {
+            input_events: 1,
+            coalesced_inputs: 0,
+            cancelled_requests: 0,
+            cancelled_input_events: 0,
+            queue_entries: 1,
+        }
+    }
+
+    /// Validate the accounting of one frame.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if self.input_events == 0 {
+            errors.push("input_events must be at least one".to_string());
+        }
+        if self.queue_entries == 0 {
+            errors.push("queue_entries must be at least one".to_string());
+        }
+        if self.coalesced_inputs > self.input_events {
+            errors.push(format!(
+                "coalesced_inputs ({}) must not exceed input_events ({})",
+                self.coalesced_inputs, self.input_events
+            ));
+        }
+        if self.cancelled_input_events < self.cancelled_requests {
+            errors.push(format!(
+                "cancelled_input_events ({}) must cover every cancelled request ({})",
+                self.cancelled_input_events, self.cancelled_requests
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Marks for one frame, keyed by [`FrameStage`], plus its request accounting and
+/// presentation evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameTrace {
+    pub frame_id: FrameId,
+    #[serde(default)]
+    pub request: RequestAccounting,
+    #[serde(default = "empty_frame_marks")]
+    marks_nanos: [Option<u64>; FrameStage::COUNT],
+    #[serde(default)]
+    pub present: PresentSource,
+    #[serde(default)]
+    pub present_note: Option<String>,
+}
+
+fn empty_frame_marks() -> [Option<u64>; FrameStage::COUNT] {
+    [None; FrameStage::COUNT]
+}
+
+impl FrameTrace {
+    /// A frame with the default accounting (one input, one queue entry).
+    pub fn new(frame_id: FrameId) -> Self {
+        Self {
+            frame_id,
+            request: RequestAccounting::default(),
+            marks_nanos: empty_frame_marks(),
+            present: PresentSource::NotPresented,
+            present_note: None,
+        }
+    }
+
+    pub fn with_request(frame_id: FrameId, request: RequestAccounting) -> Self {
+        Self {
+            frame_id,
+            request,
+            marks_nanos: empty_frame_marks(),
+            present: PresentSource::NotPresented,
+            present_note: None,
+        }
+    }
+
+    /// Record `stage` at `at_nanos`, an absolute monotonic offset.
+    ///
+    /// Returns `false` and leaves the trace unchanged when the stamp would
+    /// break chronological order. [`FrameStage::Present`] is additionally
+    /// rejected unless [`Self::declare_present_measured`] was called first:
+    /// a present timestamp cannot be recorded by accident.
+    pub fn mark(&mut self, stage: FrameStage, at_nanos: u64) -> bool {
+        if stage == FrameStage::Present && self.present != PresentSource::Measured {
+            return false;
+        }
+        if !self.fits(stage, at_nanos) {
+            return false;
+        }
+        self.marks_nanos[stage.index()] = Some(at_nanos);
+        true
+    }
+
+    fn fits(&self, stage: FrameStage, at_nanos: u64) -> bool {
+        let index = stage.index();
+        self.marks_nanos[..index]
+            .iter()
+            .flatten()
+            .all(|&earlier| at_nanos >= earlier)
+            && self.marks_nanos[index + 1..]
+                .iter()
+                .flatten()
+                .all(|&later| at_nanos <= later)
+    }
+
+    /// Declare that the host really observed the presentation timestamp. Must
+    /// be called before marking [`FrameStage::Present`].
+    pub fn declare_present_measured(&mut self) -> bool {
+        if self.stage_nanos(FrameStage::Present).is_some() {
+            return false;
+        }
+        self.present = PresentSource::Measured;
+        self.present_note = None;
+        true
+    }
+
+    /// Declare that only a proxy (compositor hand-off) is observable. A note is
+    /// required and is retained verbatim.
+    pub fn declare_present_proxy(&mut self, note: impl Into<String>) -> bool {
+        let note = note.into();
+        if note.trim().is_empty() || self.stage_nanos(FrameStage::Present).is_some() {
+            return false;
+        }
+        self.present = PresentSource::PresentProxy;
+        self.present_note = Some(note);
+        true
+    }
+
+    /// Declare that no presentation boundary was observable.
+    pub fn declare_not_presented(&mut self, note: impl Into<String>) -> bool {
+        if self.stage_nanos(FrameStage::Present).is_some() {
+            return false;
+        }
+        self.present = PresentSource::NotPresented;
+        let note = note.into();
+        self.present_note = (!note.trim().is_empty()).then_some(note);
+        true
+    }
+
+    pub fn present_source(&self) -> PresentSource {
+        self.present
+    }
+
+    pub fn present_note(&self) -> Option<&str> {
+        self.present_note.as_deref()
+    }
+
+    pub fn stage_nanos(&self, stage: FrameStage) -> Option<u64> {
+        self.marks_nanos[stage.index()]
+    }
+
+    pub fn has(&self, stage: FrameStage) -> bool {
+        self.stage_nanos(stage).is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.marks_nanos.iter().all(Option::is_none)
+    }
+
+    /// Every boundary, including a *measured* present, was observed.
+    pub fn is_complete(&self) -> bool {
+        self.present == PresentSource::Measured
+            && self.marks_nanos.iter().all(Option::is_some)
+    }
+
+    /// Nanoseconds between two observed boundaries; `None` when either is
+    /// missing or `to` precedes `from`.
+    pub fn duration_nanos(&self, from: FrameStage, to: FrameStage) -> Option<u64> {
+        if from > to {
+            return None;
+        }
+        Some(self.stage_nanos(to)?.checked_sub(self.stage_nanos(from)?)?)
+    }
+
+    /// The latest marked stage of `candidates`, if any.
+    fn latest_marked(&self, candidates: &[FrameStage]) -> Option<FrameStage> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|stage| self.has(*stage))
+            .max()
+    }
+
+    /// Pointer event to queue insertion.
+    pub fn input_to_queue_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::UserInput, FrameStage::RequestQueued)
+    }
+
+    /// Queue insertion to the worker starting CPU preparation.
+    pub fn queue_wait_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::RequestQueued, FrameStage::CpuPrepare)
+    }
+
+    /// CPU preparation to GPU submit. `None` on a CPU-only path, which has no
+    /// GPU submit boundary to measure against.
+    pub fn cpu_prepare_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::CpuPrepare, FrameStage::GpuSubmit)
+    }
+
+    /// GPU submit to GPU completion.
+    pub fn gpu_execute_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::GpuSubmit, FrameStage::GpuComplete)
+    }
+
+    /// GPU completion to CPU<->GPU transfer completion.
+    pub fn transfer_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::GpuComplete, FrameStage::TransferComplete)
+    }
+
+    /// CPU preparation to output ready: the whole engine/operator cost.
+    pub fn operator_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::CpuPrepare, FrameStage::OutputReady)
+    }
+
+    /// The last engine-side boundary (CPU prepare, GPU completion or transfer)
+    /// to output ready, whichever is latest on this path.
+    pub fn engine_to_output_nanos(&self) -> Option<u64> {
+        let from = self.latest_marked(&[
+            FrameStage::CpuPrepare,
+            FrameStage::GpuComplete,
+            FrameStage::TransferComplete,
+        ])?;
+        self.duration_nanos(from, FrameStage::OutputReady)
+    }
+
+    /// Output ready to GPU texture.
+    pub fn texture_upload_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::OutputReady, FrameStage::TextureUpload)
+    }
+
+    /// Texture upload to compositor submit.
+    pub fn compositor_submit_nanos(&self) -> Option<u64> {
+        self.duration_nanos(FrameStage::TextureUpload, FrameStage::CompositorSubmit)
+    }
+
+    /// Compositor submit to *measured* on-screen presentation. Always `None`
+    /// for a proxy or unobserved present, so a proxy can never be reported
+    /// under this name.
+    pub fn present_nanos(&self) -> Option<u64> {
+        if !self.present.is_measured() {
+            return None;
+        }
+        self.duration_nanos(FrameStage::CompositorSubmit, FrameStage::Present)
+    }
+
+    /// Pointer event to measured on-screen presentation.
+    pub fn perceived_nanos(&self) -> Option<u64> {
+        if !self.present.is_measured() {
+            return None;
+        }
+        self.duration_nanos(FrameStage::UserInput, FrameStage::Present)
+    }
+
+    /// Pointer event to the last observable boundary before actual presentation
+    /// (compositor submit, falling back to upload/output). This is a proxy and
+    /// is only defined when [`Self::present_source`] is
+    /// [`PresentSource::PresentProxy`]; a measured or unobserved present yields
+    /// `None` so the proxy never mixes with real presentation latency.
+    pub fn perceived_proxy_nanos(&self) -> Option<u64> {
+        if !self.present.is_proxy() {
+            return None;
+        }
+        let to = self.latest_marked(&[
+            FrameStage::CompositorSubmit,
+            FrameStage::TextureUpload,
+            FrameStage::OutputReady,
+        ])?;
+        self.duration_nanos(FrameStage::UserInput, to)
+    }
+
+    /// Measured perceived latency minus operator cost.
+    pub fn presentation_overhead_nanos(&self) -> Option<u64> {
+        Some(self.perceived_nanos()?.checked_sub(self.operator_nanos()?)?)
+    }
+
+    /// Validate ordering and the presentation contract.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if let Err(mut inner) = self.request.validate() {
+            errors.append(&mut inner);
+        }
+
+        let mut previous: Option<u64> = None;
+        for mark in self.marks_nanos.iter().flatten() {
+            if let Some(previous) = previous {
+                if *mark < previous {
+                    errors.push(format!(
+                        "{} has out-of-order timestamps",
+                        self.frame_id
+                    ));
+                    break;
+                }
+            }
+            previous = Some(*mark);
+        }
+
+        let present_marked = self.has(FrameStage::Present);
+        match self.present {
+            PresentSource::Measured if !present_marked => errors.push(format!(
+                "{} declares a measured present but never stamped `present`",
+                self.frame_id
+            )),
+            PresentSource::Measured => {}
+            PresentSource::PresentProxy => {
+                if present_marked {
+                    errors.push(format!(
+                        "{} stamped `present` but only has a proxy",
+                        self.frame_id
+                    ));
+                }
+                if self.present_note.as_deref().map_or(true, |note| note.trim().is_empty()) {
+                    errors.push(format!(
+                        "{} uses a present proxy without explaining it",
+                        self.frame_id
+                    ));
+                }
+            }
+            PresentSource::NotPresented if present_marked => errors.push(format!(
+                "{} stamped `present` without declaring a measured present",
+                self.frame_id
+            )),
+            PresentSource::NotPresented => {}
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Session-wide request ledger accumulated from recorded frames.
+///
+/// [`Self::unaccounted_requests`] is the number of queued requests that are
+/// neither recorded, cancelled nor explicitly dropped. It is normally zero
+/// only once a session is quiescent; a producer must never lower latency by
+/// letting it grow without bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionCounters {
+    /// Raw input events, including events folded into queued requests.
+    pub input_events: u64,
+    /// Requests inserted into the engine queue.
+    pub queued_requests: u64,
+    /// Input events merged into an already-queued request.
+    pub coalesced_inputs: u64,
+    /// Requests cancelled or superseded before completing.
+    pub cancelled_requests: u64,
+    /// Completed results discarded because a newer generation superseded them.
+    pub dropped_results: u64,
+    /// Frames recorded over the whole session, whether still retained or already
+    /// evicted from the bounded ring (and by [`FrameLatencyRecorder::clear`]).
+    pub recorded_frames: u64,
+    /// Frames evicted from the ring or dropped by [`FrameLatencyRecorder::clear`].
+    /// `recorded_frames == retained + evicted` holds at all times, so a session
+    /// longer than the ring capacity still validates.
+    #[serde(default)]
+    pub evicted_frames: u64,
+}
+
+impl InteractionCounters {
+    /// Queued requests that are neither recorded, cancelled nor dropped. A
+    /// quiescent session must report zero.
+    pub fn unaccounted_requests(&self) -> u64 {
+        self.queued_requests.saturating_sub(
+            self.recorded_frames
+                .saturating_add(self.cancelled_requests)
+                .saturating_add(self.dropped_results),
+        )
+    }
+
+    pub fn is_fully_accounted(&self) -> bool {
+        self.unaccounted_requests() == 0
+    }
+
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        if self.coalesced_inputs > self.input_events {
+            errors.push(format!(
+                "coalesced_inputs ({}) must not exceed input_events ({})",
+                self.coalesced_inputs, self.input_events
+            ));
+        }
+        if self.recorded_frames > self.queued_requests {
+            errors.push(format!(
+                "recorded_frames ({}) must not exceed queued_requests ({})",
+                self.recorded_frames, self.queued_requests
+            ));
+        }
+        if self.evicted_frames > self.recorded_frames {
+            errors.push(format!(
+                "evicted_frames ({}) must not exceed recorded_frames ({})",
+                self.evicted_frames, self.recorded_frames
+            ));
+        }
+        let accounted = self
+            .recorded_frames
+            .saturating_add(self.cancelled_requests)
+            .saturating_add(self.dropped_results);
+        if accounted > self.queued_requests {
+            errors.push(format!(
+                "recorded+cancelled+dropped ({accounted}) must not exceed queued_requests ({})",
+                self.queued_requests
+            ));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// P50/P95/P99 for every segment of the frame chain. Each field is `None` when
+/// no retained frame observed both endpoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrameLatencySegments {
+    #[serde(default)]
+    pub input_to_queue_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub queue_wait_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub cpu_prepare_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub gpu_execute_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub transfer_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub engine_to_output_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub texture_upload_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub compositor_submit_ms: Option<LatencyPercentiles>,
+    /// Compositor submit to *measured* present. Proxy frames never contribute.
+    #[serde(default)]
+    pub present_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub operator_ms: Option<LatencyPercentiles>,
+    #[serde(default)]
+    pub presentation_overhead_ms: Option<LatencyPercentiles>,
+}
+
+impl FrameLatencySegments {
+    /// `(name, percentiles)` for every segment, in reporting order.
+    pub fn segments(&self) -> [(&'static str, Option<LatencyPercentiles>); 11] {
+        [
+            ("input_to_queue_ms", self.input_to_queue_ms),
+            ("queue_wait_ms", self.queue_wait_ms),
+            ("cpu_prepare_ms", self.cpu_prepare_ms),
+            ("gpu_execute_ms", self.gpu_execute_ms),
+            ("transfer_ms", self.transfer_ms),
+            ("engine_to_output_ms", self.engine_to_output_ms),
+            ("texture_upload_ms", self.texture_upload_ms),
+            ("compositor_submit_ms", self.compositor_submit_ms),
+            ("present_ms", self.present_ms),
+            ("operator_ms", self.operator_ms),
+            ("presentation_overhead_ms", self.presentation_overhead_ms),
+        ]
+    }
+}
+
+/// Summary of one frame-level interaction session.
+///
+/// Measured and proxy presentation latencies are kept in two different fields;
+/// there is no single "present" number that silently mixes them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrameInteractionSummary {
+    /// Frames the bounded ring still retains (not the session's total; see
+    /// [`InteractionCounters::recorded_frames`]).
+    pub total_frames: u32,
+    /// Frames that observed every boundary including a measured present.
+    pub complete_frames: u32,
+    pub measured_present_frames: u32,
+    pub present_proxy_frames: u32,
+    pub not_presented_frames: u32,
+    pub counters: InteractionCounters,
+    pub segments: FrameLatencySegments,
+    /// User input to measured present, over measured-present frames only.
+    #[serde(default)]
+    pub perceived_measured_ms: Option<LatencyPercentiles>,
+    /// User input to the last observable boundary, over proxy frames only.
+    /// Explicitly a proxy: it must never be published as presentation latency.
+    #[serde(default)]
+    pub perceived_proxy_ms: Option<LatencyPercentiles>,
+}
+
+impl FrameInteractionSummary {
+    /// Whether any frame's presentation latency is a proxy rather than real.
+    pub fn uses_present_proxy(&self) -> bool {
+        self.present_proxy_frames > 0
+    }
+}
+
+/// Versioned envelope for one frame-level interaction summary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrameInteractionReport {
+    pub schema_version: String,
+    pub summary: FrameInteractionSummary,
+}
+
+impl FrameInteractionReport {
+    pub fn new(summary: FrameInteractionSummary) -> Self {
+        Self {
+            schema_version: INTERACTION_FRAME_SCHEMA_VERSION.to_string(),
+            summary,
+        }
+    }
+
+    pub fn is_current_schema(&self) -> bool {
+        self.schema_version == INTERACTION_FRAME_SCHEMA_VERSION
+    }
+
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+}
+
+/// Bounded ring of finished [`FrameTrace`]s plus the session request ledger.
+#[derive(Clone, Debug)]
+pub struct FrameLatencyRecorder {
+    capacity: usize,
+    frames: VecDeque<FrameTrace>,
+    counters: InteractionCounters,
+}
+
+impl FrameLatencyRecorder {
+    /// `capacity` is clamped to at least one frame.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            frames: VecDeque::new(),
+            counters: InteractionCounters::default(),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Drop every retained frame. The session ledger is kept, so the evicted
+    /// count grows by exactly what was retained and the totals still reconcile.
+    pub fn clear(&mut self) {
+        self.counters.evicted_frames = self
+            .counters
+            .evicted_frames
+            .saturating_add(u64::try_from(self.frames.len()).unwrap_or(u64::MAX));
+        self.frames.clear();
+    }
+
+    pub fn counters(&self) -> InteractionCounters {
+        self.counters
+    }
+
+    /// Oldest first.
+    pub fn frames(&self) -> impl ExactSizeIterator<Item = &FrameTrace> + '_ {
+        self.frames.iter()
+    }
+
+    /// Keep `frame`, evicting the oldest when full.
+    ///
+    /// Returns `false` for an empty or invalid frame; an invalid trace is never
+    /// allowed to distort the ledger. Validity includes chronological order and
+    /// the present-proxy contract.
+    pub fn record(&mut self, frame: FrameTrace) -> bool {
+        if frame.is_empty() || frame.validate().is_err() {
+            return false;
+        }
+        if self.frames.len() == self.capacity {
+            self.frames.pop_front();
+            self.counters.evicted_frames = self.counters.evicted_frames.saturating_add(1);
+        }
+        self.counters.input_events = self
+            .counters
+            .input_events
+            .saturating_add(u64::from(frame.request.input_events))
+            .saturating_add(u64::from(frame.request.cancelled_input_events));
+        self.counters.queued_requests = self
+            .counters
+            .queued_requests
+            .saturating_add(u64::from(frame.request.queue_entries))
+            .saturating_add(u64::from(frame.request.cancelled_requests));
+        self.counters.coalesced_inputs = self
+            .counters
+            .coalesced_inputs
+            .saturating_add(u64::from(frame.request.coalesced_inputs));
+        self.counters.cancelled_requests = self
+            .counters
+            .cancelled_requests
+            .saturating_add(u64::from(frame.request.cancelled_requests));
+        self.counters.recorded_frames = self.counters.recorded_frames.saturating_add(1);
+        self.frames.push_back(frame);
+        true
+    }
+
+    /// Record a request cancelled before it produced a frame.
+    pub fn record_cancelled_request(&mut self, input_events: u32) {
+        self.counters.queued_requests = self.counters.queued_requests.saturating_add(1);
+        self.counters.cancelled_requests = self.counters.cancelled_requests.saturating_add(1);
+        self.counters.input_events = self
+            .counters
+            .input_events
+            .saturating_add(u64::from(input_events));
+    }
+
+    /// Record a completed result that was discarded because a newer generation
+    /// superseded it. Dropping it is allowed, but it must stay visible.
+    pub fn record_dropped_result(&mut self, input_events: u32) {
+        self.counters.queued_requests = self.counters.queued_requests.saturating_add(1);
+        self.counters.dropped_results = self.counters.dropped_results.saturating_add(1);
+        self.counters.input_events = self
+            .counters
+            .input_events
+            .saturating_add(u64::from(input_events));
+    }
+
+    /// Nearest-rank statistics over the retained frames.
+    pub fn summary(&self) -> FrameInteractionSummary {
+        fn percentiles<F>(frames: &VecDeque<FrameTrace>, segment: F) -> Option<LatencyPercentiles>
+        where
+            F: Fn(&FrameTrace) -> Option<u64>,
+        {
+            let samples: Vec<u64> = frames.iter().filter_map(segment).collect();
+            LatencyPercentiles::from_nanos(&samples)
+        }
+
+        let measured_present_frames = self
+            .frames
+            .iter()
+            .filter(|frame| frame.present == PresentSource::Measured)
+            .count();
+        let present_proxy_frames = self
+            .frames
+            .iter()
+            .filter(|frame| frame.present.is_proxy())
+            .count();
+        let not_presented_frames = self
+            .frames
+            .iter()
+            .filter(|frame| frame.present == PresentSource::NotPresented)
+            .count();
+
+        fn measured_only(
+            segment: fn(&FrameTrace) -> Option<u64>,
+        ) -> impl Fn(&FrameTrace) -> Option<u64> {
+            move |frame: &FrameTrace| {
+                if frame.present.is_measured() {
+                    segment(frame)
+                } else {
+                    None
+                }
+            }
+        }
+
+        FrameInteractionSummary {
+            total_frames: u32::try_from(self.frames.len()).unwrap_or(u32::MAX),
+            complete_frames: u32::try_from(
+                self.frames.iter().filter(|frame| frame.is_complete()).count(),
+            )
+            .unwrap_or(u32::MAX),
+            measured_present_frames: u32::try_from(measured_present_frames).unwrap_or(u32::MAX),
+            present_proxy_frames: u32::try_from(present_proxy_frames).unwrap_or(u32::MAX),
+            not_presented_frames: u32::try_from(not_presented_frames).unwrap_or(u32::MAX),
+            counters: self.counters,
+            segments: FrameLatencySegments {
+                input_to_queue_ms: percentiles(&self.frames, FrameTrace::input_to_queue_nanos),
+                queue_wait_ms: percentiles(&self.frames, FrameTrace::queue_wait_nanos),
+                cpu_prepare_ms: percentiles(&self.frames, FrameTrace::cpu_prepare_nanos),
+                gpu_execute_ms: percentiles(&self.frames, FrameTrace::gpu_execute_nanos),
+                transfer_ms: percentiles(&self.frames, FrameTrace::transfer_nanos),
+                engine_to_output_ms: percentiles(
+                    &self.frames,
+                    FrameTrace::engine_to_output_nanos,
+                ),
+                texture_upload_ms: percentiles(
+                    &self.frames,
+                    FrameTrace::texture_upload_nanos,
+                ),
+                compositor_submit_ms: percentiles(
+                    &self.frames,
+                    FrameTrace::compositor_submit_nanos,
+                ),
+                present_ms: percentiles(&self.frames, FrameTrace::present_nanos),
+                operator_ms: percentiles(&self.frames, FrameTrace::operator_nanos),
+                presentation_overhead_ms: percentiles(
+                    &self.frames,
+                    FrameTrace::presentation_overhead_nanos,
+                ),
+            },
+            perceived_measured_ms: percentiles(
+                &self.frames,
+                measured_only(FrameTrace::perceived_nanos),
+            ),
+            perceived_proxy_ms: percentiles(
+                &self.frames,
+                FrameTrace::perceived_proxy_nanos,
+            ),
+        }
+    }
+}
+
+/// Validate a [`FrameInteractionSummary`] before it is published.
+///
+/// Enforces consistent frame counts, ordered percentiles, and a consistent
+/// request ledger. A present proxy count is allowed, but it must be reported
+/// separately from measured presentation.
+pub fn validate_frame_interaction_summary(
+    summary: &FrameInteractionSummary,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+
+    let classified = summary
+        .measured_present_frames
+        .saturating_add(summary.present_proxy_frames)
+        .saturating_add(summary.not_presented_frames);
+    if classified != summary.total_frames {
+        errors.push(format!(
+            "measured/proxy/not-presented frames ({classified}) must equal total_frames ({})",
+            summary.total_frames
+        ));
+    }
+    if summary.complete_frames > summary.measured_present_frames {
+        errors.push(format!(
+            "complete_frames ({}) must not exceed measured_present_frames ({})",
+            summary.complete_frames, summary.measured_present_frames
+        ));
+    }
+    // The ledger counts every frame ever recorded; `total_frames` is only what
+    // the bounded ring still retains. Their difference must be exactly the
+    // frames the recorder reports as evicted, or the session is inconsistent.
+    let retained_plus_evicted = u64::from(summary.total_frames)
+        .saturating_add(summary.counters.evicted_frames);
+    if summary.counters.recorded_frames != retained_plus_evicted {
+        errors.push(format!(
+            "counters.recorded_frames ({}) must equal retained ({}) + evicted ({})",
+            summary.counters.recorded_frames, summary.total_frames, summary.counters.evicted_frames
+        ));
+    }
+    if let Err(mut inner) = summary.counters.validate() {
+        errors.append(&mut inner);
+    }
+
+    for (name, percentiles) in summary.segments.segments() {
+        validate_percentiles(name, percentiles, &mut errors);
+    }
+    validate_percentiles("perceived_measured_ms", summary.perceived_measured_ms, &mut errors);
+    validate_percentiles("perceived_proxy_ms", summary.perceived_proxy_ms, &mut errors);
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn validate_percentiles(
+    name: &str,
+    percentiles: Option<LatencyPercentiles>,
+    errors: &mut Vec<String>,
+) {
+    let Some(percentiles) = percentiles else {
+        return;
+    };
+    if percentiles.samples == 0 {
+        errors.push(format!("{name}.samples must be greater than zero"));
+    }
+    for (field, value) in [
+        ("min_ms", percentiles.min_ms),
+        ("p50_ms", percentiles.p50_ms),
+        ("p95_ms", percentiles.p95_ms),
+        ("p99_ms", percentiles.p99_ms),
+        ("max_ms", percentiles.max_ms),
+        ("mean_ms", percentiles.mean_ms),
+    ] {
+        if !value.is_finite() {
+            errors.push(format!("{name}.{field} must be finite, got {value}"));
+        } else if value < 0.0 {
+            errors.push(format!("{name}.{field} must be non-negative, got {value}"));
+        }
+    }
+    if percentiles.p50_ms > percentiles.p95_ms
+        || percentiles.p95_ms > percentiles.p99_ms
+    {
+        errors.push(format!(
+            "{name} percentiles are not ordered: p50={} p95={} p99={}",
+            percentiles.p50_ms, percentiles.p95_ms, percentiles.p99_ms
+        ));
+    }
+    if percentiles.min_ms > percentiles.p50_ms {
+        errors.push(format!(
+            "{name}.min_ms ({}) must not exceed p50_ms ({})",
+            percentiles.min_ms, percentiles.p50_ms
+        ));
+    }
+    if percentiles.p99_ms > percentiles.max_ms {
+        errors.push(format!(
+            "{name}.p99_ms ({}) must not exceed max_ms ({})",
+            percentiles.p99_ms, percentiles.max_ms
+        ));
+    }
+    if percentiles.mean_ms < percentiles.min_ms || percentiles.mean_ms > percentiles.max_ms {
+        errors.push(format!(
+            "{name}.mean_ms ({}) must lie within [min_ms, max_ms]",
+            percentiles.mean_ms
+        ));
+    }
+}
+
 // ───────────────────────────────── tests ────────────────────────────────────
 
 #[cfg(test)]
@@ -2645,5 +3681,262 @@ mod tests {
             errors.iter().any(|error| error.contains("samples")),
             "{errors:?}"
         );
+    }
+
+    // ── A04: frame-level interaction chain ──────────────────────────────
+
+    fn measured_frame(id: u64, base_nanos: u64) -> FrameTrace {
+        let mut frame = FrameTrace::new(FrameId(id));
+        assert!(frame.declare_present_measured());
+        for (index, stage) in FrameStage::ALL.iter().enumerate() {
+            assert!(
+                frame.mark(*stage, base_nanos + index as u64 * 1_000_000),
+                "stage {} must be markable in order",
+                stage.as_str()
+            );
+        }
+        frame
+    }
+
+    fn proxy_frame(id: u64, base_nanos: u64) -> FrameTrace {
+        let mut frame = FrameTrace::new(FrameId(id));
+        assert!(frame.declare_present_proxy(
+            "host cannot observe the on-screen timestamp; compositor hand-off is the proxy"
+        ));
+        for (index, stage) in [
+            FrameStage::UserInput,
+            FrameStage::RequestQueued,
+            FrameStage::CpuPrepare,
+            FrameStage::GpuSubmit,
+            FrameStage::GpuComplete,
+            FrameStage::TransferComplete,
+            FrameStage::OutputReady,
+            FrameStage::TextureUpload,
+            FrameStage::CompositorSubmit,
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(frame.mark(*stage, base_nanos + index as u64 * 1_000_000));
+        }
+        frame
+    }
+
+    #[test]
+    fn frame_chain_joins_every_stage_under_one_frame_id() {
+        let mut recorder = FrameLatencyRecorder::new(8);
+        assert!(recorder.record(measured_frame(42, 10_000_000)));
+
+        let frame = recorder.frames().next().expect("frame retained");
+        assert_eq!(frame.frame_id, FrameId(42));
+        assert_eq!(frame.frame_id.get(), 42);
+        for stage in FrameStage::ALL {
+            assert!(frame.has(stage), "missing {}", stage.as_str());
+        }
+
+        let summary = recorder.summary();
+        assert_eq!(summary.total_frames, 1);
+        assert_eq!(summary.measured_present_frames, 1);
+        assert_eq!(summary.present_proxy_frames, 0);
+        assert_eq!(summary.complete_frames, 1);
+        assert!(summary.segments.cpu_prepare_ms.is_some());
+        assert!(summary.segments.gpu_execute_ms.is_some());
+        assert!(summary.segments.transfer_ms.is_some());
+        assert!(summary.segments.texture_upload_ms.is_some());
+        assert!(summary.segments.compositor_submit_ms.is_some());
+        assert!(summary.segments.present_ms.is_some());
+        assert!(summary.perceived_measured_ms.is_some());
+        assert!(summary.perceived_proxy_ms.is_none());
+        validate_frame_interaction_summary(&summary).expect("measured frame is consistent");
+    }
+
+    #[test]
+    fn present_cannot_be_stamped_without_a_measured_timestamp() {
+        let mut frame = FrameTrace::new(FrameId(1));
+        assert!(frame.mark(FrameStage::UserInput, 0));
+        assert!(
+            !frame.mark(FrameStage::Present, 10),
+            "an undeclared present must be rejected"
+        );
+        assert!(frame.declare_present_proxy("proxy only"));
+        assert!(
+            !frame.mark(FrameStage::Present, 10),
+            "a proxy must never produce a present stamp"
+        );
+        assert!(frame.declare_present_measured());
+        assert!(
+            frame.mark(FrameStage::Present, 10),
+            "an explicitly measured present is allowed"
+        );
+        assert_eq!(frame.present_source(), PresentSource::Measured);
+    }
+
+    #[test]
+    fn present_proxy_is_summarised_separately_from_measured_present() {
+        let mut recorder = FrameLatencyRecorder::new(8);
+        assert!(recorder.record(proxy_frame(7, 0)));
+
+        let summary = recorder.summary();
+        assert_eq!(summary.measured_present_frames, 0);
+        assert_eq!(summary.present_proxy_frames, 1);
+        assert_eq!(summary.not_presented_frames, 0);
+        assert!(summary.uses_present_proxy());
+        assert!(
+            summary.segments.present_ms.is_none(),
+            "a proxy must never populate measured present_ms"
+        );
+        assert!(summary.perceived_measured_ms.is_none());
+        assert!(
+            summary.perceived_proxy_ms.is_some(),
+            "the proxy endpoint must still be reported, under its own name"
+        );
+        validate_frame_interaction_summary(&summary).expect("proxy summary is consistent");
+    }
+
+    #[test]
+    fn coalesced_and_cancelled_inputs_stay_visible() {
+        let mut frame = FrameTrace::with_request(
+            FrameId(9),
+            RequestAccounting {
+                input_events: 3,
+                coalesced_inputs: 2,
+                cancelled_requests: 1,
+                cancelled_input_events: 1,
+                queue_entries: 1,
+            },
+        );
+        assert!(frame.declare_present_proxy("proxy"));
+        for (index, stage) in [
+            FrameStage::UserInput,
+            FrameStage::RequestQueued,
+            FrameStage::CpuPrepare,
+            FrameStage::OutputReady,
+            FrameStage::TextureUpload,
+            FrameStage::CompositorSubmit,
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(frame.mark(*stage, index as u64 * 1_000_000));
+        }
+        frame.validate().expect("frame accounting is coherent");
+
+        let mut recorder = FrameLatencyRecorder::new(4);
+        assert!(recorder.record(frame));
+        let counters = recorder.counters();
+        assert_eq!(counters.input_events, 4, "3 folded inputs + 1 cancelled input");
+        assert_eq!(counters.coalesced_inputs, 2);
+        assert_eq!(counters.cancelled_requests, 1);
+        assert_eq!(counters.queued_requests, 2, "one recorded + one cancelled");
+        assert_eq!(counters.recorded_frames, 1);
+        assert_eq!(counters.unaccounted_requests(), 0);
+        assert!(counters.is_fully_accounted());
+    }
+
+    #[test]
+    fn vanished_requests_are_detected_by_the_ledger() {
+        let counters = InteractionCounters {
+            input_events: 10,
+            queued_requests: 10,
+            coalesced_inputs: 0,
+            cancelled_requests: 0,
+            dropped_results: 0,
+            recorded_frames: 2,
+            evicted_frames: 0,
+        };
+        assert_eq!(counters.unaccounted_requests(), 8);
+        assert!(!counters.is_fully_accounted());
+        assert!(
+            counters.validate().is_ok(),
+            "under-reporting is surfaced by unaccounted_requests, not a shape error"
+        );
+
+        let overcounted = InteractionCounters {
+            input_events: 1,
+            queued_requests: 1,
+            coalesced_inputs: 2,
+            cancelled_requests: 0,
+            dropped_results: 0,
+            recorded_frames: 1,
+            evicted_frames: 0,
+        };
+        assert!(overcounted.validate().is_err());
+    }
+
+    #[test]
+    fn a_session_longer_than_the_ring_still_validates() {
+        // Capacity 4, but 10 frames recorded: the oldest 6 are evicted. The
+        // ledger must reconcile recorded == retained + evicted, otherwise every
+        // real session (which always outgrows its ring) would fail validation.
+        let mut recorder = FrameLatencyRecorder::new(4);
+        for index in 0..10u64 {
+            assert!(recorder.record(measured_frame(index, index * 1_000_000_000)));
+        }
+        assert_eq!(recorder.len(), 4, "ring keeps only the newest frames");
+        let counters = recorder.counters();
+        assert_eq!(counters.recorded_frames, 10);
+        assert_eq!(counters.evicted_frames, 6);
+
+        let summary = recorder.summary();
+        assert_eq!(summary.total_frames, 4);
+        assert_eq!(summary.counters.recorded_frames, 10);
+        validate_frame_interaction_summary(&summary)
+            .expect("an evicting session must still validate");
+
+        // Clearing retains the ledger: everything still held becomes evicted.
+        recorder.clear();
+        assert!(recorder.is_empty());
+        let cleared = recorder.summary();
+        assert_eq!(cleared.total_frames, 0);
+        assert_eq!(cleared.counters.evicted_frames, 10);
+        validate_frame_interaction_summary(&cleared).expect("cleared session reconciles");
+    }
+
+    #[test]
+    fn out_of_order_and_invalid_frames_are_rejected() {
+        let mut frame = FrameTrace::new(FrameId(3));
+        assert!(frame.mark(FrameStage::CpuPrepare, 5_000_000));
+        assert!(
+            !frame.mark(FrameStage::UserInput, 6_000_000),
+            "an earlier stage cannot be stamped after a later one"
+        );
+        assert!(!frame.mark(FrameStage::RequestQueued, 7_000_000));
+        assert!(frame.validate().is_ok(), "the recorded prefix is ordered");
+
+        let invalid = FrameTrace::with_request(
+            FrameId(4),
+            RequestAccounting {
+                input_events: 1,
+                coalesced_inputs: 2,
+                ..RequestAccounting::default()
+            },
+        );
+        let mut recorder = FrameLatencyRecorder::new(4);
+        assert!(
+            !recorder.record(invalid),
+            "a frame whose accounting is impossible must not enter the ledger"
+        );
+        assert_eq!(recorder.len(), 0);
+        assert_eq!(recorder.counters().queued_requests, 0);
+    }
+
+    #[test]
+    fn frame_interaction_report_round_trips_and_keeps_numeric_frame_ids() {
+        let mut recorder = FrameLatencyRecorder::new(8);
+        assert!(recorder.record(measured_frame(11, 0)));
+        assert!(recorder.record(proxy_frame(12, 100_000_000)));
+        recorder.record_dropped_result(1);
+        let report = FrameInteractionReport::new(recorder.summary());
+
+        assert!(report.is_current_schema());
+        let json = report.to_json().expect("serialize");
+        assert!(json.contains(INTERACTION_FRAME_SCHEMA_VERSION));
+        assert!(json.contains("perceived_proxy_ms"));
+        let parsed = FrameInteractionReport::from_json(&json).expect("deserialize");
+        assert_eq!(parsed, report);
+        validate_frame_interaction_summary(&parsed.summary).expect("round trip stays valid");
+
+        let frame_json = serde_json::to_string(&measured_frame(7, 0)).expect("serialize frame");
+        assert!(frame_json.contains("\"frame_id\":7"), "{frame_json}");
     }
 }

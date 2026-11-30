@@ -190,6 +190,365 @@ pub struct Dispatch {
     pub driver_version: i32,
 }
 
+// ---------------------------------------------------------------------------
+// B04: SM 8.9 (Ada / RTX 4070 Ti) launch candidates
+// ---------------------------------------------------------------------------
+//
+// Nothing in this block launches anything. It describes what an SM 8.9 device
+// can legally accept and what each shape would do to occupancy, so a caller
+// (the Dot lane) can choose a candidate and hand it to the strict entry
+// [`Nvidia::launch_candidate`]. Every row is a *designed* shape: no timing or
+// "fastest" claim is attached to it, and a kernel that is not rebuilt with the
+// matching vector width simply ignores the extra lanes.
+
+/// Hardware limits that bound one CUDA launch on a compute target.
+///
+/// These are architecture limits, not a measurement of one board: the RTX 4070
+/// Ti (AD104, SM 8.9) reports the same row as every other Ada part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaLaunchLimits {
+    pub sm_major: i32,
+    pub sm_minor: i32,
+    /// Threads in one block.
+    pub max_threads_per_block: u32,
+    /// Resident threads in one SM.
+    pub max_threads_per_sm: u32,
+    /// Resident warps in one SM.
+    pub max_warps_per_sm: u32,
+    /// Resident blocks in one SM.
+    pub max_blocks_per_sm: u32,
+    /// 32-bit registers in one SM.
+    pub registers_per_sm: u32,
+    /// Registers the driver can allocate to one thread.
+    pub max_registers_per_thread: u32,
+    /// Default shared-memory ceiling of one block, before the opt-in carve-out.
+    pub shared_memory_per_block: u32,
+    /// Shared memory in one SM.
+    pub shared_memory_per_sm: u32,
+}
+
+/// SM 8.9 (Ada Lovelace) limits, the RTX 4070 Ti target.
+///
+/// Values follow the CUDA C Programming Guide "Compute Capability" row for
+/// 8.9. The 99 KiB block ceiling is the opt-in dynamic-shared-memory limit
+/// (`cudaFuncAttributeMaxDynamicSharedMemorySize`); the default 48 KiB is not a
+/// hardware limit but a launch attribute a kernel must raise first.
+pub const ADA_SM89_LIMITS: AdaLaunchLimits = AdaLaunchLimits {
+    sm_major: 8,
+    sm_minor: 9,
+    max_threads_per_block: 1024,
+    max_threads_per_sm: 1536,
+    max_warps_per_sm: 48,
+    max_blocks_per_sm: 24,
+    registers_per_sm: 65_536,
+    max_registers_per_thread: 255,
+    shared_memory_per_block: 99 * 1024,
+    shared_memory_per_sm: 100 * 1024,
+};
+
+/// Ada Lovelace compute capability.
+pub const ADA_SM_VERSION: (i32, i32) = (8, 9);
+
+/// One legal launch shape for a CUDA kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CudaLaunchCandidate {
+    /// Threads per block, `(x, y)`; the `z` dimension is always 1 here.
+    pub block: (u32, u32),
+    /// Dynamic shared memory requested per block, in bytes.
+    pub shared_memory_bytes: u32,
+    /// 32-bit elements one thread reads/writes per iteration: 1, 2 or 4.
+    pub vector_width: u32,
+    /// Registers per thread the kernel is compiled for (occupancy input only).
+    pub registers_per_thread: u32,
+}
+
+impl CudaLaunchCandidate {
+    /// Threads in one block.
+    pub const fn threads(&self) -> u32 {
+        self.block.0.saturating_mul(self.block.1)
+    }
+
+    /// Grid for a flat 1-D kernel: `ceil(elements / (threads * vector_width))`.
+    ///
+    /// Zero elements still yields one block so a caller never submits a
+    /// zero-sized grid; the kernel's own `i < count` guard retires it.
+    pub fn grid_for_linear(&self, elements: usize) -> (u32, u32) {
+        let per_block = (self.threads().max(1) as u64) * (self.vector_width.max(1) as u64);
+        let blocks = (elements as u64).div_ceil(per_block.max(1)).max(1);
+        (blocks.min(u32::MAX as u64) as u32, 1)
+    }
+}
+
+/// Why a candidate is not legal on a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaLaunchError {
+    ZeroBlock,
+    ThreadBlockProductOverflow,
+    TooManyThreadsPerBlock {
+        threads: u32,
+        limit: u32,
+    },
+    UnsupportedVectorWidth {
+        width: u32,
+    },
+    SharedMemoryTooLarge {
+        bytes: u32,
+        limit: u32,
+    },
+    TooManyRegistersPerThread {
+        registers: u32,
+        limit: u32,
+    },
+    RegistersPerBlockExceedSm {
+        required: u64,
+        available: u32,
+    },
+}
+
+/// Registers the driver hands out in 8-register granules per thread.
+const fn ada_registers_rounded(registers: u32) -> u32 {
+    let registers = if registers == 0 { 1 } else { registers };
+    // Plain arithmetic, not `div_ceil`: this stays usable in a `const` context
+    // on the oldest toolchain the workspace builds with.
+    ((registers + 7) / 8) * 8
+}
+
+/// Legal bounds for one candidate against a target's limits.
+///
+/// Structural only: it never queries a driver and never assumes the kernel
+/// exists. `vector_width` is checked because the cast kernels only have 1-, 2-
+/// and 4-wide paths.
+pub fn validate_cuda_launch_candidate(
+    candidate: &CudaLaunchCandidate,
+    limits: &AdaLaunchLimits,
+) -> Result<(), CudaLaunchError> {
+    if candidate.block.0 == 0 || candidate.block.1 == 0 {
+        return Err(CudaLaunchError::ZeroBlock);
+    }
+    let threads = candidate
+        .block
+        .0
+        .checked_mul(candidate.block.1)
+        .ok_or(CudaLaunchError::ThreadBlockProductOverflow)?;
+    if threads > limits.max_threads_per_block {
+        return Err(CudaLaunchError::TooManyThreadsPerBlock {
+            threads,
+            limit: limits.max_threads_per_block,
+        });
+    }
+    if !matches!(candidate.vector_width, 1 | 2 | 4) {
+        return Err(CudaLaunchError::UnsupportedVectorWidth {
+            width: candidate.vector_width,
+        });
+    }
+    if candidate.shared_memory_bytes > limits.shared_memory_per_block {
+        return Err(CudaLaunchError::SharedMemoryTooLarge {
+            bytes: candidate.shared_memory_bytes,
+            limit: limits.shared_memory_per_block,
+        });
+    }
+    if candidate.registers_per_thread == 0
+        || candidate.registers_per_thread > limits.max_registers_per_thread
+    {
+        return Err(CudaLaunchError::TooManyRegistersPerThread {
+            registers: candidate.registers_per_thread,
+            limit: limits.max_registers_per_thread,
+        });
+    }
+    let required =
+        (threads as u64) * (ada_registers_rounded(candidate.registers_per_thread) as u64);
+    if required > limits.registers_per_sm as u64 {
+        return Err(CudaLaunchError::RegistersPerBlockExceedSm {
+            required,
+            available: limits.registers_per_sm,
+        });
+    }
+    Ok(())
+}
+
+/// Whether a candidate is legal on `ADA_SM89_LIMITS`.
+pub fn is_ada_legal(candidate: &CudaLaunchCandidate) -> bool {
+    validate_cuda_launch_candidate(candidate, &ADA_SM89_LIMITS).is_ok()
+}
+
+/// Occupancy a candidate would reach on one SM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CudaOccupancy {
+    pub warps_per_block: u32,
+    pub blocks_by_threads: u32,
+    pub blocks_by_warps: u32,
+    pub blocks_by_registers: u32,
+    pub blocks_by_shared_memory: u32,
+    pub resident_blocks: u32,
+    pub resident_warps: u32,
+    pub max_warps: u32,
+    /// `resident_warps / max_warps`, in `[0.0, 1.0]`.
+    pub occupancy: f32,
+}
+
+/// Estimates occupancy from the documented limits.
+///
+/// The estimate is deliberately conservative: registers are rounded up to the
+/// 8-register allocation granule and shared memory to the 128-byte granule, so
+/// a candidate can only look *worse* than it is, never better. It is a planning
+/// number, not a profiler sample.
+pub fn estimate_cuda_occupancy(
+    candidate: &CudaLaunchCandidate,
+    limits: &AdaLaunchLimits,
+) -> Result<CudaOccupancy, CudaLaunchError> {
+    validate_cuda_launch_candidate(candidate, limits)?;
+    let threads = candidate.threads();
+    let warps_per_block = threads.div_ceil(32);
+    let registers = ada_registers_rounded(candidate.registers_per_thread);
+    let registers_per_block = (threads as u64) * (registers as u64);
+    // Round up to the 128-byte shared-memory allocation granule.
+    let shared = (candidate.shared_memory_bytes as u64).div_ceil(128) * 128;
+    let blocks_by_threads = limits.max_threads_per_sm / threads.max(1);
+    let blocks_by_warps = limits.max_warps_per_sm / warps_per_block.max(1);
+    let blocks_by_registers =
+        (limits.registers_per_sm as u64 / registers_per_block.max(1)) as u32;
+    let blocks_by_shared_memory = if shared == 0 {
+        limits.max_blocks_per_sm
+    } else {
+        (limits.shared_memory_per_sm as u64 / shared) as u32
+    };
+    let resident_blocks = blocks_by_threads
+        .min(blocks_by_warps)
+        .min(blocks_by_registers)
+        .min(blocks_by_shared_memory)
+        .min(limits.max_blocks_per_sm);
+    let resident_warps = resident_blocks
+        .saturating_mul(warps_per_block)
+        .min(limits.max_warps_per_sm);
+    let occupancy = if limits.max_warps_per_sm == 0 {
+        0.0
+    } else {
+        resident_warps as f32 / limits.max_warps_per_sm as f32
+    };
+    Ok(CudaOccupancy {
+        warps_per_block,
+        blocks_by_threads,
+        blocks_by_warps,
+        blocks_by_registers,
+        blocks_by_shared_memory,
+        resident_blocks,
+        resident_warps,
+        max_warps: limits.max_warps_per_sm,
+        occupancy,
+    })
+}
+
+/// Designed launch candidates for a 1-D streaming kernel on SM 8.9.
+///
+/// The first two rows are the vectorized float4 streaming shapes; the third
+/// trades vector width for a larger block; the fourth reserves 32 KiB of shared
+/// memory for a block-wide reduction (group-norm style). All four are legal on
+/// [`ADA_SM89_LIMITS`] and none is claimed to be fastest.
+pub const ADA_1D_LAUNCH_CANDIDATES: [CudaLaunchCandidate; 4] = [
+    CudaLaunchCandidate {
+        block: (128, 1),
+        shared_memory_bytes: 0,
+        vector_width: 4,
+        registers_per_thread: 32,
+    },
+    CudaLaunchCandidate {
+        block: (256, 1),
+        shared_memory_bytes: 0,
+        vector_width: 4,
+        registers_per_thread: 32,
+    },
+    CudaLaunchCandidate {
+        block: (512, 1),
+        shared_memory_bytes: 0,
+        vector_width: 2,
+        registers_per_thread: 40,
+    },
+    CudaLaunchCandidate {
+        block: (256, 1),
+        shared_memory_bytes: 32 * 1024,
+        vector_width: 1,
+        registers_per_thread: 32,
+    },
+];
+
+/// Picks the candidate with the highest estimated occupancy.
+///
+/// Ties break deterministically: wider vector first, then more threads, then
+/// less shared memory, so repeated calls on the same input never disagree.
+pub fn select_cuda_launch_candidate<'a>(
+    candidates: &'a [CudaLaunchCandidate],
+    limits: &AdaLaunchLimits,
+) -> Option<(&'a CudaLaunchCandidate, CudaOccupancy)> {
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            estimate_cuda_occupancy(candidate, limits)
+                .ok()
+                .map(|occupancy| (candidate, occupancy))
+        })
+        .max_by(|(candidate_a, occupancy_a), (candidate_b, occupancy_b)| {
+            occupancy_a
+                .occupancy
+                .total_cmp(&occupancy_b.occupancy)
+                .then(candidate_a.vector_width.cmp(&candidate_b.vector_width))
+                .then(candidate_a.threads().cmp(&candidate_b.threads()))
+                .then(
+                    candidate_b
+                        .shared_memory_bytes
+                        .cmp(&candidate_a.shared_memory_bytes),
+                )
+        })
+}
+
+/// Widest legal vector width for a contiguous buffer.
+///
+/// `base_alignment_bytes` is the byte alignment of the buffer start (a fresh
+/// `cuMemAlloc` is at least 256-byte aligned, so pass 256 when unknown). A
+/// width is legal only when both the element count and the base alignment are
+/// multiples of `element_bytes * width`; otherwise the kernel would need a
+/// peel/tail it does not have.
+pub fn vector_width_for(
+    elements: usize,
+    base_alignment_bytes: usize,
+    element_bytes: usize,
+) -> u32 {
+    if element_bytes == 0 {
+        return 1;
+    }
+    for width in [4u32, 2, 1] {
+        let vector_bytes = element_bytes.saturating_mul(width as usize);
+        if vector_bytes > 0
+            && elements % width as usize == 0
+            && base_alignment_bytes % vector_bytes == 0
+        {
+            return width;
+        }
+    }
+    1
+}
+
+/// True when rows are packed with no padding between them.
+pub const fn is_dense_row_major(width: u32, height: u32, stride: u32) -> bool {
+    width > 0 && height > 0 && stride == width
+}
+
+/// [`vector_width_for`] for a dense row-major plane.
+///
+/// A strided plane cannot be vectorized across rows without a per-row tail, so
+/// a mismatched stride always falls back to scalar.
+pub fn vector_width_for_dense(
+    height: usize,
+    width: usize,
+    stride: usize,
+    base_alignment_bytes: usize,
+    element_bytes: usize,
+) -> u32 {
+    if height == 0 || width == 0 || stride != width {
+        return 1;
+    }
+    vector_width_for(width.saturating_mul(height), base_alignment_bytes, element_bytes)
+}
+
 /// Process-wide counters for the cached LUT path.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -770,8 +1129,9 @@ pub mod runtime_bridge {
 #[cfg(windows)]
 mod driver {
     use super::{
-        ChainStage, CudaError, DeviceMemoryInfo, Dispatch, DriverMetrics, GraphMetrics,
-        GraphRecordError, Image, PTX, Pass, Refusal, Uniforms, cpu, ptx_isa,
+        AdaLaunchLimits, ChainStage, CudaError, CudaLaunchCandidate, DeviceMemoryInfo, Dispatch,
+        DriverMetrics, GraphMetrics, GraphRecordError, Image, PTX, Pass, Refusal, Uniforms, cpu,
+        ptx_isa, validate_cuda_launch_candidate,
     };
     use crate::cuda_job_upload::{
         JobBufferPlan, JobBufferRole, JobContentKey, JobShapeKey, JobUploadReceipt,
@@ -1391,6 +1751,32 @@ mod driver {
         image_bytes: usize,
     }
 
+    /// Records that work was queued on one explicit stream.
+    ///
+    /// Only one stream can be drained without a context-wide sync. A second
+    /// distinct stream makes the pending set unprovable, so it degrades to the
+    /// context synchronisation instead of waiting on half the work.
+    ///
+    /// Split out of [`Domain::note_stream_launch`] so the bookkeeping can be
+    /// unit-tested without a driver: every async entry point (kernel launch,
+    /// graph replay and both async copy directions) must funnel through it
+    /// before a `DeviceBuffer`/`PinnedBuffer` drop is allowed to free memory.
+    fn record_stream_pending(
+        pipeline_pending: &mut bool,
+        pipeline_stream: &mut usize,
+        context_pending: &mut bool,
+        stream: usize,
+    ) {
+        if *pipeline_pending && *pipeline_stream != stream {
+            *pipeline_pending = false;
+            *pipeline_stream = 0;
+            *context_pending = true;
+            return;
+        }
+        *pipeline_pending = true;
+        *pipeline_stream = stream;
+    }
+
     impl Domain {
         fn open() -> Result<Self, CudaError> {
             let api = load()?;
@@ -1553,15 +1939,12 @@ mod driver {
         /// distinct stream makes the pending set unprovable, so it degrades to
         /// the context synchronisation instead of waiting on half the work.
         fn note_stream_launch(&mut self, stream: CuStream) {
-            let stream = stream as usize;
-            if self.pipeline_pending && self.pipeline_stream != stream {
-                self.pipeline_pending = false;
-                self.pipeline_stream = 0;
-                self.pending = true;
-                return;
-            }
-            self.pipeline_pending = true;
-            self.pipeline_stream = stream;
+            record_stream_pending(
+                &mut self.pipeline_pending,
+                &mut self.pipeline_stream,
+                &mut self.pending,
+                stream as usize,
+            );
         }
 
         /// Waits for exactly the recorded stream, never the whole context.
@@ -1883,6 +2266,10 @@ mod driver {
                 return Ok(hit.ptr);
             }
             if self.teeth_luts.len() == TEETH_LUT_CACHE_SLOTS {
+                // P1-3: a launch may still be sampling the evicted LUT. Drain
+                // pending work first, exactly like `cached_skin_lut`, or the
+                // in-flight kernel reads freed device memory.
+                self.synchronize_pending()?;
                 let evicted = self.teeth_luts.remove(0);
                 unsafe {
                     let _ = (self.api.mem_free)(evicted.ptr);
@@ -3620,6 +4007,33 @@ mod driver {
             params: &mut [*mut c_void],
             stream: CuStream,
         ) -> Result<Dispatch, CudaError> {
+            self.launch_on_stream_shared(
+                api,
+                module,
+                kernel,
+                geometry,
+                block,
+                0,
+                params,
+                stream,
+            )
+        }
+
+        /// [`Self::launch_on_stream`] with an explicit dynamic shared-memory
+        /// request. The B04 candidate path is the only caller; every existing
+        /// kernel still launches with zero dynamic shared memory.
+        #[allow(clippy::too_many_arguments)]
+        fn launch_on_stream_shared(
+            &self,
+            api: &Api,
+            module: CuModule,
+            kernel: &'static str,
+            geometry: (u32, u32),
+            block: (u32, u32),
+            shared_memory_bytes: u32,
+            params: &mut [*mut c_void],
+            stream: CuStream,
+        ) -> Result<Dispatch, CudaError> {
             let symbol = CString::new(kernel).expect("static kernel name");
             let mut function: CuFunction = ptr::null_mut();
             unsafe {
@@ -3648,7 +4062,7 @@ mod driver {
                         block.0,
                         block.1,
                         1,
-                        0,
+                        shared_memory_bytes,
                         stream,
                         params.as_mut_ptr(),
                         ptr::null_mut(),
@@ -3682,6 +4096,42 @@ mod driver {
             self.with_domain(|domain, module| {
                 let dispatch =
                     self.launch_on(&domain.api, module, kernel, geometry, block, params)?;
+                domain.pending = true;
+                Ok(dispatch)
+            })
+        }
+
+        /// B04 strict entry: launch `kernel` with a validated Ada candidate.
+        ///
+        /// The candidate is checked against `limits` before the driver sees it,
+        /// so an illegal block, vector width, shared-memory request or register
+        /// budget is a typed [`CudaError::Refused`] rather than an opaque
+        /// `cuLaunchKernel` failure. The grid is derived as
+        /// `ceil(elements / (threads * vector_width))`; the kernel must be
+        /// rebuilt for that vector width to read the extra lanes, otherwise the
+        /// widened threads simply retire on the same `i < count` guard.
+        pub fn launch_candidate(
+            &self,
+            kernel: &'static str,
+            candidate: &CudaLaunchCandidate,
+            elements: usize,
+            limits: &AdaLaunchLimits,
+            params: &mut [*mut c_void],
+        ) -> Result<Dispatch, CudaError> {
+            validate_cuda_launch_candidate(candidate, limits)
+                .map_err(|_| CudaError::Refused(Refusal::ValueOutOfRange("launch candidate")))?;
+            let geometry = candidate.grid_for_linear(elements);
+            self.with_domain(|domain, module| {
+                let dispatch = self.launch_on_stream_shared(
+                    &domain.api,
+                    module,
+                    kernel,
+                    geometry,
+                    candidate.block,
+                    candidate.shared_memory_bytes,
+                    params,
+                    ptr::null_mut(),
+                )?;
                 domain.pending = true;
                 Ok(dispatch)
             })
@@ -4168,6 +4618,10 @@ mod driver {
                 super::runtime_bridge::note_failure(self.image, &error);
                 error
             })?;
+            // P1-4: the DMA is now queued on `stream`; without recording it a
+            // later `DeviceBuffer::drop` drains nothing and can free `buffer`
+            // while the copy engine is still writing into it.
+            domain.note_stream_launch(stream.ptr);
             HOST_TO_DEVICE_BYTES.fetch_add(data.len(), Ordering::Relaxed);
             super::runtime_bridge::emit(super::runtime_bridge::GpuEvent::Uploaded {
                 image: self.image,
@@ -4232,6 +4686,10 @@ mod driver {
                 super::runtime_bridge::note_failure(self.image, &error);
                 error
             })?;
+            // P1-4: the DMA reads `buffer` and is still in flight; record the
+            // stream so dropping the device buffer waits for it instead of
+            // freeing memory under the copy engine.
+            domain.note_stream_launch(stream.ptr);
             DEVICE_TO_HOST_BYTES.fetch_add(data.len(), Ordering::Relaxed);
             super::runtime_bridge::emit(super::runtime_bridge::GpuEvent::Downloaded {
                 image: self.image,
@@ -4922,6 +5380,198 @@ mod driver {
         }
     }
 
+    /// P1-3 / P1-4: async work must be recorded against its stream so the
+    /// next eviction or buffer drop waits instead of freeing in-flight memory.
+    #[cfg(test)]
+    mod pending_stream_tests {
+        use super::*;
+
+        fn nvidia_or_skip() -> Option<Nvidia> {
+            match Nvidia::open() {
+                Ok(nvidia) => Some(nvidia),
+                Err(error) if std::env::var_os("PORTRAIT_CUDA_REQUIRED").is_none() => {
+                    eprintln!("SKIPPED (no NVIDIA execution path): {error:?}");
+                    None
+                }
+                Err(error) => panic!("CUDA required but unavailable: {error:?}"),
+            }
+        }
+
+        fn clear_teeth_luts(domain: &mut Domain) {
+            domain.synchronize_pending().expect("sync before clearing");
+            let free = domain.api.mem_free;
+            for entry in domain.teeth_luts.drain(..) {
+                unsafe {
+                    let _ = free(entry.ptr);
+                }
+            }
+        }
+
+        /// Pure bookkeeping: one stream stays on the cheap drain path, a second
+        /// distinct stream degrades to the context-wide synchronisation.
+        #[test]
+        fn pending_stream_bookkeeping_keeps_one_stream_or_degrades_to_context() {
+            let (mut pending, mut stream, mut context) = (false, 0usize, false);
+            record_stream_pending(&mut pending, &mut stream, &mut context, 0x1000);
+            assert!(pending);
+            assert_eq!(stream, 0x1000);
+            assert!(!context);
+
+            // Recording the same stream again keeps the stream-scoped wait.
+            record_stream_pending(&mut pending, &mut stream, &mut context, 0x1000);
+            assert!(pending);
+            assert_eq!(stream, 0x1000);
+            assert!(!context);
+
+            // A second distinct stream cannot be proven drained by one wait, so
+            // the domain promotes the drain to a context synchronisation.
+            record_stream_pending(&mut pending, &mut stream, &mut context, 0x2000);
+            assert!(!pending);
+            assert_eq!(stream, 0);
+            assert!(context);
+        }
+
+        /// P1-4: both async copy directions register the stream they queue the
+        /// DMA on, so `DeviceBuffer::drop` will drain it before `cuMemFree`.
+        #[test]
+        fn async_copies_register_the_stream_they_use() {
+            let _cache_guard = test_exclusive_cache_guard();
+            let Some(nvidia) = nvidia_or_skip() else {
+                return;
+            };
+            let bytes = 4096usize;
+            let device = nvidia.alloc_buffer(bytes).expect("device buffer");
+            let mut upload = nvidia.alloc_pinned(bytes).expect("pinned upload");
+            let mut readback = nvidia.alloc_pinned(bytes).expect("pinned readback");
+            let stream = nvidia.create_stream().expect("stream");
+            upload.copy_from(&[0x5a; 4096]);
+
+            // The domain is process-wide; start from a known-clean pending set
+            // so the assertions below observe only this test's copies.
+            {
+                let domain = domain().expect("domain");
+                let mut domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                domain.bind().expect("bind shared context");
+                domain
+                    .synchronize_pending()
+                    .expect("sync before async copy");
+            }
+
+            nvidia
+                .upload_pinned_async(&device, &upload, &stream)
+                .expect("pinned upload");
+            {
+                let domain = domain().expect("domain");
+                let domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(domain.pipeline_pending, "H2D copy must register its stream");
+                assert_eq!(domain.pipeline_stream, stream.ptr as usize);
+            }
+
+            nvidia
+                .download_pinned_async(&device, &mut readback, &stream)
+                .expect("pinned download");
+            {
+                let domain = domain().expect("domain");
+                let domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(domain.pipeline_pending, "D2H copy must register its stream");
+                assert_eq!(domain.pipeline_stream, stream.ptr as usize);
+            }
+
+            // `stream_sync` is the documented point after which the caller may
+            // read the pinned bytes; it must also clear the registration.
+            nvidia.stream_sync(&stream).expect("stream sync");
+            {
+                let domain = domain().expect("domain");
+                let domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                assert!(
+                    !domain.pipeline_pending,
+                    "stream_sync must retire the recorded stream"
+                );
+                assert_eq!(domain.pipeline_stream, 0);
+            }
+        }
+
+        /// P1-3: evicting a cached teeth LUT while a kernel may still sample it
+        /// drains the recorded stream before `cuMemFree`.
+        #[test]
+        fn teeth_lut_eviction_waits_for_the_recorded_stream() {
+            let _cache_guard = test_exclusive_cache_guard();
+            let Some(nvidia) = nvidia_or_skip() else {
+                return;
+            };
+            let stream = nvidia.create_stream().expect("stream");
+
+            {
+                let domain = domain().expect("domain");
+                let mut domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                domain.bind().expect("bind shared context");
+                clear_teeth_luts(&mut domain);
+            }
+
+            let before = {
+                let domain = domain().expect("domain");
+                let mut domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                domain.bind().expect("bind shared context");
+                // Fill both slots without eviction.
+                domain.cached_teeth_lut(&[1u8; 32]).expect("first LUT");
+                domain.cached_teeth_lut(&[2u8; 32]).expect("second LUT");
+                domain.stream_syncs
+            };
+
+            // Pretend a launch is still sampling the cached LUTs on `stream`.
+            {
+                let domain = domain().expect("domain");
+                let mut domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                domain.note_stream_launch(stream.ptr);
+                assert!(domain.pipeline_pending, "launch must mark the domain pending");
+            }
+
+            let after = {
+                let domain = domain().expect("domain");
+                let mut domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                domain.bind().expect("bind shared context");
+                // Third shape evicts the oldest slot; the recorded stream must
+                // be drained first.
+                let ptr = domain.cached_teeth_lut(&[3u8; 32]).expect("third LUT");
+                assert_ne!(ptr, 0);
+                assert!(
+                    !domain.pipeline_pending,
+                    "eviction must drain the pending stream before freeing"
+                );
+                domain.stream_syncs
+            };
+            assert!(
+                after > before,
+                "eviction must synchronise the recorded stream: before={before} after={after}"
+            );
+
+            {
+                let domain = domain().expect("domain");
+                let mut domain = domain
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                domain.bind().expect("bind shared context");
+                clear_teeth_luts(&mut domain);
+            }
+        }
+    }
+
     pub(super) fn metrics() -> DriverMetrics {
         DriverMetrics {
             ptx_module_load_calls: PTX_MODULE_LOADS.load(Ordering::Relaxed),
@@ -5005,7 +5655,7 @@ mod no_driver {
     use std::ffi::c_void;
     use std::marker::PhantomData;
 
-    use super::{CudaError, Dispatch};
+    use super::{AdaLaunchLimits, CudaError, CudaLaunchCandidate, Dispatch};
 
     fn unavailable() -> CudaError {
         CudaError::Unavailable("CUDA driver (non-Windows build)")
@@ -5137,6 +5787,19 @@ mod no_driver {
             _kernel: &'static str,
             _geometry: (u32, u32),
             _block: (u32, u32),
+            _params: &mut [*mut c_void],
+        ) -> Result<Dispatch, CudaError> {
+            Err(unavailable())
+        }
+
+        /// B04 strict entry on a host with no driver: the candidate is never
+        /// launched, so the only honest answer is `Unavailable`.
+        pub fn launch_candidate(
+            &self,
+            _kernel: &'static str,
+            _candidate: &CudaLaunchCandidate,
+            _elements: usize,
+            _limits: &AdaLaunchLimits,
             _params: &mut [*mut c_void],
         ) -> Result<Dispatch, CudaError> {
             Err(unavailable())
@@ -6332,6 +6995,230 @@ mod tests {
                 pass
             );
         }
+    }
+
+    // -- B04: SM 8.9 launch candidates -------------------------------------
+
+    #[test]
+    fn ada_limits_name_sm_8_9_and_are_self_consistent() {
+        assert_eq!((ADA_SM89_LIMITS.sm_major, ADA_SM89_LIMITS.sm_minor), ADA_SM_VERSION);
+        assert_eq!(ADA_SM89_LIMITS.max_threads_per_block, 1024);
+        // 1536 threads per SM is 48 warps of 32.
+        assert_eq!(
+            ADA_SM89_LIMITS.max_threads_per_sm,
+            ADA_SM89_LIMITS.max_warps_per_sm * 32
+        );
+        // The opt-in shared-memory ceiling sits below the per-SM pool.
+        assert!(ADA_SM89_LIMITS.shared_memory_per_block < ADA_SM89_LIMITS.shared_memory_per_sm);
+        // A block cannot ask for more threads than the SM holds.
+        assert!(ADA_SM89_LIMITS.max_threads_per_block <= ADA_SM89_LIMITS.max_threads_per_sm);
+    }
+
+    #[test]
+    fn every_designed_ada_candidate_is_legal_and_reports_occupancy() {
+        assert_eq!(ADA_1D_LAUNCH_CANDIDATES.len(), 4);
+        for candidate in ADA_1D_LAUNCH_CANDIDATES {
+            assert!(
+                is_ada_legal(&candidate),
+                "designed candidate {candidate:?} must be legal"
+            );
+            let occupancy = estimate_cuda_occupancy(&candidate, &ADA_SM89_LIMITS)
+                .expect("legal candidate has an estimate");
+            assert!(occupancy.occupancy > 0.0 && occupancy.occupancy <= 1.0);
+            assert!(occupancy.resident_warps <= ADA_SM89_LIMITS.max_warps_per_sm);
+            assert!(occupancy.resident_blocks <= ADA_SM89_LIMITS.max_blocks_per_sm);
+            // Every limiter is a positive count for a legal candidate.
+            assert!(occupancy.blocks_by_threads > 0);
+            assert!(occupancy.blocks_by_warps > 0);
+            assert!(occupancy.blocks_by_registers > 0);
+            assert!(occupancy.blocks_by_shared_memory > 0);
+        }
+    }
+
+    #[test]
+    fn occupancy_is_bounded_by_the_tightest_limiter() {
+        // 256 threads with 128 registers each: 256 * 128 = 32 768 registers per
+        // block, so at most two blocks fit in a 65 536-register SM even though
+        // threads and warps would allow more.
+        let register_bound = CudaLaunchCandidate {
+            block: (256, 1),
+            shared_memory_bytes: 0,
+            vector_width: 4,
+            registers_per_thread: 128,
+        };
+        let occupancy =
+            estimate_cuda_occupancy(&register_bound, &ADA_SM89_LIMITS).expect("legal");
+        assert_eq!(occupancy.blocks_by_registers, 2);
+        assert_eq!(occupancy.resident_blocks, 2);
+        assert_eq!(occupancy.resident_warps, 16);
+
+        // 48 KiB of shared memory per block: the 100 KiB SM fits two.
+        let shared_bound = CudaLaunchCandidate {
+            block: (128, 1),
+            shared_memory_bytes: 48 * 1024,
+            vector_width: 1,
+            registers_per_thread: 32,
+        };
+        let occupancy =
+            estimate_cuda_occupancy(&shared_bound, &ADA_SM89_LIMITS).expect("legal");
+        assert_eq!(occupancy.blocks_by_shared_memory, 2);
+        assert_eq!(occupancy.resident_blocks, 2);
+    }
+
+    #[test]
+    fn illegal_candidates_are_named_before_any_launch() {
+        let too_many_threads = CudaLaunchCandidate {
+            block: (2048, 1),
+            shared_memory_bytes: 0,
+            vector_width: 1,
+            registers_per_thread: 32,
+        };
+        assert_eq!(
+            validate_cuda_launch_candidate(&too_many_threads, &ADA_SM89_LIMITS),
+            Err(CudaLaunchError::TooManyThreadsPerBlock {
+                threads: 2048,
+                limit: 1024
+            })
+        );
+
+        let zero_block = CudaLaunchCandidate {
+            block: (0, 4),
+            shared_memory_bytes: 0,
+            vector_width: 1,
+            registers_per_thread: 32,
+        };
+        assert_eq!(
+            validate_cuda_launch_candidate(&zero_block, &ADA_SM89_LIMITS),
+            Err(CudaLaunchError::ZeroBlock)
+        );
+
+        let odd_vector = CudaLaunchCandidate {
+            block: (128, 1),
+            shared_memory_bytes: 0,
+            vector_width: 3,
+            registers_per_thread: 32,
+        };
+        assert_eq!(
+            validate_cuda_launch_candidate(&odd_vector, &ADA_SM89_LIMITS),
+            Err(CudaLaunchError::UnsupportedVectorWidth { width: 3 })
+        );
+
+        let too_much_shared = CudaLaunchCandidate {
+            block: (128, 1),
+            shared_memory_bytes: ADA_SM89_LIMITS.shared_memory_per_block + 1,
+            vector_width: 1,
+            registers_per_thread: 32,
+        };
+        assert!(matches!(
+            validate_cuda_launch_candidate(&too_much_shared, &ADA_SM89_LIMITS),
+            Err(CudaLaunchError::SharedMemoryTooLarge { .. })
+        ));
+
+        let too_many_registers = CudaLaunchCandidate {
+            block: (128, 1),
+            shared_memory_bytes: 0,
+            vector_width: 1,
+            registers_per_thread: 256,
+        };
+        assert_eq!(
+            validate_cuda_launch_candidate(&too_many_registers, &ADA_SM89_LIMITS),
+            Err(CudaLaunchError::TooManyRegistersPerThread {
+                registers: 256,
+                limit: 255
+            })
+        );
+
+        // 1024 threads x 128 registers = 131 072 > 65 536: legal per-thread and
+        // per-block, illegal per-SM.
+        let block_over_sm = CudaLaunchCandidate {
+            block: (1024, 1),
+            shared_memory_bytes: 0,
+            vector_width: 1,
+            registers_per_thread: 128,
+        };
+        assert!(matches!(
+            validate_cuda_launch_candidate(&block_over_sm, &ADA_SM89_LIMITS),
+            Err(CudaLaunchError::RegistersPerBlockExceedSm { .. })
+        ));
+        // A candidate that fails validation has no occupancy estimate.
+        assert!(estimate_cuda_occupancy(&block_over_sm, &ADA_SM89_LIMITS).is_err());
+    }
+
+    #[test]
+    fn selection_is_deterministic_and_prefers_a_legal_wide_shape() {
+        let (candidate, occupancy) =
+            select_cuda_launch_candidate(&ADA_1D_LAUNCH_CANDIDATES, &ADA_SM89_LIMITS)
+                .expect("at least one legal candidate");
+        // Repeated calls agree, and the pick is legal.
+        let (again, _) =
+            select_cuda_launch_candidate(&ADA_1D_LAUNCH_CANDIDATES, &ADA_SM89_LIMITS).unwrap();
+        assert_eq!(candidate, again);
+        assert!(is_ada_legal(candidate));
+        assert!(occupancy.occupancy > 0.0);
+
+        // A slice with only illegal candidates selects nothing instead of
+        // inventing a fallback.
+        let illegal = [CudaLaunchCandidate {
+            block: (4096, 1),
+            shared_memory_bytes: 0,
+            vector_width: 1,
+            registers_per_thread: 32,
+        }];
+        assert!(select_cuda_launch_candidate(&illegal, &ADA_SM89_LIMITS).is_none());
+        assert!(select_cuda_launch_candidate(&[], &ADA_SM89_LIMITS).is_none());
+    }
+
+    #[test]
+    fn grid_covers_every_element_and_never_under_launches() {
+        let candidate = CudaLaunchCandidate {
+            block: (256, 1),
+            shared_memory_bytes: 0,
+            vector_width: 4,
+            registers_per_thread: 32,
+        };
+        // 1024 elements / (256 threads * 4) = exactly one block.
+        assert_eq!(candidate.grid_for_linear(1024), (1, 1));
+        // One element past that is a second block.
+        assert_eq!(candidate.grid_for_linear(1025), (2, 1));
+        // Zero elements still submits one block (the kernel retires it).
+        assert_eq!(candidate.grid_for_linear(0), (1, 1));
+        // Every element is covered: blocks * threads * vector >= elements.
+        for elements in [1usize, 255, 256, 257, 4095, 1 << 20] {
+            let (blocks, _) = candidate.grid_for_linear(elements);
+            let capacity = blocks as u64 * candidate.threads() as u64 * candidate.vector_width as u64;
+            assert!(capacity >= elements as u64, "grid under-launched {elements}");
+        }
+    }
+
+    #[test]
+    fn vector_width_respects_count_and_base_alignment() {
+        // 16 float4-aligned elements: widest vector.
+        assert_eq!(vector_width_for(16, 256, 4), 4);
+        // Not a multiple of 4 elements: falls back to 2.
+        assert_eq!(vector_width_for(10, 256, 4), 2);
+        // Odd count: scalar.
+        assert_eq!(vector_width_for(9, 256, 4), 1);
+        // Aligned count but a 4-byte base: float4 would straddle a 16-byte
+        // boundary, so only float2 is safe (8-byte alignment holds).
+        assert_eq!(vector_width_for(16, 8, 4), 2);
+        // 4-byte base: scalar.
+        assert_eq!(vector_width_for(16, 4, 4), 1);
+        // Zero element size cannot vectorize.
+        assert_eq!(vector_width_for(16, 256, 0), 1);
+    }
+
+    #[test]
+    fn dense_vector_width_refuses_strided_planes() {
+        // Dense 4x16 float plane, 256-byte base: vectorized.
+        assert_eq!(vector_width_for_dense(4, 16, 16, 256, 4), 4);
+        // A padded row (stride > width) cannot be vectorized without a per-row
+        // tail, so it is scalar even though the total count is divisible.
+        assert_eq!(vector_width_for_dense(4, 16, 20, 256, 4), 1);
+        assert!(!is_dense_row_major(16, 4, 20));
+        assert!(is_dense_row_major(16, 4, 16));
+        // Degenerate dimensions are not dense.
+        assert_eq!(vector_width_for_dense(0, 16, 16, 256, 4), 1);
+        assert!(!is_dense_row_major(0, 4, 0));
     }
 }
 

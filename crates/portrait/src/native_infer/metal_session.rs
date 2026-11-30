@@ -10,13 +10,32 @@
 //!   -> load_and_plan()                    (shared, pure Rust)
 //!   -> per-node encode                    (this module, pure Rust)
 //!        static weights      -> one shared MTLBuffer, 256-byte aligned slots
-//!        graph inputs        -> MTLResourceStorageModeShared (one host copy per borrowed slice)
+//!        graph inputs        -> resident MTLResourceStorageModeShared buffer, copied per request
+//!        graph outputs       -> resident MTLResourceStorageModeShared buffer, read back per request
 //!        arena intermediates -> one shared MTLBuffer from the shared planner
 //!        shape/control data  -> resolved on CPU at plan time
 //!   -> one MSL library, one pipeline per used kernel
 //!   -> run_f32(): one MTLCommandBuffer + one MTLComputeCommandEncoder,
 //!      every node encoded into that single encoder, one commit, one wait
 //! ```
+//!
+//! # Resource reuse
+//!
+//! A session allocates its weights buffer, planner arenas and per-input/output
+//! buffers once at construction ([`MslProgram::reuse_plan`] reports the exact
+//! set). A warm `run` therefore allocates no `MTLBuffer`: it copies inputs into
+//! the resident buffers, encodes the dispatches and reads outputs back out.
+//! Outputs that need no resident buffer are not given one: a plan-time constant
+//! output is returned from `constant_outputs`, and a pass-through output that
+//! aliases an input is read from that input's buffer.
+//!
+//! # Execution evidence
+//!
+//! [`NativeMetalSession::execution_evidence`] is always
+//! [`NativeExecutionEvidence::metal_gpu`]: a completed Metal compute run. The
+//! type has no constructor that turns `MlComputeUnits::All` or
+//! `CpuAndNeuralEngine` into an ANE claim, so a requested compute-unit
+//! allowance can never be reported as actual Neural Engine execution.
 //!
 //! # What is and is not claimed
 //!
@@ -2045,6 +2064,9 @@ pub struct ScatterParams {
     pub upd_off: i32,
     pub out_off: i32,
     pub strides: [i32; MAX_RANK],
+    /// Extent of each target axis. The kernel rejects an update whose index
+    /// falls outside `[0, dims[d])`; see `k_scatter` in `infer_graph.metal`.
+    pub dims: [i32; MAX_RANK],
 }
 
 #[repr(C)]
@@ -2080,6 +2102,49 @@ fn as_bytes<T: Copy>(value: &T) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // Compiled program
 // ---------------------------------------------------------------------------
+
+/// One resident buffer a session allocates once: a graph input or output slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferSlot {
+    pub tensor: TensorId,
+    pub name: String,
+    pub bytes: usize,
+}
+
+/// The resident allocation set of a compiled program, reused across requests.
+///
+/// These are the logical sizes [`NativeMetalSession`] allocates at
+/// construction; the device floors the two arenas at 256 bytes so an empty
+/// arena still has a valid `MTLBuffer`. The plan is pure data, so the reuse
+/// contract is testable on a host with no Metal device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReusePlan {
+    /// One static-weight buffer, uploaded once.
+    pub weights_bytes: usize,
+    /// The single intermediate arena produced by the shared planner.
+    pub arena_bytes: usize,
+    /// Second arena for tensors the liveness planner excluded.
+    pub extra_bytes: usize,
+    /// Per-graph-input resident buffers (overwritten per request).
+    pub inputs: Vec<BufferSlot>,
+    /// Per-graph-output resident buffers (read back per request). A plan-time
+    /// constant output is excluded (returned from `constant_outputs`), as is a
+    /// pass-through output bound to an input's region: neither needs a buffer
+    /// of its own.
+    pub outputs: Vec<BufferSlot>,
+}
+
+impl ReusePlan {
+    /// Total bytes held resident across requests. This is the steady-state
+    /// device footprint a warm request does not have to re-allocate.
+    pub fn resident_bytes(&self) -> usize {
+        self.weights_bytes
+            + self.arena_bytes
+            + self.extra_bytes
+            + self.inputs.iter().map(|slot| slot.bytes).sum::<usize>()
+            + self.outputs.iter().map(|slot| slot.bytes).sum::<usize>()
+    }
+}
 
 /// A model compiled to Metal dispatches. Pure data: it can be built and
 /// inspected on any host. Executing it requires [`NativeMetalSession`], which
@@ -2130,6 +2195,48 @@ impl MslProgram {
 
     pub fn dispatch_count(&self) -> usize {
         self.dispatches.len()
+    }
+
+    /// Everything a session allocates once and reuses for every request.
+    ///
+    /// The weights blob, the planner arena and the overflow arena already live
+    /// for the session's whole lifetime. Graph input and output buffers are
+    /// sized from this plan at construction, so a warm `run` allocates no
+    /// `MTLBuffer`: it copies the input bytes into the resident buffers and
+    /// reads each output back from the region the plan bound it to.
+    pub fn reuse_plan(&self) -> ReusePlan {
+        let slot = |io: &GraphIo| BufferSlot {
+            tensor: io.tid,
+            name: io.name.clone(),
+            bytes: numel(&io.shape).max(1) * io.elem.bytes(),
+        };
+        // Only an output the plan bound to its own `Buf::Output` region gets a
+        // resident device buffer. A plan-time constant output is returned from
+        // `constant_outputs`, and an aliased output (a pass-through view of an
+        // input or weight) reads the region it already shares.
+        let device_outputs: Vec<BufferSlot> = self
+            .outputs
+            .iter()
+            .filter(|io| {
+                let constant = self
+                    .constant_outputs
+                    .iter()
+                    .any(|(name, _, _)| name == &io.name);
+                let own_region = self
+                    .tensors
+                    .get(&io.tid)
+                    .is_some_and(|bound| matches!(bound.region.buf, Buf::Output(_)));
+                !constant && own_region
+            })
+            .map(|io| slot(io))
+            .collect();
+        ReusePlan {
+            weights_bytes: self.weights_blob.len(),
+            arena_bytes: self.arena_bytes(),
+            extra_bytes: self.extra_bytes,
+            inputs: self.inputs.iter().map(|io| slot(io)).collect(),
+            outputs: device_outputs,
+        }
     }
 
     /// Structural invariants that must hold before any command is encoded.
@@ -2509,6 +2616,26 @@ impl Builder {
     fn out_elem(&self, node: &IrNode, index: usize) -> Result<Elem> {
         let tid = self.out_tid(node, index)?;
         self.elem_of(tid)
+    }
+
+    /// Values of a tensor that is statically known at plan time, either because
+    /// the CPU evaluator resolved it or because it is a graph initializer.
+    /// Anything bound to a runtime region (graph input, arena, output) returns
+    /// `None`: only `k_scatter` can contain those values.
+    fn const_i64_values(&self, tid: TensorId) -> Option<Vec<i64>> {
+        if let Some(bound) = self.tensors.get(&tid) {
+            if !matches!(bound.region.buf, Buf::Weights) {
+                return None;
+            }
+        }
+        if let Some(cpu) = self.cpu.get(&tid) {
+            return Some(cpu.to_i64_vec());
+        }
+        self.plan
+            .graph
+            .weights
+            .get(&tid)
+            .and_then(|proto| proto.to_i64_vec().ok())
     }
 
     fn const_i64(&self, node: &IrNode, index: usize) -> Result<Vec<i64>> {
@@ -4230,6 +4357,12 @@ impl Builder {
         let idx_shape = self.input_shape(node, 1)?;
         let upd_shape = self.input_shape(node, 2)?;
         let out_shape = self.out_shape(node, 0)?;
+        if out_shape.len() > MAX_RANK {
+            return Err(MetalError::InvalidGraph {
+                node: node.name.clone(),
+                detail: format!("rank {} exceeds the copy ABI", out_shape.len()),
+            });
+        }
         let k = *idx_shape.last().unwrap_or(&1);
         if k == 0 || k > data_shape.len() {
             return Err(MetalError::InvalidGraph {
@@ -4246,6 +4379,21 @@ impl Builder {
                     "updates {upd_shape:?} do not match {num_updates} x {slice_size} slice elements"
                 ),
             });
+        }
+        // When the indices are plan-time constants, reject out-of-range values
+        // before encoding. Runtime indices are guarded inside `k_scatter`.
+        if let Some(values) = node
+            .inputs
+            .get(1)
+            .and_then(|o| *o)
+            .and_then(|tid| self.const_i64_values(tid))
+        {
+            validate_scatter_nd_indices(&values, k, num_updates, &out_shape).map_err(
+                |detail| MetalError::InvalidGraph {
+                    node: node.name.clone(),
+                    detail,
+                },
+            )?;
         }
         let data = self.input_region(node, 0)?;
         let y = self.alloc_out(self.out_tid(node, 0)?, out_shape.clone(), Elem::F32)?;
@@ -4269,8 +4417,10 @@ impl Builder {
         let upd = self.input_region(node, 2)?;
         let out_stride = strides(&out_shape);
         let mut stride_array = [0i32; MAX_RANK];
+        let mut dim_array = [0i32; MAX_RANK];
         for d in 0..out_shape.len().min(MAX_RANK) {
             stride_array[d] = out_stride[d] as i32;
+            dim_array[d] = out_shape[d] as i32;
         }
         let params = ScatterParams {
             num_updates: num_updates as u32,
@@ -4282,6 +4432,7 @@ impl Builder {
             upd_off: 0,
             out_off: 0,
             strides: stride_array,
+            dims: dim_array,
         };
         self.push(
             node,
@@ -4559,6 +4710,44 @@ fn strides(shape: &[usize]) -> Vec<usize> {
     out
 }
 
+/// Reject ScatterND indices that do not address a valid element of the target
+/// tensor. `k_scatter` re-checks this on the device so that indices produced by
+/// an earlier dispatch (never visible on the host) are also contained, but a
+/// plan-time constant index tensor can be diagnosed here with a graph error
+/// instead of silently dropping the update at run time.
+fn validate_scatter_nd_indices(
+    indices: &[i64],
+    k: usize,
+    num_updates: usize,
+    out_shape: &[usize],
+) -> std::result::Result<(), String> {
+    if k == 0 {
+        return Ok(());
+    }
+    let expected = num_updates
+        .checked_mul(k)
+        .ok_or_else(|| format!("{num_updates} updates x depth {k} overflows"))?;
+    if indices.len() != expected {
+        return Err(format!(
+            "indices hold {} values, expected {num_updates} updates x depth {k} = {expected}",
+            indices.len()
+        ));
+    }
+    for (update, coord) in indices.chunks_exact(k).enumerate() {
+        for (d, &value) in coord.iter().enumerate() {
+            // `k <= data_shape.len()` is enforced by the caller, so this always
+            // resolves; treat a missing axis as zero extent defensively.
+            let dim = out_shape.get(d).copied().unwrap_or(0);
+            if value < 0 || (value as u64) >= (dim as u64) {
+                return Err(format!(
+                    "indices[{update}][{d}] = {value} is outside [0, {dim})"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn shape_array(shape: &[usize]) -> [u32; MAX_RANK] {
     let mut out = [0u32; MAX_RANK];
     for (index, &dim) in shape.iter().take(MAX_RANK).enumerate() {
@@ -4731,8 +4920,116 @@ pub fn cpu_reference(op: &Op, tensors: &[Option<&CpuTensor>], shapes: &[Option<&
 pub const MSL_LIBRARY: &str = include_str!("../../native/metal/infer_graph.metal");
 
 // ---------------------------------------------------------------------------
-// Session (the only type that may report a Metal result)
+// Native execution evidence (CPU / GPU / ANE are distinct)
 // ---------------------------------------------------------------------------
+
+/// The engine that produced a native-inference result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeExecutionUnit {
+    Cpu,
+    Gpu,
+    NeuralEngine,
+}
+
+impl NativeExecutionUnit {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::NeuralEngine => "neural engine",
+        }
+    }
+}
+
+/// How the execution was established. An allowance, a configuration value or a
+/// compile decision is not a run, so only `MetalDispatchCompleted` and a
+/// physical `NeuralEngineTrace` count as observed execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeExecutionSource {
+    /// Metal compute dispatches were encoded and a command buffer completed.
+    MetalDispatchCompleted,
+    /// The result came from the CPU reference implementation.
+    CpuReference,
+    /// A Core ML prediction trace captured on a physical device.
+    NeuralEngineTrace,
+}
+
+/// What a native result may claim about where it ran.
+///
+/// The fields are private and the constructors are fixed, so a caller cannot
+/// turn a compute-units allowance (`MlComputeUnits::All` or
+/// `CpuAndNeuralEngine`) into an ANE claim: those values never reach this type
+/// as a run. [`NativeMetalSession`] only ever returns [`Self::metal_gpu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativeExecutionEvidence {
+    unit: NativeExecutionUnit,
+    source: NativeExecutionSource,
+}
+
+impl NativeExecutionEvidence {
+    /// A completed Metal compute run: the only evidence this backend produces.
+    pub const fn metal_gpu() -> Self {
+        Self {
+            unit: NativeExecutionUnit::Gpu,
+            source: NativeExecutionSource::MetalDispatchCompleted,
+        }
+    }
+
+    /// A CPU reference result, reported as CPU and never as GPU/ANE.
+    pub const fn cpu_reference() -> Self {
+        Self {
+            unit: NativeExecutionUnit::Cpu,
+            source: NativeExecutionSource::CpuReference,
+        }
+    }
+
+    /// An ANE run verified by a physical-device prediction trace. This is the
+    /// only constructor that can claim the ANE, and the Metal backend never
+    /// calls it.
+    pub const fn neural_engine_physical_trace() -> Self {
+        Self {
+            unit: NativeExecutionUnit::NeuralEngine,
+            source: NativeExecutionSource::NeuralEngineTrace,
+        }
+    }
+
+    pub const fn unit(self) -> NativeExecutionUnit {
+        self.unit
+    }
+
+    pub const fn source(self) -> NativeExecutionSource {
+        self.source
+    }
+
+    pub const fn claims_gpu(self) -> bool {
+        matches!(
+            (self.unit, self.source),
+            (NativeExecutionUnit::Gpu, NativeExecutionSource::MetalDispatchCompleted)
+        )
+    }
+
+    pub const fn claims_cpu(self) -> bool {
+        matches!(
+            (self.unit, self.source),
+            (NativeExecutionUnit::Cpu, NativeExecutionSource::CpuReference)
+        )
+    }
+
+    pub const fn claims_neural_engine(self) -> bool {
+        matches!(
+            (self.unit, self.source),
+            (
+                NativeExecutionUnit::NeuralEngine,
+                NativeExecutionSource::NeuralEngineTrace
+            )
+        )
+    }
+
+    /// Report used by logs and the caller's evidence summary.
+    pub fn describe(self) -> String {
+        format!("{} ({:?})", self.unit.label(), self.source)
+    }
+}
 
 /// A compiled model with a live Metal device behind it.
 ///
@@ -4777,6 +5074,20 @@ impl NativeMetalSession {
 
     pub fn program(&self) -> &MslProgram {
         &self.program
+    }
+
+    /// Buffers this session keeps resident across requests: the uploaded
+    /// weights, the planner arenas and the per-input/output buffers sized at
+    /// construction. A warm `run` reuses all of them.
+    pub fn reuse_plan(&self) -> ReusePlan {
+        self.program.reuse_plan()
+    }
+
+    /// Execution evidence for this backend: always GPU, because the session
+    /// only exists behind a live Metal device and every `run` encodes Metal
+    /// compute. It never claims CPU or ANE execution.
+    pub const fn execution_evidence(&self) -> NativeExecutionEvidence {
+        NativeExecutionEvidence::metal_gpu()
     }
 
     /// Apple GPU family tier probed from the live device. Defaults to
@@ -5141,8 +5452,6 @@ mod host {
         }
     }
 
-    struct RunObjects<'a> {bridge:&'a Bridge, objects:Vec<*mut c_void>}
-    impl Drop for RunObjects<'_>{fn drop(&mut self){for &obj in &self.objects {unsafe{self.bridge.void0(obj,"release")}}}}
     struct AutoreleasePool<'a>(&'a Bridge,*mut c_void);
     impl<'a> AutoreleasePool<'a> {
         unsafe fn new(bridge: &'a Bridge) -> Self {
@@ -5163,6 +5472,12 @@ mod host {
         weights: *mut c_void,
         arena: *mut c_void,
         extra: *mut c_void,
+        /// One resident buffer per graph input, allocated from
+        /// [`ReusePlan::inputs`]; `run` overwrites its contents per request.
+        input_buffers: HashMap<TensorId, *mut c_void>,
+        /// One resident buffer per graph output, allocated from
+        /// [`ReusePlan::outputs`]; `run` reads it back per request.
+        output_buffers: HashMap<TensorId, *mut c_void>,
         /// Family probe taken from the live device, not from the OS version or
         /// a hard-coded chip name. macOS and iOS answers are never merged.
         capabilities: AppleCapabilityProbe,
@@ -5182,15 +5497,25 @@ mod host {
                         self.bridge.void0(*pipeline, "release");
                     }
                 }
+                let bridge = self.bridge;
                 for object in [self.library, self.weights, self.arena, self.extra] {
                     if !object.is_null() {
-                        self.bridge.void0(object, "release");
+                        bridge.void0(object, "release");
+                    }
+                }
+                for buffer in self
+                    .input_buffers
+                    .values()
+                    .chain(self.output_buffers.values())
+                {
+                    if !buffer.is_null() {
+                        bridge.void0(*buffer, "release");
                     }
                 }
                 if !self.queue.is_null() {
-                    self.bridge.void0(self.queue, "release");
+                    bridge.void0(self.queue, "release");
                 }
-                self.bridge.void0(self.device,"release");
+                bridge.void0(self.device,"release");
             }
         }
     }
@@ -5242,6 +5567,8 @@ mod host {
                     weights: std::ptr::null_mut(),
                     arena: std::ptr::null_mut(),
                     extra: std::ptr::null_mut(),
+                    input_buffers: HashMap::new(),
+                    output_buffers: HashMap::new(),
                     capabilities,
                     pipelines: std::sync::Mutex::new(HashMap::new()),
                 };
@@ -5252,6 +5579,20 @@ mod host {
                 for kernel in &program.used_kernels {
                     let pipeline = device.pipeline_state(kernel.name())?;
                     device.pipelines.get_mut().map_err(|_| "pipeline cache poisoned")?.insert(kernel.name(), pipeline);
+                }
+                // Resident input/output buffers, sized from the reuse plan and
+                // kept for the session's lifetime. A warm `run` reuses them
+                // instead of allocating per request. The plan's output set is
+                // exactly what `run` reads back: plan-time constant and
+                // aliased outputs get no device buffer of their own.
+                let reuse = program.reuse_plan();
+                for slot in &reuse.inputs {
+                    let buffer = device.empty(slot.bytes)?;
+                    device.input_buffers.insert(slot.tensor, buffer);
+                }
+                for slot in &reuse.outputs {
+                    let buffer = device.empty(slot.bytes)?;
+                    device.output_buffers.insert(slot.tensor, buffer);
                 }
                 Ok(device)
             }
@@ -5370,10 +5711,10 @@ mod host {
             program: &MslProgram,
             inputs: &NamedInputs<'_>,
         ) -> Result<NamedOutputs> {
-            // 1. Validate named inputs against the compiled graph.
-            let mut input_buffers: HashMap<TensorId, *mut c_void> = HashMap::new();
+            // 1. Validate named inputs against the compiled graph and copy each
+            //    into its resident input buffer. No MTLBuffer is allocated here:
+            //    the buffers were sized at construction and are reused.
             if inputs.len()!=program.inputs.len() {return Err(MetalError::Runtime("input count mismatch".into()));}
-            let mut run_buffers=RunObjects{bridge:&self.bridge,objects:Vec::new()};
             let _pool=unsafe{AutoreleasePool::new(&self.bridge)};
             for io in &program.inputs {
                 let (data, shape) = inputs.get(&io.name).ok_or_else(|| {
@@ -5395,23 +5736,51 @@ mod host {
                 }
                 if io.elem != Elem::F32 { return Err(MetalError::Runtime(format!("input {} is not an F32 buffer",io.name))); }
                 let byte_len=std::mem::size_of_val(*data);
-                // A borrowed Rust slice is not proof that the caller owns a complete range of VM
-                // pages. Use one CPU-to-shared-buffer copy; never pass a missing deallocator block.
-                let buffer=if byte_len==0 {unsafe{self.empty_for(4)}?}else{
-                    let b=unsafe{self.bridge.bytes(self.device,"newBufferWithBytes:length:options:",data.as_ptr().cast(),byte_len,STORAGE_SHARED)};
-                    if b.is_null(){return Err(MetalError::Runtime("input MTLBuffer allocation failed".into()));} b
-                };
-                run_buffers.objects.push(buffer);
-                input_buffers.insert(io.tid, buffer);
+                let buffer = *self.input_buffers.get(&io.tid).ok_or_else(|| {
+                    MetalError::Runtime(format!(
+                        "graph input '{}' has no resident buffer",
+                        io.name
+                    ))
+                })?;
+                if byte_len > 0 {
+                    // One CPU-to-shared copy into the resident buffer; a
+                    // borrowed slice is not proof of a complete VM-page range.
+                    unsafe { self.write_buffer(buffer, data.as_ptr().cast(), byte_len) }?;
+                }
             }
 
-            // 2. Output buffers.
-            let mut output_buffers: HashMap<TensorId, *mut c_void> = HashMap::new();
+            // 2. Output buffers are resident too; the kernels overwrite them
+            //    and step 4 reads them back.
             for io in &program.outputs {
-                let byte_len = numel(&io.shape).max(1) * io.elem.bytes();
-                let buffer = unsafe { self.empty_for(byte_len) }?;
-                run_buffers.objects.push(buffer);
-                output_buffers.insert(io.tid, buffer);
+                let constant = program
+                    .constant_outputs
+                    .iter()
+                    .any(|(name, _, _)| name == &io.name);
+                if constant {
+                    continue;
+                }
+                let bound = program.tensors.get(&io.tid).ok_or_else(|| {
+                    MetalError::Runtime(format!(
+                        "graph output '{}' has no buffer binding",
+                        io.name
+                    ))
+                })?;
+                let resident = match bound.region.buf {
+                    Buf::Output(tid) => self.output_buffers.contains_key(&tid),
+                    // A graph output that is also a graph input (pass-through)
+                    // reads the input's stable buffer; a constant output was
+                    // filtered out above. An output bound to a reusable arena
+                    // would be clobbered by a later dispatch, so it is refused
+                    // rather than read back as stale bytes.
+                    Buf::Input(_) | Buf::Weights => true,
+                    Buf::Arena | Buf::Extra => false,
+                };
+                if !resident {
+                    return Err(MetalError::Runtime(format!(
+                        "graph output '{}' has no resident buffer",
+                        io.name
+                    )));
+                }
             }
 
             // 3. Continuous-encoding contract (checked by the pure-Rust test
@@ -5452,12 +5821,7 @@ mod host {
                         })?;
                         self.bridge.void1(encoder, "setComputePipelineState:", *pipeline);
                         for (index, region) in &dispatch.binds {
-                            let (buffer, offset) = self.resolve(
-                                *region,
-                                &input_buffers,
-                                &output_buffers,
-                                program,
-                            )?;
+                            let (buffer, offset) = self.resolve(*region)?;
                             self.bridge.bind(
                                 encoder,
                                 "setBuffer:offset:atIndex:",
@@ -5501,22 +5865,52 @@ mod host {
                 Ok(())
             })();
 
-            // 4. Read back named outputs (or release and report the failure).
+            // 4. Read back named outputs from wherever the plan bound them. A
+            //    normal output lives in its resident `Buf::Output` buffer; an
+            //    aliased output (a pass-through view of an input or weight)
+            //    resolves to that region instead. A plan-time constant output
+            //    was never written by a dispatch, so it is taken from
+            //    `constant_outputs` rather than reading uninitialised bytes.
             let result = status.and_then(|()| {
                 let mut outputs = NamedOutputs::new();
                 for io in &program.outputs {
-                    let buffer = *output_buffers.get(&io.tid).expect("bound above");
+                    if program
+                        .constant_outputs
+                        .iter()
+                        .any(|(name, _, _)| name == &io.name)
+                    {
+                        continue;
+                    }
+                    let bound = program.tensors.get(&io.tid).ok_or_else(|| {
+                        MetalError::Runtime(format!(
+                            "graph output '{}' has no buffer binding",
+                            io.name
+                        ))
+                    })?;
+                    let (buffer, offset) = self.resolve(bound.region)?;
                     let count = numel(&io.shape);
+                    let bytes = count * io.elem.bytes();
                     let mut host = vec![0.0f32; count];
                     unsafe {
-                        let contents = self.bridge.p0(buffer, "contents").cast::<u8>();
-                        if contents.is_null() {
+                        // The read is bounded by the buffer's real length, so a
+                        // region that would run past the allocation is reported
+                        // rather than read.
+                        let capacity = self.bridge.u0(buffer, "length");
+                        if offset.saturating_add(bytes) > capacity {
+                            return Err(MetalError::Runtime(format!(
+                                "output '{}' needs {bytes} bytes at offset {offset}, \
+                                 the buffer holds {capacity}",
+                                io.name
+                            )));
+                        }
+                        let base = self.bridge.p0(buffer, "contents").cast::<u8>();
+                        if base.is_null() {
                             return Err(MetalError::Runtime(format!(
                                 "output '{}' has no CPU-visible contents",
                                 io.name
                             )));
                         }
-                        let raw = std::slice::from_raw_parts(contents, count * io.elem.bytes());
+                        let raw = std::slice::from_raw_parts(base.add(offset), bytes);
                         decode_output(raw, io.elem, &mut host)?;
                     }
                     outputs.insert(io.name.clone(), (host, io.shape.clone()));
@@ -5530,42 +5924,50 @@ mod host {
             result
         }
 
-        unsafe fn empty_for(&self, len: usize) -> Result<*mut c_void> {
-            // SAFETY: `newBufferWithLength:options:` allocates a buffer owned
-            // by the caller; it is released by the per-run object list.
-            let buffer = unsafe {
-                self.bridge.length_options(
-                    self.device,
-                    "newBufferWithLength:options:",
-                    len,
-                    STORAGE_SHARED,
-                )
-            };
-            if buffer.is_null() {
-                return Err(MetalError::Runtime(format!(
-                    "the device refused a {len}-byte output buffer"
-                )));
+        /// Copy caller bytes into a resident shared buffer. The resident buffer
+        /// was sized from the compiled shape at construction; this checks the
+        /// copy fits before touching device memory.
+        unsafe fn write_buffer(
+            &self,
+            buffer: *mut c_void,
+            source: *const c_void,
+            len: usize,
+        ) -> Result<()> {
+            // SAFETY: `buffer` is a live shared MTLBuffer owned by the device;
+            // its `length` is the allocation size. The caller guarantees
+            // `source` is readable for `len` bytes.
+            unsafe {
+                let capacity = self.bridge.u0(buffer, "length");
+                if capacity < len {
+                    return Err(MetalError::Runtime(format!(
+                        "resident buffer holds {capacity} bytes, the request needs {len}"
+                    )));
+                }
+                let contents = self.bridge.p0(buffer, "contents").cast::<u8>();
+                if contents.is_null() {
+                    return Err(MetalError::Runtime(
+                        "a resident buffer has no CPU-visible contents".into(),
+                    ));
+                }
+                std::ptr::copy_nonoverlapping(source.cast::<u8>(), contents, len);
             }
-            Ok(buffer)
+            Ok(())
         }
 
-        fn resolve(
-            &self,
-            region: Region,
-            inputs: &HashMap<TensorId, *mut c_void>,
-            outputs: &HashMap<TensorId, *mut c_void>,
-            program: &MslProgram,
-        ) -> Result<(*mut c_void, usize)> {
+        /// The resident buffer and byte offset for one planned region. Every
+        /// buffer is allocated at construction, so a region always resolves to
+        /// a live shared `MTLBuffer`.
+        fn resolve(&self, region: Region) -> Result<(*mut c_void, usize)> {
             let buffer = match region.buf {
                 Buf::Weights => self.weights,
                 Buf::Arena => self.arena,
                 Buf::Extra => self.extra,
-                Buf::Input(tid) => *inputs.get(&tid).ok_or_else(|| {
+                Buf::Input(tid) => *self.input_buffers.get(&tid).ok_or_else(|| {
                     MetalError::Runtime(format!(
                         "tensor {tid:?} is not one of the supplied graph inputs"
                     ))
                 })?,
-                Buf::Output(tid) => *outputs.get(&tid).ok_or_else(|| {
+                Buf::Output(tid) => *self.output_buffers.get(&tid).ok_or_else(|| {
                     MetalError::Runtime(format!("tensor {tid:?} is not a compiled graph output"))
                 })?,
             };
@@ -5574,7 +5976,6 @@ mod host {
                     "a dispatch referenced a buffer that was never allocated".into(),
                 ));
             }
-            let _ = program;
             Ok((buffer, region.byte_off))
         }
     }
@@ -6562,6 +6963,187 @@ mod tests {
         assert_eq!(many.iter().filter(|s| **s == Step::Encoder).count(), 1);
     }
 
+    // --- resource reuse (C05) ---------------------------------------------
+
+    #[test]
+    fn reuse_plan_reports_every_resident_buffer_once() {
+        // x[1,8] -> MatMul(w1) -> y[1,4]. One graph input, one graph output.
+        let nodes = vec![node("MatMul", "mm", &["x", "w1"], &["y"], &[])];
+        let inits = vec![tensor_f32("w1", &[8, 4], &consts(32, 0.25))];
+        let program = compile(
+            nodes,
+            inits,
+            vec![value_info("x", DataType::Float, &[1, 8])],
+            vec![value_info("y", DataType::Float, &[1, 4])],
+        )
+        .expect("matmul encodes");
+        let plan = program.reuse_plan();
+
+        // The weights blob is uploaded once and never reallocated.
+        assert_eq!(plan.weights_bytes, program.weights_blob.len());
+        assert!(plan.weights_bytes >= 32);
+        assert_eq!(plan.arena_bytes, program.arena_bytes());
+        assert_eq!(plan.extra_bytes, program.extra_bytes);
+
+        // Exactly one resident input and output slot, each sized for f32.
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.inputs[0].name, "x");
+        assert_eq!(plan.inputs[0].bytes, 8 * 4);
+        assert_eq!(plan.outputs.len(), 1);
+        assert_eq!(plan.outputs[0].name, "y");
+        assert_eq!(plan.outputs[0].bytes, 4 * 4);
+
+        // Resident bytes is the exact steady-state footprint: nothing here is
+        // per-request, so a warm run allocates zero new MTLBuffers.
+        let expected = plan.weights_bytes
+            + plan.arena_bytes
+            + plan.extra_bytes
+            + 8 * 4
+            + 4 * 4;
+        assert_eq!(plan.resident_bytes(), expected);
+    }
+
+    #[test]
+    fn reuse_plan_matches_construction_allocations() {
+        // A one-node graph still gets a resident slot for every input/output,
+        // sized from the compiled shape, so a warm run never allocates a
+        // fallback buffer.
+        let nodes = vec![node("Relu", "relu", &["x"], &["y"], &[])];
+        let program = compile(
+            nodes,
+            Vec::new(),
+            vec![value_info("x", DataType::Float, &[1, 4])],
+            vec![value_info("y", DataType::Float, &[1, 4])],
+        )
+        .expect("relu encodes");
+        assert!(!program.dispatches.is_empty());
+        let plan = program.reuse_plan();
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.outputs.len(), 1);
+        for slot in plan.inputs.iter().chain(plan.outputs.iter()) {
+            assert!(slot.bytes >= 1, "slot '{}' must reserve at least one byte", slot.name);
+        }
+    }
+
+    #[test]
+    fn reuse_plan_skips_plan_time_constant_outputs() {
+        // `y` is produced by a dispatch; `z` is a plan-time constant. Only `y`
+        // needs a resident device buffer, because a constant output is returned
+        // from `constant_outputs` and no dispatch ever writes it.
+        let mut constant_attr = Vec::new();
+        enc_str(&mut constant_attr, 1, "value");
+        let mut value = Vec::new();
+        for dim in [1i64] {
+            enc_tag(&mut value, 1, 0);
+            enc_varint(&mut value, dim as u64);
+        }
+        enc_tag(&mut value, 2, 0);
+        enc_varint(&mut value, DataType::Float as u64);
+        enc_bytes(&mut value, 9, &2.5f32.to_le_bytes());
+        enc_bytes(&mut constant_attr, 5, &value);
+        enc_tag(&mut constant_attr, 20, 0);
+        enc_varint(&mut constant_attr, 4); // TENSOR
+
+        let nodes = vec![
+            node("Constant", "c", &[], &["z"], &[constant_attr]),
+            node("Relu", "relu", &["x"], &["y"], &[]),
+        ];
+        let program = compile(
+            nodes,
+            Vec::new(),
+            vec![value_info("x", DataType::Float, &[1, 4])],
+            vec![
+                value_info("y", DataType::Float, &[1, 4]),
+                value_info("z", DataType::Float, &[1]),
+            ],
+        )
+        .expect("constant + relu encode");
+        assert!(!program.dispatches.is_empty());
+        assert_eq!(program.constant_outputs.len(), 1);
+        assert_eq!(program.constant_outputs[0].0, "z");
+
+        let plan = program.reuse_plan();
+        let names: Vec<&str> = plan.outputs.iter().map(|slot| slot.name.as_str()).collect();
+        assert_eq!(names, vec!["y"], "only dispatched outputs get a resident buffer");
+        // The constant contributes no resident bytes.
+        let dispatched_only = plan.weights_bytes
+            + plan.arena_bytes
+            + plan.extra_bytes
+            + plan.inputs.iter().map(|slot| slot.bytes).sum::<usize>()
+            + 4 * 4;
+        assert_eq!(plan.resident_bytes(), dispatched_only);
+    }
+
+    #[test]
+    fn reuse_plan_keeps_a_resident_buffer_for_graph_output_views() {
+        // `Identity` on a graph output is materialised into a `Buf::Output`
+        // region (a view may alias an input only when it is *not* a graph
+        // output), so it must still get a resident output buffer. This pins
+        // that the constant/alias filter never drops a real output.
+        let nodes = vec![node("Identity", "id", &["x"], &["y"], &[])];
+        let program = compile(
+            nodes,
+            Vec::new(),
+            vec![value_info("x", DataType::Float, &[1, 4])],
+            vec![value_info("y", DataType::Float, &[1, 4])],
+        )
+        .expect("identity output encodes");
+        assert!(!program.dispatches.is_empty(), "the copy must be a real dispatch");
+        let bound = program.tensors.get(&program.outputs[0].tid).expect("output bound");
+        assert!(
+            matches!(bound.region.buf, Buf::Output(_)),
+            "a graph-output view must own a Buf::Output region"
+        );
+        let plan = program.reuse_plan();
+        assert_eq!(plan.outputs.len(), 1);
+        assert_eq!(plan.outputs[0].name, "y");
+        assert_eq!(plan.outputs[0].bytes, 4 * 4);
+    }
+
+    // --- execution evidence (C05) -----------------------------------------
+
+    #[test]
+    fn metal_execution_evidence_never_claims_cpu_or_ane() {
+        let evidence = NativeExecutionEvidence::metal_gpu();
+        assert_eq!(evidence.unit(), NativeExecutionUnit::Gpu);
+        assert_eq!(evidence.source(), NativeExecutionSource::MetalDispatchCompleted);
+        assert!(evidence.claims_gpu());
+        assert!(!evidence.claims_cpu());
+        assert!(!evidence.claims_neural_engine());
+        assert!(evidence.describe().contains("gpu"));
+
+        // A CPU reference is reported as CPU and cannot masquerade as GPU/ANE.
+        let cpu = NativeExecutionEvidence::cpu_reference();
+        assert!(cpu.claims_cpu());
+        assert!(!cpu.claims_gpu());
+        assert!(!cpu.claims_neural_engine());
+
+        // The ANE is only claimable from a physical-device trace constructor.
+        let ane = NativeExecutionEvidence::neural_engine_physical_trace();
+        assert!(ane.claims_neural_engine());
+        assert!(!ane.claims_gpu());
+        assert!(!ane.claims_cpu());
+    }
+
+    #[test]
+    fn compute_units_allowance_is_not_execution_evidence() {
+        // `all` and `cpuAndNeuralEngine` merely allow the ANE. There is no
+        // constructor that turns them into an ANE execution claim, so every
+        // Metal/CPU evidence stays GPU/CPU regardless of the requested units.
+        for units in [MlComputeUnits::All, MlComputeUnits::CpuAndNeuralEngine] {
+            assert!(units.allows_ane());
+            let gpu = NativeExecutionEvidence::metal_gpu();
+            let cpu = NativeExecutionEvidence::cpu_reference();
+            assert!(!gpu.claims_neural_engine());
+            assert!(!cpu.claims_neural_engine());
+            assert_eq!(gpu.unit(), NativeExecutionUnit::Gpu);
+            assert_eq!(cpu.unit(), NativeExecutionUnit::Cpu);
+        }
+        // Only the prediction-trace constructor claims the ANE, and it is never
+        // produced by the Metal session.
+        assert!(NativeExecutionEvidence::neural_engine_physical_trace().claims_neural_engine());
+    }
+
     // --- ABI pinning -------------------------------------------------------
 
     #[test]
@@ -6584,7 +7166,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<MatMulIntParams>(), 48);
         assert_eq!(std::mem::size_of::<QuantizeParams>(), 20);
         assert_eq!(std::mem::size_of::<QuantFinalizeParams>(), 16);
-        assert_eq!(std::mem::size_of::<ScatterParams>(), 64);
+        assert_eq!(std::mem::size_of::<ScatterParams>(), 96);
         assert_eq!(std::mem::size_of::<GatherParams>(), 44);
         assert_eq!(std::mem::size_of::<MinMaxParams>(), 8);
     }
@@ -6693,7 +7275,7 @@ mod tests {
                 "ScatterParams",
                 &[
                     "num_updates", "k", "slice_size", "out_elems", "rank", "idx_off", "upd_off",
-                    "out_off", "strides",
+                    "out_off", "strides", "dims",
                 ],
             ),
             (
@@ -7067,6 +7649,91 @@ mod tests {
             .filter(|d| d.op == "ScatterND" && d.kernel == Kernel::Copy)
             .count();
         assert_eq!(scatter_copies, 1);
+    }
+
+    fn scatter_nd_constant_model(indices: &[i64]) -> Result<MslProgram> {
+        let nodes = vec![node(
+            "ScatterND",
+            "scatter",
+            &["data", "sc_idx", "sc_upd"],
+            &["s"],
+            &[],
+        )];
+        let inits = vec![
+            tensor_i64("sc_idx", &[2, 1], indices),
+            tensor_f32("sc_upd", &[2, 4], &consts(8, 1.0)),
+        ];
+        compile(
+            nodes,
+            inits,
+            vec![value_info("data", DataType::Float, &[4, 4])],
+            vec![value_info("s", DataType::Float, &[4, 4])],
+        )
+    }
+
+    #[test]
+    fn scatter_nd_rejects_out_of_bounds_constant_indices() {
+        // A plan-time index constant that addresses past the target axis (or a
+        // negative index) must fail encoding rather than reach `k_scatter`,
+        // where it would write outside the output buffer.
+        let cases: [(&str, [i64; 2]); 2] = [("past-end", [0, 4]), ("negative", [0, -1])];
+        for (label, indices) in cases {
+            let err = match scatter_nd_constant_model(&indices) {
+                Ok(_) => panic!("{label}: out-of-bounds ScatterND index must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("outside [0, 4)"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn scatter_nd_accepts_in_bounds_indices_and_carries_dims() {
+        let nodes = vec![node(
+            "ScatterND",
+            "scatter",
+            &["data", "sc_idx", "sc_upd"],
+            &["s"],
+            &[],
+        )];
+        let inits = vec![
+            // Both coordinates address valid elements of a [4, 5] target.
+            tensor_i64("sc_idx", &[2, 2], &[0, 1, 3, 4]),
+            tensor_f32("sc_upd", &[2], &consts(2, 1.0)),
+        ];
+        let program = compile(
+            nodes,
+            inits,
+            vec![value_info("data", DataType::Float, &[4, 5])],
+            vec![value_info("s", DataType::Float, &[4, 5])],
+        )
+        .expect("in-bounds ScatterND encodes");
+        program.validate().expect("invariants");
+        let scatter = program
+            .dispatches
+            .iter()
+            .find(|d| d.kernel == Kernel::Scatter)
+            .expect("scatter dispatch");
+        let params: &ScatterParams =
+            unsafe { &*(scatter.params.as_ptr().cast::<ScatterParams>()) };
+        assert_eq!((params.k, params.slice_size), (2, 1));
+        assert_eq!(&params.dims[..2], &[4, 5]);
+        assert_eq!(&params.strides[..2], &[5, 1]);
+    }
+
+    #[test]
+    fn scatter_nd_index_validation_checks_bounds_and_shape() {
+        // Last valid index on every axis is accepted.
+        assert!(validate_scatter_nd_indices(&[3, 4], 2, 1, &[4, 5]).is_ok());
+        assert!(validate_scatter_nd_indices(&[0, 1, 3, 4], 2, 2, &[4, 5]).is_ok());
+        // One past the end and negatives are rejected.
+        assert!(validate_scatter_nd_indices(&[4, 0], 2, 1, &[4, 5]).is_err());
+        assert!(validate_scatter_nd_indices(&[0, 5], 2, 1, &[4, 5]).is_err());
+        assert!(validate_scatter_nd_indices(&[-1, 0], 2, 1, &[4, 5]).is_err());
+        // The value count must match updates x depth.
+        assert!(validate_scatter_nd_indices(&[0, 1, 2], 2, 2, &[4, 5]).is_err());
     }
 
     #[test]

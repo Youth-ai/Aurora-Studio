@@ -1,17 +1,361 @@
 //! Preview and thumbnail rendering. One preview is in flight at a time; requests
 //! made meanwhile collapse into a single follow-up with the newest state.
+//!
+//! This module also owns the AAPE integration entry ([`AapeMode`]): a default-off
+//! hook that can observe (`Shadow`) or, under an explicit opt-in, apply a
+//! verified and current Dot policy to the preview request.
 
 use std::{
     collections::{HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use gpui_kit::{AppContext, Context, RenderImage, SharedString};
+use aurora_engine::resource_governor::PolicyStatus;
 use aurora_engine::*;
 use rayon::prelude::*;
 
 use super::{AppState, CursorTool, Frame};
 use crate::i18n::t;
+
+// ---------------------------------------------------------------------------
+// AAPE integration entry (E06)
+// ---------------------------------------------------------------------------
+//
+// This is the application-side hook for AAPE. It is **off by default** and can
+// never enable itself from a recommendation: an operator must select a mode,
+// and even then a policy is only applied when it is `Verified` and was built
+// against the live generation. In `Shadow` mode a recommendation is computed
+// and compared with the production request, but the request handed to the
+// engine is untouched. Invalid, expired and unverified policies are refused in
+// every mode.
+
+/// Whether the AAPE integration is off, observing, or allowed to act.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AapeMode {
+    /// No AAPE work at all; the existing path runs unchanged. This is the
+    /// default.
+    #[default]
+    Disabled,
+    /// Compute a recommendation and its comparison, log them, and change
+    /// nothing. The production preview path is byte-for-byte unchanged.
+    Shadow,
+    /// Apply a recommendation only when the policy is `Verified` and current.
+    /// Any other policy leaves the production path unchanged.
+    OptIn,
+}
+
+impl AapeMode {
+    /// Stable lowercase identifier for diagnostics.
+    #[allow(dead_code)]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Shadow => "shadow",
+            Self::OptIn => "opt-in",
+        }
+    }
+
+    /// Parse an operator-selected mode. Anything unrecognised is `Disabled`:
+    /// a typo must never switch the integration on.
+    #[allow(dead_code)]
+    pub(crate) fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "shadow" => Self::Shadow,
+            "opt-in" | "opt_in" | "optin" => Self::OptIn,
+            _ => Self::Disabled,
+        }
+    }
+
+    /// Mode selected by `AURORA_AAPE_MODE`, defaulting to `Disabled`.
+    #[allow(dead_code)]
+    pub(crate) fn configured() -> Self {
+        std::env::var("AURORA_AAPE_MODE")
+            .ok()
+            .map(|value| Self::parse(&value))
+            .unwrap_or(Self::Disabled)
+    }
+}
+
+/// A policy Dot (or an operator) proposes to the preview path.
+///
+/// `max_size_cap` is an upper bound on the preview request's longest side. The
+/// integration only ever tightens a request, never enlarges it, so it cannot
+/// turn a governed budget into extra work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AapePolicy {
+    /// Budget/policy generation the recommendation was computed against.
+    pub based_on_generation: u64,
+    /// Evidence state; only `Verified` may execute.
+    pub status: PolicyStatus,
+    /// Longest-side cap in device pixels.
+    pub max_size_cap: u32,
+}
+
+/// The recommendation itself.
+///
+/// The cap is carried into the decision for diagnostics and tests; the applied
+/// value is read from [`AapeComparison::max_size_recommended`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AapeRecommendation {
+    /// Longest-side cap the policy recommends.
+    pub max_size_cap: u32,
+}
+
+/// What the recommendation would change relative to the production request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AapeComparison {
+    /// `max_size` the production path would use.
+    pub max_size_before: u32,
+    /// `max_size` the recommendation implies.
+    pub max_size_recommended: u32,
+    /// Whether those differ.
+    pub differs: bool,
+}
+
+impl AapeComparison {
+    fn new(before: u32, recommended: u32) -> Self {
+        Self {
+            max_size_before: before,
+            max_size_recommended: recommended,
+            differs: before != recommended,
+        }
+    }
+}
+
+/// Why an AAPE policy may not execute.
+///
+/// The payload fields are diagnostic detail (logged by [`AapeRefusal::kind`] and
+/// surfaced in tests); only the kind is consumed by the production path.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AapeRefusal {
+    /// No policy was supplied.
+    NoPolicy,
+    /// The policy carries no correctness evidence.
+    Unverified {
+        /// Declared status.
+        status: PolicyStatus,
+    },
+    /// The policy was built for a generation that is no longer live.
+    StaleGeneration {
+        /// Generation the policy was built against.
+        based_on: u64,
+        /// Live generation.
+        live: u64,
+    },
+    /// The policy names an impossible value.
+    Invalid {
+        /// Human-readable reason.
+        detail: String,
+    },
+}
+
+impl AapeRefusal {
+    /// Stable lowercase identifier for diagnostics.
+    #[allow(dead_code)]
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::NoPolicy => "no_policy",
+            Self::Unverified { .. } => "unverified",
+            Self::StaleGeneration { .. } => "stale_generation",
+            Self::Invalid { .. } => "invalid",
+        }
+    }
+}
+
+/// Outcome of one AAPE evaluation.
+///
+/// `recommendation` is retained for diagnostics; the applied cap comes from
+/// `comparison`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AapeDecision {
+    /// Integration off.
+    Disabled,
+    /// Shadow: recommendation and comparison only; the request is unchanged.
+    Shadow {
+        /// Recommended settings.
+        recommendation: AapeRecommendation,
+        /// Recommendation vs production.
+        comparison: AapeComparison,
+    },
+    /// Opt-in: the policy is verified and current, so the cap is applied.
+    Applied {
+        /// Recommended settings.
+        recommendation: AapeRecommendation,
+        /// Recommendation vs production.
+        comparison: AapeComparison,
+    },
+    /// The policy must not execute; the production path continues unchanged.
+    Refused(AapeRefusal),
+}
+
+/// Largest preview cap this integration will accept from a policy. A value
+/// above it is treated as invalid rather than clamped, because a policy that
+/// far out of range is more likely a bug than a deliberate budget.
+pub(crate) const AAPE_MAX_SANE_CAP: u32 = 16384;
+
+/// Pure AAPE evaluation.
+///
+/// `live_generation` is the generation the application currently considers
+/// authoritative. The request is only ever *read* here; [`AapeDecision::Applied`]
+/// tells the caller what cap to enforce, and the caller decides when to write it.
+pub(crate) fn aape_decide(
+    mode: AapeMode,
+    live_generation: u64,
+    policy: Option<&AapePolicy>,
+    request: &PreviewRequest,
+) -> AapeDecision {
+    if mode == AapeMode::Disabled {
+        return AapeDecision::Disabled;
+    }
+    let Some(policy) = policy else {
+        return AapeDecision::Refused(AapeRefusal::NoPolicy);
+    };
+    if policy.status != PolicyStatus::Verified {
+        return AapeDecision::Refused(AapeRefusal::Unverified {
+            status: policy.status,
+        });
+    }
+    if policy.based_on_generation != live_generation {
+        return AapeDecision::Refused(AapeRefusal::StaleGeneration {
+            based_on: policy.based_on_generation,
+            live: live_generation,
+        });
+    }
+    if policy.max_size_cap == 0 || policy.max_size_cap > AAPE_MAX_SANE_CAP {
+        return AapeDecision::Refused(AapeRefusal::Invalid {
+            detail: format!(
+                "max_size_cap {} outside 1..={AAPE_MAX_SANE_CAP}",
+                policy.max_size_cap
+            ),
+        });
+    }
+    let recommendation = AapeRecommendation {
+        max_size_cap: policy.max_size_cap,
+    };
+    let recommended = request.max_size.min(policy.max_size_cap);
+    let comparison = AapeComparison::new(request.max_size, recommended);
+    match mode {
+        AapeMode::Disabled => AapeDecision::Disabled,
+        AapeMode::Shadow => AapeDecision::Shadow {
+            recommendation,
+            comparison,
+        },
+        AapeMode::OptIn => AapeDecision::Applied {
+            recommendation,
+            comparison,
+        },
+    }
+}
+
+struct AapeSlot {
+    mode: AapeMode,
+    generation: u64,
+    policy: Option<AapePolicy>,
+}
+
+fn aape_slot() -> &'static Mutex<AapeSlot> {
+    static SLOT: OnceLock<Mutex<AapeSlot>> = OnceLock::new();
+    SLOT.get_or_init(|| {
+        Mutex::new(AapeSlot {
+            mode: AapeMode::configured(),
+            // AAPE policies are budget decisions, so the slot starts on the
+            // governor's budget generation rather than a private counter. A
+            // later budget retune is picked up with `set_aape_generation`.
+            generation: aurora_engine::resource_governor::global_governor()
+                .budget_generation(),
+            policy: None,
+        })
+    })
+}
+
+fn aape_lock() -> std::sync::MutexGuard<'static, AapeSlot> {
+    aape_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The mode currently in force (from `AURORA_AAPE_MODE`, default `Disabled`).
+#[allow(dead_code)]
+pub(crate) fn aape_mode() -> AapeMode {
+    aape_lock().mode
+}
+
+/// Overrides the mode at runtime (diagnostics, tests). `Disabled` also drops any
+/// policy so re-enabling cannot reuse a stale one. A mode change bumps the live
+/// generation, because a policy installed under the previous mode was selected
+/// for that mode's intent and must be re-stamped to run again.
+#[allow(dead_code)]
+pub(crate) fn set_aape_mode(mode: AapeMode) {
+    let mut slot = aape_lock();
+    slot.mode = mode;
+    if mode == AapeMode::Disabled {
+        slot.policy = None;
+    }
+    slot.generation = slot.generation.saturating_add(1);
+}
+
+/// The live AAPE generation. A policy must carry this value to be applied.
+#[allow(dead_code)]
+pub(crate) fn aape_generation() -> u64 {
+    aape_lock().generation
+}
+
+/// Aligns the live AAPE generation with the engine's budget generation.
+///
+/// AAPE policies are budget decisions, so the authoritative generation is the
+/// governor's (`EngineGovernor::budget_generation()`), not a counter private to
+/// this module. A caller that can see the governor installs that value here;
+/// a policy stamped with it is current, and any later budget retune makes it
+/// stale. Syncing never changes the installed policy or the mode; it only
+/// changes which generation a policy must name to be applied.
+#[allow(dead_code)]
+pub(crate) fn set_aape_generation(generation: u64) {
+    aape_lock().generation = generation;
+}
+
+/// Installs a policy proposed by Dot. Installing a policy never applies it and
+/// **never bumps the generation**: a policy is stamped with the generation it
+/// was computed against, so changing that generation on install would make
+/// every policy stale the moment it arrived. The mode and the policy's own
+/// status still decide whether it runs.
+#[allow(dead_code)]
+pub(crate) fn set_aape_policy(policy: Option<AapePolicy>) {
+    aape_lock().policy = policy;
+}
+
+/// Evaluate the installed policy against one production request.
+#[allow(dead_code)]
+pub(crate) fn aape_evaluate(request: &PreviewRequest) -> AapeDecision {
+    let (mode, generation, policy) = {
+        let slot = aape_lock();
+        (slot.mode, slot.generation, slot.policy.clone())
+    };
+    aape_decide(mode, generation, policy.as_ref(), request)
+}
+
+/// Evaluate the installed policy and, when it is `Applied`, tighten `request`'s
+/// `max_size` in place.
+///
+/// This is the single place a request is modified by AAPE. The main preview
+/// request and the A/B `before` request both go through it, so the two sides of
+/// a comparison always render at the same cap; letting the `before` path bypass
+/// AAPE would make the comparison differ by resolution rather than by the
+/// adjustment under test, and would render extra work the policy refused.
+///
+/// `Disabled`, `Shadow` and `Refused` leave the request untouched.
+pub(crate) fn apply_aape(request: &mut PreviewRequest) -> AapeDecision {
+    let decision = aape_evaluate(request);
+    if let AapeDecision::Applied { comparison, .. } = &decision {
+        // `max_size_recommended` is `request.max_size.min(cap)`, so this can
+        // only tighten, never enlarge.
+        request.max_size = comparison.max_size_recommended;
+    }
+    decision
+}
 
 #[derive(Default)]
 pub(super) struct ThumbQueue {
@@ -337,6 +681,229 @@ impl super::Preview {
     /// Thumbnails run only while no preview is in flight and the queue has work.
     pub(super) fn thumbs_allowed(&self, thumb_running: bool, queue_empty: bool) -> bool {
         !thumb_running && !self.in_flight && !queue_empty
+    }
+}
+
+#[cfg(test)]
+mod aape_tests {
+    use super::*;
+
+    fn request(max_size: u32) -> PreviewRequest {
+        PreviewRequest {
+            image: ImageId(1),
+            adjustments: AdjustmentSet::default(),
+            region: NormRect::FULL,
+            max_size,
+            quality: RenderQuality::Final,
+            bypass: false,
+            mask_overlay: None,
+            generation: 3,
+            display_profile: None,
+            proof_profile: None,
+            proof_paper_white: 1.0,
+            proof_black_point: 0.0,
+            rendering_intent: None,
+            black_point_compensation: false,
+        }
+    }
+
+    fn policy(status: PolicyStatus, based_on: u64, cap: u32) -> AapePolicy {
+        AapePolicy {
+            based_on_generation: based_on,
+            status,
+            max_size_cap: cap,
+        }
+    }
+
+    #[test]
+    fn default_mode_is_disabled() {
+        assert_eq!(AapeMode::default(), AapeMode::Disabled);
+        // An unrecognised or absent selector can never switch the integration on.
+        assert_eq!(AapeMode::parse(""), AapeMode::Disabled);
+        assert_eq!(AapeMode::parse("on"), AapeMode::Disabled);
+        assert_eq!(AapeMode::parse("yes"), AapeMode::Disabled);
+        assert_eq!(AapeMode::parse("shadow"), AapeMode::Shadow);
+        assert_eq!(AapeMode::parse(" Opt-In "), AapeMode::OptIn);
+    }
+
+    #[test]
+    fn disabled_ignores_any_policy() {
+        let request = request(1280);
+        let decision = aape_decide(
+            AapeMode::Disabled,
+            1,
+            Some(&policy(PolicyStatus::Verified, 1, 800)),
+            &request,
+        );
+        assert_eq!(decision, AapeDecision::Disabled);
+    }
+
+    #[test]
+    fn shadow_compares_but_the_caller_keeps_the_production_request() {
+        let request = request(1280);
+        let decision = aape_decide(
+            AapeMode::Shadow,
+            1,
+            Some(&policy(PolicyStatus::Verified, 1, 800)),
+            &request,
+        );
+        match decision {
+            AapeDecision::Shadow {
+                recommendation,
+                comparison,
+            } => {
+                assert_eq!(recommendation.max_size_cap, 800);
+                assert_eq!(comparison.max_size_before, 1280);
+                assert_eq!(comparison.max_size_recommended, 800);
+                assert!(comparison.differs);
+            }
+            other => panic!("expected shadow decision, got {other:?}"),
+        }
+        // The pure decision never mutates the request it was given.
+        assert_eq!(request.max_size, 1280);
+    }
+
+    #[test]
+    fn a_cap_above_the_request_only_ever_tightens() {
+        let request = request(640);
+        let decision = aape_decide(
+            AapeMode::OptIn,
+            1,
+            Some(&policy(PolicyStatus::Verified, 1, 4096)),
+            &request,
+        );
+        match decision {
+            AapeDecision::Applied { comparison, .. } => {
+                assert_eq!(comparison.max_size_recommended, 640, "a cap must not enlarge the request");
+                assert!(!comparison.differs);
+            }
+            other => panic!("expected applied decision, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unverified_expired_and_invalid_policies_are_never_executed() {
+        let request = request(1280);
+
+        let unverified = aape_decide(
+            AapeMode::OptIn,
+            1,
+            Some(&policy(PolicyStatus::Unverified, 1, 800)),
+            &request,
+        );
+        assert_eq!(
+            unverified,
+            AapeDecision::Refused(AapeRefusal::Unverified {
+                status: PolicyStatus::Unverified,
+            })
+        );
+
+        let expired = aape_decide(
+            AapeMode::OptIn,
+            5,
+            Some(&policy(PolicyStatus::Verified, 4, 800)),
+            &request,
+        );
+        assert_eq!(
+            expired,
+            AapeDecision::Refused(AapeRefusal::StaleGeneration {
+                based_on: 4,
+                live: 5,
+            })
+        );
+
+        for bad_cap in [0u32, AAPE_MAX_SANE_CAP + 1] {
+            let invalid = aape_decide(
+                AapeMode::OptIn,
+                1,
+                Some(&policy(PolicyStatus::Verified, 1, bad_cap)),
+                &request,
+            );
+            assert!(matches!(invalid, AapeDecision::Refused(AapeRefusal::Invalid { .. })));
+        }
+
+        // Shadow mode refuses the same policies rather than reporting a
+        // recommendation that could never be applied.
+        let shadow_unverified = aape_decide(
+            AapeMode::Shadow,
+            1,
+            Some(&policy(PolicyStatus::Expired, 1, 800)),
+            &request,
+        );
+        assert!(matches!(
+            shadow_unverified,
+            AapeDecision::Refused(AapeRefusal::Unverified {
+                status: PolicyStatus::Expired,
+            })
+        ));
+
+        let none = aape_decide(AapeMode::OptIn, 1, None, &request);
+        assert_eq!(none, AapeDecision::Refused(AapeRefusal::NoPolicy));
+    }
+
+    // This is the only test that touches the process-global AAPE slot, so it
+    // stays single and restores `Disabled` at the end. Everything else uses the
+    // pure `aape_decide`.
+    #[test]
+    fn installed_policy_is_applicable_and_caps_before_and_after_alike() {
+        let baseline = aape_generation();
+        set_aape_mode(AapeMode::Shadow);
+        let after_mode = aape_generation();
+        assert!(after_mode > baseline, "a mode change bumps the generation");
+
+        // Installing a policy must not move the generation: a policy is stamped
+        // with the generation it was computed against, so bumping here would
+        // make every freshly installed policy stale and `Applied` unreachable.
+        let live = aape_generation();
+        set_aape_policy(Some(policy(PolicyStatus::Verified, live, 800)));
+        assert_eq!(
+            aape_generation(),
+            live,
+            "installing a policy must not bump the live generation"
+        );
+
+        // Shadow observes but never applies.
+        match aape_evaluate(&request(1280)) {
+            AapeDecision::Shadow { comparison, .. } => {
+                assert_eq!(comparison.max_size_recommended, 800);
+            }
+            other => panic!("expected shadow decision, got {other:?}"),
+        }
+
+        // Opt-in with the installed policy reaches `Applied` through the slot.
+        set_aape_mode(AapeMode::OptIn);
+        let live = aape_generation();
+        set_aape_policy(Some(policy(PolicyStatus::Verified, live, 800)));
+        let mut main = request(1280);
+        match apply_aape(&mut main) {
+            AapeDecision::Applied { comparison, .. } => {
+                assert_eq!(comparison.max_size_before, 1280);
+                assert_eq!(comparison.max_size_recommended, 800);
+            }
+            other => panic!("expected applied through the slot, got {other:?}"),
+        }
+        assert_eq!(main.max_size, 800, "Applied tightens the main request");
+
+        // The A/B `before` frame goes through the same cap, so the comparison
+        // cannot differ by resolution.
+        let mut before = request(1280);
+        apply_aape(&mut before);
+        assert_eq!(
+            before.max_size, main.max_size,
+            "before and after must render at the same cap"
+        );
+
+        // A policy for a generation that has moved on is stale and refused.
+        set_aape_generation(live.saturating_add(1));
+        assert!(matches!(
+            aape_evaluate(&request(1280)),
+            AapeDecision::Refused(AapeRefusal::StaleGeneration { .. })
+        ));
+
+        // Disabling drops the policy so re-enabling cannot reuse it.
+        set_aape_mode(AapeMode::Disabled);
+        assert!(aape_lock().policy.is_none());
+        assert_eq!(aape_mode(), AapeMode::Disabled);
     }
 }
 
@@ -952,6 +1519,43 @@ impl AppState {
             return;
         }
         let Some(mut request) = self.preview_inputs(quality, false) else { return };
+        // AAPE integration entry (E06). Off by default. `Shadow` computes and
+        // logs a recommendation but leaves the production request untouched;
+        // only an `Applied` decision (Opt-in, Verified, current generation) may
+        // tighten `max_size`. Every other decision leaves the path unchanged.
+        match apply_aape(&mut request) {
+            AapeDecision::Disabled => {}
+            AapeDecision::Shadow { comparison, .. } => {
+                if crate::perf::enabled() {
+                    crate::perf::record(serde_json::json!({
+                        "event": "aape_shadow",
+                        "mode": AapeMode::Shadow.as_str(),
+                        "max_size_before": comparison.max_size_before,
+                        "max_size_recommended": comparison.max_size_recommended,
+                        "differs": comparison.differs,
+                    }));
+                }
+            }
+            AapeDecision::Applied { comparison, .. } => {
+                if crate::perf::enabled() {
+                    crate::perf::record(serde_json::json!({
+                        "event": "aape_applied",
+                        "mode": AapeMode::OptIn.as_str(),
+                        "max_size_before": comparison.max_size_before,
+                        "max_size_recommended": comparison.max_size_recommended,
+                        "differs": comparison.differs,
+                    }));
+                }
+            }
+            AapeDecision::Refused(refusal) => {
+                if crate::perf::enabled() {
+                    crate::perf::record(serde_json::json!({
+                        "event": "aape_refused",
+                        "reason": refusal.kind(),
+                    }));
+                }
+            }
+        }
         if self.refresh_overlays_if_unchanged(&request, cx) {
             return;
         }
@@ -971,7 +1575,14 @@ impl AppState {
                 &request.adjustments.geometry,
                 request.region,
             ))
-        .then(|| self.preview_request(RenderQuality::Final, true))
+        .then(|| {
+            // The bypass frame must render at the same cap as the main request,
+            // otherwise the A/B comparison differs by resolution rather than by
+            // the adjustment under test (and does work the policy refused).
+            let mut before = self.preview_request(RenderQuality::Final, true)?;
+            apply_aape(&mut before);
+            Some(before)
+        })
         .flatten();
         if before.is_some() {
             self.preview_state.preview.before_dirty = false;
@@ -1300,7 +1911,11 @@ impl AppState {
                         this.library.current,
                         image_id,
                         !this.preview_state.preview.before_dirty,
-                    ) && this.preview_inputs(RenderQuality::Final, true).is_some_and(|latest| {
+                    ) && this.preview_inputs(RenderQuality::Final, true).is_some_and(|mut latest| {
+                        // Apply the same AAPE cap the rendered `before` used, or
+                        // the comparison would reject a correct frame whenever
+                        // an Opt-in policy is in force.
+                        apply_aape(&mut latest);
                         latest.region == region && latest.max_size == max_size && latest.adjustments.geometry == geometry
                     }) => {
                         display_frame(&mut this.preview_state.preview.before, &mut this.preview_state.preview.full_before, Frame {

@@ -41,6 +41,14 @@
 //!    whether the policy it planned against is still current.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use aurora_performance_contracts::{
+    AppLifecycle, CacheHitRates, Confidence, ElapsedTime, InteractionLatency, MeasuredValue,
+    PressureMemory, QueuePressure, RuntimePressureSnapshot, TelemetryStamp, ThermalPowerState,
+    Utilization, CONTRACT_VERSION,
+};
 
 // ---------------------------------------------------------------------------
 // Resource identities and ledger state
@@ -723,8 +731,20 @@ pub enum Refusal {
     },
     /// The request is not internally consistent (zero size, unknown task).
     Invalid {
-        /// Human-readable reason.
+        /// Human-readable detail.
         detail: String,
+    },
+    /// The process-wide export in-flight byte budget is exhausted.
+    ///
+    /// Export working set is admitted by [`EngineGovernor`] alongside the
+    /// [`ResourceId::ExportAdmission`] slot; it is not one of the cache byte
+    /// accounts, because an export's source/developed/encoded planes are
+    /// working memory rather than cache residency.
+    ExportBytesExhausted {
+        /// Bytes requested.
+        requested: u64,
+        /// Bytes still free in the export byte budget.
+        available: u64,
     },
 }
 
@@ -736,6 +756,7 @@ impl Refusal {
             Self::Overflow { .. } => "overflow",
             Self::SharedPoolExhausted { .. } => "shared_pool_exhausted",
             Self::Invalid { .. } => "invalid",
+            Self::ExportBytesExhausted { .. } => "export_bytes_exhausted",
         }
     }
 }
@@ -760,6 +781,13 @@ impl std::fmt::Display for Refusal {
                 "UMA shared pool exhausted: requested {requested}, available {available}"
             ),
             Self::Invalid { detail } => write!(f, "invalid request: {detail}"),
+            Self::ExportBytesExhausted {
+                requested,
+                available,
+            } => write!(
+                f,
+                "export byte budget exhausted: requested {requested}, available {available}"
+            ),
         }
     }
 }
@@ -1006,6 +1034,22 @@ pub enum GovernorError {
     /// discrete) from the live one. Live grants were admitted against the old
     /// pool semantics and cannot be reinterpreted.
     TopologyMismatch,
+    /// A Dot proposal was built against a budget generation that is no longer
+    /// live. Replaying it would move limits that other tasks already planned
+    /// against, so it is refused; Dot must re-read the current generation.
+    StaleProposal {
+        /// Generation the proposal was based on.
+        based_on: u64,
+        /// Generation actually live.
+        current: u64,
+    },
+    /// A budget proposal did not carry verified evidence, or was marked
+    /// invalid/expired. Dot may suggest, but the engine only applies a policy
+    /// it can prove is still valid.
+    UnverifiedProposal {
+        /// Verification state the proposal declared.
+        status: PolicyStatus,
+    },
 }
 
 impl std::fmt::Display for GovernorError {
@@ -1019,6 +1063,15 @@ impl std::fmt::Display for GovernorError {
             Self::TopologyMismatch => {
                 write!(f, "memory topology kind cannot change while a ledger is live")
             }
+            Self::StaleProposal { based_on, current } => write!(
+                f,
+                "budget proposal is stale: based on generation {based_on}, live {current}"
+            ),
+            Self::UnverifiedProposal { status } => write!(
+                f,
+                "budget proposal is not executable: policy status {}",
+                status.as_str()
+            ),
         }
     }
 }
@@ -1369,7 +1422,7 @@ impl PoolPressure {
 /// * Never free memory leased by a live task.
 /// * Never report more bytes than were actually released.
 /// * A failed reclaim must report `0`, not an error that stalls the ledger.
-pub trait ReclaimTarget {
+pub trait ReclaimTarget: Send {
     /// The account this target manages.
     fn resource(&self) -> ResourceId;
 
@@ -1395,7 +1448,7 @@ pub trait ReclaimTarget {
 /// free it directly; it asks the owner, which must either drop the lease (if
 /// the work is re-runnable) or decline. Declining is always allowed, so
 /// correctness never depends on a task cooperating.
-pub trait LeaseReclaimer {
+pub trait LeaseReclaimer: Send {
     /// Owning task id.
     fn task_id(&self) -> u64;
 
@@ -1431,7 +1484,7 @@ pub trait LeaseReclaimer {
 /// pass runs, the budget is re-applied, or limits are replaced, and primes it
 /// once at registration. A queue must treat the value as an upper bound on
 /// concurrent admissions, not as a suggestion.
-pub trait QueueGate {
+pub trait QueueGate: Send {
     /// Account whose admission the queue controls
     /// ([`ResourceId::GpuInFlight`], [`ResourceId::DecodeAdmission`] or
     /// [`ResourceId::ExportAdmission`]).
@@ -2964,6 +3017,1371 @@ impl Default for DynamicBudgetController {
     }
 }
 
+// ===========================================================================
+// Engine integration: governed caches, atomic admission, proposals (E04)
+// ===========================================================================
+
+/// Poison-tolerant lock helper.
+///
+/// A governor mutex that was poisoned by a panicking task still holds valid
+/// accounting (all mutations are checked and saturating), so refusing to use it
+/// would turn one panic into a process-wide resource leak.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Byte budget an export may hold in flight before the governor refuses the
+/// next start. Mirrors the batch default; a caller may retune it with
+/// [`EngineGovernor::set_export_bytes_budget`].
+pub const DEFAULT_EXPORT_IN_FLIGHT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// A cache the engine accounts through the governor.
+///
+/// The mapping is the contract between the cache implementations and
+/// [`EngineGovernor`]: every lookup is recorded through
+/// [`EngineGovernor::record_cache_lookup`] so hit rates are real measurements
+/// (`Unknown` until at least one lookup has been seen), never estimates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CacheKind {
+    /// Decoded source cache.
+    Source,
+    /// Preview cache.
+    Preview,
+    /// Cross-image tile cache.
+    Tile,
+    /// Portrait intermediate cache.
+    Portrait,
+    /// Model / session cache.
+    Model,
+}
+
+impl CacheKind {
+    /// Ledger account this cache draws from.
+    pub const fn resource(self) -> ResourceId {
+        match self {
+            Self::Source => ResourceId::SourceCache,
+            Self::Preview => ResourceId::PreviewCache,
+            Self::Tile => ResourceId::TileCache,
+            Self::Portrait => ResourceId::PortraitCache,
+            Self::Model => ResourceId::ModelCache,
+        }
+    }
+
+    /// Stable lowercase identifier for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Preview => "preview",
+            Self::Tile => "tile",
+            Self::Portrait => "portrait",
+            Self::Model => "model",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CacheCounter {
+    hits: u64,
+    lookups: u64,
+}
+
+/// Real cache hit/lookup counters.
+///
+/// A cache with zero recorded lookups reports [`MeasuredValue::Unknown`]: the
+/// governor did not observe a hit rate, and a `0.0` would falsely claim it did.
+#[derive(Default)]
+pub struct CacheHitCounters {
+    inner: Mutex<HashMap<CacheKind, CacheCounter>>,
+}
+
+impl CacheHitCounters {
+    /// An empty counter set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one cache lookup.
+    pub fn record(&self, kind: CacheKind, hit: bool) {
+        let mut counters = lock_unpoisoned(&self.inner);
+        let counter = counters.entry(kind).or_default();
+        counter.lookups = counter.lookups.saturating_add(1);
+        if hit {
+            counter.hits = counter.hits.saturating_add(1);
+        }
+    }
+
+    /// `(hits, lookups)` observed for one cache.
+    pub fn observed(&self, kind: CacheKind) -> (u64, u64) {
+        lock_unpoisoned(&self.inner)
+            .get(&kind)
+            .copied()
+            .map(|counter| (counter.hits, counter.lookups))
+            .unwrap_or((0, 0))
+    }
+
+    /// Measured hit fraction for one cache, or `Unknown` when it was never
+    /// sampled.
+    pub fn rate(&self, kind: CacheKind) -> MeasuredValue<f32> {
+        let (hits, lookups) = self.observed(kind);
+        if lookups == 0 {
+            MeasuredValue::Unknown
+        } else {
+            MeasuredValue::known(hits as f32 / lookups as f32)
+        }
+    }
+
+    /// Contract hit-rate record. Every cache without samples stays `Unknown`.
+    pub fn rates(&self) -> CacheHitRates {
+        CacheHitRates {
+            source_cache: self.rate(CacheKind::Source),
+            preview_cache: self.rate(CacheKind::Preview),
+            tile_cache: self.rate(CacheKind::Tile),
+            portrait_cache: self.rate(CacheKind::Portrait),
+            model_cache: self.rate(CacheKind::Model),
+        }
+    }
+}
+
+/// How much the engine trusts a policy or budget proposal.
+///
+/// Only [`PolicyStatus::Verified`] may execute. `Unverified`, `Invalid` and
+/// `Expired` are refused even when Dot recommends them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyStatus {
+    /// Evidence backs the policy and it is current.
+    Verified,
+    /// The policy was produced but its correctness evidence is missing.
+    Unverified,
+    /// The policy is internally inconsistent or names an illegal value.
+    Invalid,
+    /// The policy was built for a generation that is no longer live.
+    Expired,
+}
+
+impl PolicyStatus {
+    /// Whether a policy in this state may be executed.
+    pub const fn is_executable(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    /// Stable lowercase identifier for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Unverified => "unverified",
+            Self::Invalid => "invalid",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+/// Who produced a budget proposal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalSource {
+    /// Dot's AutoTune profile.
+    Dot,
+    /// An operator or diagnostic tool.
+    Operator,
+}
+
+/// A budget proposal from Dot (or an operator).
+///
+/// Dot may suggest new limits, but it never mutates the ledger directly. The
+/// governor validates the generation and evidence state, then applies every
+/// target atomically through [`DynamicBudgetController::retune_many`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetProposal {
+    /// Who produced the proposal.
+    pub source: ProposalSource,
+    /// Budget generation the proposal was computed against.
+    pub based_on_generation: u64,
+    /// Evidence state attached to the proposal.
+    pub status: PolicyStatus,
+    /// Requested limits, applied atomically.
+    pub targets: Vec<(ResourceId, u64)>,
+    /// Optional human-readable rationale.
+    pub note: Option<String>,
+}
+
+impl BudgetProposal {
+    /// Build a proposal. `status` is deliberately explicit: a caller cannot
+    /// accidentally mark a suggestion as verified by omitting it.
+    pub fn new(
+        source: ProposalSource,
+        based_on_generation: u64,
+        status: PolicyStatus,
+        targets: Vec<(ResourceId, u64)>,
+    ) -> Self {
+        Self {
+            source,
+            based_on_generation,
+            status,
+            targets,
+            note: None,
+        }
+    }
+}
+
+/// One in-flight resource commitment issued by [`EngineGovernor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlightCommitment {
+    /// Commitment id, unique within the governor.
+    pub id: u64,
+    /// Task that owns the commitment.
+    pub task_id: u64,
+    /// Budget generation under which the commitment was admitted.
+    pub budget_generation: u64,
+    /// Ledger grants held by the commitment.
+    pub grants: Vec<GrantAmount>,
+    /// Export working-set bytes admitted outside the cache byte accounts.
+    pub export_bytes: u64,
+}
+
+struct CommitmentRecord {
+    public: InFlightCommitment,
+    tickets: Vec<GrantTicket>,
+    export_lease: bool,
+}
+
+struct ExportByteBook {
+    used: u64,
+    budget: u64,
+    holders: u64,
+}
+
+struct GovernorInner {
+    controller: DynamicBudgetController,
+    ledger: ResourceLedger,
+    commitments: HashMap<u64, CommitmentRecord>,
+    next_commitment: u64,
+    export_bytes: ExportByteBook,
+}
+
+/// Process-wide occupancy/commitment report with the budget generation it
+/// belongs to.
+///
+/// `accounts` comes straight from the ledger's admitted grants, so `used` is
+/// real admission accounting rather than an estimate. A consumer must compare
+/// `budget_generation` with its own planned generation before acting on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GovernorOccupancy {
+    /// Budget generation the ledger currently enforces.
+    pub budget_generation: u64,
+    /// Per-account admitted/reserved/evicted statistics.
+    pub accounts: HashMap<ResourceId, AccountStats>,
+    /// Pressure of every pool the topology has.
+    pub pools: Vec<PoolPressure>,
+    /// Highest pool pressure grade.
+    pub peak_pressure: MemoryPressure,
+    /// Export working-set bytes currently admitted.
+    pub export_bytes_used: u64,
+    /// Export working-set budget.
+    pub export_bytes_budget: u64,
+    /// Live resource commitments.
+    pub commitments: Vec<InFlightCommitment>,
+    /// Measured cache hit rates (each `Unknown` until sampled).
+    pub cache_hits: CacheHitRates,
+}
+
+/// What [`EngineGovernor::reserve`] hands back. Dropping it releases every
+/// grant; an explicit [`GovernorLease::release`] does the same early.
+pub struct GovernorLease {
+    governor: Arc<EngineGovernor>,
+    id: u64,
+    task_id: u64,
+    grants: Vec<GrantAmount>,
+    export_bytes: u64,
+    released: bool,
+}
+
+impl GovernorLease {
+    fn new(
+        governor: Arc<EngineGovernor>,
+        id: u64,
+        task_id: u64,
+        grants: Vec<GrantAmount>,
+        export_bytes: u64,
+    ) -> Self {
+        Self {
+            governor,
+            id,
+            task_id,
+            grants,
+            export_bytes,
+            released: false,
+        }
+    }
+
+    /// Commitment id.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Owning task id.
+    pub fn task_id(&self) -> u64 {
+        self.task_id
+    }
+
+    /// Grants this lease holds.
+    pub fn grants(&self) -> &[GrantAmount] {
+        &self.grants
+    }
+
+    /// Export working-set bytes this lease holds (zero for cache leases).
+    pub fn export_bytes(&self) -> u64 {
+        self.export_bytes
+    }
+
+    /// Release every grant now. Idempotent with `Drop`.
+    pub fn release(mut self) {
+        self.release_now();
+    }
+
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.governor.release_commitment(self.id);
+    }
+}
+
+impl Drop for GovernorLease {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+impl std::fmt::Debug for GovernorLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GovernorLease")
+            .field("id", &self.id)
+            .field("task_id", &self.task_id)
+            .field("grants", &self.grants)
+            .field("export_bytes", &self.export_bytes)
+            .field("released", &self.released)
+            .finish()
+    }
+}
+
+/// Shared resource governor used by the engine's caches and by batch export.
+///
+/// One mutex guards the controller, the ledger and the commitment table, so a
+/// multi-resource admission is atomic with respect to every other thread:
+/// either every component is reserved and admitted, or nothing is.
+///
+/// The split of responsibility is deliberate: **Dot proposes**
+/// ([`BudgetProposal`]) and **the engine admits** ([`EngineGovernor`]). A
+/// proposal is applied only when it names the live generation and carries
+/// [`PolicyStatus::Verified`]; a cache/task admission is granted only when the
+/// ledger can account for every component at once.
+pub struct EngineGovernor {
+    inner: Mutex<GovernorInner>,
+    cache_hits: CacheHitCounters,
+    next_task: AtomicU64,
+}
+
+impl EngineGovernor {
+    /// Create a governor at the conservative startup defaults.
+    pub fn new(topology: MemoryTopology) -> Self {
+        Self::from_controller(DynamicBudgetController::new(), topology)
+    }
+
+    /// Create an [`Arc`]-shared governor at the conservative defaults.
+    pub fn shared(topology: MemoryTopology) -> Arc<Self> {
+        Arc::new(Self::new(topology))
+    }
+
+    /// Create a governor from an explicit controller and topology.
+    pub fn from_controller(controller: DynamicBudgetController, topology: MemoryTopology) -> Self {
+        let ledger = controller.make_ledger(topology);
+        let export_budget = DEFAULT_EXPORT_IN_FLIGHT_BYTES;
+        Self {
+            inner: Mutex::new(GovernorInner {
+                controller,
+                ledger,
+                commitments: HashMap::new(),
+                next_commitment: 1,
+                export_bytes: ExportByteBook {
+                    used: 0,
+                    budget: export_budget,
+                    holders: 0,
+                },
+            }),
+            cache_hits: CacheHitCounters::new(),
+            next_task: AtomicU64::new(1),
+        }
+    }
+
+    /// Allocate a task id for a commitment owner.
+    pub fn new_task_id(&self) -> u64 {
+        self.next_task.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Live budget generation. A task compares this with the generation it
+    /// planned against to detect a policy change.
+    pub fn budget_generation(&self) -> u64 {
+        lock_unpoisoned(&self.inner).controller.generation()
+    }
+
+    /// Live memory topology.
+    pub fn topology(&self) -> MemoryTopology {
+        lock_unpoisoned(&self.inner).ledger.topology()
+    }
+
+    /// Effective limit of one account.
+    pub fn limit(&self, resource: ResourceId) -> u64 {
+        lock_unpoisoned(&self.inner).ledger.limit(resource)
+    }
+
+    /// Set the export in-flight byte budget. `0` is clamped to one byte so the
+    /// account can still admit a serial export rather than deadlocking.
+    pub fn set_export_bytes_budget(&self, bytes: u64) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.export_bytes.budget = bytes.max(1);
+    }
+
+    /// Current export in-flight byte budget.
+    pub fn export_bytes_budget(&self) -> u64 {
+        lock_unpoisoned(&self.inner).export_bytes.budget
+    }
+
+    /// Current export working-set bytes admitted.
+    pub fn export_bytes_used(&self) -> u64 {
+        lock_unpoisoned(&self.inner).export_bytes.used
+    }
+
+    /// Reserve and admit one account atomically.
+    pub fn reserve(
+        self: Arc<Self>,
+        task_id: u64,
+        resource: ResourceId,
+        amount: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve_many(task_id, &[GrantAmount { resource, amount }])
+    }
+
+    /// Reserve and admit several accounts atomically.
+    ///
+    /// If any component cannot be admitted, every component already reserved
+    /// in this call is released before the error is returned, so a partial
+    /// reservation can never be mistaken for a complete one.
+    pub fn reserve_many(
+        self: Arc<Self>,
+        task_id: u64,
+        grants: &[GrantAmount],
+    ) -> Result<GovernorLease, Refusal> {
+        let id = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            reserve_locked(&mut inner, task_id, grants, 0, false)?
+        };
+        Ok(GovernorLease::new(
+            self,
+            id,
+            task_id,
+            grants.to_vec(),
+            0,
+        ))
+    }
+
+    /// Admit a decoded source frame into the source cache.
+    pub fn reserve_source(
+        self: Arc<Self>,
+        task_id: u64,
+        bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve(task_id, ResourceId::SourceCache, bytes)
+    }
+
+    /// Admit a RAW decode: one decode slot plus the decoded source bytes.
+    pub fn reserve_raw_decode(
+        self: Arc<Self>,
+        task_id: u64,
+        source_bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve_many(
+            task_id,
+            &[
+                GrantAmount {
+                    resource: ResourceId::DecodeAdmission,
+                    amount: 1,
+                },
+                GrantAmount {
+                    resource: ResourceId::SourceCache,
+                    amount: source_bytes.max(1),
+                },
+            ],
+        )
+    }
+
+    /// Admit a preview frame into the preview cache.
+    pub fn reserve_preview(
+        self: Arc<Self>,
+        task_id: u64,
+        bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve(task_id, ResourceId::PreviewCache, bytes)
+    }
+
+    /// Admit a model/session into the model cache.
+    pub fn reserve_model(
+        self: Arc<Self>,
+        task_id: u64,
+        bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve(task_id, ResourceId::ModelCache, bytes)
+    }
+
+    /// Admit a GPU buffer allocation into the GPU buffer pool.
+    pub fn reserve_gpu_buffer(
+        self: Arc<Self>,
+        task_id: u64,
+        bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve(task_id, ResourceId::GpuBufferPool, bytes)
+    }
+
+    /// Admit a GPU texture allocation into the GPU texture pool.
+    pub fn reserve_gpu_texture(
+        self: Arc<Self>,
+        task_id: u64,
+        bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve(task_id, ResourceId::GpuTexturePool, bytes)
+    }
+
+    /// Admit background prefetch bytes. Background work is the first account
+    /// eviction takes, so it can never protect foreground work by starving it.
+    pub fn reserve_background_prefetch(
+        self: Arc<Self>,
+        task_id: u64,
+        bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        self.reserve(task_id, ResourceId::BackgroundPrefetch, bytes)
+    }
+
+    /// Admit one export: an [`ResourceId::ExportAdmission`] slot plus the
+    /// export working-set bytes.
+    ///
+    /// The byte charge is clamped to the export budget, so an export larger
+    /// than the whole budget degrades to a serial export instead of being
+    /// refused forever. The first export always admits when nothing is in
+    /// flight, which is what makes that degradation safe.
+    pub fn try_reserve_export(
+        self: Arc<Self>,
+        task_id: u64,
+        bytes: u64,
+    ) -> Result<GovernorLease, Refusal> {
+        let (id, charge) = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            let budget = inner.export_bytes.budget.max(1);
+            let charge = bytes.max(1).min(budget);
+            let available = budget.saturating_sub(inner.export_bytes.used);
+            if inner.export_bytes.holders > 0 && charge > available {
+                return Err(Refusal::ExportBytesExhausted {
+                    requested: bytes,
+                    available,
+                });
+            }
+            let grants = [GrantAmount {
+                resource: ResourceId::ExportAdmission,
+                amount: 1,
+            }];
+            let id = reserve_locked(&mut inner, task_id, &grants, charge, true)?;
+            inner.export_bytes.used = inner.export_bytes.used.saturating_add(charge);
+            inner.export_bytes.holders = inner.export_bytes.holders.saturating_add(1);
+            (id, charge)
+        };
+        Ok(GovernorLease::new(
+            self,
+            id,
+            task_id,
+            vec![GrantAmount {
+                resource: ResourceId::ExportAdmission,
+                amount: 1,
+            }],
+            charge,
+        ))
+    }
+
+    /// Validate and apply a Dot budget proposal atomically.
+    ///
+    /// Refused when the proposal is stale, unverified, invalid or expired;
+    /// otherwise every target is clamped by the controller's floors/ceilings
+    /// and applied in one ledger update.
+    pub fn apply_proposal(
+        &self,
+        proposal: &BudgetProposal,
+    ) -> Result<BudgetUpdate, GovernorError> {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let current = inner.controller.generation();
+        if proposal.based_on_generation != current {
+            return Err(GovernorError::StaleProposal {
+                based_on: proposal.based_on_generation,
+                current,
+            });
+        }
+        if !proposal.status.is_executable() {
+            return Err(GovernorError::UnverifiedProposal {
+                status: proposal.status,
+            });
+        }
+        let GovernorInner {
+            controller, ledger, ..
+        } = &mut *inner;
+        controller.retune_many(ledger, &proposal.targets)
+    }
+
+    /// Run a pressure reaction (reclaim + queue throttling) through the
+    /// governor's own controller/ledger pair.
+    pub fn react_to_pressure(&self) -> Result<ReclaimReport, GovernorError> {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let GovernorInner {
+            controller, ledger, ..
+        } = &mut *inner;
+        controller.react_to_pressure(ledger)
+    }
+
+    /// Register a cache/pool owner that can free evictable bytes.
+    pub fn register_reclaimer(&self, target: Box<dyn ReclaimTarget>) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.ledger.register_reclaimer(target);
+    }
+
+    /// Register a lease owner that may be revoked under pressure.
+    pub fn register_lease_reclaimer(&self, reclaimer: Box<dyn LeaseReclaimer>) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.ledger.register_lease_reclaimer(reclaimer);
+    }
+
+    /// Register a queue gate and prime it with the current admission limit.
+    pub fn register_queue_gate(&self, gate: Box<dyn QueueGate>) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.ledger.register_queue_gate(gate);
+    }
+
+    /// Re-publish admission limits to every registered queue gate.
+    pub fn publish_admission_limits(&self) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.ledger.publish_admission_limits();
+    }
+
+    /// Record one cache lookup so the hit rate becomes a real measurement.
+    pub fn record_cache_lookup(&self, kind: CacheKind, hit: bool) {
+        self.cache_hits.record(kind, hit);
+    }
+
+    /// Measured cache hit rates. Unsampled caches stay `Unknown`.
+    pub fn cache_hit_rates(&self) -> CacheHitRates {
+        self.cache_hits.rates()
+    }
+
+    /// Snapshot occupancy, pool pressure, commitments and cache hit rates.
+    pub fn occupancy(&self) -> GovernorOccupancy {
+        let cache_hits = self.cache_hits.rates();
+        let guard = lock_unpoisoned(&self.inner);
+        let accounts = guard.ledger.snapshot();
+        let pools = guard.ledger.pressure().unwrap_or_default();
+        let peak_pressure = guard
+            .ledger
+            .peak_pressure()
+            .unwrap_or(MemoryPressure::Critical);
+        let mut commitments: Vec<InFlightCommitment> = guard
+            .commitments
+            .values()
+            .map(|record| record.public.clone())
+            .collect();
+        commitments.sort_unstable_by_key(|commitment| commitment.id);
+        GovernorOccupancy {
+            budget_generation: guard.controller.generation(),
+            accounts,
+            pools,
+            peak_pressure,
+            export_bytes_used: guard.export_bytes.used,
+            export_bytes_budget: guard.export_bytes.budget,
+            commitments,
+            cache_hits,
+        }
+    }
+
+    /// One live commitment, by id.
+    pub fn commitment(&self, id: u64) -> Option<InFlightCommitment> {
+        lock_unpoisoned(&self.inner)
+            .commitments
+            .get(&id)
+            .map(|record| record.public.clone())
+    }
+
+    /// Set the topology's hardware sizes (the pool kind cannot change).
+    pub fn set_topology(&self, topology: MemoryTopology) -> Result<(), GovernorError> {
+        lock_unpoisoned(&self.inner).ledger.set_topology(topology)
+    }
+
+    fn release_commitment(&self, id: u64) {
+        let mut guard = lock_unpoisoned(&self.inner);
+        let Some(record) = guard.commitments.remove(&id) else {
+            return;
+        };
+        for ticket in record.tickets {
+            let _ = guard.ledger.release(ticket);
+        }
+        if record.export_lease {
+            guard.export_bytes.used = guard
+                .export_bytes
+                .used
+                .saturating_sub(record.public.export_bytes);
+            guard.export_bytes.holders = guard.export_bytes.holders.saturating_sub(1);
+        }
+    }
+}
+
+/// Process-wide governor shared by the engine's caches and by batch export.
+///
+/// Caches (source/RAW/preview/model), the GPU buffer/texture pools, background
+/// prefetch and the export path are all supposed to draw from one ledger, so
+/// that one task's reservation is visible to every other task. A backend that
+/// has probed the machine should install its topology with
+/// [`install_global_governor`] once at startup; otherwise the first caller gets
+/// the conservative discrete default.
+pub fn global_governor() -> &'static Arc<EngineGovernor> {
+    GLOBAL.get_or_init(|| Arc::new(EngineGovernor::default()))
+}
+
+/// Install the process-wide governor, typically right after hardware probing.
+///
+/// Returns the existing governor in `Err` when one was already installed (or
+/// already created by a [`global_governor`] call); the caller must not replace a
+/// live governor, because tasks may already hold leases on it.
+pub fn install_global_governor(governor: Arc<EngineGovernor>) -> Result<(), Arc<EngineGovernor>> {
+    GLOBAL.set(governor)
+}
+
+static GLOBAL: OnceLock<Arc<EngineGovernor>> = OnceLock::new();
+
+impl Default for EngineGovernor {
+    fn default() -> Self {
+        // Without a probed topology the conservative interpretation is a
+        // discrete machine with no declared hardware cap: the policy limits are
+        // the bounds. A backend that knows better calls `set_topology`.
+        Self::new(MemoryTopology::Discrete {
+            host_bytes: 0,
+            device_bytes: 0,
+        })
+    }
+}
+
+impl std::fmt::Debug for EngineGovernor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let occupancy = self.occupancy();
+        f.debug_struct("EngineGovernor")
+            .field("budget_generation", &occupancy.budget_generation)
+            .field("peak_pressure", &occupancy.peak_pressure)
+            .field("commitments", &occupancy.commitments.len())
+            .field("export_bytes_used", &occupancy.export_bytes_used)
+            .finish()
+    }
+}
+
+/// Reserve and admit `grants` then record one commitment. Caller holds the
+/// governor mutex, which is what makes the whole operation atomic.
+fn reserve_locked(
+    inner: &mut GovernorInner,
+    task_id: u64,
+    grants: &[GrantAmount],
+    export_bytes: u64,
+    export_lease: bool,
+) -> Result<u64, Refusal> {
+    if grants.is_empty() {
+        return Err(Refusal::Invalid {
+            detail: "admission needs at least one resource account".to_owned(),
+        });
+    }
+    let id = inner.next_commitment;
+    inner.next_commitment = inner.next_commitment.saturating_add(1);
+
+    let mut tickets = Vec::with_capacity(grants.len());
+    for grant in grants {
+        match inner
+            .ledger
+            .reserve(task_id, grant.resource, grant.amount)
+        {
+            Ok(ticket) => tickets.push(ticket),
+            Err(error) => {
+                for ticket in tickets {
+                    let _ = inner.ledger.release(ticket);
+                }
+                return Err(error);
+            }
+        }
+    }
+    for ticket in &tickets {
+        if let Err(error) = inner.ledger.admit(*ticket) {
+            for ticket in &tickets {
+                let _ = inner.ledger.release(*ticket);
+            }
+            return Err(error);
+        }
+    }
+    inner.commitments.insert(
+        id,
+        CommitmentRecord {
+            public: InFlightCommitment {
+                id,
+                task_id,
+                budget_generation: inner.ledger.generation(),
+                grants: grants.to_vec(),
+                export_bytes,
+            },
+            tickets,
+            export_lease,
+        },
+    );
+    Ok(id)
+}
+
+// ===========================================================================
+// Runtime telemetry and output timing (E05)
+// ===========================================================================
+
+/// Source of the measurements behind a [`RuntimePressureSnapshot`].
+///
+/// Every method returns a [`MeasuredValue`]. A producer that cannot measure a
+/// metric returns `Unknown`; it must never substitute a plausible default. The
+/// engine ships two implementations:
+///
+/// * [`UnknownTelemetry`] measures nothing.
+/// * [`GovernorTelemetry`] measures queue occupancy and cache hit rates from a
+///   live [`EngineGovernor`]; CPU load, RAM/VRAM totals and thermal state stay
+///   `Unknown` until a platform probe is composed in.
+pub trait TelemetryProvider: Send + Sync {
+    /// Process monotonic milliseconds.
+    fn monotonic_ms(&self) -> u64;
+
+    /// Unix epoch milliseconds, when a trusted wall clock exists.
+    fn unix_ms(&self) -> MeasuredValue<u64> {
+        MeasuredValue::Unknown
+    }
+
+    /// Component that produced the stamp.
+    fn stamp_source(&self) -> MeasuredValue<String> {
+        MeasuredValue::Unknown
+    }
+
+    /// Application lifecycle phase.
+    fn app_lifecycle(&self) -> AppLifecycle {
+        AppLifecycle::Unknown
+    }
+
+    /// Memory pressure and totals.
+    fn memory(&self) -> PressureMemory;
+
+    /// Device utilisation fractions.
+    fn utilization(&self) -> Utilization;
+
+    /// Queue occupancy.
+    fn queues(&self) -> QueuePressure;
+
+    /// Interactive latency samples.
+    fn interaction(&self) -> InteractionLatency;
+
+    /// Measured cache hit rates.
+    fn caches(&self) -> CacheHitRates {
+        CacheHitRates {
+            source_cache: MeasuredValue::Unknown,
+            preview_cache: MeasuredValue::Unknown,
+            tile_cache: MeasuredValue::Unknown,
+            portrait_cache: MeasuredValue::Unknown,
+            model_cache: MeasuredValue::Unknown,
+        }
+    }
+
+    /// Thermal and power state.
+    fn thermal(&self) -> ThermalPowerState;
+}
+
+/// A provider that refuses to guess any metric.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnknownTelemetry {
+    /// Monotonic timestamp to stamp the snapshot with.
+    pub monotonic_ms: u64,
+}
+
+impl UnknownTelemetry {
+    /// A provider stamped at an explicit monotonic time.
+    pub const fn at(monotonic_ms: u64) -> Self {
+        Self { monotonic_ms }
+    }
+
+    /// A provider stamped with the process monotonic clock.
+    pub fn now() -> Self {
+        Self {
+            monotonic_ms: process_monotonic_ms(),
+        }
+    }
+}
+
+impl TelemetryProvider for UnknownTelemetry {
+    fn monotonic_ms(&self) -> u64 {
+        self.monotonic_ms
+    }
+
+    fn memory(&self) -> PressureMemory {
+        PressureMemory {
+            available_bytes: MeasuredValue::Unknown,
+            ram_used_bytes: MeasuredValue::Unknown,
+            ram_total_bytes: MeasuredValue::Unknown,
+            vram_used_bytes: MeasuredValue::Unknown,
+            vram_total_bytes: MeasuredValue::Unknown,
+            uma_shared_pool: false,
+        }
+    }
+
+    fn utilization(&self) -> Utilization {
+        Utilization {
+            cpu: MeasuredValue::Unknown,
+            gpu: MeasuredValue::Unknown,
+            npu: MeasuredValue::Unknown,
+        }
+    }
+
+    fn queues(&self) -> QueuePressure {
+        QueuePressure {
+            waiting_tasks: MeasuredValue::Unknown,
+            in_flight_tasks: MeasuredValue::Unknown,
+            decode_waiting: MeasuredValue::Unknown,
+            export_waiting: MeasuredValue::Unknown,
+            average_wait_ms: MeasuredValue::Unknown,
+        }
+    }
+
+    fn interaction(&self) -> InteractionLatency {
+        InteractionLatency {
+            last_input_to_present_ms: MeasuredValue::Unknown,
+            p95_input_to_present_ms: MeasuredValue::Unknown,
+        }
+    }
+
+    fn thermal(&self) -> ThermalPowerState {
+        ThermalPowerState {
+            temperature_c: MeasuredValue::Unknown,
+            throttling: MeasuredValue::Unknown,
+            power_source: MeasuredValue::Unknown,
+            battery_percent: MeasuredValue::Unknown,
+        }
+    }
+}
+
+/// Telemetry backed by a live [`EngineGovernor`].
+///
+/// In-flight queue counts and cache hit rates are real ledger observations.
+/// Waiting-task counts are not tracked by the governor at all, so they stay
+/// `Unknown`; the ledger's `reserved` counter is a grant that is reserved and
+/// admitted under one lock and is never observably non-zero, so it must not be
+/// reported as a queue depth. Metrics this adapter cannot observe (CPU/GPU
+/// load, system RAM/VRAM totals, thermal state, interactive latency) are
+/// likewise reported as `Unknown` rather than fabricated.
+pub struct GovernorTelemetry {
+    /// Governor whose ledger supplies queue and cache measurements.
+    pub governor: Arc<EngineGovernor>,
+    /// Monotonic timestamp to stamp the snapshot with.
+    pub monotonic_ms: u64,
+}
+
+impl TelemetryProvider for GovernorTelemetry {
+    fn monotonic_ms(&self) -> u64 {
+        self.monotonic_ms
+    }
+
+    fn memory(&self) -> PressureMemory {
+        let occupancy = self.governor.occupancy();
+        let available = if occupancy.pools.is_empty() {
+            MeasuredValue::Unknown
+        } else {
+            MeasuredValue::known(
+                occupancy
+                    .pools
+                    .iter()
+                    .fold(0u64, |sum, pool| sum.saturating_add(pool.free())),
+            )
+        };
+        PressureMemory {
+            available_bytes: available,
+            // The ledger knows how many bytes *it* admitted, not how much
+            // resident RAM the process uses; reporting the former as the latter
+            // would mislabel engine accounting as an OS measurement.
+            ram_used_bytes: MeasuredValue::Unknown,
+            ram_total_bytes: MeasuredValue::Unknown,
+            vram_used_bytes: MeasuredValue::Unknown,
+            vram_total_bytes: MeasuredValue::Unknown,
+            uma_shared_pool: occupancy.pools.len() == 1
+                && self.governor.topology().is_unified(),
+        }
+    }
+
+    fn utilization(&self) -> Utilization {
+        Utilization {
+            cpu: MeasuredValue::Unknown,
+            gpu: MeasuredValue::Unknown,
+            npu: MeasuredValue::Unknown,
+        }
+    }
+
+    fn queues(&self) -> QueuePressure {
+        let occupancy = self.governor.occupancy();
+        let slot_used = |resource: ResourceId| {
+            occupancy
+                .accounts
+                .get(&resource)
+                .map(|stats| stats.used)
+                .unwrap_or(0)
+        };
+        let in_flight = slot_used(ResourceId::CpuWorkers)
+            .saturating_add(slot_used(ResourceId::GpuInFlight))
+            .saturating_add(slot_used(ResourceId::DecodeAdmission))
+            .saturating_add(slot_used(ResourceId::ExportAdmission));
+        QueuePressure {
+            // The governor does not track tasks waiting to *try* an admission;
+            // only admitted reservations are visible, and a reservation is made
+            // and admitted under one lock so it is never observable on its own.
+            // Waiting depth therefore stays Unknown rather than a fabricated 0.
+            waiting_tasks: MeasuredValue::Unknown,
+            in_flight_tasks: MeasuredValue::known(saturating_u32(in_flight)),
+            decode_waiting: MeasuredValue::Unknown,
+            export_waiting: MeasuredValue::Unknown,
+            average_wait_ms: MeasuredValue::Unknown,
+        }
+    }
+
+    fn interaction(&self) -> InteractionLatency {
+        InteractionLatency {
+            last_input_to_present_ms: MeasuredValue::Unknown,
+            p95_input_to_present_ms: MeasuredValue::Unknown,
+        }
+    }
+
+    fn caches(&self) -> CacheHitRates {
+        self.governor.cache_hit_rates()
+    }
+
+    fn thermal(&self) -> ThermalPowerState {
+        ThermalPowerState {
+            temperature_c: MeasuredValue::Unknown,
+            throttling: MeasuredValue::Unknown,
+            power_source: MeasuredValue::Unknown,
+            battery_percent: MeasuredValue::Unknown,
+        }
+    }
+}
+
+fn saturating_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// Process monotonic milliseconds.
+pub fn process_monotonic_ms() -> u64 {
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Collect one [`RuntimePressureSnapshot`] from `provider`.
+///
+/// Every value is copied from the provider verbatim. The overall
+/// [`Confidence`] is `Measured` only when every modelled group is fully known;
+/// when nothing is known it is `Unknown`; a partially measured record is
+/// `Estimated` **as a coverage statement about the whole record**, while each
+/// individual missing value stays `Unknown`. No value is interpolated or
+/// guessed to raise the grade.
+pub fn collect_runtime_snapshot(provider: &dyn TelemetryProvider) -> RuntimePressureSnapshot {
+    let mut snapshot = RuntimePressureSnapshot {
+        contract_version: CONTRACT_VERSION.to_owned(),
+        telemetry: TelemetryStamp {
+            monotonic_ms: provider.monotonic_ms(),
+            unix_ms: provider.unix_ms(),
+            source: provider.stamp_source(),
+        },
+        confidence: Confidence::Unknown,
+        app_lifecycle: provider.app_lifecycle(),
+        memory: provider.memory(),
+        utilization: provider.utilization(),
+        queues: provider.queues(),
+        interaction: provider.interaction(),
+        caches: provider.caches(),
+        thermal: provider.thermal(),
+    };
+    snapshot.confidence = snapshot_confidence(&snapshot);
+    snapshot
+}
+
+fn all_known<T>(values: &[&MeasuredValue<T>]) -> bool {
+    values.iter().all(|value| value.is_known())
+}
+
+fn snapshot_confidence(snapshot: &RuntimePressureSnapshot) -> Confidence {
+    let memory = &snapshot.memory;
+    let memory_known = all_known(&[
+        &memory.available_bytes,
+        &memory.ram_used_bytes,
+        &memory.ram_total_bytes,
+        &memory.vram_used_bytes,
+        &memory.vram_total_bytes,
+    ]);
+    let utilization_known = all_known(&[
+        &snapshot.utilization.cpu,
+        &snapshot.utilization.gpu,
+        &snapshot.utilization.npu,
+    ]);
+    // The queue record mixes `u32` counts with an `f32` wait, so it is checked
+    // field by field rather than through the homogeneous helper.
+    let queues = &snapshot.queues;
+    let queues_known = queues.waiting_tasks.is_known()
+        && queues.in_flight_tasks.is_known()
+        && queues.decode_waiting.is_known()
+        && queues.export_waiting.is_known()
+        && queues.average_wait_ms.is_known();
+    let interaction_known = all_known(&[
+        &snapshot.interaction.last_input_to_present_ms,
+        &snapshot.interaction.p95_input_to_present_ms,
+    ]);
+    let caches_known = all_known(&[
+        &snapshot.caches.source_cache,
+        &snapshot.caches.preview_cache,
+        &snapshot.caches.tile_cache,
+        &snapshot.caches.portrait_cache,
+        &snapshot.caches.model_cache,
+    ]);
+    // The thermal record mixes `f32`, `bool` and `String` values.
+    let thermal = &snapshot.thermal;
+    let thermal_known = thermal.temperature_c.is_known()
+        && thermal.throttling.is_known()
+        && thermal.power_source.is_known()
+        && thermal.battery_percent.is_known();
+    let groups = [
+        memory_known,
+        utilization_known,
+        queues_known,
+        interaction_known,
+        caches_known,
+        thermal_known,
+    ];
+    let known = groups.iter().filter(|known| **known).count();
+    if known == groups.len() {
+        Confidence::Measured
+    } else if known == 0 {
+        Confidence::Unknown
+    } else {
+        Confidence::Estimated
+    }
+}
+
+/// What a timing measurement actually is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimingOrigin {
+    /// Fresh work executed and was timed end to end.
+    Measured,
+    /// Work came from a cache; the duration is a cache-read latency and must
+    /// not be reported as output time.
+    CacheRead,
+    /// A predicted or derived duration. Never reportable as measured.
+    Estimated,
+    /// Nothing was timed.
+    Unknown,
+}
+
+impl TimingOrigin {
+    /// Whether this duration may be reported as measured output time.
+    pub const fn is_measured(self) -> bool {
+        matches!(self, Self::Measured)
+    }
+
+    /// Stable lowercase identifier for logs and telemetry.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Measured => "measured",
+            Self::CacheRead => "cache_read",
+            Self::Estimated => "estimated",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Whole-output timing with its provenance.
+///
+/// A cache-read or estimated duration is kept in the same type so a caller can
+/// log it, but [`OutputTiming::as_elapsed_time`] returns `None` for both: only
+/// [`TimingOrigin::Measured`] becomes a [`ElapsedTime`] contract value. This is
+/// the type-level enforcement of "never present an estimate as a measurement".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputTiming {
+    /// What the duration represents.
+    pub origin: TimingOrigin,
+    /// End-to-end duration in microseconds.
+    pub total_output_us: MeasuredValue<u64>,
+    /// Device kernel time, when measured.
+    pub kernel_us: MeasuredValue<u64>,
+    /// Transfer time, when measured.
+    pub transfer_us: MeasuredValue<u64>,
+}
+
+impl OutputTiming {
+    /// Fresh execution timed end to end.
+    pub const fn measured(total_output_us: u64) -> Self {
+        Self {
+            origin: TimingOrigin::Measured,
+            total_output_us: MeasuredValue::known(total_output_us),
+            kernel_us: MeasuredValue::Unknown,
+            transfer_us: MeasuredValue::Unknown,
+        }
+    }
+
+    /// A cache-read latency. It is recorded, but it is not output time.
+    pub const fn cache_read(micros: u64) -> Self {
+        Self {
+            origin: TimingOrigin::CacheRead,
+            total_output_us: MeasuredValue::known(micros),
+            kernel_us: MeasuredValue::Unknown,
+            transfer_us: MeasuredValue::Unknown,
+        }
+    }
+
+    /// A predicted duration. It is recorded as an estimate, never as output
+    /// time.
+    pub const fn estimated(micros: u64) -> Self {
+        Self {
+            origin: TimingOrigin::Estimated,
+            total_output_us: MeasuredValue::known(micros),
+            kernel_us: MeasuredValue::Unknown,
+            transfer_us: MeasuredValue::Unknown,
+        }
+    }
+
+    /// Nothing was timed.
+    pub const fn unknown() -> Self {
+        Self {
+            origin: TimingOrigin::Unknown,
+            total_output_us: MeasuredValue::Unknown,
+            kernel_us: MeasuredValue::Unknown,
+            transfer_us: MeasuredValue::Unknown,
+        }
+    }
+
+    /// Attach a measured kernel time.
+    pub fn with_kernel_us(mut self, kernel_us: u64) -> Self {
+        if self.origin.is_measured() {
+            self.kernel_us = MeasuredValue::known(kernel_us);
+        }
+        self
+    }
+
+    /// Attach a measured transfer time.
+    pub fn with_transfer_us(mut self, transfer_us: u64) -> Self {
+        if self.origin.is_measured() {
+            self.transfer_us = MeasuredValue::known(transfer_us);
+        }
+        self
+    }
+
+    /// Whether this may be reported as measured output time.
+    pub fn is_reportable_measured(&self) -> bool {
+        self.origin.is_measured() && self.total_output_us.is_known()
+    }
+
+    /// The contract [`ElapsedTime`], or `None` for cache-read/estimated/unknown
+    /// timings.
+    pub fn as_elapsed_time(&self) -> Option<ElapsedTime> {
+        if !self.is_reportable_measured() {
+            return None;
+        }
+        Some(ElapsedTime {
+            total_output_us: self.total_output_us.copied()?,
+            kernel_us: self.kernel_us.clone(),
+            transfer_us: self.transfer_us.clone(),
+        })
+    }
+
+    /// Validate that a `Measured` claim actually carries a duration.
+    pub fn validate(&self) -> Result<(), TimingError> {
+        if self.origin == TimingOrigin::Measured && self.total_output_us.is_unknown() {
+            return Err(TimingError::MeasuredTimeUnknown);
+        }
+        Ok(())
+    }
+}
+
+/// Why a timing record is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimingError {
+    /// A record claimed `Measured` but carried no duration.
+    MeasuredTimeUnknown,
+}
+
+impl std::fmt::Display for TimingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MeasuredTimeUnknown => {
+                write!(f, "measured timing has no duration")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TimingError {}
+
+/// Accumulates output timings while keeping cache reads and estimates out of
+/// the measured output series.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimingLedger {
+    measured: u64,
+    cache_reads: u64,
+    unknown: u64,
+    last_measured: Option<OutputTiming>,
+}
+
+impl TimingLedger {
+    /// Record one timing.
+    pub fn record(&mut self, timing: OutputTiming) -> Result<(), TimingError> {
+        timing.validate()?;
+        match timing.origin {
+            TimingOrigin::Measured => {
+                self.measured = self.measured.saturating_add(1);
+                self.last_measured = Some(timing);
+            }
+            TimingOrigin::CacheRead => {
+                self.cache_reads = self.cache_reads.saturating_add(1);
+            }
+            TimingOrigin::Estimated | TimingOrigin::Unknown => {
+                self.unknown = self.unknown.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Measured samples recorded.
+    pub const fn measured_count(&self) -> u64 {
+        self.measured
+    }
+
+    /// Cache-read samples recorded.
+    pub const fn cache_read_count(&self) -> u64 {
+        self.cache_reads
+    }
+
+    /// Estimated or unknown samples recorded.
+    pub const fn unknown_count(&self) -> u64 {
+        self.unknown
+    }
+
+    /// Most recent measured whole-output duration, or `Unknown` when none was
+    /// ever measured. Cache reads and estimates never populate this.
+    pub fn reportable_output_us(&self) -> MeasuredValue<u64> {
+        match &self.last_measured {
+            Some(timing) => timing.total_output_us.clone(),
+            None => MeasuredValue::Unknown,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3842,7 +5260,7 @@ mod tests {
     /// verify the push path (not just the pull path) after the gate is boxed.
     struct RecordingGate {
         resource: ResourceId,
-        last: std::rc::Rc<std::cell::Cell<u64>>,
+        last: Arc<AtomicU64>,
     }
 
     impl QueueGate for RecordingGate {
@@ -3851,7 +5269,7 @@ mod tests {
         }
 
         fn set_admission_limit(&mut self, limit: u64) {
-            self.last.set(limit);
+            self.last.store(limit, Ordering::Relaxed);
         }
     }
 
@@ -3864,16 +5282,16 @@ mod tests {
                 device_bytes: 0,
             },
         );
-        let pushed = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let pushed = Arc::new(AtomicU64::new(0u64));
         ledger.register_queue_gate(Box::new(RecordingGate {
             resource: ResourceId::GpuInFlight,
-            last: std::rc::Rc::clone(&pushed),
+            last: Arc::clone(&pushed),
         }));
         let base = ledger.limit(ResourceId::GpuInFlight);
         assert_eq!(base, 2);
         assert_eq!(ledger.admission_limit(ResourceId::GpuInFlight), base);
         // Registration primes the gate with the current limit.
-        assert_eq!(pushed.get(), base);
+        assert_eq!(pushed.load(Ordering::Relaxed), base);
 
         // Fill most of the host pool (its effective capacity is the sum of
         // the host account limits, ~4.6 GiB) so the host pool reads Critical.
@@ -3903,7 +5321,7 @@ mod tests {
         let throttled = (base / 2).max(1);
         assert_eq!(ledger.admission_limit(ResourceId::GpuInFlight), throttled);
         // The push path reaches the boxed gate, not just the pull path.
-        assert_eq!(pushed.get(), throttled);
+        assert_eq!(pushed.load(Ordering::Relaxed), throttled);
         // Byte accounts are not throttled by pressure; they already refuse
         // when full.
         assert_eq!(
@@ -3960,6 +5378,13 @@ mod tests {
     }
 
     #[test]
+    fn global_governor_is_a_single_shared_instance() {
+        // Two calls hand back the same ledger, so a cache's reservation is
+        // visible to the export path and vice versa.
+        assert!(Arc::ptr_eq(global_governor(), global_governor()));
+    }
+
+    #[test]
     fn render_widths_respect_floors() {
         let mut controller = DynamicBudgetController::new();
         let mut ledger = controller.make_ledger(MemoryTopology::Discrete {
@@ -3978,5 +5403,476 @@ mod tests {
             controller.set_draft_preview_px(&mut ledger, u64::MAX),
             Ok(8192)
         );
+    }
+
+    // -- E04: engine governor integration --------------------------------
+
+    fn zero_topology() -> MemoryTopology {
+        MemoryTopology::Discrete {
+            host_bytes: 0,
+            device_bytes: 0,
+        }
+    }
+
+    fn governor() -> Arc<EngineGovernor> {
+        Arc::new(EngineGovernor::new(zero_topology()))
+    }
+
+    #[test]
+    fn governor_admission_is_versioned_and_released_on_drop() {
+        let gov = governor();
+        assert_eq!(gov.budget_generation(), 0);
+        let lease = Arc::clone(&gov)
+            .reserve_source(7, 8 * MIB)
+            .expect("source cache admission");
+        assert_eq!(lease.task_id(), 7);
+        assert_eq!(lease.export_bytes(), 0);
+
+        let occupancy = gov.occupancy();
+        assert_eq!(occupancy.budget_generation, 0);
+        assert_eq!(
+            occupancy.accounts.get(&ResourceId::SourceCache).map(|s| s.used),
+            Some(8 * MIB)
+        );
+        assert_eq!(occupancy.commitments.len(), 1);
+        assert_eq!(occupancy.commitments[0].task_id, 7);
+        assert_eq!(occupancy.commitments[0].grants.len(), 1);
+
+        drop(lease);
+        let occupancy = gov.occupancy();
+        assert_eq!(
+            occupancy.accounts.get(&ResourceId::SourceCache).map(|s| s.used),
+            Some(0)
+        );
+        assert!(occupancy.commitments.is_empty());
+        assert_eq!(gov.commitment(1), None);
+    }
+
+    #[test]
+    fn multi_account_admission_rolls_back_every_component() {
+        let gov = governor();
+        let source_limit = gov.limit(ResourceId::SourceCache);
+        let tile_limit = gov.limit(ResourceId::TileCache);
+        let grants = [
+            GrantAmount {
+                resource: ResourceId::SourceCache,
+                amount: source_limit,
+            },
+            GrantAmount {
+                resource: ResourceId::TileCache,
+                amount: tile_limit.saturating_add(1),
+            },
+        ];
+        let result = Arc::clone(&gov).reserve_many(1, &grants);
+        assert!(
+            matches!(
+                result,
+                Err(Refusal::BudgetExhausted {
+                    resource: ResourceId::TileCache,
+                    ..
+                })
+            ),
+            "a component over its limit must refuse the whole admission"
+        );
+        // The source-cache component that did fit must not stay reserved.
+        let occupancy = gov.occupancy();
+        assert_eq!(
+            occupancy.accounts.get(&ResourceId::SourceCache).map(|s| s.used),
+            Some(0)
+        );
+        assert_eq!(
+            occupancy
+                .accounts
+                .get(&ResourceId::SourceCache)
+                .map(|s| s.reserved),
+            Some(0)
+        );
+        assert!(occupancy.commitments.is_empty());
+    }
+
+    #[test]
+    fn only_a_current_verified_proposal_is_applied() {
+        let gov = governor();
+
+        let stale = BudgetProposal::new(
+            ProposalSource::Dot,
+            1,
+            PolicyStatus::Verified,
+            vec![(ResourceId::TileCache, 600 * MIB)],
+        );
+        assert_eq!(
+            gov.apply_proposal(&stale),
+            Err(GovernorError::StaleProposal {
+                based_on: 1,
+                current: 0,
+            })
+        );
+
+        let unverified = BudgetProposal::new(
+            ProposalSource::Dot,
+            0,
+            PolicyStatus::Unverified,
+            vec![(ResourceId::TileCache, 600 * MIB)],
+        );
+        assert_eq!(
+            gov.apply_proposal(&unverified),
+            Err(GovernorError::UnverifiedProposal {
+                status: PolicyStatus::Unverified,
+            })
+        );
+        assert_eq!(gov.budget_generation(), 0, "refused proposals change nothing");
+
+        let verified = BudgetProposal::new(
+            ProposalSource::Dot,
+            0,
+            PolicyStatus::Verified,
+            vec![(ResourceId::TileCache, 600 * MIB)],
+        );
+        let update = gov.apply_proposal(&verified).expect("verified proposal");
+        assert_eq!(update.generation, 1);
+        assert_eq!(gov.budget_generation(), 1);
+        let occupancy = gov.occupancy();
+        assert_eq!(occupancy.budget_generation, 1);
+        assert_eq!(
+            occupancy.accounts.get(&ResourceId::TileCache).map(|s| s.limit),
+            Some(600 * MIB)
+        );
+    }
+
+    #[test]
+    fn export_admission_serialises_on_slots_and_bytes() {
+        let gov = governor();
+        gov.set_export_bytes_budget(200);
+
+        let first = Arc::clone(&gov)
+            .try_reserve_export(1, 150)
+            .expect("first export");
+        assert_eq!(first.export_bytes(), 150);
+        let occupancy = gov.occupancy();
+        assert_eq!(occupancy.export_bytes_used, 150);
+        assert_eq!(occupancy.export_bytes_budget, 200);
+
+        assert!(
+            matches!(
+                Arc::clone(&gov).try_reserve_export(2, 150),
+                Err(Refusal::ExportBytesExhausted { .. })
+            ),
+            "the second export must not exceed the in-flight byte budget"
+        );
+
+        first.release();
+
+        // With ample bytes the single ExportAdmission slot is what bounds it.
+        gov.set_export_bytes_budget(1024);
+        let held = Arc::clone(&gov)
+            .try_reserve_export(3, 150)
+            .expect("export after release");
+        assert!(
+            matches!(
+                Arc::clone(&gov).try_reserve_export(4, 150),
+                Err(Refusal::BudgetExhausted {
+                    resource: ResourceId::ExportAdmission,
+                    ..
+                })
+            ),
+            "the export slot account admits one export at a time"
+        );
+        held.release();
+        assert_eq!(gov.occupancy().export_bytes_used, 0);
+    }
+
+    #[test]
+    fn cache_hit_rates_stay_unknown_until_sampled() {
+        let gov = governor();
+        let empty = gov.cache_hit_rates();
+        assert!(empty.source_cache.is_unknown());
+
+        gov.record_cache_lookup(CacheKind::Source, true);
+        gov.record_cache_lookup(CacheKind::Source, false);
+        let rates = gov.cache_hit_rates();
+        assert_eq!(rates.source_cache.copied(), Some(0.5));
+        assert!(
+            rates.preview_cache.is_unknown(),
+            "a cache without lookups must not report a fabricated rate"
+        );
+        assert_eq!(gov.cache_hits.observed(CacheKind::Source), (1, 2));
+    }
+
+    // -- E05: telemetry and timing contracts -----------------------------
+
+    struct TestTelemetry {
+        measured: bool,
+        monotonic_ms: u64,
+    }
+
+    impl TestTelemetry {
+        fn measured() -> Self {
+            Self {
+                measured: true,
+                monotonic_ms: 99,
+            }
+        }
+
+        fn value_u64(&self, value: u64) -> MeasuredValue<u64> {
+            if self.measured {
+                MeasuredValue::known(value)
+            } else {
+                MeasuredValue::Unknown
+            }
+        }
+
+        fn value_f32(&self, value: f32) -> MeasuredValue<f32> {
+            if self.measured {
+                MeasuredValue::known(value)
+            } else {
+                MeasuredValue::Unknown
+            }
+        }
+
+        fn value_u32(&self, value: u32) -> MeasuredValue<u32> {
+            if self.measured {
+                MeasuredValue::known(value)
+            } else {
+                MeasuredValue::Unknown
+            }
+        }
+    }
+
+    impl TelemetryProvider for TestTelemetry {
+        fn monotonic_ms(&self) -> u64 {
+            self.monotonic_ms
+        }
+
+        fn unix_ms(&self) -> MeasuredValue<u64> {
+            self.value_u64(1_700_000_000_000)
+        }
+
+        fn stamp_source(&self) -> MeasuredValue<String> {
+            if self.measured {
+                MeasuredValue::known("test".to_owned())
+            } else {
+                MeasuredValue::Unknown
+            }
+        }
+
+        fn app_lifecycle(&self) -> AppLifecycle {
+            AppLifecycle::Foreground
+        }
+
+        fn memory(&self) -> PressureMemory {
+            PressureMemory {
+                available_bytes: self.value_u64(1024 * MIB),
+                ram_used_bytes: self.value_u64(512 * MIB),
+                ram_total_bytes: self.value_u64(2048 * MIB),
+                vram_used_bytes: self.value_u64(256 * MIB),
+                vram_total_bytes: self.value_u64(1024 * MIB),
+                uma_shared_pool: false,
+            }
+        }
+
+        fn utilization(&self) -> Utilization {
+            Utilization {
+                cpu: self.value_f32(0.5),
+                gpu: self.value_f32(0.25),
+                npu: self.value_f32(0.0),
+            }
+        }
+
+        fn queues(&self) -> QueuePressure {
+            QueuePressure {
+                waiting_tasks: self.value_u32(1),
+                in_flight_tasks: self.value_u32(2),
+                decode_waiting: self.value_u32(0),
+                export_waiting: self.value_u32(0),
+                average_wait_ms: self.value_f32(12.0),
+            }
+        }
+
+        fn interaction(&self) -> InteractionLatency {
+            InteractionLatency {
+                last_input_to_present_ms: self.value_f32(8.0),
+                p95_input_to_present_ms: self.value_f32(16.0),
+            }
+        }
+
+        fn caches(&self) -> CacheHitRates {
+            CacheHitRates {
+                source_cache: self.value_f32(1.0),
+                preview_cache: self.value_f32(0.5),
+                tile_cache: self.value_f32(0.25),
+                portrait_cache: self.value_f32(0.0),
+                model_cache: self.value_f32(0.75),
+            }
+        }
+
+        fn thermal(&self) -> ThermalPowerState {
+            ThermalPowerState {
+                temperature_c: self.value_f32(55.0),
+                throttling: if self.measured {
+                    MeasuredValue::known(false)
+                } else {
+                    MeasuredValue::Unknown
+                },
+                power_source: if self.measured {
+                    MeasuredValue::known("ac".to_owned())
+                } else {
+                    MeasuredValue::Unknown
+                },
+                battery_percent: self.value_f32(1.0),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_telemetry_reports_unknown_not_zero() {
+        let snapshot = collect_runtime_snapshot(&UnknownTelemetry::at(42));
+        assert_eq!(snapshot.telemetry.monotonic_ms, 42);
+        assert_eq!(snapshot.confidence, Confidence::Unknown);
+        assert!(snapshot.memory.ram_used_bytes.is_unknown());
+        assert!(snapshot.utilization.cpu.is_unknown());
+        assert!(snapshot.queues.in_flight_tasks.is_unknown());
+        assert!(snapshot.thermal.throttling.is_unknown());
+        assert!(snapshot.caches.source_cache.is_unknown());
+        assert!(snapshot.validate().is_ok());
+    }
+
+    #[test]
+    fn fully_measured_telemetry_reaches_measured_confidence() {
+        let snapshot = collect_runtime_snapshot(&TestTelemetry::measured());
+        assert_eq!(snapshot.confidence, Confidence::Measured);
+        assert_eq!(snapshot.memory.ram_total_bytes.copied(), Some(2048 * MIB));
+        assert_eq!(snapshot.thermal.temperature_c.copied(), Some(55.0));
+        assert_eq!(snapshot.caches.preview_cache.copied(), Some(0.5));
+        assert!(snapshot.validate().is_ok());
+    }
+
+    #[test]
+    fn partially_measured_telemetry_never_claims_measured_confidence() {
+        // A provider that knows only queues is simulated by wrapping the
+        // unknown provider and overriding `queues`.
+        struct QueueOnly(UnknownTelemetry);
+        impl TelemetryProvider for QueueOnly {
+            fn monotonic_ms(&self) -> u64 {
+                self.0.monotonic_ms()
+            }
+            fn memory(&self) -> PressureMemory {
+                self.0.memory()
+            }
+            fn utilization(&self) -> Utilization {
+                self.0.utilization()
+            }
+            fn queues(&self) -> QueuePressure {
+                QueuePressure {
+                    waiting_tasks: MeasuredValue::known(0),
+                    in_flight_tasks: MeasuredValue::known(1),
+                    decode_waiting: MeasuredValue::known(0),
+                    export_waiting: MeasuredValue::known(0),
+                    average_wait_ms: MeasuredValue::known(0.0),
+                }
+            }
+            fn interaction(&self) -> InteractionLatency {
+                self.0.interaction()
+            }
+            fn thermal(&self) -> ThermalPowerState {
+                self.0.thermal()
+            }
+        }
+
+        let snapshot = collect_runtime_snapshot(&QueueOnly(UnknownTelemetry::at(1)));
+        assert_ne!(snapshot.confidence, Confidence::Measured);
+        assert_eq!(snapshot.confidence, Confidence::Estimated);
+        assert_eq!(snapshot.queues.in_flight_tasks.copied(), Some(1));
+        assert!(snapshot.memory.ram_used_bytes.is_unknown());
+    }
+
+    #[test]
+    fn governor_telemetry_measures_queues_and_caches_but_not_host_ram() {
+        let gov = governor();
+        let lease = Arc::clone(&gov)
+            .try_reserve_export(1, 64 * MIB)
+            .expect("export admission");
+        gov.record_cache_lookup(CacheKind::Preview, true);
+        let telemetry = GovernorTelemetry {
+            governor: Arc::clone(&gov),
+            monotonic_ms: 5,
+        };
+
+        let queues = telemetry.queues();
+        assert_eq!(queues.in_flight_tasks.copied(), Some(1));
+        // The ledger's `reserved` counter is not a waiting-task count: it is
+        // consumed under the same lock that admits, so it is never observable
+        // non-zero. Reporting it as a queue depth would be a fabricated `0`.
+        assert!(
+            queues.decode_waiting.is_unknown(),
+            "decode waiting depth is not tracked and must stay Unknown"
+        );
+        assert!(
+            queues.export_waiting.is_unknown(),
+            "export waiting depth is not tracked and must stay Unknown"
+        );
+        assert!(queues.waiting_tasks.is_unknown());
+        assert!(queues.average_wait_ms.is_unknown());
+        let caches = telemetry.caches();
+        assert_eq!(caches.preview_cache.copied(), Some(1.0));
+        assert!(caches.source_cache.is_unknown());
+
+        let memory = telemetry.memory();
+        assert!(
+            memory.ram_used_bytes.is_unknown(),
+            "engine accounting is not an OS resident-RAM measurement"
+        );
+        assert!(memory.available_bytes.is_known());
+
+        drop(lease);
+        let queues = telemetry.queues();
+        assert_eq!(queues.in_flight_tasks.copied(), Some(0));
+    }
+
+    #[test]
+    fn cache_reads_and_estimates_never_become_measured_output_time() {
+        let measured = OutputTiming::measured(1_000);
+        assert_eq!(
+            measured
+                .as_elapsed_time()
+                .map(|elapsed| elapsed.total_output_us),
+            Some(1_000)
+        );
+
+        let cached = OutputTiming::cache_read(12);
+        assert!(cached.as_elapsed_time().is_none());
+        assert!(!cached.is_reportable_measured());
+
+        let estimated = OutputTiming::estimated(10);
+        assert!(estimated.as_elapsed_time().is_none());
+        assert!(!estimated.is_reportable_measured());
+
+        let mut ledger = TimingLedger::default();
+        assert_eq!(ledger.record(cached), Ok(()));
+        assert_eq!(ledger.record(estimated), Ok(()));
+        assert!(
+            ledger.reportable_output_us().is_unknown(),
+            "no measured sample exists yet"
+        );
+        assert_eq!(ledger.cache_read_count(), 1);
+        assert_eq!(ledger.unknown_count(), 1);
+
+        assert_eq!(ledger.record(measured), Ok(()));
+        assert_eq!(ledger.reportable_output_us().copied(), Some(1_000));
+        assert_eq!(ledger.measured_count(), 1);
+    }
+
+    #[test]
+    fn a_measured_origin_without_a_duration_is_rejected() {
+        let invalid = OutputTiming {
+            origin: TimingOrigin::Measured,
+            total_output_us: MeasuredValue::Unknown,
+            kernel_us: MeasuredValue::Unknown,
+            transfer_us: MeasuredValue::Unknown,
+        };
+        assert_eq!(invalid.validate(), Err(TimingError::MeasuredTimeUnknown));
+        assert!(invalid.as_elapsed_time().is_none());
+        let mut ledger = TimingLedger::default();
+        assert_eq!(ledger.record(invalid), Err(TimingError::MeasuredTimeUnknown));
+        assert_eq!(ledger.measured_count(), 0);
     }
 }

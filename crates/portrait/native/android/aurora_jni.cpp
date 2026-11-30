@@ -61,6 +61,7 @@
  */
 #include <jni.h>
 
+#include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cstdint>
@@ -1578,17 +1579,22 @@ Java_com_aurora_portrait_AuroraPortraitSession_nativeCapabilitiesJson(
         return code;
     }
     const jsize length = env->GetArrayLength(out);
-    if (capacity < 0 || length < 0 ||
-        static_cast<size_t>(length) > static_cast<size_t>(capacity)) {
+    if (capacity < 0 || length < 0) {
         return AURORA_STATUS_INVALID_ARGUMENT;
     }
+    // The Rust ABI writes up to `capacity` bytes (including the NUL). A direct
+    // JNI caller can pass a capacity larger than the array, so clamp the
+    // writable length to the array's real length instead of trusting
+    // `capacity`; otherwise the write runs past the Java array's tail.
+    const size_t writable = std::min(static_cast<size_t>(capacity),
+                                     static_cast<size_t>(length));
     jbyte* ptr = env->GetByteArrayElements(out, nullptr);
     if (ptr == nullptr) {
         return AURORA_STATUS_NULL_POINTER;
     }
     const int32_t code = aurora_capabilities_json(
-        static_cast<uint64_t>(handle), reinterpret_cast<char*>(ptr),
-        static_cast<size_t>(capacity), &needed);
+        static_cast<uint64_t>(handle), reinterpret_cast<char*>(ptr), writable,
+        &needed);
     env->ReleaseByteArrayElements(out, ptr, code == kOk ? 0 : JNI_ABORT);
     if (out_len != nullptr && needed <= static_cast<size_t>(INT32_MAX)) {
         const jint value = static_cast<jint>(needed);

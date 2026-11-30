@@ -59,6 +59,130 @@ const FACE_PARSING_V2_ROI_ERROR: &str = "FaceParsingV2 ROI";
 const FACE_PARSING_V2_PRODUCE_ERROR: &str = "FaceParsingV2 canonical producer";
 const FACE_PARSING_V2_MASK_LANE_RETRY: &str = "FaceParsingV2 mask lane retry";
 
+// ─────────────────── per-model inference counters (D02) ───────────────────
+
+/// One independently counted base model in the portrait analysis pipeline.
+///
+/// The face-input stage drives face detection, face mesh, the 17/142/52-point
+/// landmark passes and face parsing. The remaining variants name the other
+/// base models that share this crate's "analysis keyed on source content +
+/// orientation + model version" contract (body pose, body/face segmentation and
+/// depth). They have their own counters so a production-acceptance run can
+/// prove **zero repeated inference per model** — a single bundle-cache hit
+/// counter would hide a model that still ran inside a "hit".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FaceModelKind {
+    Detection = 0,
+    Mesh = 1,
+    CoarseLandmarks17 = 2,
+    DenseLandmarks142 = 3,
+    Landmarks52 = 4,
+    FaceParsing = 5,
+    BodyPose = 6,
+    BodySegmentation = 7,
+    Depth = 8,
+    Other = 9,
+}
+
+impl FaceModelKind {
+    /// Number of independently counted models. Fits the counter array.
+    pub const COUNT: usize = 10;
+
+    /// Every kind, in counter order.
+    pub const ALL: [Self; 10] = [
+        Self::Detection,
+        Self::Mesh,
+        Self::CoarseLandmarks17,
+        Self::DenseLandmarks142,
+        Self::Landmarks52,
+        Self::FaceParsing,
+        Self::BodyPose,
+        Self::BodySegmentation,
+        Self::Depth,
+        Self::Other,
+    ];
+
+    /// The base models this file's producer runs, in dispatch order. The
+    /// body/depth models are driven by other stages; their counters stay at
+    /// zero here but share the same ledger.
+    pub const FACE_INPUT: [Self; 6] = [
+        Self::Detection,
+        Self::Mesh,
+        Self::CoarseLandmarks17,
+        Self::DenseLandmarks142,
+        Self::Landmarks52,
+        Self::FaceParsing,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Detection => "face_detection",
+            Self::Mesh => "face_mesh",
+            Self::CoarseLandmarks17 => "landmarks_17",
+            Self::DenseLandmarks142 => "landmarks_142",
+            Self::Landmarks52 => "landmarks_52",
+            Self::FaceParsing => "face_parsing",
+            Self::BodyPose => "body_pose",
+            Self::BodySegmentation => "body_segmentation",
+            Self::Depth => "depth",
+            Self::Other => "other",
+        }
+    }
+}
+
+struct ModelInferenceLedger {
+    runs: [AtomicU64; FaceModelKind::COUNT],
+}
+
+impl ModelInferenceLedger {
+    fn new() -> Self {
+        Self { runs: std::array::from_fn(|_| AtomicU64::new(0)) }
+    }
+}
+
+fn model_inference_ledger() -> &'static ModelInferenceLedger {
+    static LEDGER: OnceLock<ModelInferenceLedger> = OnceLock::new();
+    LEDGER.get_or_init(ModelInferenceLedger::new)
+}
+
+/// Records one actual invocation of `kind`'s model.
+///
+/// Called from the exact point a model session is run, never from the cache
+/// lookup, so a bundle-cache hit (pan, zoom, colour grade, a new job ticket)
+/// adds nothing. `Relaxed` is sufficient: the counters are a diagnostic ledger,
+/// not a synchronisation primitive.
+pub fn note_model_inference(kind: FaceModelKind) {
+    model_inference_ledger().runs[kind.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many times `kind` has actually run in this process.
+pub fn model_inference_count(kind: FaceModelKind) -> u64 {
+    model_inference_ledger().runs[kind.index()].load(Ordering::Relaxed)
+}
+
+/// A snapshot of every counter, in [`FaceModelKind::ALL`] order.
+pub fn model_inference_snapshot() -> [u64; FaceModelKind::COUNT] {
+    std::array::from_fn(|index| {
+        model_inference_ledger().runs[index].load(Ordering::Relaxed)
+    })
+}
+
+/// Resets every per-model counter.
+///
+/// Test/diagnostic only: no render path calls this. An acceptance run resets
+/// the ledger, renders the pan/zoom/grade sequence, and then asserts every
+/// counter is zero apart from the one cold production.
+pub fn reset_model_inference_counters() {
+    for counter in &model_inference_ledger().runs {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+
 fn face_input_model_refusal(error: &anyhow::Error, otherwise: &'static str) -> Refusal {
     Refusal::MissingInput(if error.is::<PortraitInferenceFailure>() {
         MODEL_RUNTIME_ERROR
@@ -4331,6 +4455,7 @@ impl FaceInputProducer {
                     // projection plus two full-frame hashes and changes no
                     // pixel. `attach_pf108_inputs` builds it once the family is
                     // resolved, and only for an active family.
+                    note_model_inference(FaceModelKind::FaceParsing);
                     let (output, parsed_fallback) = if include_radiance {
                         parsing.produce_with_mask_fallback(
                             source,
@@ -4359,6 +4484,7 @@ impl FaceInputProducer {
                 let landmark_chain = (|| -> Result<_, Refusal> {
                     let points17 = self.points17(source, roi_xywh)?;
                     let points142 = self.points142_with_detection(source, &points17, &detection)?;
+                    note_model_inference(FaceModelKind::Landmarks52);
                     let landmark_producer = FaceLandmarkProducerInputs::produce_with_source_sha(
                         &self.paths.extra52,
                         source,
@@ -4390,6 +4516,7 @@ impl FaceInputProducer {
         } else {
             let points17 = self.points17(source, roi_xywh)?;
             let points142 = self.points142_with_detection(source, &points17, &detection)?;
+            note_model_inference(FaceModelKind::Landmarks52);
             let landmark_producer = FaceLandmarkProducerInputs::produce_with_source_sha(
                 &self.paths.extra52,
                 source,
@@ -4468,6 +4595,7 @@ impl FaceInputProducer {
             left,
             top,
         );
+        note_model_inference(FaceModelKind::Detection);
         let outputs = self
             .runtime
             .run(
@@ -4574,6 +4702,7 @@ impl FaceInputProducer {
                 }
             }
         }
+        note_model_inference(FaceModelKind::Mesh);
         let outputs = self
             .runtime
             .run(
@@ -4710,6 +4839,7 @@ impl FaceInputProducer {
     fn points17(&self, source: &Image, roi: [f32; 4]) -> Result<Vec<[f32; 2]>, Refusal> {
         let (crop_matrix, inverse_matrix) = crop17(roi, &self.constants.margin)?;
         let mut input = warp_affine_bgr(source, crop_matrix, COARSE_SIDE)?;
+        note_model_inference(FaceModelKind::CoarseLandmarks17);
         let outputs = self
             .runtime
             .run(
@@ -4785,6 +4915,7 @@ impl FaceInputProducer {
     fn points142_from_fit(&self, source: &Image, fit: [[f32; 3]; 2]) -> Result<Vec<[f32; 2]>, Refusal> {
         let crop_matrix = half(fit);
         let mut input = warp_affine_bgr(source, crop_matrix, DENSE_SIDE)?;
+        note_model_inference(FaceModelKind::DenseLandmarks142);
         let outputs = self
             .runtime
             .run(
@@ -5067,6 +5198,36 @@ impl FaceInputResultCache {
             self.bytes = self.bytes.saturating_sub(entry.bytes);
         }
         self.aliases.retain(|_, alias| alias.result != *key);
+    }
+
+    /// Removes `alias` and the result it points at, if any.
+    fn remove_alias(&mut self, alias: &FaceInputAliasKey) {
+        if let Some(entry) = self.aliases.remove(alias) {
+            self.remove_result(&entry.result);
+        }
+    }
+
+    /// Looks up `alias` and returns the bundle only when it still describes
+    /// `identity`.
+    ///
+    /// The alias already binds the session (model + runtime version), source
+    /// content and orientation. This second check rejects a bundle whose stored
+    /// receipt (size, SHA-256, landmark count, teeth-mask shape) no longer
+    /// matches, and evicts the stale pair instead of serving it. A `Snapshot`
+    /// identity is never served because it cannot be verified against the
+    /// bundle's SHA-256 receipt.
+    fn lookup_valid(
+        &mut self,
+        alias: &FaceInputAliasKey,
+        identity: FaceInputSourceIdentity,
+    ) -> Option<Arc<FaceInputBundle>> {
+        let bundle = self.lookup(alias)?;
+        if cached_bundle_matches(&bundle, identity) {
+            Some(bundle)
+        } else {
+            self.remove_alias(alias);
+            None
+        }
     }
 
     fn insert(
@@ -5579,17 +5740,9 @@ impl FaceInputSession {
         let cached = result_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lookup(&alias);
+            .lookup_valid(&alias, identity);
         if let Some(cached) = cached {
-            if cached_bundle_matches(&cached, identity) {
-                return Ok(cached.for_render(job_id, source, digest));
-            }
-            let mut cache = result_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(alias_entry) = cache.aliases.remove(&alias) {
-                cache.remove_result(&alias_entry.result);
-            }
+            return Ok(cached.for_render(job_id, source, digest));
         }
 
         // PF-F §11: result single-flight. Concurrent misses on the same alias
@@ -5628,20 +5781,12 @@ impl FaceInputSession {
         let cached = result_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .lookup(alias);
+            .lookup_valid(alias, alias.source);
         if let Some(cached) = cached {
-            if cached_bundle_matches(&cached, alias.source) {
-                return FaceInputFlightOutcome {
-                    result: Ok(cached),
-                    degraded: false,
-                };
-            }
-            let mut cache = result_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(alias_entry) = cache.aliases.remove(alias) {
-                cache.remove_result(&alias_entry.result);
-            }
+            return FaceInputFlightOutcome {
+                result: Ok(cached),
+                degraded: false,
+            };
         }
         log::debug!(
             "portrait face uncached source {}x{}, parsing={}",
@@ -7967,3 +8112,420 @@ mod frame_digest_scope_tests {
         }
     }
 }
+
+/// D02 production-acceptance invariants for the analysis cache.
+///
+/// The real producer needs ONNX Runtime and the vendor model files, so these
+/// tests drive the *same* cache primitives the session uses
+/// ([`FaceInputResultCache`], [`FaceInputAliasKey`], [`FaceInputResultKey`])
+/// and move the per-model ledger only at the single point an uncached
+/// production would run. That is exactly the boundary the invariant is about:
+/// a cache hit must not reach any model, and a genuinely changed analysis
+/// input must reach all of them.
+#[cfg(test)]
+mod model_inference_tests {
+    use super::*;
+
+    /// Serialises the tests that read the process-wide ledger.
+    static COUNTER_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_counters() -> std::sync::MutexGuard<'static, ()> {
+        COUNTER_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn source(seed: u8) -> Image {
+        Image::solid(16, 12, [seed, 20, 30, 255])
+    }
+
+    fn session_key(model: u64, runtime: u64) -> FaceInputSessionKey {
+        FaceInputSessionKey {
+            paths: FaceInputModelPaths {
+                detection: PathBuf::from("detection.onnx"),
+                mesh: PathBuf::from("mesh.onnx"),
+                parsing: PathBuf::from("parsing.onnx"),
+                coarse: PathBuf::from("coarse.onnx"),
+                dense: PathBuf::from("dense.onnx"),
+                extra52: PathBuf::from("extra52.onnx"),
+                landmark_constants: PathBuf::from("constants.json"),
+            },
+            include_parsing: false,
+            backend: FaceInputBackend::Cpu,
+            stamps: Vec::new(),
+            model_fingerprint: model,
+            runtime_fingerprint: runtime,
+        }
+    }
+
+    fn content_identity(source: &Image) -> FaceInputSourceIdentity {
+        FaceInputSourceIdentity::ContentSha256 {
+            sha256: sha256_32(&source.pixels),
+            size: [source.width, source.height],
+        }
+    }
+
+    fn synthetic_bundle(job: u64, source: &Image) -> FaceInputBundle {
+        let normalization = FaceNormalization {
+            channel_order: "BGR",
+            mean: [127.5; 3],
+            scale: [128.0; 3],
+        };
+        let model = FaceModelIdentity { model_id: "test", sha256: [0; 32] };
+        FaceInputBundle {
+            job_id: job,
+            source_size: [source.width, source.height],
+            source_sha256: sha256_32(&source.pixels),
+            detection: C1FaceDetection {
+                score: 0.9,
+                landmarks_source: [[4.0, 3.0]; 5],
+                source_to_input: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                input_size: [640, 640],
+                normalization,
+                provider: "cpu",
+                model,
+            },
+            mesh: C1FaceMesh {
+                score: 0.9,
+                landmarks_source: vec![[4.0, 3.0, 0.0]],
+                source_to_crop: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                crop_side: 8.0,
+                input_size: [256, 256],
+                normalization,
+                provider: "cpu",
+                model,
+            },
+            roi_xywh: [2.0, 1.5, 12.0, 9.0],
+            roi_normalized_xywh: [0.125, 0.125, 0.75, 0.75],
+            points17: Vec::new(),
+            points142: Vec::new(),
+            points194: vec![[8.0, 6.0]; 194],
+            points414: vec![[8.0, 6.0]; 414],
+            landmark_producer: FaceLandmarkProducerInputs {
+                resource_id: 1,
+                provider: "test".to_string(),
+                model_sha256: [0; 32],
+                source_sha256: [0; 32],
+                source_size: [source.width, source.height],
+                points142: Vec::new(),
+                crop_bgr: Vec::new(),
+                crop_sha256: [0; 32],
+                raw52: Vec::new(),
+                points52: Vec::new(),
+                points194: Vec::new(),
+                fit_pre: [[0.0; 3]; 2],
+                fit_inverse: [[0.0; 3]; 2],
+            },
+            model_inputs: None,
+            bound_digest: None,
+        }
+    }
+
+    /// The session's cache fast path, minus the ORT producer: a miss is the
+    /// only place the per-model ledger moves, and it moves exactly once per
+    /// base model.
+    fn produce_through_cache(
+        cache: &mut FaceInputResultCache,
+        session: &FaceInputSessionKey,
+        source: &Image,
+        orientation: SourceOrientation,
+        job: u64,
+    ) -> Arc<FaceInputBundle> {
+        let identity = content_identity(source);
+        let alias = FaceInputAliasKey::new(session, identity, orientation);
+        if let Some(hit) = cache.lookup_valid(&alias, identity) {
+            return hit;
+        }
+        for kind in FaceModelKind::FACE_INPUT {
+            note_model_inference(kind);
+        }
+        let bundle = Arc::new(synthetic_bundle(job, source));
+        let result = FaceInputResultKey::from_bundle(session, &bundle, identity, orientation)
+            .expect("synthetic ROI is finite");
+        cache.insert(alias, result, Arc::clone(&bundle));
+        bundle
+    }
+
+    /// Asserts every base model advanced by exactly `times` since `baseline`.
+    ///
+    /// Deltas rather than absolute counts: the ledger is process-wide, so a
+    /// different test that happens to run a real model would otherwise make
+    /// these assertions flaky. Within this module the baseline is taken right
+    /// after a reset, so the delta is exactly this test's own runs.
+    fn assert_face_models_ran(baseline: &[u64; FaceModelKind::COUNT], times: u64) {
+        let now = model_inference_snapshot();
+        for kind in FaceModelKind::FACE_INPUT {
+            assert_eq!(
+                now[kind.index()] - baseline[kind.index()],
+                times,
+                "{} ran an unexpected number of times",
+                kind.label()
+            );
+        }
+    }
+
+    #[test]
+    fn per_model_counters_are_independent_and_resettable() {
+        let _guard = lock_counters();
+        let baseline = model_inference_snapshot();
+        note_model_inference(FaceModelKind::Detection);
+        note_model_inference(FaceModelKind::Detection);
+        note_model_inference(FaceModelKind::FaceParsing);
+
+        let snapshot = model_inference_snapshot();
+        assert_eq!(snapshot[FaceModelKind::Detection.index()] - baseline[FaceModelKind::Detection.index()], 2);
+        assert_eq!(snapshot[FaceModelKind::FaceParsing.index()] - baseline[FaceModelKind::FaceParsing.index()], 1);
+        for kind in FaceModelKind::ALL {
+            if !matches!(kind, FaceModelKind::Detection | FaceModelKind::FaceParsing) {
+                assert_eq!(
+                    snapshot[kind.index()] - baseline[kind.index()],
+                    0,
+                    "{} leaked a run",
+                    kind.label()
+                );
+            }
+        }
+        assert_eq!(model_inference_count(FaceModelKind::Detection) - baseline[FaceModelKind::Detection.index()], 2);
+        assert_eq!(model_inference_count(FaceModelKind::FaceParsing) - baseline[FaceModelKind::FaceParsing.index()], 1);
+
+        // The reset itself is observable as a zero delta from the new baseline.
+        reset_model_inference_counters();
+        let after_reset = model_inference_snapshot();
+        assert!(after_reset.iter().all(|count| *count == 0));
+    }
+
+    /// A cache hit returns the *same* bundle, and the counter only moves at a
+    /// real model-run site, so nothing between the lookup and the returned
+    /// bundle can hide an inner run. This is the "zero repeated inference"
+    /// invariant expressed directly: after the cold production, repeated
+    /// lookups advance no counter at all.
+    #[test]
+    fn repeated_hits_advance_no_counter() {
+        let _guard = lock_counters();
+        let mut cache = FaceInputResultCache::default();
+        let session = session_key(3, 7);
+        let source = source(15);
+
+        produce_through_cache(&mut cache, &session, &source, SourceOrientation::IDENTITY, 1);
+        let before = model_inference_snapshot();
+        for tick in 0..32u64 {
+            produce_through_cache(
+                &mut cache,
+                &session,
+                &source,
+                SourceOrientation::IDENTITY,
+                1_000 + tick,
+            );
+        }
+        let after = model_inference_snapshot();
+        for kind in FaceModelKind::ALL {
+            assert_eq!(
+                after[kind.index()],
+                before[kind.index()],
+                "a cache hit ran {}",
+                kind.label()
+            );
+        }
+    }
+
+    #[test]
+    fn pan_zoom_and_grade_never_rerun_a_base_model() {
+        let _guard = lock_counters();
+        reset_model_inference_counters();
+        let baseline = model_inference_snapshot();
+        let mut cache = FaceInputResultCache::default();
+        let session = session_key(1, 1);
+        let source = source(10);
+
+        let first = produce_through_cache(
+            &mut cache,
+            &session,
+            &source,
+            SourceOrientation::IDENTITY,
+            1,
+        );
+        // Pan, zoom and ordinary colour grading change only the viewport and
+        // the graded preview. The analysis key is the decoded source content
+        // plus orientation, so every tick is a cache hit even though each
+        // render tick carries a fresh job ticket.
+        for tick in 0..64u64 {
+            let again = produce_through_cache(
+                &mut cache,
+                &session,
+                &source,
+                SourceOrientation::IDENTITY,
+                100 + tick,
+            );
+            assert!(Arc::ptr_eq(&first, &again), "tick {tick} rebuilt the bundle");
+        }
+        assert_face_models_ran(&baseline, 1);
+    }
+
+    #[test]
+    fn changed_source_content_reruns_every_model_once() {
+        let _guard = lock_counters();
+        reset_model_inference_counters();
+        let baseline = model_inference_snapshot();
+        let mut cache = FaceInputResultCache::default();
+        let session = session_key(1, 1);
+
+        produce_through_cache(
+            &mut cache,
+            &session,
+            &source(10),
+            SourceOrientation::IDENTITY,
+            1,
+        );
+        assert_face_models_ran(&baseline, 1);
+
+        produce_through_cache(
+            &mut cache,
+            &session,
+            &source(11),
+            SourceOrientation::IDENTITY,
+            2,
+        );
+        assert_face_models_ran(&baseline, 2);
+
+        // The re-analysed frame is itself cached: panning/zooming/grading the
+        // new image must not re-run a model either.
+        for tick in 0..8u64 {
+            produce_through_cache(
+                &mut cache,
+                &session,
+                &source(11),
+                SourceOrientation::IDENTITY,
+                100 + tick,
+            );
+        }
+        assert_face_models_ran(&baseline, 2);
+    }
+
+    #[test]
+    fn orientation_change_reruns_analysis_and_equivalent_turns_share_one_entry() {
+        let _guard = lock_counters();
+        reset_model_inference_counters();
+        let baseline = model_inference_snapshot();
+        let mut cache = FaceInputResultCache::default();
+        let session = session_key(1, 1);
+        let source = source(12);
+
+        produce_through_cache(
+            &mut cache,
+            &session,
+            &source,
+            SourceOrientation::IDENTITY,
+            1,
+        );
+        assert_face_models_ran(&baseline, 1);
+
+        let quarter = SourceOrientation::new(1, false, false);
+        produce_through_cache(&mut cache, &session, &source, quarter, 2);
+        assert_face_models_ran(&baseline, 2);
+
+        // The same display orientation (normalized 5 -> 1) must still hit.
+        produce_through_cache(
+            &mut cache,
+            &session,
+            &source,
+            SourceOrientation::new(5, false, false),
+            3,
+        );
+        assert_face_models_ran(&baseline, 2);
+
+        // A mirror is a different analysis coordinate space.
+        produce_through_cache(
+            &mut cache,
+            &session,
+            &source,
+            SourceOrientation::new(1, true, false),
+            4,
+        );
+        assert_face_models_ran(&baseline, 3);
+    }
+
+    #[test]
+    fn model_or_runtime_version_change_is_a_new_analysis_and_reruns() {
+        let _guard = lock_counters();
+        reset_model_inference_counters();
+        let baseline = model_inference_snapshot();
+        let mut cache = FaceInputResultCache::default();
+        let source = source(13);
+
+        let first = session_key(1, 1);
+        produce_through_cache(
+            &mut cache,
+            &first,
+            &source,
+            SourceOrientation::IDENTITY,
+            1,
+        );
+        assert_face_models_ran(&baseline, 1);
+
+        // A rebuilt/replaced model set changes the session fingerprint even
+        // though the source bytes are identical.
+        let newer_model = session_key(2, 1);
+        assert_ne!(first.fingerprint(), newer_model.fingerprint());
+        produce_through_cache(
+            &mut cache,
+            &newer_model,
+            &source,
+            SourceOrientation::IDENTITY,
+            2,
+        );
+        assert_face_models_ran(&baseline, 2);
+
+        // A different runtime/backend revision is also a different analysis.
+        let newer_runtime = session_key(2, 2);
+        produce_through_cache(
+            &mut cache,
+            &newer_runtime,
+            &source,
+            SourceOrientation::IDENTITY,
+            3,
+        );
+        assert_face_models_ran(&baseline, 3);
+    }
+
+    #[test]
+    fn snapshot_identity_is_never_served_even_under_its_own_alias() {
+        let session = session_key(1, 1);
+        let source = source(14);
+        let content = content_identity(&source);
+        let bundle = Arc::new(synthetic_bundle(1, &source));
+
+        // A content identity is verifiable against the bundle's SHA-256
+        // receipt, so its alias is served.
+        let mut content_cache = FaceInputResultCache::default();
+        let content_alias = FaceInputAliasKey::new(&session, content, SourceOrientation::IDENTITY);
+        let content_result =
+            FaceInputResultKey::from_bundle(&session, &bundle, content, SourceOrientation::IDENTITY)
+                .expect("synthetic ROI is finite");
+        content_cache.insert(content_alias.clone(), content_result, Arc::clone(&bundle));
+        assert!(content_cache
+            .lookup_valid(&content_alias, content)
+            .is_some_and(|hit| Arc::ptr_eq(&hit, &bundle)));
+
+        // A snapshot identity cannot be verified against the receipt, so even
+        // an entry stored under its own alias is evicted rather than served.
+        let mut snapshot_cache = FaceInputResultCache::default();
+        let snapshot = FaceInputSourceIdentity::Snapshot {
+            fingerprint: 7,
+            size: [source.width, source.height],
+        };
+        let snapshot_alias =
+            FaceInputAliasKey::new(&session, snapshot, SourceOrientation::IDENTITY);
+        let snapshot_result = FaceInputResultKey::from_bundle(
+            &session,
+            &bundle,
+            snapshot,
+            SourceOrientation::IDENTITY,
+        )
+        .expect("synthetic ROI is finite");
+        snapshot_cache.insert(snapshot_alias.clone(), snapshot_result, Arc::clone(&bundle));
+        assert!(snapshot_cache.lookup_valid(&snapshot_alias, snapshot).is_none());
+        assert!(
+            snapshot_cache.lookup_valid(&snapshot_alias, snapshot).is_none(),
+            "the unverifiable entry must have been evicted, not retried"
+        );
+    }
+}
+

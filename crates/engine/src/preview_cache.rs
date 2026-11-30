@@ -136,7 +136,7 @@ impl PreviewKey {
     /// mapped conservatively: a different image or engine build clears every
     /// stage, a different in-memory source snapshot clears the decode, and a
     /// different portrait source snapshot clears the inference.
-    #[allow(dead_code)] // the stage/tile caches that consume this are not wired yet
+    #[allow(dead_code)] // the render path that calls this is not wired yet; tests pin it
     pub(crate) fn inval_mask_between(&self, other: &Self) -> InvalMask {
         if self.build != other.build || self.image != other.image {
             return InvalMask::ALL;
@@ -684,6 +684,415 @@ impl InvalMask {
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+// ── Tile / preview cache wiring (P78-D04) ─────────────────────────────
+//
+// `crate::tile_scheduler::TileScheduler` already owns priority, version
+// cancellation, consolidation and halo splitting, but nothing keyed a *cached*
+// tile. This module is that missing half: a bounded LRU of stitched tiles keyed
+// by everything that decides their pixels, the visible/prefetch split that keeps
+// 1:1 zoom on real local pixels, and the conversion from an [`InvalMask`] into
+// the set of cache layers a change invalidates.
+//
+// The key deliberately has no colour/tone parameter: a develop slider re-runs
+// the composite but reuses every sampled source tile, exactly like the in-process
+// `TileCache` in `mock::process`. Geometry, region, output size and the source
+// snapshot *are* in the key, so a crop, a resize or a replaced source file can
+// never serve a tile sampled from another frame.
+pub(crate) mod tile_cache {
+    #![allow(dead_code)] // consumed by the render path in a later wiring step
+    use std::collections::HashMap;
+
+    use super::InvalMask;
+
+    /// Bytes one source sample occupies: three linear f32 channels.
+    pub(crate) const SOURCE_SAMPLE_BYTES: usize = 3 * std::mem::size_of::<f32>();
+
+    /// Everything that decides the pixels of a sampled source tile.
+    ///
+    /// `geometry`/`source`/`region`/`out`/`level`/`cubic`/`halo` mirror
+    /// `mock::process::SourceSampleKey`; `render_version` folds
+    /// [`super::RENDER_VERSION`] so a rebuilt engine never reuses a tile.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct TileCacheKey {
+        render_version: u32,
+        source: u64,
+        geometry: u64,
+        region: [u32; 4],
+        out_width: u32,
+        out_height: u32,
+        level: u32,
+        cubic: bool,
+        halo: u32,
+    }
+
+    impl TileCacheKey {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn new(
+            source: u64,
+            geometry: u64,
+            region: [f32; 4],
+            out_width: u32,
+            out_height: u32,
+            level: u32,
+            cubic: bool,
+            halo: u32,
+        ) -> Self {
+            Self {
+                render_version: super::RENDER_VERSION,
+                source,
+                geometry,
+                region: [
+                    region[0].to_bits(),
+                    region[1].to_bits(),
+                    region[2].to_bits(),
+                    region[3].to_bits(),
+                ],
+                out_width,
+                out_height,
+                level,
+                cubic,
+                halo,
+            }
+        }
+
+        pub(crate) fn region(&self) -> [f32; 4] {
+            self.region.map(f32::from_bits)
+        }
+
+        /// Whether two keys share every sampling input that is not the render
+        /// version. A caller uses this to prove a rendered tile may be reused
+        /// across an engine rebuild (the sampling grid did not move), while the
+        /// render version still decides whether the *renderer* changed.
+        pub(crate) fn same_sampling_as(&self, other: &Self) -> bool {
+            self.source == other.source
+                && self.geometry == other.geometry
+                && self.region == other.region
+                && self.out_width == other.out_width
+                && self.out_height == other.out_height
+                && self.level == other.level
+                && self.cubic == other.cubic
+                && self.halo == other.halo
+        }
+
+        /// The same sampling inputs stamped with a different render version.
+        #[cfg(test)]
+        pub(crate) fn with_render_version(self, render_version: u32) -> Self {
+            Self { render_version, ..self }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn render_version(&self) -> u32 {
+            self.render_version
+        }
+    }
+
+    /// One cached sampled tile, in row-major source samples.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct CachedTile {
+        pub(crate) x: u32,
+        pub(crate) y: u32,
+        pub(crate) width: u32,
+        pub(crate) height: u32,
+        /// `width * height * SOURCE_SAMPLE_BYTES` bytes, three f32 per sample.
+        pub(crate) samples: Vec<f32>,
+    }
+
+    impl CachedTile {
+        pub(crate) fn new(x: u32, y: u32, width: u32, height: u32, samples: Vec<f32>) -> Option<Self> {
+            let expected = (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(3)?;
+            (samples.len() == expected).then_some(Self { x, y, width, height, samples })
+        }
+
+        pub(crate) fn bytes(&self) -> usize {
+            self.samples.len() * std::mem::size_of::<f32>()
+        }
+    }
+
+    /// A visible-region request resolved to tiles.
+    ///
+    /// `visible` is rendered at `VisibleFast`/`VisibleBest`; `prefetch` is the
+    /// ring of tiles just outside the viewport, rendered at `Prefetch` and
+    /// dropped first under memory pressure. Both are expressed as tile indices so
+    /// the caller can hand them straight to
+    /// [`crate::tile_scheduler::TileScheduler::submit`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct TilePrefetchPlan {
+        pub(crate) tile_size: u32,
+        pub(crate) halo_px: u32,
+        pub(crate) visible: Vec<(u32, u32)>,
+        pub(crate) prefetch: Vec<(u32, u32)>,
+    }
+
+    /// Split `out_width × out_height` into tiles of `tile_size` and mark the
+    /// ones intersecting `visible` (output-space pixel rect) as visible, the
+    /// ones within `prefetch_ring` tiles of that rect as prefetch.
+    ///
+    /// `prefetch_ring == 0` produces no prefetch tiles, which is the right
+    /// choice at 1:1 zoom: a tile outside the viewport is off-screen and any
+    /// speculative work is dropped the moment the user pans.
+    pub(crate) fn plan_visible_tiles(
+        out_width: u32,
+        out_height: u32,
+        tile_size: u32,
+        halo_px: u32,
+        visible: [u32; 4],
+        prefetch_ring: u32,
+    ) -> TilePrefetchPlan {
+        let mut plan = TilePrefetchPlan {
+            tile_size,
+            halo_px,
+            visible: Vec::new(),
+            prefetch: Vec::new(),
+        };
+        if out_width == 0 || out_height == 0 || tile_size == 0 {
+            return plan;
+        }
+        let columns = out_width.div_ceil(tile_size);
+        let rows = out_height.div_ceil(tile_size);
+        let [vx, vy, vw, vh] = visible;
+        let visible_right = vx.saturating_add(vw);
+        let visible_bottom = vy.saturating_add(vh);
+        // No intersection at all: nothing is visible, so no tile is prefetched.
+        let intersects = vw != 0 && vh != 0 && vx < out_width && vy < out_height;
+        if !intersects {
+            return plan;
+        }
+        // Tile-index bounds of the visible rect, and of the prefetch ring around
+        // it, clamped to the tile grid.
+        let vis_x0 = vx / tile_size;
+        let vis_y0 = vy / tile_size;
+        let vis_x1 = visible_right.div_ceil(tile_size).saturating_sub(1).min(columns - 1);
+        let vis_y1 = visible_bottom.div_ceil(tile_size).saturating_sub(1).min(rows - 1);
+        let ring_x0 = vis_x0.saturating_sub(prefetch_ring);
+        let ring_y0 = vis_y0.saturating_sub(prefetch_ring);
+        let ring_x1 = vis_x1.saturating_add(prefetch_ring).min(columns - 1);
+        let ring_y1 = vis_y1.saturating_add(prefetch_ring).min(rows - 1);
+
+        for ty in ring_y0..=ring_y1 {
+            for tx in ring_x0..=ring_x1 {
+                let inside = tx >= vis_x0 && tx <= vis_x1 && ty >= vis_y0 && ty <= vis_y1;
+                if inside {
+                    plan.visible.push((tx, ty));
+                } else {
+                    plan.prefetch.push((tx, ty));
+                }
+            }
+        }
+        plan
+    }
+
+    /// Whether a 1:1 request must read source level 0.
+    ///
+    /// The renderer picks the mip from the region footprint (`1 / scale`); a
+    /// footprint above 1.0 reads a downscaled level, so a 100% zoom that maps
+    /// one output pixel onto one source pixel (or onto *less* than one) must read
+    /// level 0 or the preview would upsample a mip and lose real local pixels.
+    pub(crate) fn level_for_footprint(footprint: f32) -> u32 {
+        if footprint.is_finite() && footprint > 1.0 {
+            footprint.log2().floor() as u32
+        } else {
+            0
+        }
+    }
+
+    /// The mip level that keeps real local pixels for a 1:1 zoom of `region` at
+    /// `out` size. `footprint` is source pixels per output pixel.
+    pub(crate) fn level_for_zoom(source_long_side: u32, out_long_side: u32) -> u32 {
+        if out_long_side == 0 {
+            return 0;
+        }
+        level_for_footprint(source_long_side as f32 / out_long_side as f32)
+    }
+
+    /// A cache layer a tile invalidation can drop.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub(crate) enum TileCacheLayer {
+        /// Sampled source tiles (source snapshot / geometry / region / size).
+        Sample,
+        /// The composited preview frame.
+        Frame,
+        /// Face/skin inference results.
+        PortraitInference,
+        /// Everything, including the RAW decode and source bytes.
+        All,
+    }
+
+    /// The layers an [`InvalMask`] must drop.
+    ///
+    /// A develop/detail/local/portrait edit invalidates the composite frame but
+    /// not the sampled source tiles. A geometry or source change invalidates the
+    /// tiles too. A decode change invalidates everything above the decoder.
+    ///
+    /// Any non-empty mask drops [`TileCacheLayer::Frame`]: the frame composites
+    /// every stage, so an input change at *any* stage (including a hand-built
+    /// mask that only names `PortraitInference` or `Develop`) must never leave a
+    /// stale rendered frame behind. [`super::PipelineStage::Tile`] being
+    /// downstream of every processing stage is what normally puts `Frame` in a
+    /// mask built by [`InvalMask::for_stage`]; this makes the guarantee hold for
+    /// arbitrary masks too, which is why `Frame` is pushed unconditionally.
+    pub(crate) fn layers_for_inval(mask: InvalMask) -> Vec<TileCacheLayer> {
+        if mask.is_empty() {
+            return Vec::new();
+        }
+        let mut layers = Vec::new();
+        if mask.invalidates_raw_decode() || mask.invalidates_source() {
+            layers.push(TileCacheLayer::All);
+        } else {
+            if mask.invalidates_portrait_inference() {
+                layers.push(TileCacheLayer::PortraitInference);
+            }
+            // A geometry change alters the sampling grid; a develop change only
+            // the composite.
+            if mask.contains(super::PipelineStage::Geometry) {
+                layers.push(TileCacheLayer::Sample);
+            }
+        }
+        // Every non-empty mask drops the composited frame, unconditionally. The
+        // `All` case already implies it, but naming `Frame` here makes the
+        // "upstream change always invalidates the frame" contract hold for every
+        // mask a caller can hand in.
+        layers.push(TileCacheLayer::Frame);
+        layers
+    }
+
+    /// Bounded LRU of sampled tiles keyed by [`TileCacheKey`], grouped by key.
+    ///
+    /// The byte budget is shared across keys. A new key never evicts another
+    /// key's tiles until the budget demands it, so switching back to a recent
+    /// image still hits. `stores` is most-recently-used first, so eviction
+    /// under budget pressure takes the oldest sampling key and then its least
+    /// recently used tiles.
+    pub(crate) struct SampledTileCache {
+        stores: Vec<TileStore>,
+        max_keys: usize,
+        max_bytes: usize,
+        bytes: usize,
+    }
+
+    struct TileStore {
+        key: TileCacheKey,
+        tiles: HashMap<(u32, u32), std::sync::Arc<CachedTile>>,
+        order: Vec<(u32, u32)>,
+        bytes: usize,
+    }
+
+    impl Default for TileStore {
+        fn default() -> Self {
+            Self {
+                key: TileCacheKey::new(0, 0, [0.0; 4], 0, 0, 0, false, 0),
+                tiles: HashMap::new(),
+                order: Vec::new(),
+                bytes: 0,
+            }
+        }
+    }
+
+    impl SampledTileCache {
+        /// `max_keys` sampling configurations, at most `max_bytes` of samples.
+        pub(crate) fn new(max_keys: usize, max_bytes: usize) -> Self {
+            Self { stores: Vec::new(), max_keys: max_keys.max(1), max_bytes, bytes: 0 }
+        }
+
+        pub(crate) fn get(
+            &mut self,
+            key: &TileCacheKey,
+            tx: u32,
+            ty: u32,
+        ) -> Option<std::sync::Arc<CachedTile>> {
+            let index = self.stores.iter().position(|store| &store.key == key)?;
+            let mut store = self.stores.remove(index);
+            let found = store.tiles.get(&(tx, ty)).cloned();
+            if found.is_some() {
+                if let Some(at) = store.order.iter().position(|coord| *coord == (tx, ty)) {
+                    store.order.remove(at);
+                }
+                store.order.push((tx, ty));
+            }
+            self.stores.insert(0, store);
+            found
+        }
+
+        pub(crate) fn insert(
+            &mut self,
+            key: TileCacheKey,
+            tx: u32,
+            ty: u32,
+            tile: std::sync::Arc<CachedTile>,
+        ) {
+            let index = match self.stores.iter().position(|store| store.key == key) {
+                Some(index) => index,
+                None => {
+                    self.stores.insert(0, TileStore { key, ..TileStore::default() });
+                    0
+                }
+            };
+            let mut store = self.stores.remove(index);
+            if let Some(previous) = store.tiles.insert((tx, ty), std::sync::Arc::clone(&tile)) {
+                store.bytes = store.bytes.saturating_sub(previous.bytes());
+                if let Some(at) = store.order.iter().position(|coord| *coord == (tx, ty)) {
+                    store.order.remove(at);
+                }
+            }
+            store.bytes = store.bytes.saturating_add(tile.bytes());
+            store.order.push((tx, ty));
+            self.stores.insert(0, store);
+            self.bytes = self.stores.iter().map(|store| store.bytes).sum();
+            self.enforce_limits();
+        }
+
+        fn enforce_limits(&mut self) {
+            while self.stores.len() > self.max_keys {
+                let removed = self.stores.pop().expect("non-empty");
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+            while self.bytes > self.max_bytes && self.stores.len() > 1 {
+                let removed = self.stores.pop().expect("non-empty");
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+            // Within the newest key, drop the least recently used tiles first.
+            while self.bytes > self.max_bytes {
+                let Some(store) = self.stores.last_mut() else { break };
+                let Some(coord) = store.order.first().copied() else { break };
+                store.order.remove(0);
+                if let Some(tile) = store.tiles.remove(&coord) {
+                    store.bytes = store.bytes.saturating_sub(tile.bytes());
+                    self.bytes = self.bytes.saturating_sub(tile.bytes());
+                } else {
+                    break;
+                }
+            }
+        }
+
+        /// Drop the sample tiles of one key (a geometry change for that frame).
+        pub(crate) fn drop_key(&mut self, key: &TileCacheKey) {
+            if let Some(index) = self.stores.iter().position(|store| &store.key == key) {
+                let removed = self.stores.remove(index);
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+
+        /// Drop every sample tile.
+        pub(crate) fn clear(&mut self) {
+            self.stores.clear();
+            self.bytes = 0;
+        }
+
+        pub(crate) fn bytes(&self) -> usize {
+            self.bytes
+        }
+
+        pub(crate) fn keys(&self) -> usize {
+            self.stores.len()
+        }
+
+        pub(crate) fn tiles(&self) -> usize {
+            self.stores.iter().map(|store| store.tiles.len()).sum()
+        }
+    }
+}
 
 /// FNV-1a writer over whatever `serde_json` emits. Every field is tagged so
 /// adjacent values cannot alias each other, and optional/empty fields are
@@ -2063,5 +2472,271 @@ mod tests {
             !InvalMask::for_stage(PipelineStage::Develop).contains(PipelineStage::PortraitInference),
             "dust and inference both sit after develop's own output; neither is downstream of it"
         );
+    }
+
+    // ── Tile / preview cache wiring (P78-D04) ───────────────────────────
+
+    use super::tile_cache::*;
+
+    fn sample_tile(x: u32, y: u32, w: u32, h: u32) -> std::sync::Arc<CachedTile> {
+        std::sync::Arc::new(
+            CachedTile::new(x, y, w, h, vec![0.5; (w * h * 3) as usize]).expect("tile"),
+        )
+    }
+
+    fn tile_key(source: u64) -> TileCacheKey {
+        TileCacheKey::new(
+            source,
+            /*geometry*/ 0x1234,
+            [0.0, 0.0, 1.0, 1.0],
+            /*out*/ 800,
+            /*out*/ 600,
+            /*level*/ 0,
+            /*cubic*/ false,
+            /*halo*/ 4,
+        )
+    }
+
+    /// A full-frame plan covers every tile exactly once, split into visible and
+    /// prefetch halves with no overlap.
+    #[test]
+    fn visible_tile_plan_partitions_the_grid() {
+        let plan = plan_visible_tiles(800, 600, 256, 8, [0, 0, 800, 600], 0);
+        assert_eq!(plan.tile_size, 256);
+        assert_eq!(plan.visible.len(), 4 * 3, "ceil(800/256) x ceil(600/256)");
+        assert!(plan.prefetch.is_empty(), "a full-frame viewport prefetches nothing");
+        let mut seen = std::collections::HashSet::new();
+        for coord in &plan.visible {
+            assert!(seen.insert(*coord), "tile {coord:?} listed twice");
+        }
+    }
+
+    /// A small viewport inside a large frame marks only the intersecting tiles
+    /// visible and puts the ring around it in the prefetch list.
+    #[test]
+    fn visible_tile_plan_prioritises_the_viewport() {
+        // 1024x1024 at 256 => 4x4 grid. Viewport is the single tile (1,1).
+        let plan = plan_visible_tiles(1024, 1024, 256, 0, [256, 256, 256, 256], 1);
+        assert_eq!(plan.visible, vec![(1, 1)]);
+        let mut expected: Vec<(u32, u32)> = Vec::new();
+        for ty in 0..=2 {
+            for tx in 0..=2 {
+                if (tx, ty) != (1, 1) {
+                    expected.push((tx, ty));
+                }
+            }
+        }
+        expected.sort_unstable();
+        let mut prefetch = plan.prefetch.clone();
+        prefetch.sort_unstable();
+        assert_eq!(prefetch, expected, "the one-tile ring around the viewport");
+
+        // At 1:1 zoom there is no ring: off-screen speculative work is dropped.
+        let no_ring = plan_visible_tiles(1024, 1024, 256, 0, [256, 256, 256, 256], 0);
+        assert_eq!(no_ring.visible, vec![(1, 1)]);
+        assert!(no_ring.prefetch.is_empty());
+    }
+
+    /// A viewport that does not intersect the frame produces nothing, and an
+    /// empty frame produces nothing.
+    #[test]
+    fn visible_tile_plan_handles_empty_and_offscreen_requests() {
+        assert!(plan_visible_tiles(0, 100, 256, 0, [0, 0, 10, 10], 1).visible.is_empty());
+        assert!(plan_visible_tiles(100, 0, 256, 0, [0, 0, 10, 10], 1).visible.is_empty());
+        assert!(plan_visible_tiles(100, 100, 0, 0, [0, 0, 10, 10], 1).visible.is_empty());
+        let offscreen = plan_visible_tiles(1024, 1024, 256, 0, [5000, 5000, 256, 256], 1);
+        assert!(offscreen.visible.is_empty());
+        assert!(offscreen.prefetch.is_empty());
+        // A zero-area viewport intersects nothing either.
+        let zero = plan_visible_tiles(1024, 1024, 256, 0, [0, 0, 0, 0], 1);
+        assert!(zero.visible.is_empty());
+    }
+
+    /// The 1:1 rule: a footprint at or below one source pixel per output pixel
+    /// reads level 0, and a coarser footprint reads the matching mip.
+    #[test]
+    fn one_to_one_zoom_reads_source_level_zero() {
+        assert_eq!(level_for_footprint(1.0), 0, "exactly 1:1 keeps real pixels");
+        assert_eq!(level_for_footprint(0.5), 0, "upsampled zoom still reads level 0");
+        assert_eq!(level_for_footprint(0.0), 0);
+        assert_eq!(level_for_footprint(f32::NAN), 0);
+        assert_eq!(level_for_footprint(2.0), 1);
+        assert_eq!(level_for_footprint(4.0), 2);
+        assert_eq!(level_for_footprint(3.9), 1);
+
+        // A 6000 px source shown at 6000 px is 1:1; at 1200 px it is a 5x
+        // downscale and reads mip 2.
+        assert_eq!(level_for_zoom(6000, 6000), 0);
+        assert_eq!(level_for_zoom(6000, 1200), 2);
+        assert_eq!(level_for_zoom(6000, 0), 0);
+    }
+
+    /// A develop edit invalidates the frame but not the sampled tiles; a
+    /// geometry edit invalidates the tiles too; a decode/source change drops
+    /// everything.
+    #[test]
+    fn inval_mask_maps_onto_tile_cache_layers() {
+        assert!(layers_for_inval(InvalMask::NONE).is_empty());
+
+        let develop = layers_for_inval(InvalMask::for_stage(PipelineStage::Develop));
+        assert!(develop.contains(&TileCacheLayer::Frame));
+        assert!(
+            !develop.contains(&TileCacheLayer::Sample),
+            "a colour slider must reuse sampled source tiles"
+        );
+        assert!(!develop.contains(&TileCacheLayer::PortraitInference));
+
+        let geometry = layers_for_inval(InvalMask::for_stage(PipelineStage::Geometry));
+        assert!(geometry.contains(&TileCacheLayer::Sample), "geometry changes the sampling grid");
+        assert!(geometry.contains(&TileCacheLayer::Frame));
+
+        let inference = layers_for_inval(InvalMask::for_stage(PipelineStage::PortraitInference));
+        assert!(inference.contains(&TileCacheLayer::PortraitInference));
+        assert!(inference.contains(&TileCacheLayer::Frame));
+        assert!(!inference.contains(&TileCacheLayer::Sample));
+
+        let decode = layers_for_inval(InvalMask::for_stage(PipelineStage::RawDecode));
+        assert_eq!(decode, vec![TileCacheLayer::All, TileCacheLayer::Frame]);
+        let source = layers_for_inval(InvalMask::for_stage(PipelineStage::Source));
+        assert_eq!(source, vec![TileCacheLayer::All, TileCacheLayer::Frame]);
+    }
+
+    /// D04-1: any non-empty mask must drop the composited frame, including a
+    /// hand-built bit set that does not name `Tile` (a caller is free to build
+    /// one with `InvalMask::bit`/`without`). Under-invalidating the frame would
+    /// serve a stale render.
+    #[test]
+    fn every_non_empty_mask_drops_the_frame_layer() {
+        for stage in PipelineStage::ALL {
+            let mask = InvalMask::bit(stage);
+            assert!(!mask.is_empty());
+            let layers = layers_for_inval(mask);
+            assert!(
+                layers.contains(&TileCacheLayer::Frame),
+                "a lone {stage:?} bit must still drop the frame: {layers:?}"
+            );
+        }
+
+        // `InvalMask::for_stage(Develop)` with `Tile` stripped out: still the
+        // frame, and still no sampled tiles.
+        let stripped = InvalMask::for_stage(PipelineStage::Develop).without(PipelineStage::Tile);
+        let layers = layers_for_inval(stripped);
+        assert!(layers.contains(&TileCacheLayer::Frame));
+        assert!(!layers.contains(&TileCacheLayer::Sample));
+
+        // A lone inference bit names both its own layer and the frame.
+        let inference = layers_for_inval(InvalMask::bit(PipelineStage::PortraitInference));
+        assert_eq!(
+            inference,
+            vec![TileCacheLayer::PortraitInference, TileCacheLayer::Frame]
+        );
+
+        // An empty mask still drops nothing.
+        assert!(layers_for_inval(InvalMask::NONE).is_empty());
+    }
+
+    /// The tile key never folds a colour parameter: the same source, geometry,
+    /// region and size name the same tiles. A different region, size, level or
+    /// source never aliases.
+    #[test]
+    fn tile_key_separates_sampling_inputs() {
+        let base = tile_key(1);
+        assert_eq!(base, tile_key(1));
+        assert_eq!(base.region(), [0.0, 0.0, 1.0, 1.0]);
+
+        let other_source = TileCacheKey::new(2, 0x1234, [0.0, 0.0, 1.0, 1.0], 800, 600, 0, false, 4);
+        assert_ne!(base, other_source);
+
+        let other_geometry = TileCacheKey::new(1, 0x9999, [0.0, 0.0, 1.0, 1.0], 800, 600, 0, false, 4);
+        assert_ne!(base, other_geometry);
+
+        let other_region = TileCacheKey::new(1, 0x1234, [0.25, 0.25, 0.5, 0.5], 800, 600, 0, false, 4);
+        assert_ne!(base, other_region);
+
+        let other_size = TileCacheKey::new(1, 0x1234, [0.0, 0.0, 1.0, 1.0], 1600, 1200, 0, false, 4);
+        assert_ne!(base, other_size);
+
+        let other_level = TileCacheKey::new(1, 0x1234, [0.0, 0.0, 1.0, 1.0], 800, 600, 2, false, 4);
+        assert_ne!(base, other_level);
+
+        // Same sampling inputs but a different render version: the key moves,
+        // while the sampling half still matches.
+        let other_render = base.with_render_version(base.render_version() + 1);
+        assert_ne!(base, other_render);
+        assert!(base.same_sampling_as(&other_render));
+        assert!(!base.same_sampling_as(&other_region));
+    }
+
+    /// A cached tile hits after an unrelated key was touched, and a replaced
+    /// tile never double-counts its bytes.
+    #[test]
+    fn sampled_tile_cache_hits_and_replaces_without_double_counting() {
+        let mut cache = SampledTileCache::new(4, 1 << 20);
+        let key = tile_key(1);
+        let tile = sample_tile(0, 0, 4, 4);
+        let bytes = tile.bytes();
+        cache.insert(key, 0, 0, std::sync::Arc::clone(&tile));
+        assert_eq!(cache.bytes(), bytes);
+
+        // A hit returns the same allocation.
+        let hit = cache.get(&key, 0, 0).expect("hit");
+        assert_eq!(hit.as_ref(), tile.as_ref());
+        assert!(cache.get(&key, 1, 0).is_none(), "a different tile coordinate misses");
+
+        // Replacing the same coordinate keeps the byte count flat.
+        cache.insert(key, 0, 0, sample_tile(0, 0, 4, 4));
+        assert_eq!(cache.bytes(), bytes);
+        assert_eq!(cache.tiles(), 1);
+
+        // A different sampling key is a separate store; switching back still
+        // hits the first.
+        let other = tile_key(2);
+        cache.insert(other, 0, 0, sample_tile(0, 0, 4, 4));
+        assert_eq!(cache.keys(), 2);
+        assert!(cache.get(&key, 0, 0).is_some());
+
+        cache.drop_key(&other);
+        assert_eq!(cache.keys(), 1);
+        assert!(cache.get(&other, 0, 0).is_none());
+        cache.clear();
+        assert_eq!(cache.bytes(), 0);
+        assert_eq!(cache.tiles(), 0);
+    }
+
+    /// The byte budget evicts the oldest sampling key first, then the least
+    /// recently used tiles of the newest key, never going over budget.
+    #[test]
+    fn sampled_tile_cache_enforces_the_byte_budget() {
+        // 4x4 tile = 16 samples * 3 * 4 B = 192 B. Budget holds two tiles.
+        let tile_bytes = 4 * 4 * SOURCE_SAMPLE_BYTES;
+        let mut cache = SampledTileCache::new(8, tile_bytes * 2);
+        let key = tile_key(1);
+        cache.insert(key, 0, 0, sample_tile(0, 0, 4, 4));
+        cache.insert(key, 1, 0, sample_tile(4, 0, 4, 4));
+        assert_eq!(cache.bytes(), tile_bytes * 2);
+
+        // A third tile of the same key evicts the least recently used (0,0).
+        let _ = cache.get(&key, 0, 0); // touch 0,0 so 1,0 becomes LRU
+        cache.insert(key, 2, 0, sample_tile(8, 0, 4, 4));
+        assert!(cache.bytes() <= tile_bytes * 2);
+        assert!(cache.get(&key, 1, 0).is_none(), "least recently used tile dropped");
+        assert!(cache.get(&key, 0, 0).is_some());
+        assert!(cache.get(&key, 2, 0).is_some());
+
+        // A brand-new key evicts the older key entirely once over budget.
+        let other = tile_key(2);
+        cache.insert(other, 0, 0, sample_tile(0, 0, 4, 4));
+        cache.insert(other, 1, 0, sample_tile(4, 0, 4, 4));
+        assert!(cache.bytes() <= tile_bytes * 2);
+        assert_eq!(cache.keys(), 1, "the older sampling key is gone");
+        assert!(cache.get(&other, 0, 0).is_some());
+    }
+
+    /// `CachedTile::new` rejects a buffer that is not exactly width*height*3.
+    #[test]
+    fn cached_tile_requires_three_channels_per_sample() {
+        assert!(CachedTile::new(0, 0, 2, 2, vec![0.0; 12]).is_some());
+        assert!(CachedTile::new(0, 0, 2, 2, vec![0.0; 11]).is_none());
+        assert!(CachedTile::new(0, 0, 0, 0, Vec::new()).is_some());
     }
 }

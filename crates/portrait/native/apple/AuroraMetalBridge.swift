@@ -1200,7 +1200,13 @@ public enum AuroraPhotoImport {
                           bitsPerComponent: 8, bitsPerPixel: 32,
                           bytesPerRow: width * 4,
                           space: CGColorSpaceCreateDeviceRGB(),
-                          bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue |
+                          // Match the FFI contract: `aurora_process_rgba8`
+                          // (native/include/aurora_portrait_ffi.h) consumes
+                          // RGBA8, so the drawn bytes must be R,G,B,A.
+                          // byteOrder32Big + premultipliedLast stores them in
+                          // that order; byteOrder32Little would produce
+                          // B,G,R,A and swap red/blue in every imported frame.
+                          bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue |
                                       CGImageAlphaInfo.premultipliedLast.rawValue
                       ) else {
                     return false

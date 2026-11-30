@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::resource_governor::{EngineGovernor, GovernorLease, Refusal};
 use crate::{ExportJob, ImageEngine, ImageId, ImageInfo, JobStatus, ProcessRecipe};
 
 const POLL: Duration = Duration::from_millis(5);
@@ -202,6 +203,14 @@ pub struct BatchProgress {
     pub in_flight_bytes: u64,
     /// Highest value [`Self::in_flight_bytes`] ever reached for this batch.
     pub peak_in_flight_bytes: u64,
+    /// Budget generation the attached [`EngineGovernor`] enforced when this
+    /// progress was snapshotted. `None` for an ungoverned batch.
+    pub governor_budget_generation: Option<u64>,
+    /// Exports that had to wait for governor admission. This counts scheduling
+    /// contention, not failures; a batch that never waited reports 0.
+    pub governor_waits: u64,
+    /// Longest single wait for governor admission, in milliseconds.
+    pub governor_wait_ms: u64,
 }
 
 struct BatchState {
@@ -221,6 +230,11 @@ struct BatchState {
     peak_in_flight_bytes: AtomicU64,
     /// Whether interactive renders pause new starts for this batch.
     respect_foreground: bool,
+    /// Optional engine resource governor. When set, every export acquires an
+    /// atomic admission lease (an [`crate::resource_governor::ResourceId::ExportAdmission`]
+    /// slot plus export in-flight bytes) before it starts, in addition to the
+    /// batch's own memory budget.
+    governor: Option<Arc<EngineGovernor>>,
     /// Held only while the batch is active so a finished batch does not pin the
     /// engine (or its catalog) for as long as its progress record is retained.
     context: Mutex<Option<Arc<BatchContext>>>,
@@ -272,6 +286,8 @@ impl BatchState {
         let mut progress = self.progress.lock().unwrap().clone();
         progress.in_flight_bytes = self.memory.lock().unwrap().in_flight_bytes;
         progress.peak_in_flight_bytes = self.peak_in_flight_bytes.load(Ordering::Relaxed);
+        progress.governor_budget_generation =
+            self.governor.as_ref().map(|governor| governor.budget_generation());
         progress
     }
 
@@ -392,6 +408,33 @@ impl Batch {
     /// the engine concurrently, up to the batch's (clamped) concurrency ceiling
     /// and its in-flight memory budget.
     pub fn start_with_limits(engine: Arc<dyn ImageEngine>, job: BatchJob, limits: BatchLimits) -> BatchId {
+        Self::start_internal(engine, job, limits, None)
+    }
+
+    /// Starts a batch whose exports are admitted through `governor`.
+    ///
+    /// This is the E04 wiring point: besides the batch-local memory budget,
+    /// each export takes an atomic process-wide lease from the governor before
+    /// it is handed to the engine. A batch that is refused by the governor waits
+    /// (and reports the wait in [`BatchProgress`]) instead of bypassing it; a
+    /// structural refusal fails that one image with the governor's reason.
+    /// In-flight exports are never abandoned, and dropping the batch's leases
+    /// releases every grant even on cancellation or panic.
+    pub fn start_governed(
+        engine: Arc<dyn ImageEngine>,
+        job: BatchJob,
+        limits: BatchLimits,
+        governor: Arc<EngineGovernor>,
+    ) -> BatchId {
+        Self::start_internal(engine, job, limits, Some(governor))
+    }
+
+    fn start_internal(
+        engine: Arc<dyn ImageEngine>,
+        job: BatchJob,
+        limits: BatchLimits,
+        governor: Option<Arc<EngineGovernor>>,
+    ) -> BatchId {
         let id = BatchId(NEXT_BATCH.fetch_add(1, Ordering::Relaxed));
         let total = job.images.len();
         let requested = if job.max_concurrency == 0 {
@@ -418,6 +461,7 @@ impl Batch {
             memory_budget: AtomicU64::new(budget),
             peak_in_flight_bytes: AtomicU64::new(0),
             respect_foreground: limits.respect_foreground,
+            governor,
             context: Mutex::new(None),
         });
         registry().lock().unwrap().insert(id, state.clone());
@@ -513,6 +557,17 @@ impl Batch {
             .unwrap()
             .get(&id)
             .map(|state| state.peak_in_flight_bytes.load(Ordering::Relaxed))
+    }
+
+    /// Budget generation of the governor attached to a batch, or `None` for an
+    /// unknown id or an ungoverned batch.
+    pub fn governor_budget_generation(id: BatchId) -> Option<u64> {
+        registry()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .and_then(|state| state.governor.as_ref())
+            .map(|governor| governor.budget_generation())
     }
 
     /// Process-wide default used when a [`BatchJob`] asks for `0`. Derived from
@@ -666,7 +721,26 @@ fn worker_loop(context: Arc<BatchContext>, state: Arc<BatchState>) {
             &context.job.recipe,
             context.infos.iter().find(|info| info.id == image),
         );
-        let Some(_permit) = state.acquire_memory(charge) else {
+        // Process-wide admission first. Acquiring the governor lease before the
+        // batch-local memory permit means no worker ever holds memory while
+        // waiting on another worker's export slot, which would be a deadlock.
+        let governor_lease = match state.governor.as_ref() {
+            Some(governor) => match acquire_governed_export(governor, &state, charge) {
+                GovernedAdmission::Granted(lease) => Some(lease),
+                GovernedAdmission::Cancelled => break,
+                GovernedAdmission::Refused(message) => {
+                    // Surface a structural refusal as a failed image rather than
+                    // silently exporting outside the governor.
+                    state.update(|p| {
+                        p.failed += 1;
+                        p.failures.push((image, message));
+                    });
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let Some(permit) = state.acquire_memory(charge) else {
             break; // cancelled while waiting for room
         };
         state.update(|p| p.current = Some(image));
@@ -680,6 +754,9 @@ fn worker_loop(context: Arc<BatchContext>, state: Arc<BatchState>) {
             Ok(()) => wait(context.engine.as_ref(), job_id, &state),
             Err(err) => Outcome::Failed(err.to_string()),
         };
+        // Borrow, don't move: `Outcome` owns a `String` on the failure path and
+        // is matched again below.
+        let cancelled = matches!(&outcome, Outcome::Cancelled);
         match outcome {
             Outcome::Done => state.update(|p| p.done += 1),
             Outcome::Failed(message) => {
@@ -695,8 +772,18 @@ fn worker_loop(context: Arc<BatchContext>, state: Arc<BatchState>) {
                 context.engine.cancel_job(job_id);
                 remove_partial(&context.job.recipe, context.infos.iter().find(|info| info.id == image));
                 state.update(|p| p.interrupted_images.push(image));
-                break;
             }
+        }
+        // Release the governor admission only after cancellation has been asked
+        // to converge: the engine may still hold the export working set for a
+        // moment after `cancel_job`, and returning the lease earlier would let
+        // another worker start a new export on top of it. The governor lease is
+        // dropped before the batch-local memory permit so process-wide headroom
+        // becomes available to other work first.
+        drop(governor_lease);
+        drop(permit);
+        if cancelled {
+            break;
         }
     }
     state.worker_exited();
@@ -721,6 +808,59 @@ pub(crate) fn estimated_export_charge(recipe: &ProcessRecipe, info: Option<&Imag
         .saturating_mul(EXPORT_CHANNELS)
         .saturating_mul(bytes_per_channel)
         .saturating_mul(EXPORT_PLANES)
+}
+
+/// Outcome of one governor admission attempt for a batch export.
+enum GovernedAdmission {
+    /// The export holds a process-wide lease.
+    Granted(GovernorLease),
+    /// The batch was cancelled while waiting.
+    Cancelled,
+    /// The governor refused admission for a reason waiting cannot fix (for
+    /// example the export slot account is invalid); the message names it.
+    Refused(String),
+}
+
+/// Polls the governor until it admits one export or the batch is cancelled.
+///
+/// A waitable refusal ([`Refusal::BudgetExhausted`],
+/// [`Refusal::ExportBytesExhausted`], [`Refusal::SharedPoolExhausted`]) means
+/// another export currently holds the resource; the worker waits for it to be
+/// released. Any other refusal is structural and returned as [`Refused`], so
+/// the batch reports it instead of exporting outside the governor.
+fn acquire_governed_export(
+    governor: &Arc<EngineGovernor>,
+    state: &BatchState,
+    charge: u64,
+) -> GovernedAdmission {
+    let task_id = governor.new_task_id();
+    let mut waited = false;
+    let wait_started = std::time::Instant::now();
+    loop {
+        if state.cancel.load(Ordering::SeqCst) {
+            return GovernedAdmission::Cancelled;
+        }
+        match Arc::clone(governor).try_reserve_export(task_id, charge) {
+            Ok(lease) => {
+                if waited {
+                    let elapsed_ms = u64::try_from(wait_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX);
+                    state.update(|p| {
+                        p.governor_waits = p.governor_waits.saturating_add(1);
+                        p.governor_wait_ms = p.governor_wait_ms.max(elapsed_ms);
+                    });
+                }
+                return GovernedAdmission::Granted(lease);
+            }
+            Err(Refusal::BudgetExhausted { .. })
+            | Err(Refusal::ExportBytesExhausted { .. })
+            | Err(Refusal::SharedPoolExhausted { .. }) => {
+                waited = true;
+                std::thread::sleep(POLL);
+            }
+            Err(error) => return GovernedAdmission::Refused(error.to_string()),
+        }
+    }
 }
 
 fn wait(engine: &dyn ImageEngine, job_id: u64, state: &BatchState) -> Outcome {
@@ -764,6 +904,7 @@ fn remove_partial(recipe: &ProcessRecipe, info: Option<&ImageInfo>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resource_governor::{global_governor, MemoryTopology, ResourceId};
     use std::collections::HashSet;
     use std::path::Path;
     use std::time::Instant;
@@ -789,6 +930,7 @@ mod tests {
                 memory_budget: AtomicU64::new(DEFAULT_BATCH_MEMORY_BUDGET_BYTES),
                 peak_in_flight_bytes: AtomicU64::new(0),
                 respect_foreground: false,
+                governor: None,
                 context: Mutex::new(None),
             });
             entries.insert(BatchId(id), state);
@@ -805,6 +947,7 @@ mod tests {
             memory_budget: AtomicU64::new(DEFAULT_BATCH_MEMORY_BUDGET_BYTES),
             peak_in_flight_bytes: AtomicU64::new(0),
             respect_foreground: false,
+            governor: None,
             context: Mutex::new(None),
         });
         entries.insert(BatchId(10_000), active);
@@ -1526,6 +1669,130 @@ mod tests {
         }
         let progress = wait_done(id);
         assert_eq!((progress.done, progress.failed), (6, 0));
+    }
+
+    // ---- governor admission (E04) ---------------------------------------
+
+    fn test_governor(export_bytes: u64) -> Arc<EngineGovernor> {
+        let governor = Arc::new(EngineGovernor::new(MemoryTopology::Discrete {
+            host_bytes: 0,
+            device_bytes: 0,
+        }));
+        governor.set_export_bytes_budget(export_bytes);
+        governor
+    }
+
+    #[test]
+    fn governed_batch_holds_and_releases_process_wide_export_admission() {
+        let governor = test_governor(64 * 1024 * 1024);
+        let engine = MockEngine::new(4, &[], 5);
+        let id = Batch::start_governed(
+            engine.clone(),
+            job_with(&[1, 2, 3, 4], 2),
+            BatchLimits::default(),
+            Arc::clone(&governor),
+        );
+        let progress = wait_done(id);
+        assert_eq!((progress.done, progress.failed, progress.total), (4, 0, 4));
+        assert_eq!(progress.governor_budget_generation, Some(0));
+
+        // Every export admission was released with the batch.
+        let occupancy = governor.occupancy();
+        assert_eq!(occupancy.export_bytes_used, 0);
+        assert!(occupancy.commitments.is_empty(), "no lease outlives its export");
+        assert_eq!(
+            occupancy
+                .accounts
+                .get(&ResourceId::ExportAdmission)
+                .map(|stats| stats.used),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn global_governor_is_shared_by_batch_and_cache_accounts() {
+        let governor = global_governor();
+        // A cache-style reservation on the process governor is visible to the
+        // same ledger the export path draws its slot from.
+        let cache = Arc::clone(governor)
+            .reserve_source(123, 4 * 1024 * 1024)
+            .expect("source reservation on the global ledger");
+        let occupancy = governor.occupancy();
+        assert_eq!(
+            occupancy
+                .accounts
+                .get(&ResourceId::SourceCache)
+                .map(|stats| stats.used),
+            Some(4 * 1024 * 1024)
+        );
+        drop(cache);
+        assert_eq!(governor.export_bytes_used(), 0);
+    }
+
+    #[test]
+    fn governed_batch_never_exceeds_the_governor_export_bytes_budget() {
+        let recipe = ProcessRecipe::default();
+        let engine = MockEngine::new(6, &[], 40);
+        let charge = engine.charge(&recipe);
+        // A budget of one export must serialise the batch even though its own
+        // concurrency ceiling is four.
+        let governor = test_governor(charge);
+        let id = Batch::start_governed(
+            engine.clone(),
+            job_with(&(1..=6).collect::<Vec<_>>(), 4),
+            BatchLimits::default(),
+            Arc::clone(&governor),
+        );
+        let progress = wait_done(id);
+
+        assert_eq!((progress.done, progress.failed), (6, 0));
+        assert_eq!(
+            engine.peak_in_flight(),
+            1,
+            "the governor's export byte budget admits one export at a time"
+        );
+        assert!(
+            progress.governor_waits > 0,
+            "waiting workers must be counted, not silently dropped"
+        );
+        assert_eq!(governor.occupancy().export_bytes_used, 0);
+    }
+
+    #[test]
+    fn governed_batch_waits_for_a_held_export_slot_and_never_bypasses_it() {
+        let governor = test_governor(64 * 1024 * 1024);
+        // Another producer holds the single ExportAdmission slot. The batch must
+        // wait for it rather than exporting outside the governor.
+        let held = Arc::clone(&governor)
+            .try_reserve_export(999, 1)
+            .expect("external export holds the slot");
+        let engine = MockEngine::new(1, &[], 1);
+        let id = Batch::start_governed(
+            engine.clone(),
+            job(&[1]),
+            BatchLimits::default(),
+            Arc::clone(&governor),
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            engine.started().is_empty(),
+            "the export must not bypass a held governor slot"
+        );
+        held.release();
+        let progress = wait_done(id);
+        assert_eq!((progress.done, progress.failed), (1, 0));
+        assert!(progress.governor_waits > 0);
+        assert_eq!(governor.occupancy().export_bytes_used, 0);
+    }
+
+    #[test]
+    fn ungoverned_batch_reports_no_budget_generation() {
+        let engine = MockEngine::new(2, &[], 1);
+        let id = Batch::start(engine, job(&[1, 2]));
+        let progress = wait_done(id);
+        assert_eq!(progress.governor_budget_generation, None);
+        assert_eq!(progress.governor_waits, 0);
+        assert_eq!(Batch::governor_budget_generation(id), None);
     }
 
     #[test]
